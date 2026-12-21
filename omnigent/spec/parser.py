@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import os
 import re
 import sys
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -29,15 +30,21 @@ from omnigent.inner.datamodel import (
     CredentialSourceSpec,
     DatabricksProfileBinding,
     DatabricksProxySpec,
+    EgressRuleEntry,
+    GrpcEgressRuleSpec,
+    MtlsCredentialEntry,
     OSEnvSandboxSpec,
     OSEnvSpec,
     TerminalEnvSpec,
     parse_write_paths,
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
-from omnigent.inner.sandbox import containment_prefix
+from omnigent.inner.sandbox import containment_prefix, has_unresolved_symlink
+from omnigent.inner.tcp_egress_policy import parse_allowed_cidrs
+from omnigent.policy_label_guard import reject_policy_label_writes
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
+    MEMORY_TOOL_NAMES,
     AgentSpec,
     ApiKeyAuth,
     BuiltinToolConfig,
@@ -65,6 +72,8 @@ from omnigent.spec.types import (
     ToolsConfig,
 )
 from omnigent.spec.validator import _SKILL_NAME_MAX_LEN, _SKILL_NAME_PATTERN
+from omnigent.util import yaml_load
+from omnigent.util.env_credentials import _ENV_REF_RE, env_names_with_omnigent_prefix
 
 _log = logging.getLogger(__name__)
 
@@ -105,7 +114,14 @@ _YAML_1_2_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
 # ``executor.config`` keys whose YAML types must survive instead of being string-coerced.
 _STRUCTURED_EXECUTOR_CONFIG_KEYS: frozenset[str] = frozenset(
-    {"context_files", "system_prompt_mode"}
+    {
+        "acp_agent",
+        "broker_gateway",
+        "context_files",
+        "disable_native_tools",
+        "system_prompt_mode",
+        "web_search",
+    }
 )
 
 # Copy the resolver dict onto the subclass before mutating — it's inherited
@@ -221,7 +237,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     if not config_path.exists():
         raise AgentImageConfigMissingError(root)
 
-    raw = yaml.load(config_path.read_text(encoding="utf-8"), Loader=_ConfigYamlLoader)
+    raw = yaml_load.load(config_path.read_text(encoding="utf-8"), _ConfigYamlLoader)
     if not isinstance(raw, dict):
         raise OmnigentError(
             f"config.yaml must be a YAML mapping, got {type(raw).__name__}",
@@ -299,12 +315,9 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # ``false`` / ``no``) consistently.
     async_enabled = bool(raw.get("async", True))
     # Top-level ``timers:`` flag gates the LLM-callable timer
-    # builtins (``sys_timer_set``, ``sys_timer_cancel``).
-    # Defaults to False to match
-    # ``omnigent/inner/datamodel.py::AgentDef.timers`` — agents
-    # opt into the timer surface explicitly. See step 10 of the
-    # harness contract migration.
-    timers = bool(raw.get("timers", False))
+    # builtins (``sys_timer_set``, ``sys_timer_cancel``). On unless
+    # the agent sets ``timers: false``, like ``AgentDef.timers``.
+    timers = bool(raw.get("timers", True))
     # Top-level ``spawn:`` flag grants spawning OUTSIDE any declared
     # sub-agent list: ``sys_session_create`` (existing agents by id,
     # or custom bundles via config_path) plus send/close to drive the
@@ -335,6 +348,18 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     mcp_servers = mcp_servers + _parse_inline_mcp_servers(raw_tools, expand_env=expand_env)
     local_tools = _discover_local_tools(root / "tools")
     sub_agents = _discover_sub_agents(root / "agents", expand_env=expand_env)
+    tool_groups = resolve_memory_tool_group(
+        tool_groups,
+        raw.get("tool_groups"),
+        builtins=tools_config.builtins,
+        own_tool_names=_own_tool_names(root, local_tools, mcp_servers),
+        agent_name=raw.get("name"),
+    )
+    tool_groups = resolve_file_tool_group(
+        tool_groups,
+        raw.get("tool_groups"),
+        builtins=tools_config.builtins,
+    )
 
     return AgentSpec(
         spec_version=spec_version,
@@ -512,6 +537,9 @@ def _parse_tools_config(
 
 
 _TOOL_GROUP_NAMES: frozenset[str] = frozenset(ToolGroupsConfig.__dataclass_fields__)
+# Groups a release removed (``gadgets`` was renamed to ``spaces``); leftover keys
+# are ignored with a warning so old specs keep loading and never enable anything.
+_RETIRED_TOOL_GROUPS = frozenset({"gadgets"})
 
 
 def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
@@ -519,20 +547,24 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
     Parse the top-level ``tool_groups:`` block into a
     :class:`ToolGroupsConfig`.
 
-    Strict on purpose: the block exists to *remove* tools, so a typo'd
-    group name or a non-boolean value fails the load rather than
-    silently leaving every group registered. Shared by the native parser
-    and the omnigent-dialect adapter so both loaders reject the same input.
+    Strict on purpose: the block mostly exists to *remove* tools, so a
+    typo'd group name or a non-boolean value fails the load rather than
+    silently leaving every group registered (or ``files`` off). Shared by
+    the native parser and the omnigent-dialect adapter so both loaders
+    reject the same input.
 
     :param raw: The raw ``tool_groups:`` value, or ``None`` if absent.
-        Example: ``{"browser": False, "scheduled_tasks": False}``.
+        Example: ``{"browser": False, "files": True}``.
     :param spawn: The spec's top-level ``spawn:`` flag, needed to reject
         disabling agent discovery while ``sys_session_create`` is granted.
-    :returns: A populated :class:`ToolGroupsConfig`; every group on
-        when *raw* is ``None``.
+    :returns: A populated :class:`ToolGroupsConfig`; every group but
+        ``files`` on when *raw* is ``None``.
     :raises OmnigentError: If *raw* is not a mapping, names an unknown
         group, maps a group to a non-boolean, or disables
         ``agent_discovery`` while a tool that needs it stays enabled.
+
+    A retired group key (see :data:`_RETIRED_TOOL_GROUPS`) is accepted and
+    ignored with a warning, without changing the group it was renamed to.
     """
     if raw is None:
         return ToolGroupsConfig()
@@ -541,7 +573,11 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
             f"tool_groups must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
-    unknown = sorted(str(key) for key in raw if str(key) not in _TOOL_GROUP_NAMES)
+    unknown = sorted(
+        str(key)
+        for key in raw
+        if str(key) not in _TOOL_GROUP_NAMES and str(key) not in _RETIRED_TOOL_GROUPS
+    )
     if unknown:
         raise OmnigentError(
             f"tool_groups: unknown group(s) {unknown}; "
@@ -550,6 +586,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
         )
     enabled: dict[str, bool] = {}
     for name, value in raw.items():
+        if str(name) in _RETIRED_TOOL_GROUPS:
+            _log.warning("tool_groups.%s has been retired; ignoring it", name)
+            continue
         if not isinstance(value, bool):
             raise OmnigentError(
                 f"tool_groups.{name} must be a boolean, got {type(value).__name__}",
@@ -559,6 +598,106 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
     groups = ToolGroupsConfig(**enabled)
     _reject_orphaned_agent_id_tools(groups, spawn=spawn)
     return groups
+
+
+_LEGACY_HINDSIGHT_TOOLS = frozenset({"hindsight_retain", "hindsight_recall", "hindsight_reflect"})
+
+
+def resolve_memory_tool_group(
+    tool_groups: ToolGroupsConfig,
+    raw_tool_groups: object,
+    *,
+    builtins: Iterable[BuiltinToolConfig],
+    own_tool_names: Iterable[str],
+    agent_name: str | None,
+) -> ToolGroupsConfig:
+    """
+    Turn the memory group off for an agent that brings its own memory tools.
+
+    Either case keeps one memory surface in front of the model:
+
+    - The deprecated ``hindsight_*`` builtins: the agent keeps them, with a
+      deprecation warning.
+    - A local tool or MCP server named like a memory tool: the agent's tool keeps
+      the name. The runner routes those names to the memory server only for an
+      agent with memory on, so the tool works as it would without memory.
+
+    Setting ``tool_groups.memory: true`` in either case is ambiguous and is rejected.
+
+    :param tool_groups: The parsed groups.
+    :param raw_tool_groups: The raw ``tool_groups:`` value, to tell an explicit
+        ``memory: true`` from the default.
+    :param builtins: The spec's ``tools.builtins`` entries.
+    :param own_tool_names: Names of the spec's local tools and MCP servers.
+    :param agent_name: The spec's name, for the warning.
+    :returns: *tool_groups*, with ``memory`` off in either case.
+    :raises OmnigentError: If ``memory: true`` is set in either case.
+    """
+    explicit_on = isinstance(raw_tool_groups, dict) and raw_tool_groups.get("memory") is True
+    hindsight = sorted({b.name for b in builtins} & _LEGACY_HINDSIGHT_TOOLS)
+    clashes = sorted(set(own_tool_names) & MEMORY_TOOL_NAMES)
+    if hindsight and explicit_on:
+        raise OmnigentError(
+            f"tool_groups.memory: true conflicts with the deprecated {', '.join(hindsight)} "
+            "builtins: they would give the model two memory systems. Remove the hindsight_* "
+            "builtins and configure the Hindsight backend on the server "
+            "(`omnigent server --memory-backend hindsight`), or set tool_groups.memory: false.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if clashes and explicit_on:
+        raise OmnigentError(
+            f"tool_groups.memory: true conflicts with this agent's own {', '.join(clashes)} "
+            "tool or MCP server: rename it, or set tool_groups.memory: false.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if hindsight and tool_groups.memory:
+        _log.warning(
+            "Agent %r declares the deprecated hindsight_* builtins; tool_groups.memory is "
+            "off for it. Use the memory_* tools with the Hindsight backend instead "
+            "(`omnigent server --memory-backend hindsight`).",
+            agent_name,
+        )
+    if hindsight or clashes:
+        return replace(tool_groups, memory=False)
+    return tool_groups
+
+
+_REMOVED_FILE_TOOLS = frozenset({"upload_file", "list_files", "download_file"})
+
+
+def resolve_file_tool_group(
+    tool_groups: ToolGroupsConfig,
+    raw_tool_groups: object,
+    *,
+    builtins: Iterable[BuiltinToolConfig],
+) -> ToolGroupsConfig:
+    """
+    Keep the file tools off for an agent that still declares their removed names.
+
+    ``upload_file``, ``list_files`` and ``download_file`` became the opt-in
+    ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``. A policy
+    written for an old name does not match the new one, so an agent that still
+    lists an old name cannot turn the file tools on until those entries are
+    removed.
+
+    :param tool_groups: The parsed groups.
+    :param raw_tool_groups: The raw ``tool_groups:`` value, to tell an explicit
+        ``files: true`` from the default.
+    :param builtins: The spec's ``tools.builtins`` entries.
+    :returns: *tool_groups*, with ``files`` off when a removed name is declared.
+    :raises OmnigentError: If ``files: true`` is set alongside a removed name.
+    """
+    removed = sorted({b.name for b in builtins} & _REMOVED_FILE_TOOLS)
+    if not removed:
+        return tool_groups
+    if isinstance(raw_tool_groups, dict) and raw_tool_groups.get("files") is True:
+        raise OmnigentError(
+            f"tool_groups.files: true conflicts with the removed {', '.join(removed)} "
+            "builtins: remove them from tools.builtins, and rename any policy selector "
+            "that names them to the sys_ tool.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return replace(tool_groups, files=False)
 
 
 def _reject_orphaned_agent_id_tools(groups: ToolGroupsConfig, *, spawn: bool) -> None:
@@ -827,6 +966,19 @@ def _parse_executor(
     )
 
 
+def _api_key_source_env_names(raw_key: str) -> tuple[str, ...]:
+    """Retain credential references before expanding a legacy API key."""
+    return tuple(
+        sorted(
+            {
+                name
+                for match in _ENV_REF_RE.finditer(raw_key)
+                for name in env_names_with_omnigent_prefix(match.group(1) or match.group(2))
+            }
+        )
+    )
+
+
 def _parse_executor_auth(
     raw: dict[str, object],
     *,
@@ -874,6 +1026,20 @@ def _parse_executor_auth(
                 "executor.auth.api_key is required when type is 'api_key'",
                 code=ErrorCode.INVALID_INPUT,
             )
+        source_env_names = set(_api_key_source_env_names(raw_key))
+        serialized_names = raw_auth.get("source_env_names", ())
+        if not isinstance(serialized_names, (list, tuple)):
+            raise OmnigentError(
+                "executor.auth.source_env_names must be a list of environment variable names",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        for name in serialized_names:
+            if not isinstance(name, str) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+                raise OmnigentError(
+                    "executor.auth.source_env_names must contain valid environment variable names",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            source_env_names.update(env_names_with_omnigent_prefix(name))
         api_key = expand_env_vars({"api_key": raw_key})["api_key"] if expand_env else raw_key
         raw_base_url = raw_auth.get("base_url")
         base_url: str | None = None
@@ -884,7 +1050,9 @@ def _parse_executor_auth(
                 if expand_env
                 else raw_base_url_str
             )
-        return ApiKeyAuth(api_key=api_key, base_url=base_url)
+        return ApiKeyAuth(
+            api_key=api_key, base_url=base_url, source_env_names=tuple(sorted(source_env_names))
+        )
     if auth_type == "databricks":
         profile_val = str(raw_auth.get("profile") or "")
         if not profile_val:
@@ -1077,6 +1245,12 @@ def _parse_os_env_sandbox(
             f"os_env.sandbox must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.inner.datamodel import parse_docker_build
+
+    try:
+        docker_build = parse_docker_build(raw.get("docker_build", False))
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     read_paths_raw = raw.get("read_paths")
     write_paths_raw = raw.get("write_paths")
     write_files_raw = raw.get("write_files")
@@ -1088,6 +1262,9 @@ def _parse_os_env_sandbox(
     env_passthrough = _parse_env_passthrough(raw.get("env_passthrough"))
     egress_rules = _parse_egress_rules(raw.get("egress_rules"))
     git_ssh = _parse_git_ssh(raw.get("git_ssh"))
+    from omnigent.inner.tcp_egress_policy import parse_tcp_egress
+
+    tcp_egress = parse_tcp_egress(raw.get("tcp_egress"), egress_rules=egress_rules or ())
     from omnigent.inner.sandbox import _default_sandbox_for_platform, _resolve_sandbox_type
 
     if "type" not in raw:
@@ -1129,6 +1306,12 @@ def _parse_os_env_sandbox(
             "for hard network enforcement",
             code=ErrorCode.INVALID_INPUT,
         )
+    if tcp_egress and sandbox_type not in ("linux_bwrap", "darwin_seatbelt"):
+        raise OmnigentError(
+            "os_env.sandbox.tcp_egress requires linux_bwrap or darwin_seatbelt "
+            "for hard network enforcement",
+            code=ErrorCode.INVALID_INPUT,
+        )
     credential_proxy = _parse_credential_proxy(raw.get("credential_proxy"))
     if credential_proxy is not None and sandbox_type not in ("linux_bwrap", "darwin_seatbelt"):
         raise OmnigentError(
@@ -1157,6 +1340,7 @@ def _parse_os_env_sandbox(
         )
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=docker_build,
         read_paths=[str(p) for p in read_paths_raw] if read_paths_raw is not None else None,
         write_paths=parsed_write_paths,
         write_files=[str(p) for p in write_files_raw] if write_files_raw is not None else None,
@@ -1171,6 +1355,7 @@ def _parse_os_env_sandbox(
         egress_allow_private_destinations=allow_private,
         credential_proxy=credential_proxy,
         git_ssh=git_ssh,
+        tcp_egress=tcp_egress,
     )
 
 
@@ -1420,18 +1605,20 @@ def _parse_env_passthrough(raw: object) -> list[str] | None:
     return sanitized
 
 
-def _parse_egress_rules(raw: object) -> list[str] | None:
+def _parse_egress_rules(raw: object) -> list[EgressRuleEntry] | None:
     """
     Parse and validate the ``egress_rules:`` field of
     ``os_env.sandbox``.
 
-    Each entry is validated at parse time via
-    :func:`~omnigent.inner.egress.rules.parse_rule` so syntax
-    errors surface immediately rather than at proxy start time.
+    Accepts HTTP rule strings (``"METHODS host[:port]/path/glob"``) and
+    target-grouped gRPC rule mappings (``{"grpc": "host[:port]",
+    "methods": ["Service/Method", ...]}``). Each entry is validated at
+    parse time via :mod:`~omnigent.inner.egress.rules` so syntax errors
+    surface immediately rather than at proxy start time.
 
     :param raw: The raw value from the YAML mapping. ``None``
         means "no egress filtering".
-    :returns: A list of validated rule strings, or ``None``.
+    :returns: A list of validated rule entries, or ``None``.
     :raises OmnigentError: If the value isn't a list or any
         rule fails to parse.
     """
@@ -1444,24 +1631,34 @@ def _parse_egress_rules(raw: object) -> list[str] | None:
         )
     if not raw:
         return None
-    from omnigent.inner.egress.rules import parse_rule
+    from omnigent.inner.egress.rules import parse_grpc_rule, parse_rule
 
-    validated: list[str] = []
+    validated: list[EgressRuleEntry] = []
     for i, entry in enumerate(raw):
-        if not isinstance(entry, str):
+        if isinstance(entry, str):
+            try:
+                parse_rule(entry)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"os_env.sandbox.egress_rules[{i}] is invalid: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            validated.append(entry)
+        elif isinstance(entry, (Mapping, GrpcEgressRuleSpec)):
+            try:
+                grpc_spec, _ = parse_grpc_rule(entry)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"os_env.sandbox.egress_rules[{i}] is invalid: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            validated.append(grpc_spec)
+        else:
             raise OmnigentError(
-                "os_env.sandbox.egress_rules entries must be strings, "
+                "os_env.sandbox.egress_rules entries must be strings or gRPC rule mappings, "
                 f"got {type(entry).__name__} at index {i}: {entry!r}",
                 code=ErrorCode.INVALID_INPUT,
             )
-        try:
-            parse_rule(entry)
-        except ValueError as exc:
-            raise OmnigentError(
-                f"os_env.sandbox.egress_rules[{i}] is invalid: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
-        validated.append(entry)
     return validated
 
 
@@ -1504,6 +1701,8 @@ _GH_BASIC_DEFAULT_TARGETS = ("github.com", "api.github.com")
 # Env vars the GitHub CLI reads for its API token; both are set to the
 # synthetic placeholder so ``gh api`` authenticates through the proxy.
 _GH_TOKEN_ENV_VARS = ("GH_TOKEN", "GITHUB_TOKEN")
+_MTLS_IDENTITY_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_MTLS_ONLY_FIELDS = ("cert_file", "key_file", "ca_file", "allowed_cidrs", "identity")
 
 
 class _CredentialSourceModel(BaseModel):  # type: ignore[explicit-any]
@@ -1638,7 +1837,7 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["https_bearer", "https_basic", "git_https", "gh_basic", "databricks_cli"]
+    type: Literal["https_bearer", "https_basic", "git_https", "gh_basic", "databricks_cli", "mtls"]
     source: _CredentialSourceModel | None = None
     target: str | None = None
     targets: list[str] | None = None
@@ -1646,6 +1845,11 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
     username: str | None = None
     profiles: list[str] | None = None
     default: str | None = None
+    cert_file: str | None = None
+    key_file: str | None = None
+    ca_file: str | None = None
+    allowed_cidrs: list[str] | None = None
+    identity: str | None = None
 
     @field_validator("env")
     @classmethod
@@ -1686,7 +1890,9 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
         meaningful for the ``https_*`` primitives, and ``username`` only
         applies to the Basic schemes. ``databricks_cli`` is profile-keyed:
         it takes ``profiles`` (+ optional ``default``) and none of the
-        host-keyed fields (``source`` is implicit — the profile).
+        host-keyed fields (``source`` is implicit — the profile). ``mtls``
+        binds a parent-held client certificate (or named host identity) to
+        one or more ``host[:port]`` targets.
 
         :returns: ``self`` once validated.
         :raises ValueError: On a cardinality violation or a per-type
@@ -1694,6 +1900,11 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
         """
         if self.type == "databricks_cli":
             return self._check_databricks_cli()
+        if self.type == "mtls":
+            return self._check_mtls()
+        for name in _MTLS_ONLY_FIELDS:
+            if getattr(self, name) is not None:
+                raise ValueError(f"{self.type} does not accept {name!r}")
         # The host-keyed types resolve their secret from an explicit source.
         if self.source is None:
             raise ValueError("source is required")
@@ -1716,6 +1927,50 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
             raise ValueError("https_bearer does not accept a 'username'")
         return self
 
+    def _check_mtls(self) -> _CredentialProxyItemModel:
+        """Validate a parent-held ``mtls`` client-certificate entry."""
+        for name, value in (
+            ("source", self.source),
+            ("env", self.env),
+            ("username", self.username),
+            ("profiles", self.profiles),
+            ("default", self.default),
+        ):
+            if value is not None:
+                raise ValueError(f"mtls does not accept {name!r}")
+        has_target = self.target is not None
+        has_targets = self.targets is not None
+        if has_targets and not self.targets:
+            raise ValueError("targets must be a non-empty list")
+        if has_target == has_targets:
+            raise ValueError("must declare exactly one of 'target' or 'targets'")
+        has_cert = self.cert_file is not None
+        has_identity = self.identity is not None
+        if has_cert == has_identity:
+            raise ValueError("mtls must declare exactly one of 'cert_file' or 'identity'")
+        if has_identity:
+            assert self.identity is not None
+            if self.key_file is not None or self.ca_file is not None:
+                raise ValueError("mtls 'identity' cannot be combined with 'key_file' or 'ca_file'")
+            if not _MTLS_IDENTITY_NAME_RE.fullmatch(self.identity):
+                raise ValueError(
+                    "mtls 'identity' must be an ASCII identifier (letters, digits, '_', '.', '-')"
+                )
+        else:
+            for field_name, path_value in (
+                ("cert_file", self.cert_file),
+                ("key_file", self.key_file),
+                ("ca_file", self.ca_file),
+            ):
+                if path_value is None:
+                    continue
+                stripped = path_value.strip()
+                if not stripped or "\x00" in stripped:
+                    raise ValueError(f"mtls {field_name!r} must be a non-empty path")
+                if not Path(stripped).expanduser().is_absolute():
+                    raise ValueError(f"mtls {field_name!r} must be an absolute path")
+        return self
+
     def _check_databricks_cli(self) -> _CredentialProxyItemModel:
         """
         Validate a ``databricks_cli`` entry.
@@ -1730,14 +1985,8 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
         :raises ValueError: On a missing/empty/duplicate profile, a
             ``default`` outside ``profiles``, or a host-keyed field set.
         """
-        for name, value in (
-            ("source", self.source),
-            ("target", self.target),
-            ("targets", self.targets),
-            ("env", self.env),
-            ("username", self.username),
-        ):
-            if value is not None:
+        for name in ("source", "target", "targets", "env", "username", *_MTLS_ONLY_FIELDS):
+            if getattr(self, name) is not None:
                 raise ValueError(f"databricks_cli does not accept {name!r}")
         if not self.profiles:
             raise ValueError("databricks_cli requires a non-empty 'profiles' list")
@@ -1825,6 +2074,7 @@ def _parse_credential_proxy(raw: object) -> CredentialProxySpec | None:
     if not raw:
         return None
     entries: list[CredentialProxyEntry] = []
+    mtls_entries: list[MtlsCredentialEntry] = []
     databricks_profiles: list[DatabricksProfileBinding] = []
     databricks_default: str | None = None
     databricks_seen: set[str] = set()
@@ -1845,6 +2095,9 @@ def _parse_credential_proxy(raw: object) -> CredentialProxySpec | None:
                 current_default=databricks_default,
                 index=i,
             )
+            continue
+        if model.type == "mtls":
+            mtls_entries.extend(_normalize_mtls(model, index=i))
             continue
         assert model.source is not None  # guaranteed by the model validator
         source = model.source.to_spec()
@@ -1873,14 +2126,25 @@ def _parse_credential_proxy(raw: object) -> CredentialProxySpec | None:
                 code=ErrorCode.INVALID_INPUT,
             )
         seen_hosts[host_key] = entry.host
+    seen_mtls: set[tuple[str, int]] = set()
+    for mtls_entry in mtls_entries:
+        mtls_key = (mtls_entry.host.lower(), mtls_entry.port)
+        if mtls_key in seen_mtls:
+            raise OmnigentError(
+                "os_env.sandbox.credential_proxy binds mTLS target "
+                f"{mtls_entry.host}:{mtls_entry.port} more than once; each "
+                "(host, port) may be bound by at most one mTLS client certificate.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        seen_mtls.add(mtls_key)
     databricks = (
         DatabricksProxySpec(profiles=databricks_profiles, default=databricks_default)
         if databricks_profiles
         else None
     )
-    if not entries and databricks is None:
+    if not entries and databricks is None and not mtls_entries:
         return None
-    return CredentialProxySpec(entries=entries, databricks=databricks)
+    return CredentialProxySpec(entries=entries, databricks=databricks, mtls=mtls_entries)
 
 
 def _merge_databricks_cli(
@@ -2221,6 +2485,79 @@ def _parse_credential_proxy_host(raw: str, *, field_path: str) -> str:
     return host
 
 
+def _parse_credential_proxy_host_port(
+    raw: str, *, field_path: str, default_port: int = 443
+) -> tuple[str, int]:
+    """Parse one ``host[:port][/path]`` target into a validated ``(host, port)``."""
+    from omnigent.inner.egress.rules import is_dns_safe_host
+
+    stripped = raw.strip()
+    if not stripped:
+        raise OmnigentError(
+            f"{field_path} must be a non-empty string (host[:port]), got {raw!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    authority = stripped.split("/", 1)[0]
+    port = default_port
+    if ":" in authority:
+        host_part, port_str = authority.split(":", 1)
+        if not port_str or not port_str.isascii() or not port_str.isdigit():
+            raise OmnigentError(
+                f"{field_path} has invalid port {port_str!r} in {raw!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        port = int(port_str)
+        if not 1 <= port <= 65535:
+            raise OmnigentError(
+                f"{field_path} port {port} must be between 1 and 65535",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    else:
+        host_part = authority
+    host = host_part.lower()
+    if not is_dns_safe_host(host):
+        raise OmnigentError(
+            f"{field_path} host {host!r} must be an exact DNS hostname "
+            "(letters/digits/dot/hyphen, no wildcards)",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return host, port
+
+
+def _normalize_mtls(model: _CredentialProxyItemModel, *, index: int) -> list[MtlsCredentialEntry]:
+    """Normalize a validated ``mtls`` entry into per-``(host, port)`` bindings."""
+    label = f"os_env.sandbox.credential_proxy[{index}]"
+    allowed_cidrs = parse_allowed_cidrs(model.allowed_cidrs, label=label)
+    if model.target is not None:
+        raw_targets = [(model.target, f"{label}.target")]
+    else:
+        assert model.targets is not None
+        raw_targets = [
+            (target, f"{label}.targets[{target_index}]")
+            for target_index, target in enumerate(model.targets)
+        ]
+
+    seen: set[tuple[str, int]] = set()
+    entries: list[MtlsCredentialEntry] = []
+    for raw_target, field_path in raw_targets:
+        host, port = _parse_credential_proxy_host_port(raw_target, field_path=field_path)
+        if (host, port) in seen:
+            continue
+        seen.add((host, port))
+        entries.append(
+            MtlsCredentialEntry(
+                host=host,
+                port=port,
+                cert_file=model.cert_file.strip() if model.cert_file is not None else None,
+                key_file=model.key_file.strip() if model.key_file is not None else None,
+                ca_file=model.ca_file.strip() if model.ca_file is not None else None,
+                allowed_cidrs=allowed_cidrs,
+                identity=model.identity,
+            )
+        )
+    return entries
+
+
 def _parse_compaction(
     raw: dict[str, object] | None,
 ) -> CompactionConfig | None:
@@ -2275,7 +2612,7 @@ def _read_contained_file(root: Path, value: str) -> str | None:
     except (OSError, ValueError):
         return None
     try:
-        if resolved.startswith(root_prefix):
+        if resolved.startswith(root_prefix) and not has_unresolved_symlink(resolved):
             candidate = Path(resolved)
             if candidate.is_file():
                 return candidate.read_text(encoding="utf-8")
@@ -2738,11 +3075,11 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
         )
     frontmatter_str, content = match.groups()
     try:
-        frontmatter = yaml.safe_load(frontmatter_str)
+        frontmatter = yaml_load.load(frontmatter_str)
     except yaml.YAMLError as exc:
         # Retry prose containing colons; diagnostics must not include file contents.
         try:
-            frontmatter = yaml.safe_load(_quote_description_with_colon(frontmatter_str))
+            frontmatter = yaml_load.load(_quote_description_with_colon(frontmatter_str))
         except yaml.YAMLError:
             raise OmnigentError(
                 f"SKILL.md has invalid YAML frontmatter: {skill_md} ({type(exc).__name__})",
@@ -3321,6 +3658,62 @@ def _discover_local_tools(
     return tools
 
 
+def _own_tool_names(
+    root: Path, local_tools: list[LocalToolInfo], mcp_servers: list[MCPServerConfig]
+) -> list[str]:
+    """
+    Every name an agent's own tools may register under.
+
+    A Python tool file registers each ``@tool`` function under the function's own
+    name, which can differ from the file name, so the names a file defines count
+    too.
+
+    :param root: The agent directory, e.g. ``Path("/agents/researcher")``.
+    :param local_tools: The discovered local tools.
+    :param mcp_servers: The configured MCP servers.
+    :returns: Tool and MCP server names, plus the names each Python tool file
+        defines.
+    """
+    names = [tool.name for tool in local_tools] + [server.name for server in mcp_servers]
+    for tool in local_tools:
+        if tool.language == "python" and tool.path is not None:
+            names.extend(_names_defined_in(root / tool.path))
+    return names
+
+
+def _names_defined_in(source: Path) -> list[str]:
+    """
+    The module-scope names a Python file binds, read without importing it.
+
+    ``@tool`` only accepts module-scope functions and registers each under its own
+    name, which may be defined inside a module-level ``if``, ``try`` or ``with``
+    block. So every statement at module scope is searched, but not function or
+    class bodies. Importing the file instead would run the agent's code while
+    parsing its spec.
+
+    :param source: The file, e.g. ``Path("/agents/a/tools/python/helpers.py")``.
+    :returns: Function, class and assigned names; ``[]`` for a file that can't be
+        read or parsed (loading the tool reports that).
+    """
+    try:
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return []
+    names: list[str] = []
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)  # its body is another scope
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.append(node.id)
+        pending.extend(ast.iter_child_nodes(node))
+    return names
+
+
 def _discover_sub_agents(
     agents_dir: Path,
     *,
@@ -3473,6 +3866,7 @@ def _parse_label_defs(
             f"guardrails.labels: must be a mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    reject_policy_label_writes(str(key) for key in raw)
     defs: dict[str, LabelDef] = {}
     for key, entry in raw.items():
         defs[str(key)] = _parse_single_label_def(str(key), entry)

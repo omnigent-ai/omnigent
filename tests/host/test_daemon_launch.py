@@ -81,7 +81,7 @@ async def test_attachment_probes_owner_and_preserves_offline_recovery(
     set_session_host("attached", "owner")
     try:
         async with open_daemon_client(
-            url, {}, "caller", auth=_DatabricksTokenAuth(server_url=url, session_id=None)
+            url, {}, "caller", auth=_DatabricksTokenAuth(server_url=url)
         ) as client:
             runner = await launch_or_reuse_daemon_runner(
                 client, host_id="caller", session_id="attached", workspace="/caller/work"
@@ -462,10 +462,38 @@ async def test_open_daemon_client_no_slice_key_off_workspace() -> None:
         assert OMNIGENT_SLICE_KEY_HEADER not in client.headers
 
 
-async def test_open_daemon_client_no_slice_key_without_host() -> None:
-    """A hostless (local) session leaves routing to the default fallback."""
+async def test_open_daemon_client_uses_machine_key_without_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hostless (local) session carries this machine's own routing key."""
+    monkeypatch.setattr("omnigent.host.identity.load_host_identity_if_present", lambda: None)
+    monkeypatch.setattr("omnigent.routing_key.client_routing_key", lambda: "client_key")
     async with open_daemon_client("https://ws.example.com/api/2.0/omnigent", {}, None) as client:
-        assert OMNIGENT_SLICE_KEY_HEADER not in client.headers
+        assert client.headers[OMNIGENT_SLICE_KEY_HEADER] == "client_key"
+
+
+async def test_open_daemon_client_keeps_an_unkeyed_resend_unkeyed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The host pin doesn't restore the key on the auth's resend after wrong_replica."""
+    from omnigent.chat import _DatabricksTokenAuth
+
+    monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "test-token")
+    mount = "https://ws.example.com/api/2.0/omnigent"
+    keys: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
+        if len(keys) == 1:
+            return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+        return httpx.Response(200, json={})
+
+    auth = _DatabricksTokenAuth(server_url=mount)
+    async with open_daemon_client(mount, {}, "host_1", auth=auth) as client:
+        monkeypatch.setattr(client, "_transport", httpx.MockTransport(handler))
+        assert (await client.get("/v1/hosts/host_1")).status_code == 200
+
+    assert keys == ["host_1", None]
 
 
 def test_daemon_poll_intervals_open_tight_then_hold_at_the_cadence() -> None:
@@ -645,3 +673,129 @@ async def test_launch_frame_the_server_gave_up_on_cannot_take_the_retrys_values(
         "timed_out": {},
         "retry": {"ARCATERM_CAPABILITY": "capability-for-pane-b"},
     }
+
+
+def _scripted_network(
+    monkeypatch: pytest.MonkeyPatch, responses: dict[str, list[httpx.Response]]
+) -> list[str]:
+    """Answer the daemon client's network requests from *responses*, keyed by path."""
+    seen: list[str] = []
+
+    async def handle(_transport: object, request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        queue = responses[request.url.path]
+        response = queue.pop(0) if len(queue) > 1 else queue[0]
+        return httpx.Response(
+            response.status_code, headers=response.headers, content=response.content
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    return seen
+
+
+def _rate_limited(retry_after: str) -> httpx.Response:
+    return httpx.Response(
+        429, headers={"Retry-After": retry_after}, json={"error": {"code": "rate_limited"}}
+    )
+
+
+@pytest.fixture
+def _rate_limit_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the daemon client's rate-limit waits instead of sleeping them."""
+    from omnigent import sdk_rate_limit
+
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", _sleep)
+    return sleeps
+
+
+async def test_daemon_client_waits_out_a_rate_limited_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    _rate_limit_sleeps: list[float],
+) -> None:
+    """A 429 on the launch is sent again after Retry-After, telling the user, until it lands."""
+    seen = _scripted_network(
+        monkeypatch,
+        {
+            "/v1/hosts/host_x/runners": [
+                _rate_limited("2"),
+                _rate_limited("2"),
+                httpx.Response(200, json={"runner_id": "runner_x"}),
+            ]
+        },
+    )
+
+    async with open_daemon_client("http://127.0.0.1", {}, "host_x") as client:
+        runner_id = await launch_or_reuse_daemon_runner(
+            client, host_id="host_x", session_id="conv_x", workspace="/tmp", fresh=True
+        )
+
+    assert runner_id == "runner_x"
+    assert seen == ["POST /v1/hosts/host_x/runners"] * 3
+    assert len(_rate_limit_sleeps) == 2 and all(delay >= 2 for delay in _rate_limit_sleeps)
+    assert capsys.readouterr().err.count("Rate limited by the server; retrying in") == 2
+
+
+@pytest.mark.parametrize(
+    ("response", "exit_code", "message"),
+    [
+        (_rate_limited("90"), 75, "Rate limited by the server; retry in 90 s."),
+        (
+            httpx.Response(
+                403, json={"detail": "Execution is temporarily disabled by an administrator."}
+            ),
+            77,
+            "Execution is temporarily disabled by an administrator.",
+        ),
+    ],
+    ids=["limit-outlasts-budget", "banned"],
+)
+async def test_launch_reports_a_rejection_it_cannot_wait_out(
+    monkeypatch: pytest.MonkeyPatch,
+    _rate_limit_sleeps: list[float],
+    response: httpx.Response,
+    exit_code: int,
+    message: str,
+) -> None:
+    """A limit past the wait's budget, or a ban, exits with its rejection, not a failed launch."""
+    from omnigent.server_rejection import ServerRejectionError
+
+    _scripted_network(monkeypatch, {"/v1/hosts/host_x/runners": [response]})
+
+    async with open_daemon_client("http://127.0.0.1", {}, "host_x") as client:
+        with pytest.raises(ServerRejectionError) as raised:
+            await launch_or_reuse_daemon_runner(
+                client, host_id="host_x", session_id="conv_x", workspace="/tmp", fresh=True
+            )
+
+    assert raised.value.rejection.exit_code == exit_code
+    assert raised.value.message == message
+    assert _rate_limit_sleeps == []
+
+
+async def test_runner_status_poll_waits_out_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    fast_poll: None,
+    _rate_limit_sleeps: list[float],
+) -> None:
+    """A rate-limited readiness poll waits at least the server's hint before polling again."""
+    seen = _scripted_network(
+        monkeypatch,
+        {
+            "/v1/runners/runner_x/status": [
+                _rate_limited("2"),
+                httpx.Response(200, json={"online": True}),
+            ]
+        },
+    )
+
+    async with open_daemon_client("http://127.0.0.1", {}, "host_x") as client:
+        await wait_for_runner_online(client, "runner_x", timeout_s=5.0)
+
+    assert seen == ["GET /v1/runners/runner_x/status"] * 2
+    assert len(_rate_limit_sleeps) == 1 and _rate_limit_sleeps[0] >= 2
