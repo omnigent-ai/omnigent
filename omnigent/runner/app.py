@@ -82,7 +82,6 @@ from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
-from omnigent.native import turn_status as native_turn_status
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
@@ -2681,8 +2680,6 @@ def create_runner_app(
             else:
                 background_agents = resource_registry.session_background_agents(session_id)
         event: dict[str, object] = {"type": "session.status", "status": wire_status}
-        if not inferred:
-            event.update(native_turn_status.status_fields(session_id, status))
         if background_agents:
             event["background_agents"] = background_agents
         if status == "failed":
@@ -2722,23 +2719,6 @@ def create_runner_app(
             # Only the server's copy is downgraded: the agent still works in
             # this pane, so the runner keeps counting the session as busy.
             _record_native_pane_status(session_id, status, blocked_on, inferred=inferred)
-
-    async def _post_accepted_native_running(session_id: str, response_id: str) -> None:
-        from omnigent.harnesses.codex_native.forwarder import _post_status
-
-        try:
-            await _post_status(
-                server_client,
-                session_id,
-                "running",
-                response_id=response_id,
-                max_attempts=1,
-                timeout=5.0,
-            )
-        except (httpx.HTTPError, DatabricksAuthError, RuntimeError):
-            _logger.debug(
-                "Could not post accepted native turn status for %s", session_id, exc_info=True
-            )
 
     resource_registry.set_session_status_publisher(
         _publish_session_status,
@@ -5052,7 +5032,6 @@ def create_runner_app(
         await resource_registry.cleanup_session(session_id)
 
         _disarm_native_completion(session_id)
-        native_turn_status.forget(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,
@@ -8384,17 +8363,6 @@ def create_runner_app(
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
                 else None
             )
-            native_delivery = None
-            if harness_name in {"claude-native", "codex-native"}:
-                delivered_message = _turn_message_bodies.get(conv_id, body)
-                if "factory_turn_input_id" in delivered_message:
-                    native_delivery = native_turn_status.begin_delivery(
-                        conv_id,
-                        delivered_message["factory_turn_input_id"],
-                        codex=harness_name == "codex-native",
-                    )
-                else:
-                    native_turn_status.forget(conv_id)
             try:
                 async with client.stream(
                     "POST",
@@ -8585,20 +8553,6 @@ def create_runner_app(
                                                 conv_id, _native_acceptance, capped_input_id
                                             )
                                             _arm_native_completion(conv_id)
-                                        if (
-                                            native_delivery is not None
-                                            and _native_acceptance is not None
-                                        ):
-                                            report_running = native_turn_status.accept_delivery(
-                                                conv_id,
-                                                native_delivery,
-                                                _native_acceptance.response_id,
-                                                kind=_native_acceptance.kind,
-                                            )
-                                            if report_running:
-                                                await _post_accepted_native_running(
-                                                    conv_id, _native_acceptance.response_id
-                                                )
                                 if (
                                     _evt_type == "response.compaction.in_progress"
                                     and conv_id in _sdk_compact_inprogress
@@ -9156,8 +9110,6 @@ def create_runner_app(
                     _report_held_refusal()
                 raise
             finally:
-                if native_delivery is not None and _terminal_response_type != "response.completed":
-                    native_turn_status.discard_delivery(conv_id, native_delivery)
                 # A dead harness cannot run its elicitation awaiter's finally block.
                 # Only this stream's SDK tools died; other approval owners may survive.
                 for elicitation_id in _sdk_turn_elicitations:
@@ -10974,7 +10926,6 @@ def create_runner_app(
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
         _disarm_native_completion(session_id)
-        native_turn_status.forget(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,

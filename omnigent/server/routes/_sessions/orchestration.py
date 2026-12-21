@@ -265,7 +265,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
-    _clear_native_actor_input,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -280,7 +279,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_mirror_locks,
     _native_popup_forward_tasks,
-    _NativeTurnActor,
     _next_status_intake,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
@@ -303,7 +301,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
-    _session_native_turn_actors,
     _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -4515,11 +4512,6 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         pending_inputs.renew_queued(session_id)
     stage = _NATIVE_INPUT_LIFECYCLE_STAGES.get(event_type) if isinstance(event_type, str) else None
     identity = input_attributes(event)
-    if event_type in {"response.failed", "response.cancelled", "response.incomplete"}:
-        failed_input = identity.get("input_stable_id") or identity.get("pending_id")
-        _clear_native_actor_input(
-            session_id, failed_input if isinstance(failed_input, str) else None
-        )
     if any(
         key in event and key not in identity
         for key in ("input_stable_id", "pending_id", "delivery_attempt_id")
@@ -8719,8 +8711,6 @@ async def _forward_native_terminal_message(
     name_sender: bool = False,
     sender: str | None = None,
     user_authored: bool = False,
-    factory_turn: bool = False,
-    opened_by_input_id: str | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8763,8 +8753,6 @@ async def _forward_native_terminal_message(
         agent_revision=agent_revision,
     )
     event["user_authored"] = user_authored
-    if factory_turn:
-        event["factory_turn_input_id"] = opened_by_input_id
     if factory_capped_input:
         event["factory_capped_input"] = True
     if name_sender and isinstance(event.get("content"), list):
@@ -8851,7 +8839,7 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
-    if resp.status_code >= 400 or (factory_turn and not 200 <= resp.status_code < 300):
+    if resp.status_code >= 400:
         _logger.warning(
             "%s terminal message forward rejected for session=%s status=%s body=%s",
             display_name,
@@ -10789,8 +10777,6 @@ async def _dispatch_session_event_to_runner_impl(
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
         forwarded = False
-        native_actor_input_id: str | None = None
-        native_actor_options: dict[str, Any] = {}
         try:
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
@@ -10814,29 +10800,6 @@ async def _dispatch_session_event_to_runner_impl(
                     is not None
                 )
             ):
-                if native_harness in {"claude-native", "codex-native"}:
-                    state = _session_native_turn_actors.setdefault(
-                        session_id, _NativeTurnActor(factory_project.user_id, factory.enabled_for)
-                    )
-                    state.owner_id, state.enabled_for = (
-                        factory_project.user_id,
-                        factory.enabled_for,
-                    )
-                    if (
-                        user_authored
-                        and pending_id is not None
-                        and _session_status_cache.get(session_id, conv.live_status)
-                        not in _MID_TURN_STATUSES
-                    ):
-                        stable_input_id = input_delivery.get("input_stable_id")
-                        native_actor_input_id = (
-                            stable_input_id if isinstance(stable_input_id, str) else pending_id
-                        )
-                        state.add_candidate(native_actor_input_id, created_by)
-                    native_actor_options = {
-                        "factory_turn": True,
-                        "opened_by_input_id": native_actor_input_id,
-                    }
                 await _record_turn_actor(
                     conversation_store,
                     conv,
@@ -10864,7 +10827,6 @@ async def _dispatch_session_event_to_runner_impl(
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
                 user_authored=user_authored,
-                **native_actor_options,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
@@ -10883,7 +10845,6 @@ async def _dispatch_session_event_to_runner_impl(
                 and accepted_attempt != fresh_attempt
             ):
                 # This attempt injected nothing. Preserve an entry replaced during the forward.
-                _clear_native_actor_input(session_id, native_actor_input_id)
                 removed = pending_inputs.resolve(
                     session_id, pending_id, delivery_attempt_id=fresh_attempt
                 )
@@ -10909,8 +10870,6 @@ async def _dispatch_session_event_to_runner_impl(
             )
             raise
         finally:
-            if not forwarded:
-                _clear_native_actor_input(session_id, native_actor_input_id)
             if not forwarded and pending_id is not None:
                 pending_inputs.resolve(session_id, pending_id)
         # Emit the routing chip AFTER forwarding the message to the
@@ -11156,7 +11115,6 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_error_label_intake.pop(session_id, None)
     _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
-    _session_native_turn_actors.pop(session_id, None)
     _session_response_opener_cache.pop(session_id, None)
     _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
@@ -12227,7 +12185,6 @@ async def _relay_runner_stream_once(
                                 status_at_intake=status_at_intake,
                                 turn_completed=event.get("turn_completed") is True,
                                 failure_origin="relayed_runner_status",
-                                opened_by_input_id=event.get("opened_by_input_id"),
                                 failure_intake=(
                                     failed_status_intake_attributes(
                                         event,
@@ -12300,10 +12257,7 @@ async def _relay_runner_stream_once(
                                     opener_item_id = echoed_item
                                 else:
                                     opener_item_id = None
-                                _session_response_opener_cache[session_id] = (
-                                    _rid,
-                                    opener_item_id,
-                                )
+                                _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:

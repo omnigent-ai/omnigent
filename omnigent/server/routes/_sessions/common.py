@@ -14,7 +14,6 @@ import re
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
@@ -746,72 +745,6 @@ _session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceS
 _session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
     WorkspaceScopedCache()
 )
-
-_NATIVE_PENDING_ACTOR_TTL_S = 60.0
-_NATIVE_ACTOR_MAX_CANDIDATES = 8
-
-
-@dataclass(frozen=True)
-class _PendingNativeActor:
-    input_id: str
-    author: str
-    created_at: float
-
-
-@dataclass
-class _NativeTurnActor:
-    owner_id: str | None
-    enabled_for: Callable[[str | None], bool]
-    candidates: dict[str, _PendingNativeActor] = field(default_factory=dict)
-    response_id: str | None = None
-    author: str | None = None
-    input_id: str | None = None
-
-    def add_candidate(self, input_id: str, author: str) -> None:
-        self.candidates.pop(input_id, None)
-        self.candidates[input_id] = _PendingNativeActor(input_id, author, time.monotonic())
-        if len(self.candidates) > _NATIVE_ACTOR_MAX_CANDIDATES:
-            self.candidates.pop(next(iter(self.candidates)))
-
-    def bind(self, response_id: str, opened_by_input_id: str | None) -> None:
-        if self.response_id != response_id:
-            self.response_id = response_id
-            self.author = self.input_id = None
-        elif self.author is not None:
-            return
-        candidate = (
-            self.candidates.pop(opened_by_input_id, None)
-            if opened_by_input_id is not None
-            else None
-        )
-        if (
-            candidate is not None
-            and time.monotonic() - candidate.created_at <= _NATIVE_PENDING_ACTOR_TTL_S
-        ):
-            self.author, self.input_id = candidate.author, candidate.input_id
-            self.candidates.clear()
-
-
-_session_native_turn_actors: WorkspaceScopedCache[str, _NativeTurnActor] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=1024)
-)
-
-
-def _native_turn_actor(session_id: str) -> _NativeTurnActor | None:
-    state = _session_native_turn_actors.get(session_id)
-    if state is not None and not state.enabled_for(state.owner_id):
-        _session_native_turn_actors.pop(session_id, None)
-        return None
-    return state
-
-
-def _clear_native_actor_input(session_id: str, input_id: str | None) -> None:
-    state = _native_turn_actor(session_id)
-    if state is None or input_id is None:
-        return
-    state.candidates.pop(input_id, None)
-    if state.input_id == input_id:
-        state.author = state.input_id = None
 
 
 _session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()

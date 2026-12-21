@@ -9789,8 +9789,6 @@ async def _post_status(
     reauth_required: bool = False,
     compaction_model: str | None = None,
     selected_model: str | None = None,
-    max_attempts: int = _POST_MAX_ATTEMPTS,
-    timeout: float | None = None,
 ) -> bool:
     """
     Publish a native Codex status edge.
@@ -9809,16 +9807,11 @@ async def _post_status(
     :param compaction_model: Previous model a failed pre-turn compaction ran
         on, so the server can explain that switching models won't help.
     :param selected_model: The thread's selected model for that failure.
-    :param max_attempts: Maximum attempts for this status POST.
-    :param timeout: Optional HTTP timeout for this status POST.
     :returns: ``True`` when the server accepted the edge.
     """
-    from omnigent.native.turn_status import status_fields
-
     data: _JsonObject = {"status": status}
     if response_id is not None:
         data["response_id"] = response_id
-    data.update(status_fields(session_id, status, response_id))
     if output is not None:
         data["output"] = output
     if reauth_required:
@@ -9832,8 +9825,6 @@ async def _post_status(
             session_id,
             event_type="external_session_status",
             data=data,
-            max_attempts=max_attempts,
-            timeout=timeout,
         )
     _log_failed_session_event_post("external_session_status", response)
     return response is not None and response.status_code < 400

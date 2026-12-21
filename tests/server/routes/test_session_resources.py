@@ -9103,7 +9103,7 @@ async def test_native_dispatch_tunnel_drop_retries_ensure_after_runner_reconnect
             file_store=None,
             artifact_store=None,
             created_by=None,
-            runner_router=router,  # type: ignore[arg-type],
+            runner_router=router,  # type: ignore[arg-type]
             factory=None,
         )
 
@@ -9152,7 +9152,7 @@ async def test_native_dispatch_tunnel_drop_fails_when_runner_stays_gone() -> Non
         file_store=None,
         artifact_store=None,
         created_by=None,
-        runner_router=router,  # type: ignore[arg-type],
+        runner_router=router,  # type: ignore[arg-type]
         factory=None,
     )
 
@@ -9201,7 +9201,7 @@ async def test_native_dispatch_unrelated_transport_error_fails_without_waiting()
         file_store=None,
         artifact_store=None,
         created_by=None,
-        runner_router=router,  # type: ignore[arg-type],
+        runner_router=router,  # type: ignore[arg-type]
         factory=None,
     )
 
@@ -9251,7 +9251,7 @@ async def test_native_dispatch_tunnel_drop_retry_failure_is_durable_after_one_at
         file_store=None,
         artifact_store=None,
         created_by=None,
-        runner_router=router,  # type: ignore[arg-type],
+        runner_router=router,  # type: ignore[arg-type]
         factory=None,
     )
 
@@ -9326,7 +9326,7 @@ async def _send_native_message(
         file_store=None,
         artifact_store=None,
         created_by=None,
-        runner_router=router,  # type: ignore[arg-type],
+        runner_router=router,  # type: ignore[arg-type]
         factory=None,
     )
 

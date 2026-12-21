@@ -289,7 +289,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_inflight,
     _model_options_stale,
     _native_ask_gate_locks,
-    _native_turn_actor,
     _next_status_intake,
     _pending_policy_ask_writes,
     _pushed_model_options_cache,
@@ -5772,7 +5771,6 @@ def _publish_status(
     reports_turn_end: bool = False,
     status_intake: int | None = None,
     status_at_intake: str | None = None,
-    opened_by_input_id: object = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -5878,10 +5876,6 @@ def _publish_status(
         elif persist_live_status and status == "failed":
             session_triggers.notify("turn.failed", session_id, occurrence=response_id)
         return
-    native_actor = _native_turn_actor(session_id)
-    if native_actor is not None and status in {"idle", "failed"}:
-        native_actor.candidates.clear()
-        native_actor.response_id = native_actor.author = native_actor.input_id = None
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
     # follow-on quiescence signal. This matters for claude-native: the
@@ -5910,19 +5904,6 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
-    if (
-        native_actor is not None
-        and status in {"running", "waiting"}
-        and failure_origin in {"external_session_status", "relayed_runner_status"}
-        and response_id
-        and len(response_id) <= 256
-    ):
-        native_actor.bind(
-            response_id,
-            opened_by_input_id
-            if isinstance(opened_by_input_id, str) and len(opened_by_input_id) <= 256
-            else None,
-        )
     if status in ("running", "waiting"):
         from omnigent.server.startup_inputs import forget_factory_idle
 

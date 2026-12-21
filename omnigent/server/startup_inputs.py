@@ -819,7 +819,7 @@ class ManagedStartupInputs:
 
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
             Allowlisted automatic kinds are counted into a catch-up note;
-            other kinds keep the ordinary saved-input lifecycle.
+            other kinds fail visibly.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (

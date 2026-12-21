@@ -689,7 +689,6 @@ async def _start_codex_turn(
         session_id=state.session_id,
         thread_id=state.thread_id,
         response_id=f"codex_{turn_id}",
-        kind="start",
     )
 
 
@@ -774,7 +773,6 @@ async def _steer_codex_turn(
             session_id=state.session_id,
             thread_id=state.thread_id,
             response_id=f"codex_{turn_id}",
-            kind="steer",
         )
     return None
 

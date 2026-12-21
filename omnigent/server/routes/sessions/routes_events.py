@@ -3743,11 +3743,6 @@ def register_events_routes(
                 status_intake=status_intake,
                 status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
-                opened_by_input_id=(
-                    body.data.get("opened_by_input_id")
-                    if _has_bound_runner_authority(request, conv)
-                    else None
-                ),
                 failure_intake=failure_intake,
                 failure_context=data.get("failure_context"),
                 response_id=response_id,

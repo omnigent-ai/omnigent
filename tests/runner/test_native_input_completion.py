@@ -8,7 +8,6 @@ import pytest
 
 from omnigent.harnesses.codex_native import forwarder
 from omnigent.inner.executor import NativeTurnAcceptance
-from omnigent.native import turn_status
 from omnigent.native.input_completion import disarm, observe
 from omnigent.runner import create_runner_app
 from omnigent.runner.native_input_completion import NATIVE_INPUT_END, NativeInputCompletions
@@ -23,20 +22,11 @@ from tests.runner.helpers import NullServerClient
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "acceptance_kind"),
-    [("idle", "start"), ("failed", "start"), ("idle", "steer"), ("idle", None)],
-    ids=["start-idle", "start-failed", "steer", "legacy-kind"],
-)
-async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status, acceptance_kind):
+@pytest.mark.parametrize("status", ["idle", "failed"])
+async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status):
     session_id = uuid4().hex
     input_id = uuid4().hex
     acceptance = NativeTurnAcceptance(session_id, "thread-a", "codex_turn-a")
-    raw_acceptance = asdict(acceptance)
-    if acceptance_kind is None:
-        raw_acceptance.pop("kind", None)
-    else:
-        raw_acceptance["kind"] = acceptance_kind
     harness = _ScriptedHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "generic-a"}}),
@@ -44,7 +34,7 @@ async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status, ac
                 {
                     "type": "response.completed",
                     "response": {"id": "generic-a", "status": "completed"},
-                    "native_acceptance": raw_acceptance,
+                    "native_acceptance": asdict(acceptance),
                 }
             ),
         ]
@@ -53,11 +43,6 @@ async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status, ac
         process_manager=_FakeProcessManager(harness), server_client=NullServerClient()
     )
     queue_map = app.state.session_event_queues
-    if acceptance_kind != "start":
-        turn_status.begin_delivery(session_id, None, codex=True)
-        assert turn_status.status_fields(session_id, "running", acceptance.response_id) == {
-            "response_id": acceptance.response_id
-        }
     try:
         async with _runner_client(app) as client:
             accepted = await client.post(
@@ -71,7 +56,6 @@ async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status, ac
                     "model": "test-agent",
                     "stable_id": input_id,
                     "factory_capped_input": True,
-                    "factory_turn_input_id": input_id,
                     "content": [{"type": "input_text", "text": "Inspect the ticket"}],
                 },
             )
@@ -79,13 +63,6 @@ async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status, ac
             receipts = _drain_session_event_queue(queue_map.get(session_id))
             assert any(event.get("type") == "response.completed" for event in receipts)
             assert all(event.get("type") != NATIVE_INPUT_END for event in receipts)
-            assert turn_status.status_fields(session_id, "running") == {
-                "response_id": acceptance.response_id,
-                **({"opened_by_input_id": input_id} if acceptance_kind == "start" else {}),
-            }
-            assert turn_status.status_fields(session_id, "waiting") == {
-                "response_id": acceptance.response_id,
-            }
             # Neither a different turn nor an unconfirmed status can release it.
             for response_id, ended in (
                 ("codex_earlier", True),
@@ -116,7 +93,6 @@ async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status, ac
     finally:
         queue_map.pop(session_id, None)
         disarm(session_id)
-        turn_status.forget(session_id)
 
 
 def test_codex_a_queued_input_and_a_restart_need_their_own_evidence():
@@ -281,66 +257,3 @@ async def test_an_armed_claude_runner_confirms_only_its_exact_receipt(tmp_path, 
     finally:
         disarm(sid)
         queue_map.pop(sid, None)
-
-
-@pytest.mark.parametrize(
-    "scenario", ["claude", "codex-before-acceptance", "codex-completed-system-error"]
-)
-def test_native_delivery_tags_are_one_shot_and_session_local(scenario):
-    codex = scenario != "claude"
-    session_id = uuid4().hex
-    try:
-        delivery = turn_status.begin_delivery(session_id, "person", codex=codex)
-        if codex:
-            # Pane activity before the submit acceptance cannot identify a Codex turn.
-            assert turn_status.status_fields(session_id, "running") == {}
-            if scenario == "codex-before-acceptance":
-                assert turn_status.status_fields(session_id, "running", "other-response") == {
-                    "response_id": "other-response"
-                }
-                assert turn_status.status_fields(session_id, "running", "response-a") == {
-                    "response_id": "response-a"
-                }
-            turn_status.accept_delivery(session_id, delivery, "response-a", kind="start")
-        fields = turn_status.status_fields(session_id, "running")
-        assert fields["opened_by_input_id"] == "person"
-        response_id = fields["response_id"]
-        assert turn_status.status_fields("other-session", "running", response_id) == {}
-        assert turn_status.status_fields(session_id, "waiting", response_id) == {
-            "response_id": response_id
-        }
-        # Steering cannot put its input on a repeated edge from the live turn.
-        steering = turn_status.begin_delivery(session_id, "steering", codex=codex)
-        assert "opened_by_input_id" not in turn_status.status_fields(
-            session_id, "running", response_id
-        )
-        # A newer non-person delivery replaces any unconsumed tag; old failures cannot
-        # discard a newer delivery's identity.
-        turn_status.begin_delivery(session_id, None, codex=codex)
-        turn_status.discard_delivery(session_id, steering)
-        assert "opened_by_input_id" not in turn_status.status_fields(
-            session_id, "running", "response-b"
-        )
-        failed = turn_status.begin_delivery(session_id, "failed", codex=codex)
-        turn_status.discard_delivery(session_id, failed)
-        turn_status.accept_delivery(session_id, delivery, "old-acceptance", kind="start")
-        assert "opened_by_input_id" not in turn_status.status_fields(
-            session_id, "running", "response-c"
-        )
-        # A turn that ends before its running edge cannot lend its tag to the next one.
-        ended = turn_status.begin_delivery(session_id, "ended", codex=codex)
-        turn_status.accept_delivery(session_id, ended, "response-d", kind="start")
-        assert turn_status.status_fields(session_id, "idle", "response-d") == {
-            "response_id": "response-d"
-        }
-        if scenario == "codex-completed-system-error":
-            assert turn_status.status_fields(session_id, "failed") == {}
-            assert turn_status.status_fields(session_id, "failed", "explicit-response") == {
-                "response_id": "explicit-response"
-            }
-        assert "opened_by_input_id" not in turn_status.status_fields(
-            session_id, "running", "terminal-turn"
-        )
-    finally:
-        turn_status.forget(session_id)
-    assert turn_status.status_fields(session_id, "running", "after-cleanup") == {}
