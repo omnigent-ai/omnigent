@@ -123,7 +123,8 @@ MCP independent creation.
   paginated expanded session lists, then upgrade every replica to read 500-member
   families. Before rolling back to older readers, turn it off and shrink families
   to 100 members or fewer. A full family drops its
-  oldest archived workers, then refuses with the configured number.
+  oldest archived workers, then refuses with the effective admission cap: 100
+  while `large_session_families` is off, or the configured value when it is on.
   Managed creation uses the server's configured default sandbox provider. A
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone
