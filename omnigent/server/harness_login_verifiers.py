@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from omnigent.server.harness_logins import _jwt_claims
+
 _logger = logging.getLogger(__name__)
 
 _HTTP_TIMEOUT_S = 15.0
@@ -40,6 +42,36 @@ def _first_string(source: Mapping[str, Any], keys: tuple[str, ...]) -> str | Non
     return None
 
 
+def parse_codex_claims(access_token: str) -> dict[str, Any] | None:
+    """Attest Codex workspace/plan/email from access-token JWT claims."""
+    claims = _jwt_claims(access_token)
+    if not claims:
+        return None
+    auth_claims = claims.get("https://api.openai.com/auth")
+    auth_claims = auth_claims if isinstance(auth_claims, dict) else {}
+    profile_claims = claims.get("https://api.openai.com/profile")
+    profile_claims = profile_claims if isinstance(profile_claims, dict) else {}
+    tenant: dict[str, Any] = {}
+    workspace_id = _string(auth_claims.get("chatgpt_account_id")) or _string(
+        claims.get("chatgpt_account_id")
+    )
+    if workspace_id:
+        tenant["workspace_id"] = workspace_id
+    plan_type = _string(auth_claims.get("chatgpt_plan_type")) or _string(
+        claims.get("chatgpt_plan_type")
+    )
+    if plan_type:
+        tenant["plan_type"] = plan_type
+    email = (
+        _string(profile_claims.get("email"))
+        or _string(claims.get("email"))
+        or _string(auth_claims.get("email"))
+    )
+    if email:
+        tenant["email"] = email
+    return tenant or None
+
+
 class HarnessTenantVerifier:
     """Vendor-API tenant verifier; one instance serves every CLI.
 
@@ -55,19 +87,14 @@ class HarnessTenantVerifier:
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S, transport=self._transport)
 
-    async def __call__(
-        self,
-        cli: str,
-        secret: Mapping[str, Any],
-    ) -> dict[str, Any] | None:
+    async def __call__(self, cli: str, secret: Mapping[str, Any]) -> dict[str, Any] | None:
         """Verifier seam: ``(cli, secret) -> tenant | None`` (fail closed)."""
         access_token = _string(secret.get("access_token"))
         if not access_token:
             return None
         try:
-            # Per-harness dispatch lands with each harness layer; the core
-            # registers none, so verification fails closed (returns None).
-            pass
+            if cli == "codex":
+                return parse_codex_claims(access_token)
         except Exception:  # noqa: BLE001 — verification failure must fail closed, not 500
             _logger.warning("harness login tenant verification failed: provider=%s", cli)
             return None

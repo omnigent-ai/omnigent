@@ -69,7 +69,10 @@ from typing import Any, Protocol
 
 import httpx
 
-from omnigent.server.harness_login_verifiers import HarnessTenantVerifier
+from omnigent.server.harness_login_verifiers import (
+    HarnessTenantVerifier,
+    parse_codex_claims,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -82,15 +85,23 @@ _RATE_LIMIT_WINDOW_S = 600.0
 
 #: Flow kind per CLI: paste an authorization code back, or enter a device
 #: code at the vendor (nothing pasted into Omnigent).
-FLOW_KINDS: dict[str, str] = {}
+FLOW_KINDS: dict[str, str] = {
+    "codex": "device",
+}
 
 #: The only hosts a login CLI may reach (port 443, CONNECT only).
-EGRESS_HOSTS: dict[str, tuple[str, ...]] = {}
+EGRESS_HOSTS: dict[str, tuple[str, ...]] = {
+    "codex": ("auth.openai.com", "chatgpt.com", "api.openai.com"),
+}
 
-_CLI_ARGV: dict[str, tuple[str, ...]] = {}
+_CLI_ARGV: dict[str, tuple[str, ...]] = {
+    "codex": ("app-server",),
+}
 
 #: Credential file each CLI writes under the isolated HOME, relative to it.
-_CREDENTIAL_FILES: dict[str, str] = {}
+_CREDENTIAL_FILES: dict[str, str] = {
+    "codex": ".codex/auth.json",
+}
 
 _URL_RE = re.compile(r"https://[^\s\"'<>]+")
 _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -723,11 +734,7 @@ def _wipe_home(home: Path) -> None:
     shutil.rmtree(home, ignore_errors=True)
 
 
-def _cli_env(
-    cli: str,  # noqa: ARG001 - per-harness env lands per layer
-    home: Path,
-    pin: CliPin | None,
-) -> dict[str, str]:
+def _cli_env(cli: str, home: Path, pin: CliPin | None) -> dict[str, str]:
     """From-scratch CLI environment: no inherited server secrets."""
     path_entries = ["/usr/local/bin", "/usr/bin", "/bin"]
     if pin is not None:
@@ -745,8 +752,10 @@ def _cli_env(
     }
     # Some CLIs refuse to start when their config dir does not exist yet
     # (codex: "CODEX_HOME points to ..., but that path does not exist").
-    for relative in (".config", ".cache", ".local/share"):
+    for relative in (".config", ".cache", ".local/share", ".codex"):
         (home / relative).mkdir(parents=True, exist_ok=True)
+    if cli == "codex":
+        env["CODEX_HOME"] = str(home / ".codex")
     return env
 
 
@@ -823,9 +832,10 @@ class LoginBroker:
         )
         self._attempts[attempt.attempt_id] = attempt
         try:
-            # Per-harness device flows dispatch here in their layers;
-            # paste-code is the generic CLI flow.
-            await self._start_paste_code(attempt)
+            if cli == "codex":
+                await self._start_codex(attempt)
+            else:
+                await self._start_paste_code(attempt)
         except BaseException:
             await self._finish(attempt, error="could not start the login flow")
             await self._discard(attempt)
@@ -905,11 +915,12 @@ class LoginBroker:
         try:
             pin = self._verified_pin(cli)
             self._materialize(cli, home, credential)
-            _env = _cli_env(cli, home, pin)
-            # Per-harness refresh triggers land with each harness layer;
-            # the core registers no flow, so this is unreachable in
-            # practice (available_flows() is empty).
-            raise BrokerError(f"no refresh flow registered for {cli}")
+            env = _cli_env(cli, home, pin)
+            if cli == "codex":
+                await self._codex_refresh_rpc(pin, env, home)
+            else:
+                raise BrokerError(f"no refresh flow registered for {cli}")
+            return await self._harvest(cli, home, pin, env)
         finally:
             self._refreshing.discard(key)
             _wipe_home(home)
@@ -954,6 +965,39 @@ class LoginBroker:
                 return match.group(0).rstrip(").,")
         return None
 
+    async def _start_codex(self, attempt: _Attempt) -> None:
+        pin = self._verified_pin("codex")
+        attempt.process = await self._runner.spawn(
+            [pin.path, *_CLI_ARGV["codex"]],
+            env=_cli_env("codex", attempt.home, pin),
+            home=attempt.home,
+            egress_hosts=EGRESS_HOSTS["codex"],
+        )
+        rpc = _CodexRpc(attempt.process)
+        attempt.task = None
+        await rpc.request(
+            "initialize",
+            {
+                "clientInfo": {"name": "omnigent", "version": "0.1"},
+                "capabilities": {"experimentalApi": True},
+            },
+        )
+        await rpc.notify("initialized")
+        result = await rpc.request("account/login/start", {"type": "chatgptDeviceCode"})
+        login_id = result.get("loginId")
+        verification_url = result.get("verificationUrl")
+        user_code = result.get("userCode")
+        if not all(
+            isinstance(value, str) and value for value in (login_id, verification_url, user_code)
+        ):
+            raise BrokerError("codex returned incomplete device login details")
+        attempt.verification_url = str(verification_url)
+        attempt.user_code = str(user_code)
+        attempt.state = "awaiting_device"
+        attempt.task = asyncio.create_task(
+            self._complete_codex_attempt(attempt, rpc, str(login_id))
+        )
+
     # -- completion ---------------------------------------------------------
 
     async def _complete_cli_attempt(self, attempt: _Attempt) -> None:
@@ -983,6 +1027,28 @@ class LoginBroker:
                 await attempt.process.terminate()
             _wipe_home(attempt.home)
 
+    async def _complete_codex_attempt(
+        self, attempt: _Attempt, rpc: _CodexRpc, login_id: str
+    ) -> None:
+        try:
+            success = await rpc.wait_login_completed(login_id, _COMPLETION_TIMEOUT_S)
+            if not success:
+                raise BrokerError("codex device login did not complete")
+            pin = self._verified_pin("codex")
+            harvested = await self._harvest(
+                "codex", attempt.home, pin, _cli_env("codex", attempt.home, pin)
+            )
+            self._check_identity(attempt, harvested)
+            attempt.result = harvested
+            attempt.state = "completed"
+        except Exception as exc:  # noqa: BLE001
+            attempt.error = str(exc) if isinstance(exc, BrokerError) else "login failed; try again"
+            attempt.state = "failed"
+        finally:
+            if attempt.process is not None:
+                await attempt.process.terminate()
+            _wipe_home(attempt.home)
+
     # -- harvest / identity ---------------------------------------------------
 
     async def _harvest(
@@ -1000,9 +1066,18 @@ class LoginBroker:
             raise BrokerError(f"{cli} login produced no readable credential") from exc
         if not isinstance(payload, dict):
             raise BrokerError(f"{cli} login produced a malformed credential")
-        tenant: dict[str, Any] = {}  # noqa: F841 - harvest branches land per layer
-        # Per-harness harvest branches land with each harness layer.
-        raise BrokerError(f"no file harvest for {cli}")
+        tenant: dict[str, Any] = {}
+        if cli == "codex":
+            tokens = payload.get("tokens")
+            if not isinstance(tokens, dict) or not isinstance(tokens.get("access_token"), str):
+                raise BrokerError("codex login produced no access token")
+            credential = {"access_token": tokens["access_token"]}
+            if isinstance(tokens.get("refresh_token"), str):
+                credential["refresh_token"] = tokens["refresh_token"]
+            tenant = parse_codex_claims(tokens["access_token"]) or {}
+        else:  # pragma: no cover - copilot harvests over HTTP
+            raise BrokerError(f"no file harvest for {cli}")
+        return {"credential": credential, "tenant": tenant, "email": tenant.get("email")}
 
     def _check_identity(self, attempt: _Attempt, harvested: Mapping[str, Any]) -> None:
         """Anti-fixation: harvested identity must be the Omnigent user.
@@ -1028,9 +1103,35 @@ class LoginBroker:
         """Write a stored credential back into an isolated HOME for refresh."""
         path = home / _CREDENTIAL_FILES[cli]
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload: dict[str, Any] = dict(credential)
+        if cli == "codex":
+            payload: dict[str, Any] = {
+                "tokens": {
+                    "access_token": credential.get("access_token"),
+                    "refresh_token": credential.get("refresh_token"),
+                }
+            }
+        else:
+            payload = dict(credential)
         path.write_text(json.dumps(payload), encoding="utf-8")
         path.chmod(0o600)
+
+    async def _codex_refresh_rpc(self, pin: CliPin, env: Mapping[str, str], home: Path) -> None:
+        process = await self._runner.spawn(
+            [pin.path, "app-server"], env=env, home=home, egress_hosts=EGRESS_HOSTS["codex"]
+        )
+        try:
+            rpc = _CodexRpc(process)
+            await rpc.request(
+                "initialize",
+                {
+                    "clientInfo": {"name": "omnigent", "version": "0.1"},
+                    "capabilities": {"experimentalApi": True},
+                },
+            )
+            await rpc.notify("initialized")
+            await rpc.request("account/read", {"refreshToken": True})
+        finally:
+            await process.terminate()
 
     # -- bookkeeping ----------------------------------------------------------
 
@@ -1082,6 +1183,76 @@ class LoginBroker:
             await attempt.process.terminate()
             attempt.process = None
         _wipe_home(attempt.home)
+
+
+class _CodexRpc:
+    """Minimal JSON-RPC over a spawned ``codex app-server`` process."""
+
+    def __init__(self, process: RunningProcess) -> None:
+        self._process = process
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._reader = asyncio.create_task(self._read_loop())
+
+    async def _read_loop(self) -> None:
+        try:
+            while (line := await self._process.readline()) is not None:
+                with contextlib.suppress(ValueError):
+                    message = json.loads(line)
+                    if not isinstance(message, dict):
+                        continue
+                    request_id = message.get("id")
+                    if isinstance(request_id, int) and request_id in self._pending:
+                        future = self._pending.pop(request_id)
+                        if not future.done():
+                            future.set_result(message)
+                    elif isinstance(message.get("method"), str):
+                        self._events.put_nowait(message)
+        finally:
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(BrokerError("codex app-server disconnected"))
+            self._events.put_nowait(None)
+
+    async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        request_id = self._next_id
+        self._next_id += 1
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        await self._process.write_line(
+            json.dumps({"id": request_id, "method": method, "params": params})
+        )
+        try:
+            response = await asyncio.wait_for(future, timeout=15)
+        except TimeoutError as exc:
+            self._pending.pop(request_id, None)
+            raise BrokerError(f"codex app-server did not answer {method}") from exc
+        if response.get("error"):
+            raise BrokerError(f"codex app-server rejected {method}")
+        result = response.get("result")
+        return result if isinstance(result, dict) else {}
+
+    async def notify(self, method: str) -> None:
+        await self._process.write_line(json.dumps({"method": method}))
+
+    async def wait_login_completed(self, login_id: str, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                event = await asyncio.wait_for(
+                    self._events.get(), timeout=deadline - time.monotonic()
+                )
+            except TimeoutError:
+                return False
+            if event is None:
+                return False
+            if event.get("method") != "account/login/completed":
+                continue
+            params = event.get("params")
+            if isinstance(params, dict) and params.get("loginId") == login_id:
+                return params.get("success") is True
+        return False
 
 
 # ---------------------------------------------------------------------------

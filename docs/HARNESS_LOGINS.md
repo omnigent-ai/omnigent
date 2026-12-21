@@ -18,6 +18,11 @@ refresh, and vend.
 
 ```yaml
 providers:
+  codex-enterprise:
+    kind: subscription
+    cli: codex
+    default: openai
+    allowed_workspace_ids: ["<chatgpt-workspace-id>"]
 ```
 
 The credential store needs an encryption key
@@ -52,7 +57,9 @@ OMNIGENT_HARNESS_LOGIN_BROKER=1
 # entries are added by each harness's section below). A harness whose pin
 # is missing, not executable, or fails checksum verification is not
 # offered for one-click sign-in.
-OMNIGENT_HARNESS_LOGIN_BROKER_CLIS='{}'
+OMNIGENT_HARNESS_LOGIN_BROKER_CLIS='{
+  "codex":       {"path": "/opt/clis/codex",  "sha256": "<hex>"},
+}'
 # Optional: bwrap (default on Linux) or none (dev / non-Linux).
 OMNIGENT_HARNESS_LOGIN_BROKER_ISOLATION=bwrap
 # Optional: chain egress through a corporate proxy (no direct egress).

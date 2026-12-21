@@ -11,13 +11,17 @@ fake CLI under bubblewrap when available.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from omnigent.server.harness_login_broker import (
+    BrokerConfig,
     CliPin,
     ConnectAllowlistProxy,
     LoginBroker,
@@ -131,6 +135,83 @@ def test_worker_env_scrub_drops_secrets() -> None:
     assert not any("secret" in value or "kms" in value for value in scrubbed.values())
 
 
+def _jwt(claims: dict) -> str:
+    def encode(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    return f"{encode({'alg': 'none'})}.{encode(claims)}.signature"
+
+
+@pytest.mark.asyncio
+async def test_codex_device_flow(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    token = _jwt(
+        {
+            "exp": int(time.time()) + 3600,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "ws-example",
+                "chatgpt_plan_type": "enterprise",
+            },
+            "https://api.openai.com/profile": {"email": "alice@example.com"},
+        }
+    )
+
+    class CodexProcess(FakeProcess):
+        async def write_line(self, line: str) -> None:
+            self.written.append(line)
+            message = json.loads(line)
+            method = message.get("method")
+            if method == "initialize":
+                self.lines.put_nowait(json.dumps({"id": message["id"], "result": {}}))
+            elif method == "account/login/start":
+                self.lines.put_nowait(
+                    json.dumps(
+                        {
+                            "id": message["id"],
+                            "result": {
+                                "loginId": "login-1",
+                                "verificationUrl": "https://auth.openai.com/device",
+                                "userCode": "ABCD-1234",
+                            },
+                        }
+                    )
+                )
+                path = self.home / ".codex" / "auth.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps({"tokens": {"access_token": token, "refresh_token": "r"}})
+                )
+                self.lines.put_nowait(
+                    json.dumps(
+                        {
+                            "method": "account/login/completed",
+                            "params": {"loginId": "login-1", "success": True},
+                        }
+                    )
+                )
+
+    async def spawn(argv, *, env, home, egress_hosts):  # type: ignore[no-untyped-def]
+        runner.spawned.append((list(argv), dict(env), home))
+        process = CodexProcess(runner, list(argv), home)
+        runner.processes.append(process)
+        return process
+
+    runner.spawn = spawn  # type: ignore[method-assign]
+    config = BrokerConfig(
+        pins={"codex": _pin(tmp_path, "codex")}, isolation="none", home_base=str(tmp_path)
+    )
+    broker = LoginBroker(config, runner=runner)
+    attempt = await broker.start(
+        user_id="alice@example.com", cli="codex", expected_email="alice@example.com"
+    )
+    assert attempt["flow"] == "device"
+    assert attempt["user_code"] == "ABCD-1234"
+    result = await _poll_until_terminal(broker, "alice@example.com", attempt["attempt_id"])
+    assert result["state"] == "completed"
+    assert result["result"]["tenant"]["workspace_id"] == "ws-example"
+    assert result["result"]["credential"]["refresh_token"] == "r"
+
+
 # -- egress proxy --------------------------------------------------------------
 
 
@@ -225,6 +306,14 @@ async def test_egress_proxy_chains_through_upstream() -> None:
     finally:
         await proxy.stop()
         upstream.close()
+
+
+def test_cli_env_creates_config_dirs(tmp_path: Path) -> None:
+    """Codex exits if CODEX_HOME does not exist; broker must create it."""
+    from omnigent.server.harness_login_broker import _cli_env
+
+    env = _cli_env("codex", tmp_path, None)
+    assert Path(env["CODEX_HOME"]).is_dir()
 
 
 @pytest.mark.asyncio

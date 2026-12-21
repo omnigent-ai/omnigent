@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from dataclasses import dataclass
 
 import pytest
@@ -22,6 +23,7 @@ from omnigent.server.routes.connections_harness_logins import (
     create_connections_harness_login_router,
 )
 from omnigent.server.routes.host_credentials import create_host_credentials_router
+from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 
 
 class SecretBox:  # fake SecretCipher: key- and context-bound
@@ -58,6 +60,25 @@ class _FakeHostStore:
         return None
 
 
+def _jwt(claims: dict) -> str:
+    def encode(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    return f"{encode({'alg': 'none'})}.{encode(claims)}.signature"
+
+
+def _codex_token(workspace_id: str, plan_type: str = "enterprise") -> str:
+    return _jwt(
+        {
+            "exp": int(time.time()) + 3600,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": workspace_id,
+                "chatgpt_plan_type": plan_type,
+            },
+        }
+    )
+
+
 def _app(
     db_uri: str, config: HarnessLoginConfig, cipher: object | None = None
 ) -> tuple[TestClient, HarnessLoginConnectionStore]:
@@ -79,10 +100,75 @@ _ALICE = {"x-test-user": "alice@example.com"}
 _HOST = {MANAGED_HOST_TOKEN_HEADER: "launch-tok"}
 
 
+def test_codex_connect_status_vend_disconnect(db_uri: str) -> None:
+    config = HarnessLoginConfig(
+        cli="codex",
+        provider_names=("codex-enterprise",),
+        allowlists={"allowed_workspace_ids": ("ws-example",)},
+    )
+    client, _store = _app(db_uri, config)
+    token = _codex_token("ws-example")
+    response = client.post(
+        "/v1/connections/codex/connect",
+        json={"credential": {"access_token": token}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    assert response.json()["tenant"] == {"workspace_id": "ws-example", "plan_type": "enterprise"}
+    assert token not in response.text
+
+    status = client.get("/v1/connections/codex/status", headers=_ALICE)
+    assert status.json()["connected"] is True
+    assert token not in status.text
+
+    vend = client.get("/v1/hosts/host1/credentials/codex", headers=_HOST)
+    assert vend.status_code == 200
+    assert vend.headers.get("cache-control") == "no-store"
+    assert vend.json()["connected"] is True
+    assert vend.json()["token"] == token
+
+    assert client.post("/v1/connections/codex/disconnect", headers=_ALICE).json() == {
+        "disconnected": True
+    }
+    vend_after = client.get("/v1/hosts/host1/credentials/codex", headers=_HOST)
+    assert vend_after.json() == {"connected": False}
+
+
+def test_codex_personal_or_mismatched_workspace_rejected(db_uri: str) -> None:
+    config = HarnessLoginConfig(cli="codex", allowlists={"allowed_workspace_ids": ("ws-example",)})
+    client, store = _app(db_uri, config)
+    for token in (_codex_token("ws-other"), _codex_token("ws-example", "plus"), "not-a-jwt"):
+        response = client.post(
+            "/v1/connections/codex/connect",
+            json={"credential": {"access_token": token}},
+            headers=_ALICE,
+        )
+        assert response.status_code == 422
+        assert token not in response.text
+    assert store.get("alice@example.com") is None
+
+
 def test_flag_off_gates_routes_and_vending(db_uri: str) -> None:
     config = HarnessLoginConfig(cli="codex", enabled=lambda: False)
     client, _store = _app(db_uri, config)
     assert client.get("/v1/connections/codex/status", headers=_ALICE).status_code == 404
+    vend = client.get("/v1/hosts/host1/credentials/codex", headers=_HOST)
+    assert vend.json() == {"connected": False}
+
+
+def test_vend_rechecks_allowlist_after_config_tightens(db_uri: str) -> None:
+    config = HarnessLoginConfig(cli="codex")
+    client, _store = _app(db_uri, config)
+    token = _codex_token("ws-example")
+    assert (
+        client.post(
+            "/v1/connections/codex/connect",
+            json={"credential": {"access_token": token}},
+            headers=_ALICE,
+        ).status_code
+        == 200
+    )
+    config.allowlists = {"allowed_workspace_ids": ("ws-other",)}
     vend = client.get("/v1/hosts/host1/credentials/codex", headers=_HOST)
     assert vend.json() == {"connected": False}
 
@@ -104,7 +190,28 @@ class _HarnessCase:
 
 
 def _harness_cases() -> list[_HarnessCase]:
-    return []
+    codex_token = _codex_token("ws-example")
+    expired_codex = _jwt(
+        {
+            "exp": int(time.time()) - 3600,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "ws-example",
+                "chatgpt_plan_type": "enterprise",
+            },
+        }
+    )
+    return [
+        _HarnessCase(
+            cli="codex",
+            allowlists={"allowed_workspace_ids": ("ws-example",)},
+            attested_tenant={"workspace_id": "ws-example"},
+            access_token=codex_token,
+            secret_material=codex_token,
+            good_credential={"access_token": codex_token},
+            personal_credential={"access_token": _codex_token("ws-example", "plus")},
+            expired_credential={"access_token": expired_codex},
+        ),
+    ]
 
 
 def _case_config(case: _HarnessCase, *, attested: dict | None = None) -> HarnessLoginConfig:
@@ -250,3 +357,35 @@ def test_flag_off_and_allowlist_tightening_every_harness(db_uri: str, case: _Har
     assert client.get(f"/v1/connections/{case.cli}/status", headers=_ALICE).status_code == 404
     vend_off = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
     assert vend_off.json() == {"connected": False}
+
+
+class _KmsWithoutEnvelopeWrites(SecretBox):
+    """Fake cipher modelling KMS with envelope writes off (>4 KB refused)."""
+
+    def encrypt(self, plaintext: str, *, context) -> str:
+        if len(plaintext.encode("utf-8")) > 4096:
+            raise SecretTooLargeError(
+                "Credential exceeds the KMS limit of 4096 serialized bytes. "
+                "Ask your administrator to enable KMS envelope encryption or "
+                "configure Vault Transit for larger credentials."
+            )
+        return super().encrypt(plaintext, context=context)
+
+
+def test_connect_large_login_on_kms_without_envelope_writes_is_422(db_uri: str) -> None:
+    config = HarnessLoginConfig(
+        cli="codex",
+        provider_names=("codex-enterprise",),
+        allowlists={"allowed_workspace_ids": ("ws-example",)},
+    )
+    client, store = _app(db_uri, config, cipher=_KmsWithoutEnvelopeWrites("enc"))
+    # Pad the JWT so the stored secret exceeds the KMS direct-encrypt limit.
+    token = _codex_token("ws-example") + "x" * 5000
+    response = client.post(
+        "/v1/connections/codex/connect",
+        json={"credential": {"access_token": token}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 422
+    assert "envelope" in response.json()["detail"]
+    assert store.get("alice@example.com") is None

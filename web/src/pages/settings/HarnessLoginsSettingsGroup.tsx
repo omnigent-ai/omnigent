@@ -42,6 +42,13 @@ interface CliCopy {
   fields: ConnectField[];
 }
 
+const ACCESS_TOKEN: ConnectField = {
+  key: "access_token",
+  label: "Access token",
+  type: "password",
+  required: true,
+  placeholder: "Paste access token",
+};
 /**
  * Parse an expiry exactly as pasted from a credential file: epoch seconds,
  * epoch milliseconds (Claude expiresAt), ISO-8601 (agy expiry), or
@@ -63,14 +70,22 @@ export function parsePastedExpiry(value: string): number | null {
   return Number.isNaN(parsed) ? null : parsed / 1000;
 }
 
-const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {};
+const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {
+  codex: {
+    name: "Codex",
+    hint: "A ChatGPT Business/Enterprise access token. Workspace and expiry are read from the token; it is stored encrypted and only vended to your server-launched sessions.",
+    fields: [{ ...ACCESS_TOKEN, label: "Codex access token" }],
+  },
+};
 
 type CardState = HarnessLoginStatus | null | "loading" | "unavailable";
 
 type ConnectionState = "connected" | "expiring" | "needs_relogin" | "revoked" | null;
 
 /** Sign-in flow per CLI; the server's broker_flow wins when present. */
-const FLOW_KIND: Record<HarnessLoginCli, "paste_code" | "device"> = {};
+const FLOW_KIND: Record<HarnessLoginCli, "paste_code" | "device"> = {
+  codex: "device",
+};
 
 function connectionState(status: HarnessLoginStatus): ConnectionState {
   if (!status.connected) return null;

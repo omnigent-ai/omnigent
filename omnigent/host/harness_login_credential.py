@@ -53,10 +53,12 @@ from omnigent.telemetry.request_headers import client_identity_headers
 _logger = logging.getLogger(__name__)
 
 #: Harness CLIs with per-user logins, in materialization order.
-HARNESS_LOGIN_CLIS: tuple[str, ...] = ()
+HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex",)
 
 #: Model family each CLI serves; Copilot serves none (never a default).
-_CLI_FAMILY: dict[str, str | None] = {}
+_CLI_FAMILY: dict[str, str | None] = {
+    "codex": "openai",
+}
 
 _TIMEOUT_S = 15.0
 _RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0)
@@ -279,7 +281,9 @@ def configure_host_harness_logins(
         assert isinstance(token, str)
         expires_at = _expiry_epoch(payload.get("expires_at")) if payload else None
         installed = False
-        # Per-harness installers land with each harness layer.
+        if cli == "codex":
+            env["CODEX_ACCESS_TOKEN"] = token
+            installed = True
         if installed:
             materialized.append(cli)
             if expires_at is not None:

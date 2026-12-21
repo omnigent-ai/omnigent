@@ -8,6 +8,7 @@ is not — materialization must not be sandbox-gated. A person's own host
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,29 @@ def host_env(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     home = tmp_path / "home"
     home.mkdir()
     return home, {HOST_TOKEN_ENV_VAR: "launch-tok", "HOME": str(home)}
+
+
+def test_materializes_every_harness_on_generic_managed_host(
+    monkeypatch: pytest.MonkeyPatch, host_env: tuple[Path, dict[str, str]]
+) -> None:
+    home, env = host_env
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
+    expiry = time.time() + 3600
+    seen = _broker(
+        monkeypatch,
+        {
+            "codex": {"token": "codex-tok", "expires_at": expiry},
+        },
+    )
+    result = hl.configure_host_harness_logins(
+        "https://omni.example/", "host-1", home=home, environ=env
+    )
+    assert result.materialized == ("codex",)
+    assert {url.rsplit("/", 1)[-1] for url in seen} == set(hl.HARNESS_LOGIN_CLIS)
+    assert all("/v1/hosts/host-1/credentials/" in url for url in seen)
+
+    # Codex: runner env only.
+    assert env["CODEX_ACCESS_TOKEN"] == "codex-tok"
 
 
 def test_own_host_without_launch_token_is_untouched(

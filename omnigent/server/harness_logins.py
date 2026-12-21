@@ -239,9 +239,32 @@ def _jwt_claims(token: str) -> dict[str, Any]:
     return claims if isinstance(claims, dict) else {}
 
 
+def _parse_codex(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    token = _require_string(payload, "access_token", label="Codex access token")
+    claims = _jwt_claims(token)
+    auth_claims = claims.get("https://api.openai.com/auth")
+    auth_claims = auth_claims if isinstance(auth_claims, dict) else {}
+    tenant: dict[str, Any] = {}
+    workspace_id = auth_claims.get("chatgpt_account_id") or claims.get("chatgpt_account_id")
+    if isinstance(workspace_id, str) and workspace_id:
+        tenant["workspace_id"] = workspace_id
+    plan_type = auth_claims.get("chatgpt_plan_type") or claims.get("chatgpt_plan_type")
+    if isinstance(plan_type, str) and plan_type:
+        tenant["plan_type"] = plan_type
+    expires_at = claims.get("exp") if isinstance(claims.get("exp"), (int, float)) else None
+    secret = {"access_token": token}
+    refresh_token = payload.get("refresh_token")
+    if isinstance(refresh_token, str) and refresh_token:
+        secret["refresh_token"] = refresh_token
+    metadata = {"expires_at": expires_at, "status": "connected"}
+    return secret, {**metadata, _TENANT_METADATA_KEY: tenant}
+
+
 #: Per-harness connect parsers, registered by the harness layers that
 #: land after this core. Empty here: every connect fails closed.
-_PARSERS: dict[str, Callable[[Mapping[str, Any]], tuple[dict[str, Any], dict[str, Any]]]] = {}
+_PARSERS = {
+    "codex": _parse_codex,
+}
 
 #: Which tenant-metadata key each allowlist field is checked against.
 _ALLOWLIST_TENANT_KEYS = {
@@ -285,16 +308,17 @@ def check_tenant_allowlist(config: HarnessLoginConfig, tenant: Mapping[str, Any]
             )
 
 
-def _reject_personal_plan(
-    config: HarnessLoginConfig,
-    tenant: Mapping[str, Any],  # noqa: ARG001 - markers land per layer
-) -> None:
+def _reject_personal_plan(config: HarnessLoginConfig, tenant: Mapping[str, Any]) -> None:
     """Reject known personal-plan markers when an allowlist is configured.
 
     Per-harness markers land with each harness layer; the core has none.
     """
     if not config.restricted:
         return
+    if config.cli == "codex" and tenant.get("plan_type") in {"free", "plus", "pro"}:
+        raise HarnessLoginError(
+            "Codex login is a personal plan; enterprise-only allowlist is configured"
+        )
 
 
 async def parse_and_validate_connect(

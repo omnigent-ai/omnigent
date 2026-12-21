@@ -12,9 +12,9 @@
 
 import { authenticatedFetch } from "./identity";
 
-export type HarnessLoginCli = never;
+export type HarnessLoginCli = "codex";
 
-export const HARNESS_LOGIN_CLIS: HarnessLoginCli[] = [];
+export const HARNESS_LOGIN_CLIS: HarnessLoginCli[] = ["codex"];
 
 /** Shape of ``GET /v1/connections/{cli}/status``. */
 export interface HarnessLoginStatus {
