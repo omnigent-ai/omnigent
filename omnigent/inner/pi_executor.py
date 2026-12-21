@@ -1298,6 +1298,9 @@ def _clean_pi_env(extra_allowed: Sequence[str] | None = None) -> dict[str, str]:
     return clean_agent_env(
         allow_prefixes=_PI_ENV_ALLOW_PREFIXES,
         allow_exact=_PI_ENV_ALLOW_EXACT,
+        # Reserved: only the executor's per-spawn trusted value may reach Pi, even when
+        # a spec or operator passthrough list names this variable.
+        deny_exact=(_PI_CONVERSATION_ID_ENV_VAR,),
         extra_allowed=extra_allowed or (),
     )
 

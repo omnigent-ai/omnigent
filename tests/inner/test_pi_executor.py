@@ -5407,6 +5407,7 @@ def test_run_turn_spawn_env_carries_conversation_id_across_respawns(monkeypatch)
     from omnigent.inner.executor import CONVERSATION_ID_EXTRA_KEY, ExecutorConfig
 
     monkeypatch.setenv("OMNIGENT_SESSION_ID", "host-value-must-not-leak")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OMNIGENT_SESSION_ID")
     spawn_envs: list[dict[str, str]] = []
 
     async def _fake_spawn(*args, **kwargs):
@@ -5440,16 +5441,22 @@ def test_run_turn_spawn_env_carries_conversation_id_across_respawns(monkeypatch)
             await _turn(executor, "model-a", "local-key-1", extra)
             await _turn(executor, "model-b", "local-key-2", extra)
             await _turn(executor, "model-c", "local-key-3", {})
+            # Same local key, different model: the live Pi is respawned from existing state.
+            await _turn(executor, "model-d", "local-key-3", extra)
+            await _turn(executor, "model-e", "local-key-3", extra)
         finally:
             await executor.close()
 
     _run(_test())
 
-    assert len(spawn_envs) == 3
+    assert len(spawn_envs) == 5
     assert spawn_envs[0]["OMNIGENT_SESSION_ID"] == "conv_123"
     assert spawn_envs[1]["OMNIGENT_SESSION_ID"] == "conv_123"
-    # No conversation id on the turn: the host's own value is still not inherited.
+    # No conversation id on the turn: the host's value is not inherited, even though the
+    # operator passthrough list names it.
     assert "OMNIGENT_SESSION_ID" not in spawn_envs[2]
+    assert spawn_envs[3]["OMNIGENT_SESSION_ID"] == "conv_123"
+    assert spawn_envs[4]["OMNIGENT_SESSION_ID"] == "conv_123"
 
 
 def test_sandbox_spawn_env_allowlist_includes_conversation_id() -> None:
