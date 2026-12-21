@@ -7,6 +7,7 @@ shape using minimal real-type stubs — no MagicMock.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import uuid
 from typing import Any
@@ -173,6 +174,7 @@ class _ConversationStore:
         self.fail_child_reads_after_fork = False
         self.fail_appends = False
         self.fail_delete_label = False
+        self.delete_label_calls: list[tuple[str, str]] = []
 
     def set_labels(
         self,
@@ -510,12 +512,13 @@ class _ConversationStore:
         :param key: Label key to drop; a missing key is a no-op.
         :raises RuntimeError: When ``fail_delete_label`` is set.
         """
+        self.delete_label_calls.append((conversation_id, key))
         if self.fail_delete_label:
             raise RuntimeError("label delete unavailable")
         conversation = self._convs.get(conversation_id)
         if conversation is not None and key in conversation.labels:
             labels = {name: value for name, value in conversation.labels.items() if name != key}
-            self._convs[conversation_id] = conversation.model_copy(update={"labels": labels})
+            self._convs[conversation_id] = dataclasses.replace(conversation, labels=labels)
 
 
 class _FileStore:
@@ -1984,13 +1987,22 @@ async def test_fork_survives_a_failed_sub_agent_notice(fault: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_fork_still_writes_the_sub_agent_notice_when_the_label_delete_fails() -> None:
+async def test_fork_still_writes_the_sub_agent_notice_when_the_label_delete_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A failed clone-directive delete costs only the native rebuild, never the notice.
 
     The delete runs before the note so a failed append can't leave a native
     fork cloning a transcript without it; that ordering must not let a
-    failed delete hide the notice from the user as well.
+    failed delete hide the notice from the user as well. The fork is a
+    claude-native one carrying both fork directives, so the delete is tried.
     """
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import (
+        FORK_CARRY_HISTORY_LABEL_KEY,
+        FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+    )
+
     source = _make_conversation()
     running = _make_child("1a2b3c4d5e6f708192a3b4c5d6e7f801", "worker:long-task", "running")
     store = _ConversationStore(
@@ -1998,12 +2010,25 @@ async def test_fork_still_writes_the_sub_agent_notice_when_the_label_delete_fail
         items_by_conv={source.id: [_make_item("msg_a", "send the worker its task")]},
     )
     store.fail_delete_label = True
+    fork_conversation = store.fork_conversation
+
+    def native_fork(*args: Any, **kwargs: Any) -> Conversation:
+        fork = fork_conversation(*args, **kwargs)
+        directives = {
+            FORK_CARRY_HISTORY_LABEL_KEY: "1",
+            FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY: "native-source-session",
+        }
+        return dataclasses.replace(fork, labels={**fork.labels, **directives})
+
+    monkeypatch.setattr(store, "fork_conversation", native_fork)
+    monkeypatch.setattr(routes_core, "_agent_canonical_harness", lambda agent: "claude-native")
     client = TestClient(_build_app(store))
 
     resp = client.post(f"/v1/sessions/{source.id}/fork", json={})
 
     assert resp.status_code == 201, f"Expected 201, got {resp.status_code}: {resp.text}"
     fork_id = resp.json()["id"]
+    assert store.delete_label_calls == [(fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)]
     copied, agent_note, notice = store._items[fork_id]
     assert copied.id == "msg_a"
     assert agent_note.data.is_meta is True

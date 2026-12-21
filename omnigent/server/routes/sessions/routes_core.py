@@ -113,6 +113,7 @@ from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_scope,
     scope_session_create,
+    visible_sessions,
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -7070,8 +7071,12 @@ def register_core_routes(
         # that finishes during the copy still reported to the source, and the
         # fork's copied receipt for it still needs the notice appended below.
         try:
-            running_children = await asyncio.to_thread(
-                _running_child_conversations, source_id, conversation_store
+            # Only children this caller may see are named, as on the child list.
+            running_children = await visible_sessions(
+                request,
+                await asyncio.to_thread(
+                    _running_child_conversations, source_id, conversation_store
+                ),
             )
         except Exception:
             running_children = []
@@ -7212,8 +7217,11 @@ def register_core_routes(
             known_children = {child.id for child in running_children}
             running_children.extend(
                 child
-                for child in await asyncio.to_thread(
-                    _running_child_conversations, source_id, conversation_store
+                for child in await visible_sessions(
+                    request,
+                    await asyncio.to_thread(
+                        _running_child_conversations, source_id, conversation_store
+                    ),
                 )
                 if child.id not in known_children
             )
