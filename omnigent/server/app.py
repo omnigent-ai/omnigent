@@ -1961,6 +1961,7 @@ def _ensure_default_agents(
         | _ensure_default_debby_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_polly_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_genie_agent(agent_store, artifact_store, agent_cache, allowlist)
+        | _ensure_default_sdk_coding_agents(agent_store, artifact_store, agent_cache, allowlist)
     )
     extras = _ensure_extra_builtin_agents(agent_store, artifact_store, agent_cache)
     # Outside the allowlist: only hidden tasks run it, and GET /v1/agents never lists it.
@@ -2199,6 +2200,20 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
         slug (e.g. ``"devin"``, ``"grok"``), never a display label with spaces.
     :returns: Gzipped tarball bytes suitable for the artifact store.
     """
+    return _build_generated_bundle(
+        name=name, prompt=_ACP_AGENT_PROMPT, executor_config={"harness": harness}
+    )
+
+
+def _build_generated_bundle(*, name: str, prompt: str, executor_config: dict[str, str]) -> bytes:
+    """
+    Materialize a one-file unsandboxed workspace agent and tar it.
+
+    :param name: The agent name, e.g. ``"claude-code-sdk"``.
+    :param prompt: The agent's instructions.
+    :param executor_config: The spec's ``executor.config``, e.g. ``{"harness": "codex"}``.
+    :returns: Gzipped tarball bytes suitable for the artifact store.
+    """
     import tempfile
 
     import yaml
@@ -2208,8 +2223,8 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
     raw = {
         "spec_version": 1,
         "name": name,
-        "prompt": _ACP_AGENT_PROMPT,
-        "executor": {"type": "omnigent", "config": {"harness": harness}},
+        "prompt": prompt,
+        "executor": {"type": "omnigent", "config": executor_config},
         "os_env": {"type": "caller_process", "cwd": ".", "sandbox": {"type": "none"}},
     }
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2218,6 +2233,54 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
         (source / "config.yaml").write_text(yaml.safe_dump(raw, sort_keys=False))
         bundle_dir = materialize_bundle(source, Path(tmpdir) / "bundle")
         return _tar_gz_dir(bundle_dir)
+
+
+_SDK_CODING_AGENT_PROMPT = (
+    "Help the user with software engineering tasks in their workspace: read and "
+    "edit files, run commands, investigate, and implement changes. When you finish "
+    "a task, tell the user how to verify it."
+)
+
+# The SDK counterparts of the Claude Code and Codex picker rows, started when a
+# user's coding agent mode is ``sdk``.
+_SDK_CODING_AGENTS: dict[str, dict[str, str]] = {
+    "claude-code-sdk": {
+        "harness": "claude-sdk",
+        "permission_mode": "default",
+        "system_prompt_preset": "claude_code",
+    },
+    "codex-sdk": {"harness": "codex"},
+}
+
+
+def _ensure_default_sdk_coding_agents(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore,
+    agent_cache: Any,
+    allowlist: frozenset[str] | None = None,
+) -> frozenset[str]:
+    """
+    Register the SDK Claude Code and Codex agents.
+
+    :param agent_store: Store for agent metadata.
+    :param artifact_store: Store for agent bundles.
+    :param agent_cache: Cache for loaded agent specs.
+    :param allowlist: Packaged names to seed, or ``None`` to seed all.
+    :returns: The packaged names this helper owns.
+    """
+    for name, executor_config in _SDK_CODING_AGENTS.items():
+        if not seeded_agent_allowed(name, allowlist):
+            continue
+        _ensure_builtin_agent(
+            agent_store,
+            artifact_store,
+            agent_cache,
+            name=name,
+            bundle_bytes=_build_generated_bundle(
+                name=name, prompt=_SDK_CODING_AGENT_PROMPT, executor_config=executor_config
+            ),
+        )
+    return frozenset(_SDK_CODING_AGENTS)
 
 
 def _configured_acp_agents() -> tuple[list["AcpAgentEntry"], frozenset[str]]:

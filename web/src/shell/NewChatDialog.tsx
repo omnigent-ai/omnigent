@@ -334,9 +334,12 @@ import {
   isNativeCodingAgent,
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
+  isSdkCodingAgent,
   nativeCodingAgentForAvailableAgent,
   nativeWrapperLabelsForAgent,
+  sdkCodingAgentFor,
 } from "@/lib/nativeCodingAgents";
+import { useCodingAgentMode } from "@/lib/codingAgentModeApi";
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
@@ -2807,9 +2810,10 @@ function NewChatLandingContent({
   // user's own agents stay under "Agents" even on a native harness, so one never
   // passes for a harness row (or for the Claude Code wrapper Smart Routing binds).
   const { harnesses: harnessEntries, agents: agentEntries } = useMemo(
-    () => partitionPickerEntries(agentList),
+    () => partitionPickerEntries(agentList.filter((agent) => !isSdkCodingAgent(agent))),
     [agentList],
   );
+  const { data: codingAgentMode } = useCodingAgentMode();
 
   // "Create custom agent" dialog state and pending bundle. When the user
   // creates a custom agent via the dialog, the bundle input is stored
@@ -7053,9 +7057,15 @@ function NewChatLandingContent({
       // exists" guard.
       const agent = agentList.find((a) => a.id === effectiveAgentId);
       const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
-      const nativeLabels = nativeWrapperLabelsForAgent(agent);
+      const sdkCodingAgent =
+        codingAgentMode === "sdk" && !smartRoutingHarnessSelected && !siblingSource
+          ? sdkCodingAgentFor(agent, agents ?? [])
+          : undefined;
+      const createAgentId = sdkCodingAgent?.id ?? effectiveAgentId;
+      const nativeLabels = sdkCodingAgent ? null : nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
-      const agentSupportsApprovalMode = nativeAgentHasCapability(agent, "approvalMode");
+      const agentSupportsApprovalMode =
+        !sdkCodingAgent && nativeAgentHasCapability(agent, "approvalMode");
       const agentSupportsCursorMode = nativeAgentHasCapability(agent, "cursorMode");
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
@@ -7102,7 +7112,7 @@ function NewChatLandingContent({
         ...(agentSupportsApprovalMode && bypassSandbox
           ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" }
           : {}),
-        ...(codexPlanModeSelectable && codexPlanMode
+        ...(codexPlanModeSelectable && codexPlanMode && !sdkCodingAgent
           ? { [CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY]: "plan" }
           : {}),
       };
@@ -7121,6 +7131,7 @@ function NewChatLandingContent({
       // (the server treats it as authoritative and only warns on mismatch).
       // The value-equality guard checks the server's config, so it also sends last-start seeds.
       const agentFromProjectConfig =
+        !sdkCodingAgent &&
         createProjectId !== null &&
         agentFromConfigRef.current &&
         storedProjectConfig?.agent_id != null &&
@@ -7168,7 +7179,7 @@ function NewChatLandingContent({
             };
       let data: { id: string };
       // The agent the create ran; a custom agent's id comes back from its create.
-      let launchedAgentId = effectiveAgentId;
+      let launchedAgentId = createAgentId;
 
       if (effectiveAgentId === PENDING_AGENT_ID && pendingAgent) {
         // Custom agents upload their bundle with the session. Sibling and managed
@@ -7301,7 +7312,7 @@ function NewChatLandingContent({
           ...(serverOwnsInitialInput ? { initial_input: initialInput } : {}),
           // Config-seeded agent on a `project_id` create: omitted so the
           // server default-fills it from the project config.
-          ...(agentFromProjectConfig ? {} : { agent_id: effectiveAgentId }),
+          ...(agentFromProjectConfig ? {} : { agent_id: createAgentId }),
           ...(mcpServicesForLaunch.length ? { mcp_registry_services: mcpServicesForLaunch } : {}),
           ...(createProjectId !== null ? { project_id: createProjectId } : {}),
           ...(sandboxSelected
