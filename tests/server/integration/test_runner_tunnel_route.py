@@ -390,6 +390,33 @@ async def test_ws_tunnel_status_reports_registration(
     assert registry.get(_RUNNER_ID) is None
 
 
+async def test_ws_tunnel_status_wait_answers_when_the_runner_connects(app: FastAPI) -> None:
+    """A status request with ``wait`` answers online as soon as the tunnel registers.
+
+    :param app: Production FastAPI app from ``tests.server`` fixtures.
+    :returns: None.
+    """
+    registry = app.state.tunnel_registry
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+    ) as client:
+        status = asyncio.create_task(
+            client.get(f"/v1/runners/{_RUNNER_ID}/status", params={"wait": 10})
+        )
+        await asyncio.sleep(0.1)
+        assert not status.done()
+        communicator = await _connect_route(app, _TUNNEL_PATH)
+        try:
+            await _send_hello(communicator, registry, connection_id="conn-status-wait")
+            response = await asyncio.wait_for(status, timeout=budget(2.0))
+        finally:
+            communicator.stop(exceptions=False)
+            await asyncio.gather(communicator.future, return_exceptions=True)
+
+    assert response.json() == {"runner_id": _RUNNER_ID, "online": True}
+
+
 def _tunnel_end_events(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
     """Return structured tunnel end events, including unexpected errors."""
     return [
