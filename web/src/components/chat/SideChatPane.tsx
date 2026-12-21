@@ -92,7 +92,7 @@ import { RunnerStartingIndicator, SandboxActionBanner } from "@/pages/ChatIndica
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
-import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
+import { type ComposerSendOptions, isTurnBlockingSend, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -579,6 +579,11 @@ export function SideChatPane({
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
+  // A generic side chat's own turn is over while it only waits on workers it started.
+  const composerBusy =
+    fullSession || usesNativeSideChatFork(sessionHarness)
+      ? showsWorking
+      : !readOnly && (starting || isTurnBlockingSend(state.status, sessionStatus));
   // Background shells can outlive the child's turn; the indicator shows them.
   const showsBackgroundTasks = (!readOnly || fullSession) && state.backgroundTaskCount > 0;
   // A full session shows its sandbox launch as the session page does: the stage, not
@@ -671,7 +676,7 @@ export function SideChatPane({
           agentId={boundAgentId}
           responseId={activeResponse?.responseId}
           interruptReady={interruptReady}
-          busy={showsWorking}
+          busy={composerBusy}
           pending={pending}
           starting={starting}
           onStart={onStart ? startSideChat : undefined}

@@ -14762,6 +14762,12 @@
             "title": "Usage Included",
             "type": "boolean"
           },
+          "waiting": {
+            "default": false,
+            "description": "`True` while the session's turn has ended but it waits on background work, such as sub-agents or workers it started. `status` still reads `\"running\"` then; clients that know this field treat the turn as finished, so the composer is free. `False` otherwise.",
+            "title": "Waiting",
+            "type": "boolean"
+          },
           "workspace": {
             "anyOf": [
               {
