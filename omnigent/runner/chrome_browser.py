@@ -98,7 +98,6 @@ from omnigent.runner.chrome_browser_state import (
 )
 from omnigent.runner.chrome_sign_in_walls import (
     is_okta_verify_link,
-    loopback_origin_for,
     sign_in_walls_for,
     wall_check_expression,
 )
@@ -874,8 +873,6 @@ class ChromeBrowserSession:
         self._app_link_at = float("-inf")
         # The sign-in wall the shown page shows, as last told to the viewer.
         self._sign_in_wall: str | None = None
-        # Origins this bridge let reach the host's loopback; Chrome keeps each grant.
-        self._loopback_granted: set[str] = set()
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
         self._design = DesignWorld(cdp)
@@ -1244,7 +1241,6 @@ class ChromeBrowserSession:
         index = history.get("currentIndex", 0)
         current = entries[index] if 0 <= index < len(entries) else {}
         self._page_url = str(current.get("url", ""))
-        await self._grant_loopback(self._page_url)
         await self._send_json(
             {
                 "type": "state",
@@ -1366,7 +1362,6 @@ class ChromeBrowserSession:
                 await self._send_state()
         elif method == "Page.frameNavigated":
             if params.get("frame", {}).get("id") == self._main_frame_id:
-                await self._grant_loopback(params.get("frame", {}).get("url"))
                 self._design.forget()
                 await self._forget_page_size()
                 await self._reconcile_or_retry()
@@ -1376,33 +1371,7 @@ class ChromeBrowserSession:
         elif method == "Page.javascriptDialogOpening":
             await self._handle_dialog(params)
         elif method == "Page.frameRequestedNavigation":
-            # Before the page loads, so its device check finds the grant in place.
-            if params.get("frameId") == self._main_frame_id:
-                await self._grant_loopback(params.get("url"))
             await self._handle_app_link(params)
-
-    async def _grant_loopback(self, url: object) -> None:
-        """Let an Okta page reach the host's loopback, where its device check finds Okta Verify.
-
-        Headless Chrome can't ask, so it refuses the check. The grant is for that origin alone:
-        on a remote host loopback holds the host's and runners' own services.
-        """
-        origin = loopback_origin_for(url)
-        if origin is None or origin in self._loopback_granted:
-            return
-        self._loopback_granted.add(origin)
-        try:
-            await self._cdp.command(
-                "Browser.setPermission",
-                {
-                    "permission": {"name": "loopback-network"},
-                    "setting": "granted",
-                    "origin": origin,
-                },
-            )
-        except (CdpCommandError, TimeoutError) as exc:
-            # A Chrome without the permission keeps refusing the check; the page still works.
-            _logger.info("Chrome browser loopback access not granted to %s: %s", origin, exc)
 
     async def _handle_app_link(self, params: Mapping[str, Any]) -> None:
         """Hand the shown page's Okta Verify link to the viewer, which may open the app.

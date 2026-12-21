@@ -341,12 +341,12 @@ a signed-in profile.
 
 ### Okta Verify and managed profiles
 
-Okta's device check (FastPass) calls Okta Verify on the machine's loopback,
-which headless Chrome refuses because it can't ask. While the tab shows an
-`https` page on okta.com or one of its subdomains, the host's Chrome lets that
-page's origin, and no other, reach the host's loopback. Every other page in it
-stays refused, since on a remote host loopback holds the host's and runners' own
-services. (The Mac's Chrome lets every page reach the Mac's loopback.) When a page opens Okta Verify by its own app link
+The host's headless Chrome grants Chrome's own loopback permission to every
+page in it, so a sign-in's device check that calls a local agent (such as Okta
+FastPass) can work. That holds for any site, not just a sign-in's: a page you
+or an agent open there can reach services on the host's loopback that don't
+check who's calling, as on the Mac's Chrome. Chrome keeps refusing other private
+addresses. When a page opens Okta Verify by its own app link
 (`com-okta-authenticator:`), which headless Chrome can't ask about, the host
 hands that link, and no other app's, to the tab, at most once every 5 seconds.
 The desktop app opens Okta Verify when the session's host is this Mac.
