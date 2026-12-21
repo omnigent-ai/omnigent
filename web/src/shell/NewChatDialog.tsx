@@ -208,6 +208,7 @@ import {
   useBrainHarnessLabels,
 } from "@/lib/agentLabels";
 import {
+  NEXUS_AUTO_ARMS,
   SMART_ROUTING_ARMS,
   hostBacksHarnessWithGateway,
   smartRoutingDroppedMessage,
@@ -4349,8 +4350,11 @@ export function NewChatLandingScreen() {
     return {
       claude: byHarness("claude-native"),
       codex: byHarness("codex-native"),
+      pi: byHarness("pi-native"),
     };
   }, [harnessEntries]);
+  const nexusAutoRoutingConfigured =
+    info !== "loading" && info.smart_routing_sources.nexus_auto === true;
   // Why Smart Routing can't be offered right now, or null when it can. The
   // notice below quotes this, so "unavailable" is never reported as the wrong
   // cause (a server with routing off is not a host missing a CLI).
@@ -4358,11 +4362,12 @@ export function NewChatLandingScreen() {
     (): SmartRoutingUnavailableCause | null =>
       smartRoutingUnavailableReason({
         routingEnabled: smartRoutingEnabled,
-        wrappersRegistered:
-          smartRoutingWrappers.claude != null && smartRoutingWrappers.codex != null,
-        unreadyHarnesses: SMART_ROUTING_ARMS.filter((harness) =>
-          harnessUnconfiguredOnHost(harness, harnessWarningHost),
-        ),
+        wrappersRegistered: smartRoutingWrappers.codex != null && smartRoutingWrappers.pi != null,
+        unreadyHarnesses: (nexusAutoRoutingConfigured
+          ? NEXUS_AUTO_ARMS
+          : SMART_ROUTING_ARMS
+        ).filter((harness) => harnessUnconfiguredOnHost(harness, harnessWarningHost)),
+        nexusAutoAvailable: nexusAutoRoutingConfigured,
         // Picking the harness is the external router's job alone, so the row
         // needs it configured AND both families on the gateway its apply layer
         // rewrites through. The built-in judge routes a model inside one
@@ -4372,7 +4377,13 @@ export function NewChatLandingScreen() {
           (harness) => !hostBacksHarnessWithGateway(harnessWarningHost, harness),
         ),
       }),
-    [smartRoutingEnabled, smartRoutingWrappers, harnessWarningHost, externalRoutingConfigured],
+    [
+      smartRoutingEnabled,
+      smartRoutingWrappers,
+      harnessWarningHost,
+      externalRoutingConfigured,
+      nexusAutoRoutingConfigured,
+    ],
   );
   const smartRoutingHarnessAvailable = smartRoutingUnavailableCause === null;
   // The fully-auto brain needs SOME router able to answer for both model
@@ -5105,7 +5116,9 @@ export function NewChatLandingScreen() {
   const handleSelectSmartRoutingHarness = () => {
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
-    const placeholder = smartRoutingWrappers.claude;
+    const placeholder = nexusAutoRoutingConfigured
+      ? smartRoutingWrappers.codex
+      : smartRoutingWrappers.claude;
     if (placeholder == null) return;
     setPickerEdits(null);
     agentFromConfigRef.current = false;

@@ -183,7 +183,11 @@ describe("resolveServerInfo smart_routing_sources", () => {
       smart_routing_enabled: true,
       smart_routing_sources: { external: false, oss: true },
     });
-    expect(parsed.smart_routing_sources).toEqual({ external: false, oss: true });
+    expect(parsed.smart_routing_sources).toEqual({
+      external: false,
+      oss: true,
+      nexus_auto: false,
+    });
   });
 
   it("reads a partial field's missing key as false", async () => {
@@ -191,7 +195,11 @@ describe("resolveServerInfo smart_routing_sources", () => {
       smart_routing_enabled: true,
       smart_routing_sources: { external: true },
     });
-    expect(parsed.smart_routing_sources).toEqual({ external: true, oss: false });
+    expect(parsed.smart_routing_sources).toEqual({
+      external: true,
+      oss: false,
+      nexus_auto: false,
+    });
   });
 
   // A server that predates the field says nothing about sources. It can route,
@@ -203,11 +211,19 @@ describe("resolveServerInfo smart_routing_sources", () => {
     ["the field isn't an object", { smart_routing_sources: "yes" }],
   ] as const)("degrades from smart_routing_enabled when %s", async (_case, extra) => {
     const on = await probe({ smart_routing_enabled: true, ...extra });
-    expect(on.smart_routing_sources).toEqual({ external: true, oss: true });
+    expect(on.smart_routing_sources).toEqual({
+      external: true,
+      oss: true,
+      nexus_auto: false,
+    });
 
     vi.resetModules();
     const off = await probe({ smart_routing_enabled: false, ...extra });
-    expect(off.smart_routing_sources).toEqual({ external: false, oss: false });
+    expect(off.smart_routing_sources).toEqual({
+      external: false,
+      oss: false,
+      nexus_auto: false,
+    });
   });
 
   // The failed-probe sentinel fails closed, matching `smart_routing_enabled`.
@@ -216,7 +232,11 @@ describe("resolveServerInfo smart_routing_sources", () => {
     const { resolveServerInfo } = await import("./capabilities");
     const parsed = await resolveServerInfo();
     expect(parsed.smart_routing_enabled).toBe(false);
-    expect(parsed.smart_routing_sources).toEqual({ external: false, oss: false });
+    expect(parsed.smart_routing_sources).toEqual({
+      external: false,
+      oss: false,
+      nexus_auto: false,
+    });
   });
 });
 
