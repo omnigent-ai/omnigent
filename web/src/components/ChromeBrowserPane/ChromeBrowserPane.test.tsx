@@ -1974,6 +1974,8 @@ describe("ChromeBrowserPane", () => {
       copyAllSites: false,
     });
     vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    // Never settles: the test is about what's asked for, not the result.
+    vi.mocked(copySignIns).mockImplementation(() => new Promise(() => {}));
     const user = userEvent.setup();
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();

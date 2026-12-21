@@ -54,7 +54,7 @@ describe("oktaVerify", () => {
     assert.match(expression, /You must be on a Managed Chrome Profile/);
     // Run against a page, it answers the reason or null, never the page's text.
     const answer = (text) =>
-      // oxlint-disable-next-line no-new-func -- evaluates the page expression on a stand-in page
+      // Evaluates the page expression on a stand-in page.
       new Function("document", `return ${expression};`)({ body: { innerText: text } });
     assert.equal(
       answer("Sign in. You must be on a Managed Chrome Profile. Back"),
