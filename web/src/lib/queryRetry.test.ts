@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "./sessionsApi";
-import { APP_QUERY_DEFAULTS, isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import {
+  APP_QUERY_DEFAULTS,
+  isLastingRefusal,
+  isRetryableRequestError,
+  queryRetryDelay,
+} from "./queryRetry";
+import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -25,6 +31,22 @@ describe("isRetryableRequestError", () => {
   it("keeps retrying network failures and errors without a status", () => {
     expect(isRetryableRequestError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isRetryableRequestError(new Error("500 Internal Server Error"))).toBe(true);
+  });
+});
+
+describe("isLastingRefusal", () => {
+  it.each([401, 403, 404])("treats a %i as refused for good", (status) => {
+    expect(isLastingRefusal(new ApiError("x", status, null))).toBe(true);
+  });
+
+  it.each([500, 503, 429, 408, 400, 409])("doesn't treat a %i as refused for good", (status) => {
+    expect(isLastingRefusal(new ApiError("x", status, null))).toBe(false);
+  });
+
+  it("doesn't treat a network failure or an error without a status as refused", () => {
+    expect(isLastingRefusal(new TypeError("Failed to fetch"))).toBe(false);
+    expect(isLastingRefusal(new Error("404"))).toBe(false);
+    expect(isLastingRefusal(null)).toBe(false);
   });
 });
 
@@ -59,6 +81,24 @@ describe("queryRetryDelay", () => {
     expect(queryRetryDelay(0, new ApiError("now", 503, null, 0))).toBe(0);
     random.mockReturnValue(0);
     expect(queryRetryDelay(0, new ApiError("plain", 503, null))).toBe(500);
+  });
+});
+
+describe("queryRetryDelay under a rate limit", () => {
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    vi.useRealTimers();
+  });
+
+  it("never retries before the page's rate-limit window passes, whatever the error", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    noteRateLimited(20_000);
+    // A fetcher that throws a plain Error loses the response's Retry-After.
+    expect(queryRetryDelay(0, new Error("429 Too Many Requests"))).toBe(20_000);
+    expect(queryRetryDelay(0, new ApiError("slow down", 429, null, 12_000))).toBe(20_000);
+    vi.advanceTimersByTime(20_000);
+    expect(queryRetryDelay(0, new Error("429 Too Many Requests"))).toBe(500);
   });
 });
 

@@ -6,12 +6,24 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from typing import Any
+
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.policy_store import ManagedSessionPolicy, SessionPolicyNameConflict
+from omnigent.stores.policy_store import sqlalchemy_store as sqlalchemy_store_module
 from omnigent.stores.policy_store.sqlalchemy_store import (
     SqlAlchemyPolicyStore,
 )
@@ -50,6 +62,60 @@ def other_session_id(db_uri: str) -> str:
     """
     conv_store = SqlAlchemyConversationStore(db_uri)
     return conv_store.create_conversation().id
+
+
+@contextmanager
+def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
+    """Record each policy-id SELECT the store runs, compiled for MySQL."""
+    engine = get_or_create_engine(db_uri)
+    checks: list[sa.sql.compiler.SQLCompiler] = []
+
+    def record(_connection, _cursor, _statement, _parameters, context, _many) -> None:
+        query = context.compiled.statement if context.compiled is not None else None
+        if isinstance(query, sa.Select) and [c.name for c in query.selected_columns] == ["id"]:
+            checks.append(query.compile(dialect=mysql.dialect()))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield checks
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def test_name_checks_select_one_id_by_scope_past_same_named_copies(
+    db_uri: str,
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """Name checks filter on scope and fetch one id; same names elsewhere never conflict."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    other = conversations.create_conversation().id
+    store.create(uuid.uuid4().hex, other, "guard", "python", "mod.f")
+    store.create(uuid.uuid4().hex, other, "audit", "python", "mod.f")
+    store.create_default(uuid.uuid4().hex, "shared", "python", "mod.f")
+    local_default = store.create_default(uuid.uuid4().hex, "local", "python", "mod.f")
+
+    with _name_checks(db_uri) as checks:
+        store.create("a" * 32, session_id, "guard", "python", "mod.f")
+        with pytest.raises(IntegrityError):
+            store.create("b" * 32, session_id, "guard", "python", "mod.f")
+        store.create("c" * 32, session_id, "other", "python", "mod.f")
+        assert store.update("c" * 32, session_id, name="audit") is not None
+        with pytest.raises(IntegrityError):
+            store.update("c" * 32, session_id, name="guard")
+        store.create_default("d" * 32, "guard", "python", "mod.f")
+        with pytest.raises(IntegrityError):
+            store.create_default("e" * 32, "shared", "python", "mod.f")
+        assert store.update_default(local_default.id, name="audit") is not None
+        with pytest.raises(IntegrityError):
+            store.update_default(local_default.id, name="shared")
+
+    assert len(checks) == 9
+    for compiled in checks:
+        assert compiled.string.startswith("SELECT policies.id \nFROM policies \nWHERE")
+        assert "policies.scope = %s" in compiled.string
+        assert compiled.string.endswith("LIMIT %s")
+        assert compiled.params[compiled.positiontup[-1]] == 1
 
 
 # ── create_session_policy ───────────────────────────────────────────────────
@@ -816,3 +882,78 @@ def test_delete_default_rejects_session_policy(
         handler="mod.func",
     )
     assert store.delete_default("8e2f6fb3fda2fb90e2c97fcb29940858") is False
+
+
+# ── sync_managed ─────────────────────────────────────────────
+
+
+def _managed(session_id: str, name: str) -> ManagedSessionPolicy:
+    return ManagedSessionPolicy(
+        policy_id=uuid.uuid5(uuid.NAMESPACE_URL, f"managed:{session_id}:{name}").hex,
+        name=name,
+        handler="pkg.mod.fn",
+        factory_params={"limit": 3},
+    )
+
+
+def _manages(session_id: str) -> Callable[[str, str], bool]:
+    return lambda policy_id, name: policy_id == _managed(session_id, name).policy_id
+
+
+def test_two_first_syncs_of_the_same_policies_both_succeed(
+    store: SqlAlchemyPolicyStore, session_id: str
+) -> None:
+    """Racing syncs converge on one row each, whichever insert the database lets through."""
+    wanted = [_managed(session_id, "ask"), _managed(session_id, "no_deploy")]
+    start = threading.Barrier(2)
+
+    def sync() -> int:
+        start.wait(timeout=10)
+        return store.sync_managed(session_id, wanted, manages=_manages(session_id))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        changed = [future.result(timeout=60) for future in [pool.submit(sync), pool.submit(sync)]]
+
+    # One sync wrote the rows and the other found them written; neither failed.
+    assert sorted(changed) == [0, 2]
+    assert sorted(policy.name for policy in store.list_for_session(session_id)) == [
+        "ask",
+        "no_deploy",
+    ]
+
+
+def test_a_sync_that_loses_the_insert_race_reads_the_winners_rows(
+    store: SqlAlchemyPolicyStore, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loser's duplicate-key failure, as a database without write serialization reports it."""
+    wanted = [_managed(session_id, "ask")]
+    real = sqlalchemy_store_module.run_write_transaction
+    attempts: list[str] = []
+
+    def lose_the_first_insert(maker: Any, name: str, callback: Any, **kwargs: Any) -> Any:
+        attempts.append(name)
+        if len(attempts) == 1:
+            # The other sync commits first; this one's insert then hits its row.
+            real(maker, name, callback, **kwargs)
+            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+        return real(maker, name, callback, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store_module, "run_write_transaction", lose_the_first_insert)
+
+    assert store.sync_managed(session_id, wanted, manages=_manages(session_id)) == 0
+    assert len(attempts) == 2
+    assert [policy.name for policy in store.list_for_session(session_id)] == ["ask"]
+
+
+def test_a_sync_reports_a_name_held_by_another_policy_apart_from_a_lost_race(
+    store: SqlAlchemyPolicyStore, session_id: str
+) -> None:
+    store.create(
+        policy_id="f" * 32, session_id=session_id, name="ask", type="python", handler="pkg.mod.fn"
+    )
+
+    with pytest.raises(SessionPolicyNameConflict) as conflict:
+        store.sync_managed(session_id, [_managed(session_id, "ask")], manages=_manages(session_id))
+
+    assert conflict.value.name == "ask"
+    assert [policy.id for policy in store.list_for_session(session_id)] == ["f" * 32]
