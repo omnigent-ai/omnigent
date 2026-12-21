@@ -51,9 +51,26 @@
 }
 
 .new-session-home-content-centered {
-  /* Auto margins center short content but collapse when it needs to scroll. */
-  margin-block: auto;
+  /* Equal outer rows center the composer; intrinsic minimums keep overflow reachable. */
+  position: relative;
+  display: grid;
+  min-height: 100%;
+  grid-template-rows: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
   padding-block: 40px;
+}
+
+.new-session-home-content-centered > .new-session-home-heading {
+  align-self: end;
+}
+
+.new-session-home-followup {
+  display: contents;
+}
+
+.new-session-home-content-centered > .new-session-home-followup {
+  display: flex;
+  flex-direction: column;
+  align-self: start;
 }
 
 .new-session-home-heading {

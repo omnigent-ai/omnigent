@@ -4652,18 +4652,33 @@ describe("NewChatLandingScreen", () => {
     expect(screen.queryByTestId("new-chat-landing-footer")).toBeNull();
     expect(composerSurface).toContainElement(composer);
     expect(composerSurface).not.toContainElement(notices);
-    expect(notices.parentElement).toBe(composerSurface.parentElement);
+    expect(notices.parentElement).toHaveClass("new-session-home-followup");
+    expect(notices.parentElement?.parentElement).toBe(composerSurface.parentElement);
+    expect(composerSurface.nextElementSibling).toBe(notices.parentElement);
   });
 
   it("centers the home only after Factory ideas are known to be hidden", () => {
     const { rerenderWith } = renderLanding("loading");
-    const landingContent = screen.getByTestId("new-chat-landing").firstElementChild;
+    const landing = screen.getByTestId("new-chat-landing");
+    const landingContent = landing.firstElementChild;
+    const branding = {
+      app_name: "Sample",
+      heading: null,
+      logos: { main: null, loading: null, favicon: null },
+      powered_by: true,
+    };
 
     expect(landingContent).not.toHaveClass("new-session-home-content-centered");
-    rerenderWith({});
+    rerenderWith({ branding });
     expect(landingContent).toHaveClass("new-session-home-content-centered");
-    rerenderWith(FACTORY_IDEAS_INFO);
+    expect(screen.getByTestId("powered-by-omnigent").closest("footer")?.parentElement).toBe(
+      landingContent,
+    );
+    rerenderWith({ ...FACTORY_IDEAS_INFO, branding });
     expect(landingContent).not.toHaveClass("new-session-home-content-centered");
+    expect(screen.getByTestId("powered-by-omnigent").closest("footer")?.parentElement).toBe(
+      landing,
+    );
   });
 
   it("hides the worktree selector for a non-git workspace", () => {
