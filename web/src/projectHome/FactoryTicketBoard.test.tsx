@@ -64,7 +64,7 @@ import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { projectLeadLandingPath, projectTicketChatSearch } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
-import { resetSetupRunsForTesting } from "./FactorySetupProject";
+import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
@@ -4825,16 +4825,21 @@ describe("Set up my project", () => {
     },
   );
 
+  const BRIEF = "Triage support escalations.\nAsk me for the repos.";
+
   it.each([
-    ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill"],
-    ["the text when the session doesn't offer it yet", [], "claude-sdk", "text"],
+    ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill", ""],
+    ["the text when the session doesn't offer it yet", [], "claude-sdk", "text", ""],
     [
       "the text to a native terminal, which reads it itself",
       ["setup-project"],
       "claude-native",
       "text",
+      "",
     ],
-  ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent) => {
+    ["a queued brief as the skill's args", ["setup-project"], "claude-sdk", "skill", BRIEF],
+    ["a queued brief after the command's text", ["setup-project"], "claude-native", "text", BRIEF],
+  ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent, brief) => {
     const roster = serveRoster();
     const leadChat = serveLeadChat([...skills], harness);
     serve({
@@ -4843,6 +4848,8 @@ describe("Set up my project", () => {
       betaAvailable: true,
       override: (method, path) => roster(method, path) ?? leadChat(method, path),
     });
+    // With no session named, the brief waits for the click.
+    if (brief) queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: ` ${brief} ` });
     renderHome(true);
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
@@ -4852,16 +4859,17 @@ describe("Set up my project", () => {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
           "setup-project",
-          "",
+          brief,
           "agent-lead",
           pinned,
         ),
       );
       expect(send).not.toHaveBeenCalled();
     } else {
+      const text = brief ? `/setup-project ${brief}` : "/setup-project";
       await waitFor(() =>
         // Not the composer's own message, so its retry state stays as it is.
-        expect(send).toHaveBeenCalledExactlyOnceWith("/setup-project", "agent-lead", undefined, {
+        expect(send).toHaveBeenCalledExactlyOnceWith(text, "agent-lead", undefined, {
           ...pinned,
           external: true,
         }),
@@ -4907,24 +4915,26 @@ describe("Set up my project", () => {
     ["the Lead's session can't be read", 500, 200],
     ["its skills can't be read", 200, 500],
   ] as const)(
-    "says so and lets the viewer retry when %s",
+    "says so and lets the viewer retry with the brief when %s",
     async (_case, sessionStatus, skillsStatus) => {
       const error = vi.spyOn(toast, "error");
       const roster = serveRoster();
       const leadChat = serveLeadChat(["setup-project"]);
+      let failing = true;
       serve({
         owned: true,
         level: LEVEL_EDIT,
         betaAvailable: true,
         override: (method, path) => {
-          if (path === "/v1/sessions/lead-1" && sessionStatus !== 200)
+          if (failing && path === "/v1/sessions/lead-1" && sessionStatus !== 200)
             return [sessionStatus, { error: { code: "internal", message: "Unavailable" } }];
-          if (path === "/v1/skills" && skillsStatus !== 200)
+          if (failing && path === "/v1/skills" && skillsStatus !== 200)
             return [skillsStatus, { error: { code: "internal", message: "Unavailable" } }];
           return roster(method, path) ?? leadChat(method, path);
         },
       });
       conversationRegistry.acquire("lead-1");
+      queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
       renderHome(true);
 
       fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
@@ -4936,8 +4946,87 @@ describe("Set up my project", () => {
       // A failed read never falls back to sending the command as text.
       expect(send).not.toHaveBeenCalled();
       expect(sendSlashCommand).not.toHaveBeenCalled();
+
+      // The failed attempt kept the brief, so the retry sends it.
+      failing = false;
+      fireEvent.click(screen.getByRole("button", { name: "Set up my project" }));
+      await waitFor(() =>
+        expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+          "setup-project",
+          BRIEF,
+          "agent-lead",
+          { pinnedConversationId: "lead-1" },
+        ),
+      );
     },
   );
+
+  it("sends a brief queued with the Lead's session once the board opens, and only once", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // Queued before the project page opens, as a caller that just created the project does.
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, undefined, { reactStrictMode: true });
+
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        {
+          pinnedConversationId: "lead-1",
+        },
+      ),
+    );
+    // Opening the project again sends nothing more and offers no second run, even with a
+    // second brief queued.
+    cleanup();
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "Another brief." });
+    renderHome(true);
+    await screen.findByRole("button", { name: "Lead chat" });
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    // A second send would go out once the Lead's session and skills load, as the first did.
+    await expect(
+      waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(2)),
+    ).rejects.toThrow();
+    expect(sendSlashCommand).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("holds a brief queued again without a session for the click, then sends only it", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "First brief." });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
+    renderHome(true);
+
+    // Not busy sending: the second call dropped the first one's session.
+    const setUp = await screen.findByRole("button", { name: "Set up my project" });
+    expect(setUp).toBeEnabled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    fireEvent.click(setUp);
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        { pinnedConversationId: "lead-1" },
+      ),
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("still sends after the viewer opens another view while the Lead starts", async () => {
     let leadSession: string | null = null;
