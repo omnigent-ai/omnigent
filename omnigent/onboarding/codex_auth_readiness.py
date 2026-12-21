@@ -121,7 +121,23 @@ def codex_config_effective_auth(
     *,
     env: Mapping[str, str] | None = None,
 ) -> CodexConfigAuth:
-    """Return how Codex authenticates its effective provider.
+    """Return how Codex authenticates the provider ``config_path`` selects.
+
+    An unreadable or malformed file is ``"codex-login"``; otherwise see
+    :func:`effective_codex_config_auth`.
+    """
+    config = load_codex_config(config_path)
+    if config is None:
+        return "codex-login"
+    return effective_codex_config_auth(config, env=env)
+
+
+def effective_codex_config_auth(
+    config: dict[str, object],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> CodexConfigAuth:
+    """Return how Codex authenticates the effective provider of a parsed config.
 
     Mirrors Codex's provider-specific auth check:
 
@@ -146,10 +162,6 @@ def codex_config_effective_auth(
     spec's ``sandbox.env_passthrough`` additions; such a custom session may work
     while the host-level picker conservatively reports ``needs-auth``.
     """
-    config = load_codex_config(config_path)
-    if config is None:
-        return "codex-login"
-
     provider_id = effective_codex_model_provider(config)
     if provider_id is None:
         return "codex-login"
