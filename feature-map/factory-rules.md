@@ -76,8 +76,10 @@ Only project owners can edit **Approvals**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
   Custom approvals belong to the project owner and survive edits until withdrawn.
   Landing guidance does not block Done or confer permission to merge.
-- Owners and Managers can add kinds by name, edit a kind inline or remove it
-  after clearing its approval references.
+- Owners and Managers can add kinds by name, edit a kind inline or choose **Delete**
+  after clearing its approval references. When **Ticket kinds** is empty, preview the
+  software development template to add selected kinds with suggested start guidance.
+  Guidance is editable after import. Applying the template leaves approvals unchanged.
 - `refusals`: An identities 401/403/404 hides cached Config values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
