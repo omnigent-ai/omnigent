@@ -333,6 +333,56 @@ async def test_info_reports_smart_routing_off_without_a_router(
     assert resp.json()["smart_routing_enabled"] is False
 
 
+async def test_info_advertises_a_nexus_auto_local_router(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deployment whose local router is Nexus Auto names that source."""
+    from omnigent.server.routing_backend import RoutingBackends
+    from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+    nexus = NexusAutoRoutingClient()
+    monkeypatch.setattr(
+        "omnigent.runtime._globals._caps",
+        SimpleNamespace(
+            routing_backends=RoutingBackends(local=nexus),
+            routing_client=nexus,
+            policy_llm_connection_factory=None,
+        ),
+        raising=False,
+    )
+
+    resp = await client.get("/v1/info")
+    data = resp.json()
+    assert data["smart_routing_enabled"] is True
+    assert data["smart_routing_sources"] == {
+        "external": False,
+        "oss": False,
+        "nexus_auto": True,
+    }
+
+
+async def test_info_does_not_advertise_nexus_auto_from_server_config(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nexus Auto is qualified on the execution host, never from server-side config."""
+    monkeypatch.setattr(
+        "omnigent.server.nexus_routing.nexus_auto_harnesses",
+        lambda installed: ("codex-native", "pi-native"),
+    )
+    monkeypatch.setattr("omnigent.runtime._globals._caps", None, raising=False)
+
+    resp = await client.get("/v1/info")
+    data = resp.json()
+    assert data["smart_routing_enabled"] is False
+    assert data["smart_routing_sources"] == {
+        "external": False,
+        "oss": False,
+        "nexus_auto": False,
+    }
+
+
 @pytest.mark.parametrize(
     ("caps", "expected"),
     [
@@ -396,26 +446,29 @@ def _sources_caps(*, external: bool, local: bool, factory: bool) -> object:
         # Nothing configured at all.
         (
             _sources_caps(external=False, local=False, factory=False),
-            {"external": False, "oss": False},
+            {"external": False, "oss": False, "nexus_auto": False},
         ),
         # The workspace Unity Gateway alone: no fallback for an ungatewayed harness.
         (
             _sources_caps(external=True, local=False, factory=False),
-            {"external": True, "oss": False},
+            {"external": True, "oss": False, "nexus_auto": False},
         ),
         # The built-in judge alone.
         (
             _sources_caps(external=False, local=True, factory=False),
-            {"external": False, "oss": True},
+            {"external": False, "oss": True, "nexus_auto": False},
         ),
         # Both — the normal Databricks posture, and the only one that can serve
         # a gateway-backed AND an ungatewayed harness.
-        (_sources_caps(external=True, local=True, factory=False), {"external": True, "oss": True}),
+        (
+            _sources_caps(external=True, local=True, factory=False),
+            {"external": True, "oss": True, "nexus_auto": False},
+        ),
         # A managed deployment supplies its own client from the factory; that
         # counts as an OSS source, exactly as smart_routing_enabled treats it.
         (
             _sources_caps(external=False, local=False, factory=True),
-            {"external": False, "oss": True},
+            {"external": False, "oss": True, "nexus_auto": False},
         ),
     ],
 )
@@ -457,7 +510,11 @@ async def test_info_reports_routing_on_for_a_backends_only_deployment(
     resp = await client.get("/v1/info")
     data = resp.json()
     assert data["smart_routing_enabled"] is True
-    assert data["smart_routing_sources"] == {"external": True, "oss": False}
+    assert data["smart_routing_sources"] == {
+        "external": True,
+        "oss": False,
+        "nexus_auto": False,
+    }
 
 
 async def test_info_classifies_a_legacy_single_routing_client_as_the_oss_judge(
@@ -478,7 +535,11 @@ async def test_info_classifies_a_legacy_single_routing_client_as_the_oss_judge(
     resp = await client.get("/v1/info")
     data = resp.json()
     assert data["smart_routing_enabled"] is True
-    assert data["smart_routing_sources"] == {"external": False, "oss": True}
+    assert data["smart_routing_sources"] == {
+        "external": False,
+        "oss": True,
+        "nexus_auto": False,
+    }
 
 
 # ── GET /v1/me ───────────────────────────────────────────

@@ -159,6 +159,7 @@ def _isolated_model_catalog_store(
     ``OMNIGENT_DATA_DIR`` itself stays untouched so log-path tests keep
     seeing the real default layout.
     """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
     store_dir = tmp_path_factory.mktemp("model_catalog_store")
     monkeypatch.setattr("omnigent.models.model_catalog_store._data_dir", lambda: store_dir)
 
@@ -3577,6 +3578,7 @@ async def test_live_host_does_not_repeat_unchanged_readiness(
 
     monkeypatch.setattr("omnigent.host.connect.configured_harness_map", _unchanged_map)
     monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", lambda: None)
     monkeypatch.setattr(
         "omnigent.host.connect.HARNESS_READINESS_FULL_REFRESH_INTERVAL_S",
         0.01,
@@ -3607,6 +3609,7 @@ async def test_live_host_repushes_when_only_gateway_inference_changes(
 ) -> None:
     """A gateway-inference flip alone must reach the server, readiness unchanged."""
     gateway = iter(({"codex": False}, {"codex": True}))
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", lambda: None)
     monkeypatch.setattr(
         "omnigent.host.connect.configured_harness_map",
         lambda: {"codex": True},
@@ -3636,6 +3639,60 @@ async def test_live_host_repushes_when_only_gateway_inference_changes(
     assert isinstance(refresh, HostHarnessReadinessFrame)
     assert refresh.configured_harnesses == {"codex": True}
     assert refresh.gateway_inference == {"codex": True}
+    _cleanup_host(host)
+
+
+@pytest.mark.parametrize(
+    ("initial", "updated"),
+    [
+        (
+            {"codex-native": False, "pi-native": False},
+            {"codex-native": True, "pi-native": False},
+        ),
+        (
+            {"codex-native": True, "pi-native": False},
+            {"codex-native": False, "pi-native": False},
+        ),
+    ],
+    ids=["qualification", "disqualification"],
+)
+async def test_live_host_publishes_nexus_change_without_readiness_change(
+    monkeypatch: pytest.MonkeyPatch,
+    initial: dict[str, bool],
+    updated: dict[str, bool],
+) -> None:
+    """A provider-config change alone replaces the published Nexus snapshot."""
+    nexus_probe = Mock(side_effect=[updated])
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", nexus_probe)
+    monkeypatch.setattr(
+        "omnigent.host.connect.HARNESS_READINESS_FULL_REFRESH_INTERVAL_S",
+        0.01,
+    )
+    host = _make_host_process()
+    host._configured_harnesses = {"codex": True}
+    host._harness_accounts = {}
+    host._gateway_inference = {"codex": True}
+    host._nexus_auto = initial
+    generation = host._capability_generation
+    ws = _RecordingWS()
+
+    task = asyncio.create_task(host._harness_readiness_loop(ws))
+    try:
+        await asyncio.wait_for(ws.first_send.wait(), timeout=2.0)
+    finally:
+        await _cancel(task)
+
+    assert len(ws.sent) == 1
+    refresh = decode_host_frame(ws.sent[0])
+    assert isinstance(refresh, HostHarnessReadinessFrame)
+    assert refresh.configured_harnesses == {"codex": True}
+    assert refresh.gateway_inference == {"codex": True}
+    assert refresh.nexus_auto == updated
+    assert host._nexus_auto == updated
+    assert host._capability_generation == generation + 1
+    assert nexus_probe.call_count == 1
     _cleanup_host(host)
 
 
@@ -8113,6 +8170,7 @@ async def test_dispatch_refresh_harnesses_updates_capabilities(
         status="ok",
         configured_harnesses={"codex-native": True},
         gateway_inference={"codex-native": False},
+        nexus_auto={"codex-native": True, "pi-native": False},
     )
 
     async def _refresh(frame: HostRefreshHarnessesFrame) -> HostRefreshHarnessesResultFrame:
@@ -8126,6 +8184,8 @@ async def test_dispatch_refresh_harnesses_updates_capabilities(
     assert decode_host_frame(tunnel.sent[0]) == result
     assert host._configured_harnesses == {"codex-native": True}
     assert host._gateway_inference == {"codex-native": False}
+    assert host._nexus_auto == {"codex-native": True, "pi-native": False}
+    assert result.nexus_auto == {"codex-native": True, "pi-native": False}
 
 
 async def test_startup_capability_discovery_does_not_probe_accounts(
@@ -8542,6 +8602,25 @@ def test_account_only_update_does_not_invalidate_readiness_generation() -> None:
 
     assert host._capability_generation == generation
     assert host._account_generation == 1
+
+
+def test_nexus_only_update_replaces_snapshot_and_bumps_generation() -> None:
+    host = _make_host_process()
+    host._configured_harnesses = {"codex": True}
+    host._gateway_inference = {"codex": False}
+    host._nexus_auto = {"codex-native": False, "pi-native": False}
+    generation = host._capability_generation
+
+    host._replace_capabilities(None, None, nexus_auto={"codex-native": True, "pi-native": False})
+
+    assert host._configured_harnesses == {"codex": True}
+    assert host._gateway_inference == {"codex": False}
+    assert host._nexus_auto == {"codex-native": True, "pi-native": False}
+    assert host._capability_generation == generation + 1
+
+    host._replace_capabilities(None, None, accounts={})
+    assert host._nexus_auto == {"codex-native": True, "pi-native": False}
+    assert host._capability_generation == generation + 1
 
 
 async def test_stale_account_probe_cannot_overwrite_newer_login_state(
@@ -14854,6 +14933,28 @@ def test_run_host_process_classifies_how_the_host_ended(
         )
 
     assert _host_exit_reasons(caplog) == [expected]
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
+async def test_nexus_host_picker_keeps_auto_without_auth_probe(harness, monkeypatch) -> None:
+    from omnigent.onboarding.provider_config import FamilyConfig
+
+    family = FamilyConfig(
+        base_url="https://api.fireworks.ai/inference/v1",
+        models={"default": "auto", "glm": "glm-latest"},
+    )
+    monkeypatch.setattr("omnigent.nexus_auto.nexus_auto_family", lambda config, selected: family)
+    host = _make_host_process()
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_1", harness=harness)
+    )
+    assert result.status == "ok"
+    assert result.routable_models == ["auto", "glm-latest"]
+    expected = ["auto", "glm-latest"]
+    if harness == "pi-native":
+        expected = [f"omnigent-openai/{model}" for model in expected]
+    assert [model["id"] for model in result.models] == expected
+    _cleanup_host(host)
 
 
 @pytest.mark.parametrize(

@@ -26,11 +26,13 @@ delete a key and write the result wholesale.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 
 from omnigent.onboarding.ambient import DetectedProvider
 from omnigent.onboarding.databricks_config import databricks_sdk_installed
 from omnigent.onboarding.interactive import ACCENT, console, encodable
+from omnigent.onboarding.nexus_auth import NEXUS_KIND, NEXUS_PROVIDER, nexus_auth_command
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
     BEDROCK_KIND,
@@ -43,6 +45,7 @@ from omnigent.onboarding.provider_config import (
     LOCAL_KIND,
     OPENAI_FAMILY,
     PI_SURFACE,
+    RESPONSES_WIRE_API,
     SUBSCRIPTION_KIND,
     ProviderEntry,
     surface_default_provider,
@@ -59,6 +62,7 @@ from omnigent.onboarding.provider_config import (
 # see omnigent.inner.banner._display_width.)
 _KIND_GLYPH: dict[str, str] = {
     KEY_KIND: "\N{KEY}",
+    NEXUS_KIND: "\N{KEY}",
     SUBSCRIPTION_KIND: "\N{ADMISSION TICKETS}\N{VARIATION SELECTOR-16}",
     GATEWAY_KIND: "\N{GLOBE WITH MERIDIANS}",
     LOCAL_KIND: "\N{DESKTOP COMPUTER}\N{VARIATION SELECTOR-16}",
@@ -77,6 +81,7 @@ _KIND_GLYPH: dict[str, str] = {
 # the emoji's display width so the listing's columns stay aligned.
 _KIND_ASCII_GLYPH: dict[str, str] = {
     KEY_KIND: "Ky",
+    NEXUS_KIND: "Ky",
     SUBSCRIPTION_KIND: "Sb",
     GATEWAY_KIND: "Gw",
     LOCAL_KIND: "Lc",
@@ -182,22 +187,23 @@ class _VendorEndpoint:
 
     :param base_url: The vendor's own API base URL, e.g.
         ``"https://openrouter.ai/api/v1"`` — NOT ``api.openai.com``.
-    :param wire_api: The OpenAI wire protocol the vendor speaks —
-        ``"chat"`` for the OpenAI-compatible Chat Completions surface every
-        third-party vendor below exposes (none implement the OpenAI
-        Responses API).
+    :param wire_api: The vendor's default OpenAI wire protocol. Dual-wire
+        vendors also declare ``wire_apis`` so each harness can select one.
+    :param wire_apis: Every OpenAI wire protocol this endpoint supports.
     """
 
     base_url: str
     wire_api: str
+    wire_apis: frozenset[str] = frozenset()
 
 
 # Per-vendor endpoint + wire for direct ``key`` providers that are NOT the
 # canonical OpenAI / Anthropic endpoints. These OpenAI-compatible third
 # parties are reached at their OWN base_url (the catalog has no base_url, and
 # the openai-family default ``api.openai.com`` is wrong for them — the reason
-# an OpenRouter key "didn't work"). All speak Chat Completions, not the
-# Responses API. ``openai`` / ``anthropic`` are intentionally absent: they use
+# an OpenRouter key "didn't work"). Most default to Chat Completions; Nexus
+# supports both Chat Completions and Responses. ``openai`` / ``anthropic`` are
+# intentionally absent: they use
 # :func:`default_base_url_for_family` (and openai keeps the Responses default).
 _KEY_PROVIDER_ENDPOINT: dict[str, _VendorEndpoint] = {
     "openrouter": _VendorEndpoint("https://openrouter.ai/api/v1", CHAT_WIRE_API),
@@ -206,8 +212,52 @@ _KEY_PROVIDER_ENDPOINT: dict[str, _VendorEndpoint] = {
     "xai": _VendorEndpoint("https://api.x.ai/v1", CHAT_WIRE_API),
     "mistral": _VendorEndpoint("https://api.mistral.ai/v1", CHAT_WIRE_API),
     "together_ai": _VendorEndpoint("https://api.together.xyz/v1", CHAT_WIRE_API),
-    "fireworks_ai": _VendorEndpoint("https://api.fireworks.ai/inference/v1", CHAT_WIRE_API),
+    "fireworks_ai": _VendorEndpoint(
+        "https://api.fireworks.ai/inference/v1",
+        RESPONSES_WIRE_API,
+        frozenset({RESPONSES_WIRE_API, CHAT_WIRE_API}),
+    ),
 }
+
+# Curated Nexus model tiers for Pi/Codex ``/model`` when adding a Fireworks key.
+_KEY_PROVIDER_MODEL_TIERS: dict[str, dict[str, str]] = {
+    "fireworks_ai": {
+        "default": "auto",
+        "glm": "glm-latest",
+        "kimi": "kimi-latest",
+    },
+}
+
+
+def key_provider_model_tiers(provider: str) -> dict[str, str] | None:
+    """Return a curated ``models:`` tier map for *provider*, if defined.
+
+    :param provider: Catalog provider id, e.g. ``"fireworks_ai"``.
+    :returns: Tier map for the provider config, or ``None``.
+    """
+    tiers = _KEY_PROVIDER_MODEL_TIERS.get(provider)
+    return dict(tiers) if tiers is not None else None
+
+
+def key_provider_models_for_wizard(
+    provider: str, default_model: str | None
+) -> dict[str, str] | None:
+    """Build the ``models:`` block when adding a ``key`` provider interactively.
+
+    Known Nexus providers ship a multi-tier shortlist; *default_model* overrides
+    the ``default`` tier when the user types one.
+
+    :param provider: Catalog provider id.
+    :param default_model: User-selected default model id, or ``None``.
+    :returns: A ``models`` mapping, or ``None`` when no model should be pinned.
+    """
+    tiers = key_provider_model_tiers(provider)
+    if tiers is None:
+        return {"default": default_model} if default_model else None
+    merged = dict(tiers)
+    if default_model:
+        merged["default"] = default_model
+    return merged if merged.get("default") else None
 
 
 def key_provider_endpoint(provider: str) -> _VendorEndpoint | None:
@@ -257,6 +307,7 @@ _PROVIDER_DISPLAY_NAME: dict[str, str] = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "openrouter": "OpenRouter",
+    "nexus": "Nexus",
     "groq": "Groq",
     "deepseek": "DeepSeek",
     "xai": "xAI",
@@ -372,6 +423,8 @@ def credential_label(
         # Use the entry name (e.g. "isaac-databricks-codex" → "Isaac-Databricks-Codex")
         # so cli-config providers show consistently alongside other provider kinds.
         return provider_display_name(provider_name)
+    if kind == NEXUS_KIND or (kind == KEY_KIND and provider_name == NEXUS_PROVIDER):
+        return "Nexus sign-in"
     if kind == KEY_KIND:
         return f"{provider_display_name(provider_name)} API Key"
     if kind == BEDROCK_KIND:
@@ -535,6 +588,12 @@ def add_menu_options() -> list[AddOption]:
             "terminal (omnigent claude). Claude only.",
             BEDROCK_KIND,
         ),
+        _opt(
+            "Nexus — browser sign-in",
+            "Use your Nexus login without pasting an API key. Requires the Nexus CLI.",
+            NEXUS_KIND,
+            provider=NEXUS_PROVIDER,
+        ),
     ]
 
 
@@ -551,6 +610,8 @@ def _add_option_families(opt: AddOption) -> frozenset[str]:
     :returns: The surfaces this option can configure — a subset of
         ``{"anthropic", "openai", "gemini", "pi"}``.
     """
+    if opt.kind == NEXUS_KIND:
+        return frozenset({OPENAI_FAMILY, PI_SURFACE})
     if opt.kind in {GATEWAY_KIND, DATABRICKS_KIND}:
         return frozenset({ANTHROPIC_FAMILY, OPENAI_FAMILY, GEMINI_FAMILY, PI_SURFACE})
     if opt.kind == BEDROCK_KIND:
@@ -839,6 +900,8 @@ def build_key_provider_entry(
     default_model: str | None,
     *,
     wire_api: str | None = None,
+    wire_apis: Collection[str] | None = None,
+    models: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Build a ``kind: key`` provider entry body (config shape).
 
@@ -849,22 +912,47 @@ def build_key_provider_entry(
     :param api_key_ref: The secret reference, e.g. ``"keychain:anthropic"``
         or ``"env:ANTHROPIC_API_KEY"``.
     :param default_model: The family default model id, e.g.
-        ``"claude-sonnet-4-6"``, or ``None`` to omit the ``models`` block.
+        ``"claude-sonnet-4-6"``, or ``None`` to omit the ``models`` block when
+        *models* is also ``None``.
+    :param models: Optional full ``models:`` tier map (``default`` plus named
+        tiers for ``/model``). When set, written as-is; otherwise a lone
+        *default_model* becomes ``{"default": ...}``.
     :param wire_api: OpenAI wire protocol for an ``openai``-family key —
         ``"chat"`` for third-party vendors (OpenRouter, Groq, …) that only
         speak Chat Completions. Written onto the family block; ``None`` omits
         it (the executor defaults to the Responses API, correct for OpenAI).
+    :param wire_apis: Optional protocols supported by a dual-wire endpoint.
+        Harnesses select their required protocol from this set.
     :returns: A provider entry body, e.g.
         ``{"kind": "key", "anthropic": {"base_url": "...",
         "api_key_ref": "keychain:anthropic",
         "models": {"default": "claude-sonnet-4-6"}}}``.
     """
     family_block: dict[str, object] = {"base_url": base_url, "api_key_ref": api_key_ref}
-    if default_model:
+    if models:
+        family_block["models"] = models
+    elif default_model:
         family_block["models"] = {"default": default_model}
     if wire_api is not None and family == OPENAI_FAMILY:
         family_block["wire_api"] = wire_api
+    if wire_apis and family == OPENAI_FAMILY:
+        family_block["wire_apis"] = sorted(wire_apis)
     return {"kind": KEY_KIND, family: family_block}
+
+
+def build_nexus_provider_entry(*, auth_command: str | None = None) -> dict[str, object]:
+    """Build the login-backed Nexus provider entry."""
+    endpoint = _KEY_PROVIDER_ENDPOINT["fireworks_ai"]
+    return {
+        "kind": KEY_KIND,
+        OPENAI_FAMILY: {
+            "base_url": endpoint.base_url,
+            "auth_command": auth_command or nexus_auth_command(),
+            "wire_api": endpoint.wire_api,
+            "wire_apis": sorted(endpoint.wire_apis),
+            "models": key_provider_models_for_wizard("fireworks_ai", None),
+        },
+    }
 
 
 def build_bedrock_provider_entry(

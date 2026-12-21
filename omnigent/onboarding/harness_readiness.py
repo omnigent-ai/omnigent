@@ -589,13 +589,12 @@ def _ambient_family_env_key_configured(family: str) -> bool:
     :returns: ``True`` when any such variable is set and non-empty.
     """
     from omnigent.onboarding.ambient import _ENV_KEY_FAMILY
-    from omnigent.onboarding.providers import PROVIDER_ENV_VARS
-    from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
+    from omnigent.onboarding.providers import PROVIDER_ENV_VARS, getenv_provider_api_key
 
-    for provider, env_var in PROVIDER_ENV_VARS.items():
+    for provider in PROVIDER_ENV_VARS:
         if _ENV_KEY_FAMILY.get(provider) != family:
             continue
-        if getenv_nonempty_with_omnigent_prefix(env_var) is not None:
+        if getenv_provider_api_key(provider) is not None:
             return True
     return False
 

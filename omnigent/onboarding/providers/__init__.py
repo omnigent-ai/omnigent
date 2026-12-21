@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -894,6 +894,11 @@ _REQUIRED_DEFAULT_TIER_TOKEN: dict[str, str] = {
     "openrouter": "kimi",
 }
 
+# Bundled catalog defaults for Nexus / gateway ids not listed in MLflow assets.
+_STATIC_DEFAULT_CHAT_MODEL: dict[str, str] = {
+    "fireworks_ai": "auto",
+}
+
 
 def default_chat_model(
     provider: str,
@@ -931,6 +936,9 @@ def default_chat_model(
         no chat model for that provider.
     """
     allowed = set(allowed_models) if allowed_models is not None else None
+    static = _STATIC_DEFAULT_CHAT_MODEL.get(provider)
+    if static is not None and (allowed is None or static in allowed):
+        return static
     general: list[str] = []
     for model in get_chat_models(provider):
         if allowed is not None and model.name not in allowed:
@@ -1248,6 +1256,60 @@ PROVIDER_ENV_VARS: dict[str, str] = {
     "sambanova": "SAMBANOVA_API_KEY",
     "novita": "NOVITA_API_KEY",
 }
+
+# Alternate env var names checked before :data:`PROVIDER_ENV_VARS` for a provider.
+# Fireworks tooling commonly exports ``FIREWORKS_API_KEY`` while Omnigent's
+# canonical name is ``FIREWORKS_AI_API_KEY``.
+PROVIDER_ENV_VAR_ALIASES: dict[str, tuple[str, ...]] = {
+    "fireworks_ai": ("FIREWORKS_API_KEY",),
+}
+
+
+def provider_env_var_names(provider: str) -> tuple[str, ...]:
+    """Return env var names to probe for a provider's API key, in priority order.
+
+    :param provider: Provider id, e.g. ``"fireworks_ai"``.
+    :returns: Ordered canonical and alias names, without ``OMNIGENT_`` prefixes.
+    """
+    canonical = PROVIDER_ENV_VARS.get(provider)
+    if canonical is None:
+        return ()
+    aliases = PROVIDER_ENV_VAR_ALIASES.get(provider, ())
+    if canonical in aliases:
+        return aliases
+    return (*aliases, canonical)
+
+
+def provider_for_env_var(env_var: str) -> str | None:
+    """Return the catalog provider that owns *env_var*, including aliases.
+
+    :param env_var: Actual environment variable name, optionally Omnigent-prefixed.
+    :returns: Provider id, or ``None`` when the name is not a known provider key.
+    """
+    from omnigent.util.env_credentials import env_names_with_omnigent_prefix
+
+    for provider in PROVIDER_ENV_VARS:
+        for name in provider_env_var_names(provider):
+            if env_var in env_names_with_omnigent_prefix(name):
+                return provider
+    return None
+
+
+def getenv_provider_api_key(
+    provider: str, environ: Mapping[str, str] | None = None
+) -> tuple[str, str] | None:
+    """Read a provider API key from the environment, including known aliases.
+
+    :param provider: Provider id, e.g. ``"fireworks_ai"``.
+    :param environ: Optional environment mapping; defaults to ``os.environ``.
+    :returns: ``(actual_env_var, value)`` when set, else ``None``.
+    """
+    from omnigent.util.env_credentials import getenv_nonempty_any_with_omnigent_prefix
+
+    names = provider_env_var_names(provider)
+    if not names:
+        return None
+    return getenv_nonempty_any_with_omnigent_prefix(names, environ)
 
 
 def get_provider_config(provider: str) -> ProviderConfig:

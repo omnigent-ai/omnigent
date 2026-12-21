@@ -39,6 +39,7 @@ def _no_local_gateway_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     about the local gate override it explicitly.
     """
     monkeypatch.setattr("omnigent.smart_routing_cli.local_gateway_inference", dict)
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", lambda: None)
 
 
 def _mock_local_gateway(monkeypatch: pytest.MonkeyPatch, gateway: dict[str, bool]) -> None:
@@ -764,3 +765,13 @@ def test_smart_routing_entry_points_error_on_an_ungatewayed_harness(
     # Nothing was created: a pick that cannot be applied is not attempted, so
     # preflight's reads are the only traffic.
     assert all(call.request.method == "GET" for call in respx.calls)
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
+def test_nexus_local_auto_preflight_needs_no_external_router(harness, monkeypatch) -> None:
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", lambda: {harness: True})
+    monkeypatch.setattr(
+        "omnigent.smart_routing_cli._get_json",
+        lambda **kwargs: pytest.fail("Nexus preflight must not require another backend"),
+    )
+    check_smart_routing_available(base_url="https://server.invalid", harnesses=(harness,))

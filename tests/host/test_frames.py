@@ -522,6 +522,21 @@ def test_mcp_servers_result_rejects_malformed_inventory(servers: object) -> None
         )
 
 
+@pytest.mark.parametrize(
+    "frame",
+    [
+        HostHelloFrame(
+            version="1", frame_protocol_version=1, name="host", nexus_auto={"pi-native": True}
+        ),
+        HostHarnessReadinessFrame(
+            configured_harnesses={"pi-native": True}, nexus_auto={"pi-native": True}
+        ),
+    ],
+)
+def test_nexus_capability_frame_round_trip(frame) -> None:
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+
+
 def test_import_local_session_chunk_frame_round_trip() -> None:
     """A session slice survives the tunnel with its ordering metadata."""
     chunk = decode_host_frame(
@@ -2577,12 +2592,14 @@ def test_refresh_harnesses_frames_round_trip() -> None:
                 status="ok",
                 configured_harnesses={"codex-native": True},
                 gateway_inference={"codex-native": False},
+                nexus_auto={"codex-native": True, "pi-native": False},
             )
         )
     )
     assert isinstance(result, HostRefreshHarnessesResultFrame)
     assert result.configured_harnesses == {"codex-native": True}
     assert result.gateway_inference == {"codex-native": False}
+    assert result.nexus_auto == {"codex-native": True, "pi-native": False}
 
 
 def test_probe_harness_accounts_frames_round_trip() -> None:

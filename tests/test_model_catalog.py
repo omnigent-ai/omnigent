@@ -3308,6 +3308,35 @@ def test_acp_provider_resolution_failure_does_not_become_empty_catalog(
     model_catalog.validate_acp_model(unbound, "another-model")
 
 
+@pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
+def test_nexus_auto_catalog_is_provider_bound_without_auth_resolution(
+    harness, monkeypatch
+) -> None:
+    config = {
+        "providers": {
+            "custom-nexus": {
+                "kind": "key",
+                "default": True,
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "auth_command": "false",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {"default": "auto", "glm": "glm-latest", "kimi": "kimi-latest"},
+                },
+            }
+        }
+    }
+    monkeypatch.setattr("omnigent.nexus_auto.load_runtime_inference_config", lambda: config)
+    monkeypatch.setattr(
+        model_catalog,
+        "resolve_model_provider",
+        lambda *args: pytest.fail("credential resolution must not run"),
+    )
+    listing = list_models_for_worker(_worker_spec(harness), harness)
+    assert (listing.source, listing.verified) == ("static", False)
+    assert [entry.id for entry in listing.models] == ["auto", "glm-latest", "kimi-latest"]
+
+
 _OLLAMA_PROVIDER = ResolvedModelProvider(
     kind="local", family="openai", base_url="http://ollama.example.test:11434/v1", api_key="local"
 )

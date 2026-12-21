@@ -16,6 +16,8 @@ from omnigent.onboarding.providers import (
     PROVIDER_ENV_VARS,
     AuthField,
     get_provider_config,
+    getenv_provider_api_key,
+    provider_env_var_names,
 )
 from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
 
@@ -86,7 +88,7 @@ def _read_credentials_from_env(provider: str) -> dict[str, str]:
     """
     env_var = PROVIDER_ENV_VARS.get(provider)
     if env_var:
-        resolved = getenv_nonempty_with_omnigent_prefix(env_var)
+        resolved = getenv_provider_api_key(provider)
         if resolved is not None:
             _actual_env_var, value = resolved
             creds: dict[str, str] = {"api_key": value}
@@ -95,9 +97,10 @@ def _read_credentials_from_env(provider: str) -> dict[str, str]:
                 if base_url is not None:
                     creds["base_url"] = base_url[1]
             return creds
+        names = provider_env_var_names(provider)
+        hint = " or ".join(f"{name} (or OMNIGENT_{name})" for name in names)
         raise click.ClickException(
-            f"Non-interactive mode requires {env_var} or "
-            f"OMNIGENT_{env_var} for provider {provider!r}."
+            f"Non-interactive mode requires {hint} for provider {provider!r}."
         )
 
     # Complex providers — check default auth mode fields.

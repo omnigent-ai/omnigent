@@ -108,6 +108,30 @@ def test_pi_env_denylist_reaches_runner_through_host_daemon(
         assert "UNRELATED_SECRET" not in env
 
 
+def test_fireworks_credentials_reach_local_daemon_and_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both Fireworks key spellings survive local CLI→daemon→runner routing."""
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setenv("FIREWORKS_API_KEY", "fw-alias")
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fw-canonical")
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+
+    daemon_env = _build_host_daemon_env(server_url=None)
+    runner_env = _build_runner_env(
+        daemon_env,
+        server_url="http://localhost:6767",
+        runner_id="runner_fireworks",
+        binding_token="binding-fireworks",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    for env in (daemon_env, runner_env):
+        assert env["FIREWORKS_API_KEY"] == "fw-alias"
+        assert env["FIREWORKS_AI_API_KEY"] == "fw-canonical"
+
+
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
 def test_runner_can_read_keyring_from_cli_desktop_session(
     monkeypatch: pytest.MonkeyPatch,

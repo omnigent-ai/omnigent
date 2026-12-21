@@ -134,6 +134,20 @@ implements them separately, so a fix for one harness does not reach the others.
   drops rows that cannot launch.
 - `model-and-effort`: the harness's own model catalog, and reasoning effort where
   the harness declares it. The web picker should offer what the CLI offers.
+- `nexus-auto-routing`: with Fireworks Nexus as the harness default, Omnigent
+  picks a ready Codex or Pi terminal and passes Nexus model `auto`. The chip
+  distinguishes Omnigent's harness pick (`nexus-auto`) from Nexus's downstream
+  model choice. An unpinned New Chat on a Nexus-qualified host defaults to
+  automatic harness routing; explicit and remembered pins stay authoritative.
+  Selecting Codex or Pi pins the harness; selecting a model pins inference.
+  Execution-host reports must qualify the session's effective provider,
+  exact `auto` default, supported wire protocol, and ready CLI. Unknown or
+  unauthenticated harnesses do not qualify. No Databricks router is required.
+  An independently configured server-local judge may choose the harness; an
+  unavailable judge produces a visible deterministic Codex-then-Pi fallback.
+  Native Codex spawn hooks can redirect supported children to Pi. Pi does not
+  acquire a native spawn hook; generic automatic child sessions use the shared
+  routing path. Explicit child model pins are retained.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
@@ -575,21 +589,21 @@ forwarder reconnects.
 the mock model; the others need their real CLI and vendor credentials. Test
 columns name one journey test per harness; "—" means none exists yet.
 
-| Harness | CLI | Mock | Chat render test | Other journey test | Dev skill |
-|---|---|---|---|---|---|
-| `antigravity-native` | `omnigent antigravity` or `omnigent agy` | no | — | tests/e2e/test_antigravity_native_isolated_hooks_e2e.py::test_dispatched_agy_session_loads_user_hooks | [antigravity-native-e2e-dev](../.claude/skills/antigravity-native-e2e-dev/SKILL.md) |
-| `claude-native` | `omnigent claude` | yes | tests/e2e_ui/messages/test_native_claude_render_parity.py::test_native_claude_message_render_parity | tests/e2e/test_claude_native_cli_resume_e2e.py::test_claude_native_cli_resume_restores_history | — |
-| `codex-native` | `omnigent codex` | yes | tests/e2e_ui/messages/test_native_codex_render_parity.py::test_native_codex_message_render_parity | tests/e2e/test_codex_native_cli_resume_e2e.py::test_codex_native_cli_resume_restores_history | — |
-| `cursor-native` | `omnigent cursor` | no | tests/e2e_ui/messages/test_native_cursor_render_parity.py::test_native_cursor_message_render_parity | tests/e2e/test_cursor_native_cli_e2e.py::test_cursor_native_cli_smoke | — |
-| `devin-native` | `omnigent devin` | no | — | tests/e2e_ui/chat/test_devin_native_picker.py::test_devin_picker_offers_its_own_models_and_effort | — |
-| `genie` | — (headless; no `omnigent genie` command) | no | — | — | — |
-| `goose-native` | `omnigent goose` | no | tests/e2e_ui/messages/test_native_goose_render_parity.py::test_native_goose_message_render_parity | tests/e2e/test_goose_native_cli_e2e.py::test_goose_native_cli_smoke | — |
-| `hermes-native` | `omnigent hermes` | no | tests/e2e_ui/messages/test_native_hermes_render_parity.py::test_native_hermes_message_render_parity | tests/e2e/test_hermes_native_policy_hook_path_e2e.py::test_hermes_native_policy_hook_path_lets_the_tool_run | — |
-| `kimi-native` | `omnigent kimi` | no | — | tests/e2e/test_kimi_native_steering_e2e.py::test_midturn_steer_is_applied_not_queued | — |
-| `kiro-native` | `omnigent kiro` | no | tests/e2e_ui/messages/test_native_kiro_render_parity.py::test_native_kiro_message_render_parity | tests/e2e/test_kiro_native_cli_e2e.py::test_kiro_native_cli_smoke | — |
-| `opencode-native` | `omnigent opencode` | no | — | tests/e2e/test_host_opencode_native_mock_e2e.py::test_reply_reaches_the_bound_mock_and_renders_once | — |
-| `pi-native` | `omnigent pi` | no | — | tests/e2e/test_pi_native_send_now_steer_e2e.py::test_pi_native_send_now_steers_into_active_turn | [pi-native-e2e-dev](../.claude/skills/pi-native-e2e-dev/SKILL.md) |
-| `qwen-native` | `omnigent qwen` | no | — | tests/e2e/test_qwen_native_subagent_wake_e2e.py::test_qwen_native_subagent_completion_wakes_parent | — |
+| Harness              | CLI                                       | Mock | Chat render test                                                                                    | Other journey test                                                                                          | Dev skill                                                                           |
+| -------------------- | ----------------------------------------- | ---- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `antigravity-native` | `omnigent antigravity` or `omnigent agy`  | no   | —                                                                                                   | tests/e2e/test_antigravity_native_isolated_hooks_e2e.py::test_dispatched_agy_session_loads_user_hooks       | [antigravity-native-e2e-dev](../.claude/skills/antigravity-native-e2e-dev/SKILL.md) |
+| `claude-native`      | `omnigent claude`                         | yes  | tests/e2e_ui/messages/test_native_claude_render_parity.py::test_native_claude_message_render_parity | tests/e2e/test_claude_native_cli_resume_e2e.py::test_claude_native_cli_resume_restores_history              | —                                                                                   |
+| `codex-native`       | `omnigent codex`                          | yes  | tests/e2e_ui/messages/test_native_codex_render_parity.py::test_native_codex_message_render_parity   | tests/e2e/test_codex_native_cli_resume_e2e.py::test_codex_native_cli_resume_restores_history                | —                                                                                   |
+| `cursor-native`      | `omnigent cursor`                         | no   | tests/e2e_ui/messages/test_native_cursor_render_parity.py::test_native_cursor_message_render_parity | tests/e2e/test_cursor_native_cli_e2e.py::test_cursor_native_cli_smoke                                       | —                                                                                   |
+| `devin-native`       | `omnigent devin`                          | no   | —                                                                                                   | tests/e2e_ui/chat/test_devin_native_picker.py::test_devin_picker_offers_its_own_models_and_effort           | —                                                                                   |
+| `genie`              | — (headless; no `omnigent genie` command) | no   | —                                                                                                   | —                                                                                                           | —                                                                                   |
+| `goose-native`       | `omnigent goose`                          | no   | tests/e2e_ui/messages/test_native_goose_render_parity.py::test_native_goose_message_render_parity   | tests/e2e/test_goose_native_cli_e2e.py::test_goose_native_cli_smoke                                         | —                                                                                   |
+| `hermes-native`      | `omnigent hermes`                         | no   | tests/e2e_ui/messages/test_native_hermes_render_parity.py::test_native_hermes_message_render_parity | tests/e2e/test_hermes_native_policy_hook_path_e2e.py::test_hermes_native_policy_hook_path_lets_the_tool_run | —                                                                                   |
+| `kimi-native`        | `omnigent kimi`                           | no   | —                                                                                                   | tests/e2e/test_kimi_native_steering_e2e.py::test_midturn_steer_is_applied_not_queued                        | —                                                                                   |
+| `kiro-native`        | `omnigent kiro`                           | no   | tests/e2e_ui/messages/test_native_kiro_render_parity.py::test_native_kiro_message_render_parity     | tests/e2e/test_kiro_native_cli_e2e.py::test_kiro_native_cli_smoke                                           | —                                                                                   |
+| `opencode-native`    | `omnigent opencode`                       | no   | —                                                                                                   | tests/e2e/test_host_opencode_native_mock_e2e.py::test_reply_reaches_the_bound_mock_and_renders_once         | —                                                                                   |
+| `pi-native`          | `omnigent pi`                             | no   | —                                                                                                   | tests/e2e/test_pi_native_send_now_steer_e2e.py::test_pi_native_send_now_steers_into_active_turn             | [pi-native-e2e-dev](../.claude/skills/pi-native-e2e-dev/SKILL.md)                   |
+| `qwen-native`        | `omnigent qwen`                           | no   | —                                                                                                   | tests/e2e/test_qwen_native_subagent_wake_e2e.py::test_qwen_native_subagent_completion_wakes_parent          | —                                                                                   |
 
 ## Driving it with the repro environment
 
@@ -840,6 +854,7 @@ Cross-harness journeys:
   checks authored instructions in actual scripted-provider requests before and
   after a real Pi fork with tool history. These checks do not prove browser
   launch, OS sandbox access or live-model adherence to the instructions.
+
 - **`agent-instructions`, Antigravity native:** startup text is composed by the
   shared native instruction helper and written as an always-on rule under the
   session's isolated `config/rules/omnigent_instructions.md`. Existing user rules
@@ -1180,6 +1195,7 @@ Cross-harness journeys:
   receipt races, abandoned-hook cleanup, and legacy verdict replay are covered by
   `tests/server/integration/test_kiro_permission_delivery.py`.
   These tests do not verify a signed-in vendor Kiro CLI.
+
 - **`resume`, Pi full runner restart (own environment):**
   `tests/e2e/test_native_resume_provider_e2e.py::test_connected_native_resume_routes_to_configured_provider`
   checks changed, unchanged and pinned providers with the real Pi CLI, server,

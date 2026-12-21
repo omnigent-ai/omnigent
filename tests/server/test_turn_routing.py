@@ -1977,3 +1977,18 @@ async def test_a_declined_create_route_keeps_the_turn_hook(tmp_path: Path, harne
         session_id=f"conv_declined_{harness}",
     )
     assert any("route-turn" in command for command in _prompt_submit_commands(settings))
+
+
+async def test_nexus_explicit_model_pin_is_not_rerouted() -> None:
+    from unittest.mock import AsyncMock
+
+    route = AsyncMock()
+    conv = _FakeConv(model_override="glm-latest", labels={"omnigent.routing.nexus_auto": "1"})
+    decision = await resolve_turn_route(
+        "conv_1",
+        TurnRouteRequest(harness="codex-native", prompt="task"),
+        conv=conv,
+        route_turn=route,
+    )
+    assert decision.action == "allow"
+    route.assert_not_awaited()

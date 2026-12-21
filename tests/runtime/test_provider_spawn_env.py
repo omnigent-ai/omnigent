@@ -1250,6 +1250,51 @@ def test_pi_threads_generic_openai_wire_api(config_home: Path) -> None:
     assert env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] == "responses"
 
 
+def test_dual_wire_nexus_routes_codex_responses_and_pi_chat(config_home: Path) -> None:
+    """One Nexus provider satisfies Codex and Pi without a duplicate config."""
+    config = _openai_default_config()
+    provider = config["providers"]["vendor-openai"]
+    provider["openai"] = _key_family(
+        "https://api.fireworks.ai/inference/v1",
+        "fw-test",
+        "auto",
+        wire_api="responses",
+    )
+    provider["openai"]["wire_apis"] = ["responses", "chat"]
+    _write_config(config_home, config)
+
+    codex_env = _build_codex_spawn_env(_make_spec(harness="codex"), workdir=None)
+    pi_env = _build_pi_spawn_env(_make_spec(harness="pi"), workdir=None)
+
+    assert codex_env["HARNESS_CODEX_WIRE_API"] == "responses"
+    assert codex_env["HARNESS_CODEX_MODEL"] == "auto"
+    assert pi_env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] == "chat"
+    assert pi_env["HARNESS_PI_MODEL"] == "auto"
+
+
+def test_nexus_login_auth_command_reaches_codex_and_pi(config_home: Path) -> None:
+    """Both harnesses invoke Nexus for a fresh token instead of reading a stored key."""
+    command = "/usr/bin/nexus --home /tmp/home key export --stored-only"
+    config = _openai_default_config()
+    provider = config["providers"]["vendor-openai"]
+    provider["openai"] = {
+        "base_url": "https://api.fireworks.ai/inference/v1",
+        "auth_command": command,
+        "wire_api": "responses",
+        "wire_apis": ["responses", "chat"],
+        "models": {"default": "auto"},
+    }
+    _write_config(config_home, config)
+
+    codex_env = _build_codex_spawn_env(_make_spec(harness="codex"), workdir=None)
+    pi_env = _build_pi_spawn_env(_make_spec(harness="pi"), workdir=None)
+
+    assert codex_env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == command
+    assert codex_env["HARNESS_CODEX_WIRE_API"] == "responses"
+    assert pi_env["HARNESS_PI_GATEWAY_AUTH_COMMAND"] == command
+    assert pi_env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] == "chat"
+
+
 # ── Named ProviderAuth selection ───────────────────────────────────────────
 
 

@@ -54,6 +54,7 @@ from omnigent.onboarding.configure_models import (
     add_menu_options_for_family,
     build_bedrock_provider_entry,
     credential_label,
+    key_provider_models_for_wizard,
     kind_glyph,
     provider_display_name,
 )
@@ -105,6 +106,7 @@ def isolated_config(tmp_path, monkeypatch):
     #   leaks through even with HOME redirected to tmp_path.
     monkeypatch.setattr("omnigent.onboarding.ambient._ollama_reachable", lambda: False)
     monkeypatch.setattr("omnigent.onboarding.ambient._claude_login_detected", lambda: False)
+    monkeypatch.setattr("omnigent.onboarding.ambient.nexus_login_detected", lambda: False)
     return tmp_path
 
 
@@ -586,6 +588,8 @@ def test_add_menu_options_are_friendly_and_credential_aware() -> None:
     by_cli = {o.cli: o for o in options if o.cli}
     assert by_provider["openai"].kind == "key"
     assert by_provider["openai"].label.endswith("OpenAI — API key")
+    assert by_provider["nexus"].kind == "nexus"
+    assert by_provider["nexus"].label.endswith("Nexus — browser sign-in")
     assert by_cli["codex"].kind == "subscription"
     assert by_cli["claude"].kind == "subscription"
     # The catch-all has no preset provider (the user picks one next).
@@ -617,8 +621,9 @@ def test_add_menu_options_ordering() -> None:
         "OpenRouter — API key",
         "Databricks — workspace",
         "Other provider — API key",
-        # Bedrock is appended last so it never shifts the established order.
+        # New credential types append last so they never shift established indices.
         "AWS Bedrock — API key",
+        "Nexus — browser sign-in",
     ]
 
     # Codex (openai) scoped: API key, subscription, Gateway, OpenRouter,
@@ -631,6 +636,7 @@ def test_add_menu_options_ordering() -> None:
         "OpenRouter — API key",
         "Databricks — workspace",
         "Other provider — API key",
+        "Nexus — browser sign-in",
     ]
     assert codex.index("Databricks — workspace") < codex.index("Other provider — API key")
 
@@ -1423,6 +1429,103 @@ def test_configure_models_add_openrouter_key_uses_vendor_endpoint_and_chat_wire(
     entry = _config_yaml(isolated_config)["providers"]["openrouter"]["openai"]
     assert entry["base_url"] == "https://openrouter.ai/api/v1"  # NOT api.openai.com
     assert entry["wire_api"] == "chat"  # OpenRouter is Chat-Completions-only
+
+
+def test_configure_models_add_fireworks_key_writes_current_nexus(
+    isolated_config, monkeypatch
+) -> None:
+    """The Other-provider wizard writes Nexus Auto and both wire capabilities."""
+    for name in (
+        "FIREWORKS_API_KEY",
+        "FIREWORKS_AI_API_KEY",
+        "OMNIGENT_FIREWORKS_API_KEY",
+        "OMNIGENT_FIREWORKS_AI_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        "omnigent.onboarding.configure_models.other_key_providers",
+        lambda: ["fireworks_ai"],
+    )
+    other = _other_key_add_menu_index("openai")
+    stdin = "\n".join(["2", "1", str(other), "1", "nexus-key", "fw-test", "", "q", "q"]) + "\n"
+
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
+
+    assert result.exit_code == 0, result.output
+    entry = _config_yaml(isolated_config)["providers"]["nexus-key"]["openai"]
+    assert entry["base_url"] == "https://api.fireworks.ai/inference/v1"
+    assert entry["wire_api"] == "responses"
+    assert entry["wire_apis"] == ["chat", "responses"]
+    assert entry["models"] == {
+        "default": "auto",
+        "glm": "glm-latest",
+        "kimi": "kimi-latest",
+    }
+
+
+def test_fireworks_default_override_preserves_other_nexus_tiers() -> None:
+    """A typed default changes only the default entry in the Nexus shortlist."""
+    models = key_provider_models_for_wizard("fireworks_ai", "glm-latest")
+
+    assert models == {"default": "glm-latest", "glm": "glm-latest", "kimi": "kimi-latest"}
+
+
+def _nexus_add_menu_index() -> int:
+    options = add_menu_options_for_family(OPENAI_FAMILY)
+    return next(index for index, option in enumerate(options, 1) if option.kind == "nexus")
+
+
+def test_configure_models_add_nexus_login_writes_dynamic_auth(
+    isolated_config, monkeypatch
+) -> None:
+    """Nexus setup stores only the CLI token-export command, never a key."""
+    from omnigent.cli import _save_global_config
+
+    command = "/usr/bin/nexus --home /tmp/home key export --stored-only"
+    monkeypatch.setattr(
+        "omnigent.onboarding.nexus_auth.nexus_executable", lambda: "/usr/bin/nexus"
+    )
+    monkeypatch.setattr("omnigent.onboarding.nexus_auth.nexus_login", lambda **kwargs: True)
+    monkeypatch.setattr(
+        "omnigent.onboarding.configure_models.nexus_auth_command",
+        lambda: command,
+    )
+    _save_global_config({"dismissed_detections": ["nexus"]})
+    stdin = "\n".join(["2", "1", str(_nexus_add_menu_index()), "q", "q"]) + "\n"
+
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
+
+    assert result.exit_code == 0, result.output
+    config = _config_yaml(isolated_config)
+    entry = config["providers"]["nexus"]
+    openai = entry["openai"]
+    assert entry["kind"] == "key"
+    assert openai["auth_command"] == command
+    assert "api_key" not in openai
+    assert "api_key_ref" not in openai
+    assert openai["models"]["default"] == "auto"
+    assert entry["default"] is True
+    assert config["dismissed_detections"] == []
+
+
+def test_configure_models_add_nexus_requires_cli_without_writing(
+    isolated_config, monkeypatch
+) -> None:
+    """Selecting Nexus without its CLI returns the install hint and writes nothing."""
+    from omnigent.cli_config import _configure_harness_add
+
+    monkeypatch.setattr("omnigent.onboarding.nexus_auth.nexus_executable", lambda: None)
+    monkeypatch.setattr(
+        "omnigent.onboarding.interactive.select",
+        lambda *args, **kwargs: _nexus_add_menu_index() - 1,
+    )
+
+    message = _configure_harness_add(family=OPENAI_FAMILY)
+
+    assert message is not None
+    assert "Nexus CLI not found" in message
+    assert "nexus.fireworks.ai/install.sh" in message
+    assert "nexus" not in _config_yaml(isolated_config).get("providers", {})
 
 
 def test_promote_global_auth_backfills_databricks_for_existing_configs(isolated_config) -> None:
@@ -3933,6 +4036,40 @@ def test_render_listing_default_marker_survives_non_utf8_console(
     out = buffer.getvalue().decode("cp1252")
     assert "anthropic" in out
     assert "* default" in out
+
+
+def test_adding_nexus_preserves_an_existing_provider_and_model_pin(
+    isolated_config, monkeypatch
+) -> None:
+    from omnigent.cli import _save_global_config
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.nexus_auth.nexus_executable", lambda: "/usr/bin/nexus"
+    )
+    monkeypatch.setattr("omnigent.onboarding.nexus_auth.nexus_login", lambda **kwargs: True)
+    monkeypatch.setattr(
+        "omnigent.onboarding.configure_models.nexus_auth_command",
+        lambda: "nexus key export --stored-only",
+    )
+    original = {
+        "kind": "key",
+        "default": ["openai"],
+        "openai": {
+            "base_url": "https://api.fireworks.ai/inference/v1",
+            "auth_command": "false",
+            "models": {"default": "glm-latest"},
+        },
+    }
+    _save_global_config({"providers": {"nexus": original}})
+    stdin = "\n".join(["2", "2", str(_nexus_add_menu_index()), "q", "q"]) + "\n"
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
+    assert result.exit_code == 0, result.output
+    config = _config_yaml(isolated_config)
+    assert config["providers"]["nexus"] == original
+    added = [entry for name, entry in config["providers"].items() if name != "nexus"]
+    assert len(added) == 1
+    assert added[0]["openai"]["models"]["default"] == "auto"
+    assert not added[0].get("default")
 
 
 def test_antigravity_gateway_setup_persists_native_provider(isolated_config, monkeypatch) -> None:

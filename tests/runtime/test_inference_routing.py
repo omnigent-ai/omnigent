@@ -346,6 +346,21 @@ def test_opencode_uses_bound_gateway_and_exact_model() -> None:
     assert gateway.model_ids == ("model-a", "databricks-literal/model-b")
 
 
+def test_opencode_dual_wire_nexus_binding_uses_chat() -> None:
+    """A Responses-default dual-wire provider still serves OpenCode chat."""
+    profile = _profile()
+    openai = profile["providers"]["bifrost"]["openai"]
+    openai["wire_api"] = "responses"
+    openai["wire_apis"] = ["responses", "chat"]
+
+    with inference_config_scope(profile):
+        gateway = resolve_bound_opencode_gateway(model=None)
+
+    assert gateway is not None
+    assert gateway.base_url == "https://bifrost.example/v1"
+    assert gateway.model_id == "model-a"
+
+
 def test_bound_qwen_rejects_a_responses_only_endpoint() -> None:
     from omnigent.runtime.workflow import _build_qwen_spawn_env
 
@@ -365,6 +380,32 @@ def test_bound_qwen_rejects_a_responses_only_endpoint() -> None:
     }
     with inference_config_scope(profile), pytest.raises(ValueError, match="chat wire API"):
         _build_qwen_spawn_env(_spec("qwen"))
+
+
+def test_bound_qwen_accepts_a_dual_wire_endpoint() -> None:
+    """Qwen selects chat from a dual-wire Nexus-style provider."""
+    from omnigent.runtime.workflow import _build_qwen_spawn_env
+
+    profile = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "api_key_ref": "env:BIFROST_TEST_KEY",
+                    "wire_api": "responses",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {"default": "auto"},
+                },
+            }
+        },
+        "inference": {"harnesses": {"qwen": {"provider": "gateway"}}},
+    }
+    with inference_config_scope(profile):
+        env = _build_qwen_spawn_env(_spec("qwen"))
+
+    assert env["HARNESS_QWEN_GATEWAY_BASE_URL"] == "https://api.fireworks.ai/inference/v1"
+    assert env["HARNESS_QWEN_MODEL"] == "auto"
 
 
 def test_jcode_binding_avoids_connect_and_isolates_session_config(
@@ -632,3 +673,28 @@ def test_acp_override_uses_selected_agents_inference_binding(tmp_path: Path) -> 
         with pytest.raises(OmnigentError, match="configured model list"):
             _build_spawn_env_from_spec(spec, "acp:custom", model_override="unlisted")
     assert spec.executor.config["harness"] == "acp:other"
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
+def test_nexus_auto_dispatch_uses_contextual_provider_compatibility(harness, monkeypatch) -> None:
+    from omnigent.models.model_override import model_family_mismatch
+    from omnigent.runner.tool_dispatch import _dispatch_model_mismatch
+
+    config = {
+        "providers": {
+            "nexus": {
+                "kind": "key",
+                "default": True,
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "auth_command": "false",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {"default": "auto", "glm": "glm-latest"},
+                },
+            }
+        }
+    }
+    monkeypatch.setattr("omnigent.inference_config.load_runtime_inference_config", lambda: config)
+    assert _dispatch_model_mismatch(harness, "auto") is None
+    assert _dispatch_model_mismatch(harness, "glm-latest") is None
+    assert model_family_mismatch("codex-native", "auto") is not None

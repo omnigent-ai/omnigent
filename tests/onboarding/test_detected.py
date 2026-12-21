@@ -99,6 +99,56 @@ def test_synthesize_env_key_openrouter_uses_vendor_endpoint_and_chat_wire() -> N
     assert openai_block["api_key_ref"] == "env:OPENROUTER_API_KEY"
 
 
+def test_synthesize_env_key_fireworks_uses_nexus_dual_wire_and_auto() -> None:
+    """A detected Fireworks key routes every harness through current Nexus."""
+    det = DetectedProvider(
+        name="fireworks_ai",
+        kind="key",
+        family=OPENAI_FAMILY,
+        source="$FIREWORKS_API_KEY",
+    )
+
+    entries = synthesize_detected_entries([det])
+
+    openai_block = entries["fireworks_ai"]["openai"]
+    assert openai_block["base_url"] == "https://api.fireworks.ai/inference/v1"
+    assert openai_block["wire_api"] == "responses"
+    assert openai_block["wire_apis"] == ["chat", "responses"]
+    assert openai_block["models"] == {
+        "default": "auto",
+        "glm": "glm-latest",
+        "kimi": "kimi-latest",
+    }
+    assert openai_block["api_key_ref"] == "env:FIREWORKS_API_KEY"
+
+
+def test_synthesize_nexus_login_uses_key_export_not_a_stored_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nexus sign-in stays dynamic and never persists an API-key reference."""
+    command = "/usr/bin/nexus --home /tmp/home key export --stored-only"
+    monkeypatch.setattr(
+        "omnigent.onboarding.configure_models.nexus_auth_command",
+        lambda: command,
+    )
+    det = DetectedProvider(
+        name="nexus",
+        kind="key",
+        family=OPENAI_FAMILY,
+        source="nexus CLI login",
+    )
+
+    entries = synthesize_detected_entries([det])
+
+    openai_block = entries["nexus"]["openai"]
+    assert openai_block["auth_command"] == command
+    assert "api_key" not in openai_block
+    assert "api_key_ref" not in openai_block
+    assert openai_block["base_url"] == "https://api.fireworks.ai/inference/v1"
+    assert openai_block["wire_apis"] == ["chat", "responses"]
+    assert openai_block["models"]["default"] == "auto"
+
+
 def test_synthesize_env_key_openai_honors_openai_base_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

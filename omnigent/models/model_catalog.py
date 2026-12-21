@@ -1121,6 +1121,17 @@ def list_models_for_worker(
         the HTTP boundary; ``None`` uses the default transport.
     :returns: The worker's :class:`ModelListing`.
     """
+    from omnigent.nexus_auto import nexus_auto_family_for_spec
+
+    family = nexus_auto_family_for_spec(spec, harness or "")
+    if family is not None:
+        configured = tuple(dict.fromkeys(family.models.values()))
+        return ModelListing(
+            source="static",
+            verified=False,
+            models=tuple(ModelEntry(id=model, family="openai") for model in configured),
+            note="Configured Nexus models; execution-host authentication occurs at launch.",
+        )
     if canonicalize_harness(harness) == "acp":
         curated = acp_curated_models(spec)
         if curated:

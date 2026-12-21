@@ -1035,6 +1035,13 @@ def create_hosts_router(
             conn.hello.configured_harnesses = dict(result_configured)
         if isinstance(result_accounts, dict):
             update_harness_accounts(conn, result_accounts)
+        # Only results that carry the field update Nexus qualification: a legacy
+        # host omits it, and logout never changes provider bindings. An explicit
+        # ``None`` from a current host still clears a stale report.
+        if "nexus_auto" in result:
+            nexus_report = optional_str_bool_map(result, "nexus_auto")
+            conn.hello.nexus_auto = dict(nexus_report) if nexus_report is not None else None
+            host_registry.record_nexus_auto(host_id, nexus_report)
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
@@ -1093,6 +1100,7 @@ def create_hosts_router(
                 # emitted as-is so a client can tell "unknown" from "not
                 # gateway-backed".
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
+                "nexus_auto": host_registry.nexus_auto(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
                 "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
                 # False also when another replica holds the tunnel: unverified.
@@ -1160,6 +1168,7 @@ def create_hosts_router(
             # Same semantics as list_hosts: reported on connect and held in
             # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
+            "nexus_auto": host_registry.nexus_auto(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
             "long_session_messages_supported": bool(

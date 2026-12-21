@@ -16588,9 +16588,14 @@
         "type": "object"
       },
       "SmartRoutingSourcesInfo": {
+        "description": "Which routers can answer this server process.\n\n`nexus_auto` is a locally installed Nexus Auto router, not an execution\nhost's qualification \u2014 read that from each `Host.nexus_auto`.",
         "properties": {
           "external": {
             "title": "External",
+            "type": "boolean"
+          },
+          "nexus_auto": {
+            "title": "Nexus Auto",
             "type": "boolean"
           },
           "oss": {
@@ -16600,7 +16605,8 @@
         },
         "required": [
           "external",
-          "oss"
+          "oss",
+          "nexus_auto"
         ],
         "title": "SmartRoutingSourcesInfo",
         "type": "object"

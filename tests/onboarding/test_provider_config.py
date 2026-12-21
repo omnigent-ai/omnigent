@@ -25,6 +25,7 @@ from omnigent.onboarding.provider_config import (
     set_default_provider,
     surface_default_model,
     surface_default_provider,
+    wire_api_for_harness,
 )
 
 
@@ -1122,3 +1123,50 @@ def test_resolve_model_tier_without_models_map_is_passthrough() -> None:
     """No ``models:`` map → nothing to resolve."""
     family = FamilyConfig(base_url="http://bifrost.example.com/v1")
     assert family.resolve_model_tier("gpt-5") == "gpt-5"
+
+
+def test_dual_wire_family_selects_each_harness_protocol() -> None:
+    """Nexus serves Responses to Codex and Chat Completions to Pi/OpenCode."""
+    config = {
+        "providers": {
+            "fireworks_ai": {
+                "kind": "key",
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "api_key": "fw-test",
+                    "wire_api": "responses",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {"default": "auto"},
+                },
+            }
+        }
+    }
+    family = load_providers(config)["fireworks_ai"].families[OPENAI_FAMILY]
+
+    assert family.wire_apis == frozenset({"responses", "chat"})
+    assert wire_api_for_harness(family, "codex") == "responses"
+    assert wire_api_for_harness(family, "codex-native") == "responses"
+    assert wire_api_for_harness(family, "pi") == "chat"
+    assert wire_api_for_harness(family, "pi-native") == "chat"
+    assert wire_api_for_harness(family, "opencode-native") == "chat"
+    # Consumers without a specific preference keep the configured default.
+    assert wire_api_for_harness(family, "openai-agents-sdk") == "responses"
+
+
+def test_wire_apis_must_include_the_default_wire_api() -> None:
+    """A contradictory default and capability list fails during config parsing."""
+    config = {
+        "providers": {
+            "bad": {
+                "kind": "gateway",
+                "openai": {
+                    "base_url": "https://gateway.example/v1",
+                    "api_key": "test",
+                    "wire_api": "responses",
+                    "wire_apis": ["chat"],
+                },
+            }
+        }
+    }
+    with pytest.raises(OmnigentError, match="must also appear"):
+        load_providers(config)

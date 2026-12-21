@@ -17,6 +17,29 @@ import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
  */
 export const SMART_ROUTING_ARMS = ["claude-native", "codex-native"] as const;
 
+/** Native harnesses eligible for provider-managed auto model routing. */
+export const NEXUS_AUTO_ARMS = ["codex-native", "pi-native"] as const;
+
+export function nexusAutoHarnessesOnHost(
+  host:
+    | {
+        status?: string;
+        nexus_auto?: Record<string, boolean> | null;
+        configured_harnesses?: Record<string, boolean | string> | null;
+      }
+    | null
+    | undefined,
+  registeredHarnesses: readonly string[],
+): string[] {
+  return NEXUS_AUTO_ARMS.filter(
+    (harness) =>
+      host?.status === "online" &&
+      host.nexus_auto?.[harness] === true &&
+      host.configured_harnesses?.[harness] === true &&
+      registeredHarnesses.includes(harness),
+  );
+}
+
 /** Why Smart Routing is unavailable, in the shape the notice needs. */
 export type SmartRoutingUnavailableCause =
   /** The server has routing switched off (`smart_routing_enabled: false`). */
@@ -41,7 +64,7 @@ export type SmartRoutingUnavailableCause =
   | { kind: "not-gateway-backed"; harnesses: string[] };
 
 /** The routers that can answer a Smart Routing pick. */
-export type RouterSource = "databricks-aigw" | "oss-llm";
+export type RouterSource = "databricks-aigw" | "oss-llm" | "nexus-auto";
 
 /**
  * Which router would answer a pick for one harness family — the browser-side
@@ -91,8 +114,16 @@ export function smartRoutingUnavailableReason(inputs: {
   unreadyHarnesses: readonly string[];
   notGatewayBackedHarnesses?: readonly string[];
   externalRoutingAvailable?: boolean;
+  nexusAutoAvailable?: boolean;
 }): SmartRoutingUnavailableCause | null {
   if (!inputs.routingEnabled) return { kind: "routing-disabled" };
+  if (inputs.nexusAutoAvailable) {
+    if (!inputs.wrappersRegistered) return { kind: "wrappers-missing" };
+    if (inputs.unreadyHarnesses.length > 0) {
+      return { kind: "harnesses-unready", harnesses: [...inputs.unreadyHarnesses] };
+    }
+    return null;
+  }
   if (inputs.externalRoutingAvailable === false) return { kind: "external-router-required" };
   if (!inputs.wrappersRegistered) return { kind: "wrappers-missing" };
   if (inputs.unreadyHarnesses.length > 0) {

@@ -202,6 +202,27 @@ def test_adopt_env_credential_writes_env_reference(
     assert "sk-ant-present" not in _config_text(tmp_path)
 
 
+def test_adopt_fireworks_env_credential_writes_nexus_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """UI adoption preserves Fireworks's endpoint instead of using OpenAI's."""
+    monkeypatch.setenv("FIREWORKS_API_KEY", "fw-present")
+
+    result = ha.adopt_env_credential(family="openai", env_var="FIREWORKS_API_KEY")
+
+    assert result.stored is True
+    assert result.provider_name == "fireworks_ai"
+    cfg = load_config()
+    entry = cfg["providers"]["fireworks_ai"]  # type: ignore[index]
+    openai = entry["openai"]
+    assert openai["base_url"] == "https://api.fireworks.ai/inference/v1"
+    assert openai["api_key_ref"] == "env:FIREWORKS_API_KEY"
+    assert openai["wire_api"] == "responses"
+    assert openai["wire_apis"] == ["chat", "responses"]
+    assert openai["models"]["default"] == "auto"
+    assert "fw-present" not in _config_text(tmp_path)
+
+
 def test_adopt_rejects_unset_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
     """Adopting a var that isn't set on the host is refused (no dangling ref)."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

@@ -16,11 +16,13 @@ except ImportError:  # pragma: no cover - Python < 3.11
 from omnigent.harnesses.codex_native.app_server import (
     _FRAMEWORK_APPROVED_TOOLS,
     _build_native_codex_app_server_argv,
+    _codex_provider_launch,
     framework_approved_tools,
 )
 from omnigent.inner.codex_executor import (
     _provider_codex_config_overrides,
 )
+from omnigent.onboarding.provider_config import load_providers
 from tests.harnesses.codex_native.app_server._support import (
     _PLAIN_TOOL_APPROVALS,
     _disable_codex_startup_rpc,
@@ -312,3 +314,34 @@ def test_remote_codex_rejects_unmaterialized_provider_config() -> None:
             remote_url="ws://127.0.0.1:9876",
             config_overrides=(provider_override,),
         )
+
+
+def test_native_codex_dual_wire_nexus_selects_responses() -> None:
+    """Native Codex uses Responses even though the same Nexus provider serves Pi chat."""
+    entry = load_providers(
+        {
+            "providers": {
+                "fireworks_ai": {
+                    "kind": "key",
+                    "openai": {
+                        "base_url": "https://api.fireworks.ai/inference/v1",
+                        "auth_command": "/usr/bin/nexus --home /tmp/home key export --stored-only",
+                        "wire_api": "responses",
+                        "wire_apis": ["responses", "chat"],
+                        "models": {"default": "auto"},
+                    },
+                }
+            }
+        }
+    )["fireworks_ai"]
+
+    launch = _codex_provider_launch(entry, None)
+
+    assert launch is not None
+    assert launch.model == "auto"
+    assert any('wire_api="responses"' in override for override in launch.config_overrides)
+    assert any(
+        'base_url="https://api.fireworks.ai/inference/v1"' in override
+        for override in launch.config_overrides
+    )
+    assert any("key export --stored-only" in override for override in launch.config_overrides)

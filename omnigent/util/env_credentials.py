@@ -54,6 +54,25 @@ def getenv_with_omnigent_prefix(
     return None
 
 
+def getenv_nonempty_any_with_omnigent_prefix(
+    names: tuple[str, ...], environ: Mapping[str, str] | None = None
+) -> tuple[str, str] | None:
+    """Read the first non-empty env var from *names*, each with ``OMNIGENT_`` fallback.
+
+    Names are tried in order; within each name, the canonical variable wins over
+    its ``OMNIGENT_`` alias (see :func:`getenv_nonempty_with_omnigent_prefix`).
+
+    :param names: Candidate environment variable names in priority order.
+    :param environ: Optional environment mapping; defaults to ``os.environ``.
+    :returns: ``(actual_name, value)`` for the first match, or ``None``.
+    """
+    for name in names:
+        resolved = getenv_nonempty_with_omnigent_prefix(name, environ)
+        if resolved is not None:
+            return resolved
+    return None
+
+
 def getenv_nonempty_with_omnigent_prefix(
     name: str, environ: Mapping[str, str] | None = None
 ) -> tuple[str, str] | None:

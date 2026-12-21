@@ -350,6 +350,8 @@ async def install_setup(
                     configured_harnesses=reply.get("configured_harnesses"),
                     harness_accounts=reply.get("harness_accounts"),
                     version=reply.get("version"),
+                    gateway_inference=reply.get("gateway_inference"),
+                    nexus_auto=reply.get("nexus_auto"),
                     error=reply.get("error"),
                 )
             await comm.send_input(
@@ -428,6 +430,38 @@ async def test_install_harness_returns_refreshed_readiness(
     assert body["harness"] == "claude"
     assert body["configured_harnesses"]["claude"] is True
     assert body["version"] == "2.1.295"
+
+
+async def test_install_harness_replaces_and_preserves_nexus_capability(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    """Install replies replace Nexus capability without erasing legacy reports."""
+    app, registry, _comm, replies, _drain = install_setup
+    initial = {"codex-native": False, "pi-native": False}
+    updated = {"codex-native": True, "pi-native": False}
+    registry.record_nexus_auto(_HOST_ID, initial)
+    replies["claude"] = {
+        "status": "ok",
+        "configured_harnesses": {"claude": True},
+        "nexus_auto": updated,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/install")
+    assert response.status_code == 200, response.text
+    assert registry.nexus_auto(_HOST_ID) == updated
+
+    registry.record_nexus_auto(_HOST_ID, initial)
+    replies["claude"].pop("nexus_auto")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/install")
+    assert response.status_code == 200, response.text
+    assert registry.nexus_auto(_HOST_ID) == initial
 
 
 async def test_install_harness_tolerates_a_garbled_gateway_inference(

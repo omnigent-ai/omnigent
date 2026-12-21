@@ -202,6 +202,8 @@ async def cred_setup(
                 request_id=frame.request_id,
                 status=reply.get("status", "ok"),
                 configured_harnesses=reply.get("configured_harnesses", {frame.harness: True}),
+                gateway_inference=reply.get("gateway_inference"),
+                nexus_auto=reply.get("nexus_auto"),
                 error=reply.get("error"),
             )
             await comm.send_input(
@@ -246,6 +248,40 @@ async def test_store_key_forwards_frame_and_returns_readiness(
     assert received[0].harness == "claude"
     assert received[0].kind == "key"
     assert received[0].secret_value == "sk-ant-SECRET"
+
+
+async def test_store_secret_replaces_and_preserves_nexus_capability(
+    cred_setup: tuple[
+        FastAPI, HostRegistry, list[HostStoreSecretFrame], dict[str, dict[str, Any]]
+    ],
+) -> None:
+    """Secret replies replace Nexus capability without erasing legacy reports."""
+    app, registry, _received, replies = cred_setup
+    initial = {"codex-native": False, "pi-native": False}
+    updated = {"codex-native": True, "pi-native": False}
+    registry.record_nexus_auto(_HOST_ID, initial)
+    replies["claude"] = {
+        "status": "ok",
+        "configured_harnesses": {"claude": True},
+        "nexus_auto": updated,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/hosts/{_HOST_ID}/harnesses/claude/credential",
+            json={"kind": "key", "secret": "sk-ant-SECRET"},
+        )
+    assert response.status_code == 200, response.text
+    assert registry.nexus_auto(_HOST_ID) == updated
+
+    registry.record_nexus_auto(_HOST_ID, initial)
+    replies["claude"].pop("nexus_auto")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/hosts/{_HOST_ID}/harnesses/claude/credential",
+            json={"kind": "key", "secret": "sk-ant-SECRET"},
+        )
+    assert response.status_code == 200, response.text
+    assert registry.nexus_auto(_HOST_ID) == initial
 
 
 async def test_store_credential_tolerates_a_garbled_gateway_inference(

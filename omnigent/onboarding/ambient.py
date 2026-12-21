@@ -40,9 +40,9 @@ from urllib.parse import urlsplit
 
 from omnigent.claude_paths import claude_account_home_dir, claude_joined_path
 from omnigent.onboarding import codex_auth_readiness
+from omnigent.onboarding.nexus_auth import NEXUS_PROVIDER, nexus_login_detected
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
-from omnigent.onboarding.providers import PROVIDER_ENV_VARS
-from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
+from omnigent.onboarding.providers import PROVIDER_ENV_VARS, getenv_provider_api_key
 
 DetectedKind = Literal["key", "subscription", "local", "cli-config"]
 
@@ -93,6 +93,7 @@ _ENV_KEY_FAMILY: dict[str, str | None] = {
     "anthropic": ANTHROPIC_FAMILY,
     "openai": OPENAI_FAMILY,
     "openrouter": OPENAI_FAMILY,
+    "fireworks_ai": OPENAI_FAMILY,
     "gemini": GEMINI_FAMILY,
 }
 
@@ -881,22 +882,23 @@ def detect_providers() -> list[DetectedProvider]:
 
     Checks, in a stable priority order:
 
-    1. Vendor API keys in the environment, via
+    1. A Nexus CLI browser sign-in, preferred over a direct Fireworks key.
+    2. Vendor API keys in the environment, via
        :data:`omnigent.onboarding.providers.PROVIDER_ENV_VARS`. Only
        variables that are set and non-empty are reported, in the order they
        appear in ``PROVIDER_ENV_VARS``.
-    2. A logged-in Claude CLI — ``~/.claude/.credentials.json`` carries a
+    3. A logged-in Claude CLI — ``~/.claude/.credentials.json`` carries a
        usable login (see :func:`claude_auth_has_credential`), or, on macOS,
        the credential lives in the Keychain and ``claude auth status`` reports
        a login (see :func:`_claude_login_detected`).
-    3. A custom, auth-carrying model provider in ``~/.codex/config.toml``
+    4. A custom, auth-carrying model provider in ``~/.codex/config.toml``
        (see :func:`codex_config_custom_provider`) — e.g. the Databricks AI
        Gateway provider that a Codex setup writes. Ordered
        before the codex login check so the auto-default matches Codex's own
        resolution (config.toml's default provider beats auth.json).
-    4. A logged-in Codex CLI (``~/.codex/auth.json`` exists *and* carries a
+    5. A logged-in Codex CLI (``~/.codex/auth.json`` exists *and* carries a
        usable credential — see :func:`codex_auth_has_credential`).
-    5. A reachable local Ollama (``localhost:11434`` TCP-connectable).
+    6. A reachable local Ollama (``localhost:11434`` TCP-connectable).
 
     No network I/O is performed except the single Ollama probe (see
     :func:`_ollama_reachable`). On macOS, a ``claude auth status`` subprocess
@@ -923,14 +925,25 @@ def _detect_providers_now() -> list[DetectedProvider]:
     """Run the ambient-credential sweep (see :func:`detect_providers`)."""
     detected: list[DetectedProvider] = []
 
-    # 1. Environment API keys.
-    for provider, env_var in PROVIDER_ENV_VARS.items():
+    # Nexus browser sign-in wins over a pasted Fireworks key when both exist.
+    if nexus_login_detected():
+        detected.append(
+            DetectedProvider(
+                name=NEXUS_PROVIDER,
+                kind=KEY_KIND,
+                family=OPENAI_FAMILY,
+                source="nexus CLI login",
+            )
+        )
+
+    # 2. Environment API keys.
+    for provider in PROVIDER_ENV_VARS:
         # Only surface providers we can map to a family decision; other
         # PROVIDER_ENV_VARS entries (mistral, groq, ...) are not part of
         # the model-selection surface yet.
         if provider not in _ENV_KEY_FAMILY:
             continue
-        resolved = getenv_nonempty_with_omnigent_prefix(env_var)
+        resolved = getenv_provider_api_key(provider)
         if resolved is None:
             continue
         actual_env_var, _value = resolved
@@ -943,7 +956,7 @@ def _detect_providers_now() -> list[DetectedProvider]:
             )
         )
 
-    # 1b. Claude Code on Vertex AI — the CLI reads three env vars for GCP auth.
+    # 2b. Claude Code on Vertex AI — the CLI reads three env vars for GCP auth.
     # Detected separately from plain API keys because Vertex uses GCP ADC
     # (no Anthropic key), so none of the PROVIDER_ENV_VARS entries cover it.
     _vertex_truthy = ("1", "true", "yes")
@@ -961,7 +974,7 @@ def _detect_providers_now() -> list[DetectedProvider]:
             )
         )
 
-    # 2. Claude Code credential. Prefer the managed-settings gateway — read
+    # 3. Claude Code credential. Prefer the managed-settings gateway — read
     #    straight from the enterprise settings file (no subprocess, works on
     #    Linux where there is no Keychain, and it is what Claude Code actually
     #    applies at launch). Fall back to a CLI login otherwise (which on macOS
@@ -991,17 +1004,17 @@ def _detect_providers_now() -> list[DetectedProvider]:
             )
         )
 
-    # 3. A custom model provider in ~/.codex/config.toml (e.g. the
-    #    Databricks Unity Gateway, whose setup writes config.toml only, never
-    #    auth.json, so the login check below cannot see it). Ordered BEFORE the
-    #    codex login check so that on a machine with both, the auto-default
-    #    matches what a plain ``codex`` invocation does: config.toml's default
-    #    model_provider wins over auth.json.
+    # 4. A custom model provider in ~/.codex/config.toml (e.g. the
+    #    Databricks Unity Gateway, whose setup writes config.toml only —
+    #    never auth.json — so the login check below cannot see it). Ordered
+    #    BEFORE the codex login check so that on a machine with both, the
+    #    auto-default matches what a plain ``codex`` invocation does:
+    #    config.toml's default model_provider wins over auth.json.
     codex_config_det = codex_config_detection()
     if codex_config_det is not None:
         detected.append(codex_config_det)
 
-    # 4. Codex CLI login. Existence alone is not enough — an empty or
+    # 5. Codex CLI login. Existence alone is not enough — an empty or
     #    logged-out ``auth.json`` carries no usable credential, and adopting it
     #    as a subscription would plant a phantom default that shadows a real
     #    configured credential and strands Codex at its own login screen. See
@@ -1016,7 +1029,7 @@ def _detect_providers_now() -> list[DetectedProvider]:
             )
         )
 
-    # 5. Local Ollama.
+    # 6. Local Ollama.
     if _ollama_reachable():
         detected.append(
             DetectedProvider(

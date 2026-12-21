@@ -304,6 +304,7 @@ import {
   useBrainHarnessLabels,
 } from "@/lib/agentLabels";
 import {
+  nexusAutoHarnessesOnHost,
   SMART_ROUTING_ARMS,
   hostBacksHarnessWithGateway,
   smartRoutingDroppedMessage,
@@ -3153,6 +3154,8 @@ function NewChatLandingContent({
     () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
   );
   const agentExplicitlySelectedRef = useRef(false);
+  // One-shot guard for the Nexus automatic-routing default; reset per project visit.
+  const nexusAutoDefaultAppliedRef = useRef(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
     () => restoredDraft?.selectedHostId ?? siblingSource?.hostId ?? null,
   );
@@ -3649,6 +3652,7 @@ function NewChatLandingContent({
     setRestoredPickedAgentId(null);
     setPickedAgentId(projectParam !== "" ? null : remembered);
     agentExplicitlySelectedRef.current = false;
+    nexusAutoDefaultAppliedRef.current = false;
     setWorkspace("");
     setBranchName("");
     setAutoSeededBranch("");
@@ -4230,15 +4234,19 @@ function NewChatLandingContent({
   // family instead of losing the row — and loses it only when neither router
   // can answer.
   const smartRoutingEligible =
-    !sandboxHasModelCatalog &&
-    smartRoutingEnabled &&
-    selectedNativeHarness !== null &&
-    SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness) &&
-    smartRoutingSourceFor({
-      externalConfigured: externalRoutingConfigured,
-      ossConfigured: ossRoutingConfigured,
-      gatewayBacked: hostBacksHarnessWithGateway(harnessWarningHost, selectedNativeHarness),
-    }) !== null;
+    (selectedNativeHarness !== null &&
+      harnessWarningHost?.status === "online" &&
+      harnessWarningHost.nexus_auto?.[selectedNativeHarness] === true &&
+      harnessWarningHost.configured_harnesses?.[selectedNativeHarness] === true) ||
+    (!sandboxHasModelCatalog &&
+      smartRoutingEnabled &&
+      selectedNativeHarness !== null &&
+      SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness) &&
+      smartRoutingSourceFor({
+        externalConfigured: externalRoutingConfigured,
+        ossConfigured: ossRoutingConfigured,
+        gatewayBacked: hostBacksHarnessWithGateway(harnessWarningHost, selectedNativeHarness),
+      }) !== null);
   // Top-level Smart Routing (the "Harnesses" row, no bundle agent): the router
   // picks native Claude Code or Codex per task. It rides a placeholder wrapper
   // agent for the create call, so the pick lives in pickedHarness alone.
@@ -5060,8 +5068,10 @@ function NewChatLandingContent({
     userPickedEffortRef.current = false;
     setBypassSandbox(false);
     setCodexPlanMode(false);
-    setCostControlMode(null);
-  }, [effectiveAgentId, setCostControlMode]);
+    // Top-level Smart Routing owns routing state itself; binding its placeholder
+    // wrapper on an agent switch must not clear the "on" it just set.
+    if (pickedHarness !== AUTO_NATIVE_HARNESS_ID) setCostControlMode(null);
+  }, [effectiveAgentId, pickedHarness, setCostControlMode]);
   // A project-configured default model (Project settings) outranks the user's
   // remembered per-harness pick — but only while the composer sits on the
   // project's configured agent; switching to another agent falls back to the
@@ -5407,20 +5417,33 @@ function NewChatLandingContent({
     return {
       claude: byHarness("claude-native"),
       codex: byHarness("codex-native"),
+      pi: byHarness("pi-native"),
     };
   }, [harnessEntries]);
+  const nexusAutoCandidates = useMemo(
+    () =>
+      nexusAutoHarnessesOnHost(harnessWarningHost, [
+        ...(smartRoutingWrappers.codex ? ["codex-native"] : []),
+        ...(smartRoutingWrappers.pi ? ["pi-native"] : []),
+      ]),
+    [harnessWarningHost, smartRoutingWrappers],
+  );
+  const nexusAutoRoutingConfigured = nexusAutoCandidates.length > 0;
   // Why Smart Routing can't be offered right now, or null when it can. The
   // notice below quotes this, so "unavailable" is never reported as the wrong
   // cause (a server with routing off is not a host missing a CLI).
   const smartRoutingUnavailableCause = useMemo(
     (): SmartRoutingUnavailableCause | null =>
       smartRoutingUnavailableReason({
-        routingEnabled: smartRoutingEnabled,
+        routingEnabled: smartRoutingEnabled || nexusAutoRoutingConfigured,
         wrappersRegistered:
-          smartRoutingWrappers.claude != null && smartRoutingWrappers.codex != null,
-        unreadyHarnesses: SMART_ROUTING_ARMS.filter((harness) =>
-          harnessUnconfiguredOnHost(harness, harnessWarningHost),
-        ),
+          nexusAutoRoutingConfigured ||
+          (smartRoutingWrappers.codex != null && smartRoutingWrappers.claude != null),
+        unreadyHarnesses: (nexusAutoRoutingConfigured
+          ? nexusAutoCandidates
+          : SMART_ROUTING_ARMS
+        ).filter((harness) => harnessUnconfiguredOnHost(harness, harnessWarningHost)),
+        nexusAutoAvailable: nexusAutoRoutingConfigured,
         // Picking the harness is the external router's job alone, so the row
         // needs it configured AND both families on the gateway its apply layer
         // rewrites through. The built-in judge routes a model inside one
@@ -5430,7 +5453,14 @@ function NewChatLandingContent({
           (harness) => !hostBacksHarnessWithGateway(harnessWarningHost, harness),
         ),
       }),
-    [smartRoutingEnabled, smartRoutingWrappers, harnessWarningHost, externalRoutingConfigured],
+    [
+      smartRoutingEnabled,
+      smartRoutingWrappers,
+      harnessWarningHost,
+      externalRoutingConfigured,
+      nexusAutoRoutingConfigured,
+      nexusAutoCandidates,
+    ],
   );
   // The curated menu has no Smart Routing row, so a remembered pick of it has
   // nothing behind it either.
@@ -5748,6 +5778,60 @@ function NewChatLandingContent({
     projectLaunch,
     defaultSandboxProvider,
     sandboxProviderRows,
+  ]);
+
+  // Nexus Auto qualifies this host, so an unpinned new session starts on
+  // automatic harness selection (both harness and model). Any explicit or
+  // remembered pick stays authoritative and is never overwritten.
+  useEffect(() => {
+    if (nexusAutoDefaultAppliedRef.current) return;
+    if (!smartRoutingAvailabilityKnown || !prefillDone(prefill) || prefill.project !== projectParam)
+      return;
+    if (!nexusAutoRoutingConfigured || !smartRoutingHarnessAvailable) return;
+    if (agentExplicitlySelectedRef.current) return;
+    if (restoredPickedAgentId != null || rememberedAgentId != null) return;
+    if (prefillConfig?.agentId != null || prefillConfig?.launchAgentId != null) return;
+    if (projectLaunch?.agentId != null) return;
+    if (curation.defaultAgentName != null || cachedPickerOptions?.agent.id != null) return;
+    // A remembered/restored harness pick (including the sentinel) is a pin.
+    if (pickedHarness !== null) return;
+    if (pickedModel !== "" || pickedEffort !== "") return;
+    if (userPickedModelRef.current || userPickedEffortRef.current) return;
+    const modelPinned = nexusAutoCandidates.some((harness) => {
+      const stored = readRememberedHarnessOptions(harness);
+      return (
+        (stored.model ?? "") !== "" || (stored.effort ?? "") !== "" || stored.routing === "off"
+      );
+    });
+    if (modelPinned) return;
+    const placeholder = nexusAutoCandidates.includes("codex-native")
+      ? smartRoutingWrappers.codex
+      : smartRoutingWrappers.pi;
+    if (placeholder == null) return;
+    nexusAutoDefaultAppliedRef.current = true;
+    setPickerEdits(null);
+    setPickedAgentId(placeholder.id);
+    setPickedHarness(AUTO_NATIVE_HARNESS_ID);
+    _setCostControlMode("on");
+  }, [
+    smartRoutingAvailabilityKnown,
+    prefill,
+    projectParam,
+    nexusAutoRoutingConfigured,
+    smartRoutingHarnessAvailable,
+    restoredPickedAgentId,
+    rememberedAgentId,
+    prefillConfig,
+    projectLaunch,
+    curation.defaultAgentName,
+    cachedPickerOptions,
+    pickedHarness,
+    pickedModel,
+    pickedEffort,
+    nexusAutoCandidates,
+    smartRoutingWrappers,
+    readRememberedHarnessOptions,
+    _setCostControlMode,
   ]);
 
   // Nested agents reuse their source checkout unless a new worktree is explicitly chosen.
@@ -6450,7 +6534,11 @@ function NewChatLandingContent({
   const handleSelectSmartRoutingHarness = () => {
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
-    const placeholder = smartRoutingWrappers.claude;
+    const placeholder = nexusAutoRoutingConfigured
+      ? nexusAutoCandidates.includes("codex-native")
+        ? smartRoutingWrappers.codex
+        : smartRoutingWrappers.pi
+      : smartRoutingWrappers.claude;
     if (placeholder == null) return;
     setPickerEdits(null);
     agentFromConfigRef.current = false;
@@ -6817,7 +6905,8 @@ function NewChatLandingContent({
       const pinnedNativeRoutes =
         routingOwnsModel &&
         !smartRoutingHarnessSelected &&
-        SMART_ROUTING_ARMS.some((harness) => harness === nativeAgent?.harness);
+        (SMART_ROUTING_ARMS.some((harness) => harness === nativeAgent?.harness) ||
+          nexusAutoCandidates.some((harness) => harness === nativeAgent?.harness));
 
       // Normalized create-time model / effort — shared by the optimistic seed
       // and the POST body so the temp composer shows exactly what the create

@@ -139,6 +139,9 @@ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
 # (``host.import_local``), and counts them as skipped on its done frame:
 CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
+# The host reports execution-host Nexus Auto qualification (``nexus_auto``) on
+# hello, readiness, install, refresh, and credential results:
+CAP_NEXUS_AUTO = "nexus_auto"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -171,6 +174,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
     CAP_IMPORT_SKIP_KNOWN,
+    CAP_NEXUS_AUTO,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -431,6 +435,7 @@ class HostHelloFrame:
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     interactive_shells: list[str] | None = None
     telemetry_opt_out: bool = False
     installation_id: str | None = None
@@ -481,6 +486,7 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
 
 
 @dataclass
@@ -1119,6 +1125,7 @@ class HostInstallHarnessResultFrame:
     harness_accounts: HarnessAccounts | None = None
     version: str | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     error: str | None = None
 
 
@@ -1138,6 +1145,7 @@ class HostRefreshHarnessesResultFrame:
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     error: str | None = None
 
 
@@ -1302,6 +1310,7 @@ class HostStoreSecretResultFrame:
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     error: str | None = None
 
 
@@ -2309,6 +2318,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "interactive_shells": frame.interactive_shells,
                 "workspace_file_mentions": frame.workspace_file_mentions,
                 "telemetry_opt_out": frame.telemetry_opt_out,
@@ -2342,6 +2352,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
             }
         )
     if isinstance(frame, HostDiskStatusFrame):
@@ -2600,6 +2611,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "version": frame.version,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "error": frame.error,
             }
         )
@@ -2619,6 +2631,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "error": frame.error,
             }
         )
@@ -2733,6 +2746,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "error": frame.error,
             }
         )
@@ -3930,6 +3944,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         configured_harnesses=_decode_configured_harnesses(msg),
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         interactive_shells=(
             _optional_str_list(msg, "interactive_shells")
             if msg.get("interactive_shells") is not None
@@ -3964,6 +3979,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         configured_harnesses=configured_harnesses,
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
     )
 
 
@@ -4398,6 +4414,7 @@ def _decode_install_harness_result(msg: _JsonObject) -> HostInstallHarnessResult
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         version=_optional_nullable_str(msg, "version"),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         error=_optional_nullable_str(msg, "error"),
     )
 
@@ -4410,6 +4427,7 @@ def _decode_refresh_harnesses_result(msg: _JsonObject) -> HostRefreshHarnessesRe
         configured_harnesses=_decode_configured_harnesses(msg),
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         error=_optional_nullable_str(msg, "error"),
     )
 
@@ -4444,6 +4462,7 @@ def _decode_store_secret_result(msg: _JsonObject) -> HostStoreSecretResultFrame:
         configured_harnesses=_decode_configured_harnesses(msg),
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         error=_optional_nullable_str(msg, "error"),
     )
 

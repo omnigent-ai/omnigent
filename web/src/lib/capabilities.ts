@@ -48,6 +48,7 @@ const SHARING_MODES: readonly SharingMode[] = ["on", "read_only", "restricted_re
 export interface SmartRoutingSources {
   external: boolean;
   oss: boolean;
+  nexus_auto?: boolean;
 }
 
 export interface Branding {
@@ -667,7 +668,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   public_sharing_max_level: "read",
   server_version: null,
   smart_routing_enabled: false,
-  smart_routing_sources: { external: false, oss: false },
+  smart_routing_sources: { external: false, oss: false, nexus_auto: false },
   features: {},
   harness_install_enabled: false,
   installable_harnesses: [],
@@ -708,10 +709,14 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
  */
 function parseSmartRoutingSources(raw: unknown, routingEnabled: boolean): SmartRoutingSources {
   if (typeof raw !== "object" || raw === null) {
-    return { external: routingEnabled, oss: routingEnabled };
+    return { external: routingEnabled, oss: routingEnabled, nexus_auto: false };
   }
   const sources = raw as Partial<Record<keyof SmartRoutingSources, unknown>>;
-  return { external: sources.external === true, oss: sources.oss === true };
+  return {
+    external: sources.external === true,
+    oss: sources.oss === true,
+    nexus_auto: sources.nexus_auto === true,
+  };
 }
 
 function parseFeatures(raw: unknown, harnessInstallEnabled: boolean): FeatureValues {

@@ -53,6 +53,14 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 
+
+@pytest.fixture(autouse=True)
+def isolated_config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep developer provider defaults out of server routing tests."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    monkeypatch.delenv("OMNIGENT_INFERENCE_CONFIG", raising=False)
+
+
 # ── Controllable mock LLM ─────────────────────────────
 
 

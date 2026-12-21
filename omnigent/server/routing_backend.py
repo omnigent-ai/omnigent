@@ -30,7 +30,7 @@ _logger = logging.getLogger(__name__)
 
 #: Which router produced a decision. ``"databricks-aigw"`` is the external
 #: ``task_v1`` service; ``"oss-llm"`` is the built-in judge.
-RouterSource = Literal["databricks-aigw", "oss-llm"]
+RouterSource = Literal["databricks-aigw", "oss-llm", "nexus-auto"]
 
 
 @dataclass(frozen=True)
@@ -107,7 +107,10 @@ def select_router(
     if gateway_backed and external is not None:
         return RouterChoice(client=external, source="databricks-aigw")
     if backends.local is not None:
-        return RouterChoice(client=backends.local, source="oss-llm")
+        from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+        source = "nexus-auto" if isinstance(backends.local, NexusAutoRoutingClient) else "oss-llm"
+        return RouterChoice(client=backends.local, source=source)
     return None
 
 
@@ -273,15 +276,25 @@ def routing_sources(caps: Any) -> dict[str, bool]:  # type: ignore[explicit-any]
     reads as absent, so ``/v1/info`` stops advertising a router that will only
     decline. Nothing about that is persisted — a restart re-probes.
 
+    ``nexus_auto`` is this server process's local router (an explicitly
+    installed :class:`NexusAutoRoutingClient`), NOT whether execution hosts
+    qualify for Nexus Auto — that capability is reported per host on
+    ``Host.nexus_auto`` and ``Host.configured_harnesses``.
+
     :param caps: A ``RuntimeCaps`` (or structural equivalent), or ``None``.
-    :returns: ``{"external": ..., "oss": ...}`` — ``"external"`` is the
-        workspace AI-Gateway ``task_v1`` client, ``"oss"`` the built-in judge
-        (or a managed factory that will supply one).
+    :returns: ``{"external": ..., "oss": ..., "nexus_auto": ...}`` —
+        ``"external"`` is the workspace AI-Gateway ``task_v1`` client,
+        ``"oss"`` the built-in judge (or a managed factory that will supply
+        one), and ``"nexus_auto"`` a local Nexus Auto router.
     """
     backends = backends_from_caps(caps)
+    from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+    nexus_auto = isinstance(backends.local, NexusAutoRoutingClient)
     return {
         "external": usable_external(backends) is not None,
-        "oss": backends.local is not None or _managed_llm_capability(caps),
+        "oss": (backends.local is not None or _managed_llm_capability(caps)) and not nexus_auto,
+        "nexus_auto": nexus_auto,
     }
 
 
