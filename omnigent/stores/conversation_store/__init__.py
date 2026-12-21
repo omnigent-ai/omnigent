@@ -162,8 +162,8 @@ FORK_CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 # normal approval/sandbox stance.
 CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypass_sandbox"
 
-# Retired label that once filed a session into a project by name. Kept only so an
-# empty value from a client older than 0.27.0 still deletes it; remove in 0.29.0.
+# Retired project label: clients older than 0.27.0 and 0.27–0.28 runners send "".
+# In 0.29.0, remove the runner send, store family clears and server delete together.
 RETIRED_PROJECT_LABEL_KEY = "omni_project"
 
 # Codex collaboration mode of a codex-native session (``"plan"`` / ``"default"``),

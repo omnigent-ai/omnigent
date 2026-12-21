@@ -42,11 +42,11 @@ def _set_title(base_url: str, session_id: str, title: str) -> None:
     resp.raise_for_status()
 
 
-def _file_into_project(base_url: str, session_id: str, project: str) -> None:
+def _file_into_project(base_url: str, session_id: str, project_id: str) -> None:
     """File a session by project id before testing sidebar collapse."""
     resp = httpx.patch(
         f"{base_url}/v1/sessions/{session_id}",
-        json={"project_id": project_id_for_name(base_url, project)},
+        json={"project_id": project_id},
         timeout=10.0,
     )
     resp.raise_for_status()
@@ -64,6 +64,7 @@ def _row(page: Page, session_id: str) -> Locator:
 
 
 def test_click_pinned_project_session_keeps_project_collapsed(
+    request: pytest.FixtureRequest,
     page: Page,
     seeded_session_pair: tuple[str, str, str],
 ) -> None:
@@ -88,8 +89,12 @@ def test_click_pinned_project_session_keeps_project_collapsed(
     title_b = f"sibling-{uuid.uuid4().hex[:6]}"
     _set_title(base_url, session_a, title_a)
     _set_title(base_url, session_b, title_b)
-    _file_into_project(base_url, session_a, project)
-    _file_into_project(base_url, session_b, project)
+    project_id = project_id_for_name(base_url, project)
+    request.addfinalizer(
+        lambda: httpx.delete(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
+    )
+    _file_into_project(base_url, session_a, project_id)
+    _file_into_project(base_url, session_b, project_id)
 
     page.goto(f"{base_url}/c/{session_a}")
 
@@ -162,7 +167,11 @@ def test_collapsing_project_of_open_session_stays_collapsed(
     _set_title(base_url, pinned_id, f"pinned-{nonce}")
     _set_title(base_url, member_id, f"member-{nonce}")
     _set_title(base_url, outside_id, f"outside-{nonce}")
-    _file_into_project(base_url, member_id, project)
+    project_id = project_id_for_name(base_url, project)
+    request.addfinalizer(
+        lambda: httpx.delete(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
+    )
+    _file_into_project(base_url, member_id, project_id)
     reply = f"pinned reply {nonce}"
     configure_mock_llm(
         mock_llm_server_url, [{"text": reply}] * 3, match=f"pinned-activity-{nonce}"

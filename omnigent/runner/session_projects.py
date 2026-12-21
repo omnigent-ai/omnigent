@@ -319,7 +319,9 @@ def _session_changes(
     labels = current.get("labels") or {}
     payload: dict[str, Any] = {}
     patch_labels: dict[str, str] = {}
-    if project_id is not None and (current.get("project_id") or "") != project_id:
+    if project_id is not None and (
+        (current.get("project_id") or "") != project_id or labels.get(RETIRED_PROJECT_LABEL_KEY)
+    ):
         payload["project_id"] = project_id
         # A server older than 0.27.0 still files by this label; clear it until 0.29.0.
         patch_labels[RETIRED_PROJECT_LABEL_KEY] = ""

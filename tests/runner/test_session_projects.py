@@ -13,6 +13,7 @@ from omnigent.runner.session_projects import (
     execute_session_update,
     resolve_project_id,
 )
+from omnigent.stores.conversation_store import RETIRED_PROJECT_LABEL_KEY
 
 pytestmark = pytest.mark.asyncio
 
@@ -79,7 +80,7 @@ async def test_update_refuses_a_server_without_source_checks_before_any_write(in
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 
-def _session_server(requests: list[httpx.Request]):
+def _session_server(requests: list[httpx.Request], *, snapshot: dict | None = None):
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         path = request.url.path
@@ -101,7 +102,9 @@ def _session_server(requests: list[httpx.Request]):
         if request.method == "GET" and path.endswith(MISSING):
             return httpx.Response(404, json={"detail": "Session not found"})
         if request.method == "GET":
-            return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1], "labels": {}})
+            return httpx.Response(
+                200, json={"id": path.rsplit("/", 1)[-1], "labels": {}, **(snapshot or {})}
+            )
         return httpx.Response(200, json={})
 
     return handler
@@ -129,27 +132,40 @@ async def test_update_refuses_a_session_it_cannot_refile_without_any_write(sessi
     assert not [r for r in requests if r.url.path == "/v1/projects" or r.method != "GET"]
 
 
-async def test_update_files_the_session_and_sends_the_source_header():
+@pytest.mark.parametrize(
+    ("project", "snapshot", "project_id"),
+    [
+        (" Q3 ", {}, PROJECT_ID),
+        ("", {"labels": {RETIRED_PROJECT_LABEL_KEY: "Old folder"}}, ""),
+        (
+            "Q3",
+            {"project_id": PROJECT_ID, "labels": {RETIRED_PROJECT_LABEL_KEY: "Old folder"}},
+            PROJECT_ID,
+        ),
+    ],
+    ids=["file", "unfile-label-only", "clear-same-project"],
+)
+async def test_update_files_the_session_and_sends_the_source_header(project, snapshot, project_id):
     requests: list[httpx.Request] = []
     hyphenated_source = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
-    async with _client(_session_server(requests)) as client:
+    async with _client(_session_server(requests, snapshot=snapshot)) as client:
         result = json.loads(
             await execute_session_update(
-                {"session_id": hyphenated_source, "project": " Q3 "}, client, SOURCE
+                {"session_id": hyphenated_source, "project": project}, client, SOURCE
             )
         )
     assert result == {
         "session_id": hyphenated_source,
         "status": "updated",
-        "project": "Q3",
+        "project": project.strip() or None,
         "project_created": False,
     }
     (patched,) = [r for r in requests if r.method == "PATCH"]
     assert patched.url.path == f"/v1/sessions/{SOURCE}"
     assert patched.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
     assert json.loads(patched.content) == {
-        "project_id": PROJECT_ID,
-        "labels": {"omni_project": ""},
+        "project_id": project_id,
+        "labels": {RETIRED_PROJECT_LABEL_KEY: ""},
     }
 
 

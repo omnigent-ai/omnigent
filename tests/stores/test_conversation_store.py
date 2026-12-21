@@ -43,6 +43,7 @@ from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_ex
 from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -12007,14 +12008,16 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     )
     source = store.create_conversation(conversation_id="1" * 32, title="Coordinator")
     first = store.create_conversation(
-        conversation_id="2" * 32, title="Research", labels={"omni_project": "Other project"}
+        conversation_id="2" * 32,
+        title="Research",
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other project"},
     )
     second = store.create_conversation(conversation_id="3" * 32, title="Implementation")
     store.set_labels(
         source.id,
         {
             pinned_label_key(user_id): "123",
-            "omni_project": "Family project",
+            RETIRED_PROJECT_LABEL_KEY: "Family project",
             "unrelated": "keep private",
         },
     )
@@ -12049,7 +12052,7 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     family = store.get_session_family(first.id)
     assert [member.id for member in family] == [source.id, first.id, second.id]
     assert all(member.family_id == source.id for member in family)
-    assert [member.labels.get("omni_project") for member in family] == [
+    assert [member.labels.get(RETIRED_PROJECT_LABEL_KEY) for member in family] == [
         "Family project",
         "Other project",
         None,
@@ -12103,12 +12106,14 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert [member.id for member in store.get_session_family(second.id)] == [first.id, second.id]
     assert store.get_conversation(second.id).labels[family_pinned_label_key(user_id)] == "345"
     later = store.create_conversation(
-        conversation_id="5" * 32, title="Follow-up", labels={"omni_project": "Other project"}
+        conversation_id="5" * 32,
+        title="Follow-up",
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other project"},
     )
     store.add_new_sibling(second.id, later.id, user_id=user_id)
     assert store.get_conversation(later.id).family_id == source.id
     assert store.get_conversation(later.id).project_id == project_id
-    assert store.get_conversation(later.id).labels["omni_project"] == "Other project"
+    assert RETIRED_PROJECT_LABEL_KEY not in store.get_conversation(later.id).labels
     assert store.get_conversation(later.id).labels[family_pinned_label_key(user_id)] == "345"
     reopened = SqlAlchemyConversationStore(
         f"sqlite:///{tmp_path / 'metadata.db'}",
@@ -12133,10 +12138,15 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert store.get_conversation(candidate.id).family_id != source.id
 
     another = store.create_conversation()
-    another_sibling = store.create_conversation(labels={"omni_project": "Other project"})
+    another_sibling = store.create_conversation(
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other project"}
+    )
     store.add_new_sibling(another.id, another_sibling.id, user_id=user_id)
     assert store.get_conversation(another_sibling.id).project_id is None
-    assert store.get_conversation(another_sibling.id).labels["omni_project"] == "Other project"
+    assert (
+        store.get_conversation(another_sibling.id).labels[RETIRED_PROJECT_LABEL_KEY]
+        == "Other project"
+    )
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store._FAMILY_READ_BATCH_SIZE", 1
     )
@@ -12632,21 +12642,27 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
 
 @pytest.mark.parametrize("split_database", [False, True])
 def test_family_project_move_preserves_ordinary_labels(tmp_path, split_database):
-    """Family admission and filing leave each member's retired project label alone."""
+    """Filing and unfiling clear retired labels on every member, preserving ordinary labels."""
     store = SqlAlchemyConversationStore(
         f"sqlite:///{tmp_path / 'metadata.db'}",
         f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
     )
-    source = store.create_conversation(labels={"omni_project": "Original"})
-    sibling = store.create_conversation(labels={"omni_project": "Other"})
+    source = store.create_conversation(
+        labels={RETIRED_PROJECT_LABEL_KEY: "Original", "note": "Source note"}
+    )
+    sibling = store.create_conversation(
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other", "note": "Sibling note"}
+    )
     store.add_new_sibling(source.id, sibling.id, user_id="alice")
     for project_id in ("a" * 32, None):
+        store.set_labels(source.id, {RETIRED_PROJECT_LABEL_KEY: "Original"})
+        store.set_labels(sibling.id, {RETIRED_PROJECT_LABEL_KEY: "Other"})
         assert store.set_conversation_project(source.id, project_id)
-        assert all(
-            member.project_id == project_id for member in store.get_session_family(source.id)
-        )
-        assert store.get_conversation(source.id).labels["omni_project"] == "Original"
-        assert store.get_conversation(sibling.id).labels["omni_project"] == "Other"
+        family = store.get_session_family(source.id)
+        assert all(member.project_id == project_id for member in family)
+        assert all(RETIRED_PROJECT_LABEL_KEY not in member.labels for member in family)
+        assert store.get_conversation(source.id).labels["note"] == "Source note"
+        assert store.get_conversation(sibling.id).labels["note"] == "Sibling note"
 
 
 def test_generic_label_writes_cannot_change_family_pins(conversation_store) -> None:

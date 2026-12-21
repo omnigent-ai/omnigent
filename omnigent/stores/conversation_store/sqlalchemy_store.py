@@ -151,6 +151,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
@@ -3499,6 +3500,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
+            project_id: str | None,
         ) -> None:
             if move_existing:
                 labels_session.execute(
@@ -3513,6 +3515,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 labels_session, label_source_id, keys=(pin_key, family_pin_key)
             )
             updates: dict[str, str] = {}
+            if project_id is not None:
+                labels_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(member_ids),
+                        SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
+                    )
+                )
             if promote_pin and pin_key in source_labels:
                 updates[family_pin_key] = source_labels[pin_key]
                 labels_session.execute(
@@ -3611,6 +3621,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
+                        project_id=source_meta.project_id,
                     )
             if self._conv_engine is not self._engine and source_meta.family_id is None:
                 family_lock.value = "pending_initial_labels"
@@ -3641,6 +3652,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if initialize_labels and family_id in members
                         else source_id,
                         promote_pin=initialize_labels,
+                        project_id=source_meta.project_id,
                     )
                 # Clear only after the separate label transaction commits.
                 family_lock.value = "{}"
@@ -3797,6 +3809,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
             return self._family_member_ids(session, family_id)
 
+        def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
+            # Clear until 0.29.0 because older servers still file sessions by this label.
+            labels_session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
+                )
+            )
+
         def write(session: Session) -> bool:
             self._lock_session_family(session, family_id)
             ids = family_members(session)
@@ -3805,6 +3827,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     self._require_family_representative(
                         labels_session, ids, conversation_id, family_id
                     )
+                    if self._conv_engine is self._engine:
+                        clear_legacy_labels(labels_session, ids)
                 else:
                     ids = [conversation_id]
             result = session.execute(
@@ -3817,7 +3841,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return cast(_RowCountResult, result).rowcount > 0
 
-        return run_write_transaction(self._session_immediate, "move_session_family", write)
+        changed = run_write_transaction(self._session_immediate, "move_session_family", write)
+        if changed and self._conv_engine is not self._engine:
+
+            def clear_labels(session: Session) -> None:
+                self._lock_session_family(session, family_id)
+                ids = family_members(session)
+                if ids:
+                    with self._profile_label_session(session) as labels_session:
+                        clear_legacy_labels(labels_session, ids)
+
+            run_write_transaction(
+                self._session_immediate, "clear_family_project_labels", clear_labels
+            )
+        return changed
 
     def increment_session_usage(
         self,
