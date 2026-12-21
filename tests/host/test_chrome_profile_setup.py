@@ -26,7 +26,6 @@ from omnigent.host.chrome_browser_host import ChromeBrowserHost, ChromeBrowserMo
 from omnigent.host.chrome_profile_setup import (
     FAILURE_MESSAGES,
     INVALID_START_PAGE,
-    REASON_ABANDONED,
     REASON_CANCELLED,
     REASON_CHROME_EXITED,
     REASON_FAILED,
@@ -211,8 +210,9 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
     [
         ("close_window", _NO_DONE_PAGE, REASON_WINDOW_CLOSED, None),
         ("close_window", _SETTING, REASON_WINDOW_CLOSED, None),
-        # A configured setup with a done page doesn't end on a signed-in close.
-        ("sign_in_then_close", _SETTING, REASON_WINDOW_CLOSED, None),
+        # A configured setup with a done page doesn't end on a signed-in close, but the next
+        # launch still opens the profile Chrome ended signed in on.
+        ("sign_in_then_close", _SETTING, REASON_WINDOW_CLOSED, "Default"),
         # The done page in the unmanaged first profile isn't done.
         ("done_in_first_profile", _SETTING, REASON_WINDOW_CLOSED, None),
         ("switch_without_account", _SETTING, REASON_NOT_SIGNED_IN, None),
@@ -288,19 +288,48 @@ async def test_a_profile_already_set_up_finishes_on_the_done_page_in_place(
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
 
 
-async def test_an_idle_setup_window_is_abandoned_and_chrome_relaunched_as_before(
+async def test_a_cancelled_setup_still_relaunches_on_the_profile_chrome_signed_in(
     host: ChromeBrowserHost,
 ) -> None:
-    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    """A work sign-in moves to a new managed profile; losing it would sign the browser out."""
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Default"))
     outcomes: list[SetupOutcome] = []
-    setup = _setup(host, outcomes, "idle", abandon_after_s=0.5)
+    setup = _setup(host, outcomes, "switch_and_wait")
 
     await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: setup.child_pid is not None)
+    await asyncio.sleep(1.0)
+    await setup.cancel()
 
-    assert (await _finished(outcomes)).reason == REASON_ABANDONED
+    assert (await _finished(outcomes)).reason == REASON_CANCELLED
     state = read_state(host.state_file)
-    assert state.setup.state == SETUP_FAILED
-    assert state.profile_directory == "Profile 2"
+    assert state.setup.state == SETUP_IDLE
+    assert state.setup_completed_at is None
+    assert state.profile_directory == "Profile 1"
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
+
+
+async def test_an_open_setup_window_waits_for_the_user_however_long_until_cancelled(
+    host: ChromeBrowserHost,
+) -> None:
+    """A sign-in, MFA and the work-profile prompt can take long with no page changing."""
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: setup.child_pid is not None)
+    window = psutil.Process(setup.child_pid)
+    await asyncio.sleep(1.5)
+
+    assert outcomes == []
+    assert window.is_running() and window.status() != "zombie"
+    assert read_state(host.state_file).setup.state == SETUP_RUNNING
+    await setup.cancel()
+    assert (await _finished(outcomes)).reason == REASON_CANCELLED
+    # Nothing signed in: the next launch opens the profile it used before.
+    assert read_state(host.state_file).profile_directory == "Profile 2"
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
     assert "--profile-directory=Profile 2" in psutil.Process(host.pid).cmdline()
 
@@ -789,7 +818,7 @@ async def test_an_adopted_window_already_on_the_done_page_finishes_setup(
         events.append({"method": "Target.targetCreated", "params": {"targetInfo": done}})
     else:
         snapshots.append([done])
-    setup = _setup(_new_host(tmp_path), [], abandon_after_s=0.5, last_tab_grace_s=0.1)
+    setup = _setup(_new_host(tmp_path), [], last_tab_grace_s=0.1)
     cdp = _ScriptedCdp(snapshots, events)
 
     # No event follows the adoption, so only a check right after it can finish.

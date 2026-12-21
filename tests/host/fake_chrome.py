@@ -15,6 +15,7 @@ in the ``--profile-directory`` profile, ``Default`` without one.
 - ``switch_profile``: a work-account sign-in. The first tab closes, a tab in
   ``Profile 1`` opens, then lands on :data:`DONE_URL`.
 - ``switch_without_account``: as ``switch_profile``, but no account is signed in.
+- ``switch_and_wait``: as ``switch_profile``, but the new tab stays on a sign-in page.
 - ``done_in_first_profile``: the first tab lands on :data:`DONE_URL` in its
   profile, then the window closes; no account.
 - ``sign_in_in_place``: an expired sign-in redone in the first tab's profile,
@@ -169,14 +170,15 @@ class _SetupWindow:
     async def play(self) -> None:
         await asyncio.sleep(SWITCH_DELAY_S)
         first = next(iter(self.targets))
-        if self.script in {"switch_profile", "switch_without_account"}:
-            if self.script == "switch_profile":
+        if self.script in {"switch_profile", "switch_without_account", "switch_and_wait"}:
+            if self.script != "switch_without_account":
                 self.signed_in = "Profile 1"
             self.close_tab(first)
             await asyncio.sleep(SWITCH_DELAY_S)
             second = self.open_tab("https://sso.example.com/consent", "Profile 1")
-            await asyncio.sleep(SWITCH_DELAY_S)
-            self.navigate(second, DONE_URL)
+            if self.script != "switch_and_wait":
+                await asyncio.sleep(SWITCH_DELAY_S)
+                self.navigate(second, DONE_URL)
         elif self.script == "sign_in_in_place":
             self.signed_in = self.first_profile
             self.navigate(first, DONE_URL)
