@@ -680,8 +680,13 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "flags",
-    [frozenset({Feature.HOST_SAVED_INPUT_SCAN, Feature.SAVED_MESSAGE_DELIVERY}), frozenset()],
-    ids=["flags-on", "flags-off"],
+    [
+        frozenset({Feature.HOST_SAVED_INPUT_SCAN, Feature.SAVED_MESSAGE_DELIVERY}),
+        frozenset(),
+        frozenset({Feature.FACTORY, Feature.FACTORY_DIGEST_WRITES}),
+        frozenset({Feature.FACTORY}),
+    ],
+    ids=["flags-on", "flags-off", "factory-writer", "factory-writer-off"],
 )
 async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_connects(
     db_uri: str,
@@ -734,12 +739,38 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
 
     monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", wake)
     turn = "a" * 32
+    factory_options = {"factory_delivery": True} if Feature.FACTORY in flags else {}
     try:
         assert (
-            await deliver_turn(asleep, inputs, caller, "Asleep", user_id=None, stable_id=turn)
+            await deliver_turn(
+                asleep,
+                inputs,
+                caller,
+                "Asleep",
+                user_id=None,
+                stable_id=turn,
+                **factory_options,
+            )
             is None
         )
         await poll_until_async(lambda: wakes == [session.id], timeout_s=DELIVERY_TIMEOUT_S)
+        [pending] = conversations.list_pending_inputs(session.id)
+        receipt_enabled = Feature.FACTORY_DIGEST_WRITES in flags
+        assert pending.data.startup_options.factory_delivery is receipt_enabled
+        assert conversations.factory_delivery_saved(session.id, turn) is receipt_enabled
+        if receipt_enabled:
+            from omnigent.stores.factory_delivery import FactoryDeliveryCollision
+
+            with pytest.raises(FactoryDeliveryCollision):
+                await deliver_turn(
+                    asleep,
+                    inputs,
+                    caller,
+                    "Changed",
+                    user_id=None,
+                    stable_id=turn,
+                    **factory_options,
+                )
         # The wake reads the stored row, so the requested-host label reaches recovery,
         # while the re-read loads only the wake's labels. The caller's MCP selection is kept,
         # and a wake label only the caller had is not revived.
@@ -749,7 +780,15 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         assert "example.unrelated" not in wake_labels[0]
         # A retry while the wake runs holds the turn again without a second wake or a second save.
         assert (
-            await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+            await deliver_turn(
+                asleep,
+                inputs,
+                session,
+                "Asleep",
+                user_id=None,
+                stable_id=turn,
+                **factory_options,
+            )
             is None
         )
         assert [item.id for item in conversations.list_pending_inputs(session.id)] == [turn]
@@ -764,7 +803,9 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         # The runner registers with the tunnel; the held turn is delivered exactly once.
         asleep.state.tunnel_registry[RUNNER] = object()
         inputs.runner_changed(asleep, RUNNER)
-        await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+        await deliver_turn(
+            asleep, inputs, session, "Asleep", user_id=None, stable_id=turn, **factory_options
+        )
         await poll_until_async(lambda: sent == ["Asleep"], timeout_s=DELIVERY_TIMEOUT_S)
         await _settled(inputs, session.id, sent)
         assert sent == ["Asleep"]

@@ -857,8 +857,6 @@ function createBrowserViewRegistry({
     needsAgentViewRevocation,
     revokeAgentView,
     checkAgentNavigation: checkAgentNavigationFor,
-    // The window's localhost rule, for the agent's other browser (Mac Chrome).
-    allowsLocalhost,
     ...agentNavigation,
     shouldCancelAgentRequest,
     agentRequestHeaders,

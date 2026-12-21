@@ -207,7 +207,7 @@ describe("chatStore — sendSlashCommand", () => {
     expect(state.sessionStatus).toBe("running");
   });
 
-  it("rolls back a denied slash command on the conversation that sent it", async () => {
+  it("rolls back a denied slash command and returns its quoted draft on the conversation that sent it", async () => {
     // The converse of the test above: settling must be routed, not skipped. The
     // denial has to land on the sending conversation even once it is
     // backgrounded, or its echo hangs there forever with nothing to pop it (a
@@ -226,7 +226,14 @@ describe("chatStore — sendSlashCommand", () => {
     });
 
     await useChatStore.getState().switchTo("conv_slash_bg");
-    const sending = useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/grill-me review this",
+    };
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("grill-me", "review this", "agent_xyz", { replyDraft });
     await tick();
     expect(conversationRegistry.peek("conv_slash_bg")!.getState().pendingUserMessages).toHaveLength(
       1,
@@ -241,11 +248,33 @@ describe("chatStore — sendSlashCommand", () => {
     expect(sender.pendingUserMessages).toEqual([]);
     expect(sender.status).toBe("idle");
     expect(sender.sessionStatus).toBe("idle");
+    // A denied skill never ran, so its quoted draft goes back to the sender's composer...
+    expect(sender.failedSendDraft).toEqual({
+      conversationId: "conv_slash_bg",
+      text: serializeReplyDraft(replyDraft),
+      files: [],
+      replyDraft,
+    });
     // ...without disturbing the conversation now on screen.
     expect(useChatStore.getState().conversationId).toBe("conv_slash_other");
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
   });
 
-  it("rolls back a failed slash command on the conversation that sent it", async () => {
+  it.each([
+    [
+      "returns its quoted draft when the server refuses it",
+      { error: { code: "invalid_request" } },
+      400,
+      true,
+    ],
+    [
+      "withholds its quoted draft when a lost runner may have run it",
+      { error: { code: "runner_unavailable" } },
+      503,
+      false,
+    ],
+    ["withholds its quoted draft when delivery is unknown", { error: "boom" }, 500, false],
+  ])("rolls back a failed slash command and %s", async (_case, errorBody, status, restored) => {
     // Same for a thrown POST: the old code skipped the rollback entirely once
     // the sender was backgrounded, stranding the echo and leaving `status`
     // pinned at "streaming" for that conversation.
@@ -256,14 +285,21 @@ describe("chatStore — sendSlashCommand", () => {
       const url = String(input);
       if (url.endsWith("/v1/sessions/conv_slash_fail/events")) {
         return new Promise<Response>((resolve) => {
-          rejectPost = () => resolve(mockResponse({ error: "boom" }, { ok: false, status: 500 }));
+          rejectPost = () => resolve(mockResponse(errorBody, { ok: false, status }));
         });
       }
       return defaultFetchHandler(input, init);
     });
 
     await useChatStore.getState().switchTo("conv_slash_fail");
-    const sending = useChatStore.getState().sendSlashCommand("deslop", "", "agent_xyz");
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/deslop tighten it",
+    };
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("deslop", "tighten it", "agent_xyz", { replyDraft });
     await tick();
 
     await useChatStore.getState().switchTo("conv_slash_elsewhere");
@@ -273,6 +309,17 @@ describe("chatStore — sendSlashCommand", () => {
     const sender = conversationRegistry.peek("conv_slash_fail")!.getState();
     expect(sender.pendingUserMessages).toEqual([]);
     expect(sender.status).toBe("idle");
+    expect(sender.failedSendDraft).toEqual(
+      restored
+        ? {
+            conversationId: "conv_slash_fail",
+            text: serializeReplyDraft(replyDraft),
+            files: [],
+            replyDraft,
+          }
+        : null,
+    );
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
   });
 
   it("creates and binds a brand-new session before posting the slash_command", async () => {
@@ -326,6 +373,54 @@ describe("chatStore — sendSlashCommand", () => {
     expect(useChatStore.getState().status).toBe("idle");
     // And rolls back the optimistic echo — no receipt will ever pop it.
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("restores a quoted slash command when its stream rebind snapshot fails before posting", async () => {
+    seedSession("conv_slash_rebind", []);
+    await useChatStore.getState().switchTo("conv_slash_rebind");
+    const entry = conversationRegistry.peek("conv_slash_rebind")!;
+    // The stream dropped, so the send must rebind before it posts.
+    entry.getState().abortController?.abort();
+    entry.setState({ abortController: null });
+    let eventPosts = 0;
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sessions/conv_slash_rebind/events")) eventPosts += 1;
+      if (
+        url.split("?")[0] === "/v1/sessions/conv_slash_rebind" &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/deslop tighten it",
+    };
+
+    // Fake timers skip the snapshot load's retry backoff (two retries, at most 1.5 s + 3 s).
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("deslop", "tighten it", "agent_xyz", { replyDraft });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await sending;
+
+    const state = entry.getState();
+    expect(eventPosts).toBe(0);
+    expect(state.failedSendDraft).toEqual({
+      conversationId: "conv_slash_rebind",
+      text: serializeReplyDraft(replyDraft),
+      files: [],
+      replyDraft,
+    });
+    expect(state.pendingUserMessages).toEqual([]);
+    expect(state.status).toBe("idle");
   });
 });
 

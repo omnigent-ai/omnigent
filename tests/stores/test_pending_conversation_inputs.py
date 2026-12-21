@@ -22,16 +22,21 @@ from omnigent.stores.conversation_store import (
     DeliveryClaim,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.factory_delivery import receipt_bucket
 from tests._helpers.statements import recorded_statements
 
 
-def _input(message="saved prompt", **kwargs):
+def _input(message="saved prompt", *, factory_source=False, **kwargs):
     return NewConversationItem(
         type="message",
         response_id=PENDING_INPUT_RESPONSE_ID,
         status="in_progress",
         stable_id=uuid4().hex,
-        data=MessageData(role="user", content=[{"type": "input_text", "text": message}]),
+        data=MessageData(
+            role="user",
+            content=[{"type": "input_text", "text": message}],
+            startup_options=StartupInputOptions(factory_delivery=True) if factory_source else None,
+        ),
         **kwargs,
     )
 
@@ -69,7 +74,8 @@ def test_append_delivery_claim(db_uri, conversation_db_uri, complete, superseded
     assert len(store.list_pending_inputs(router.id)) == 1
 
 
-def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
+@pytest.mark.parametrize("factory_source", [False, True], ids=["ordinary", "factory"])
+def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch, factory_source):
     first = SqlAlchemyConversationStore(db_uri)
     second = SqlAlchemyConversationStore(db_uri)
     session = first.create_conversation()
@@ -87,7 +93,8 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
         )
     assert sum(claims) == 1
     assert second.list_pending_inputs(session.id)[0].status == "incomplete"
-    queued = first.append(session.id, [_input("queued during submission")])[0]
+    queued_input = _input("queued during submission", factory_source=factory_source)
+    queued = first.append(session.id, [queued_input])[0]
     first.set_labels(session.id, {STARTUP_LABEL: "cancelled"})
     entered, release = threading.Event(), threading.Event()
     competing = threading.Barrier(3)
@@ -135,6 +142,9 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
         assert len(lock_updates) == 2
         assert all("WHERE WORKSPACE_ID = " in sql and "AND ID = " in sql for sql in lock_updates)
     assert first.get_item(session.id, queued.id) is None
+    if factory_source:
+        assert second.append(session.id, [queued_input])[0].deduplicated
+        assert second.factory_delivery_saved(session.id, queued.id)
     assert first.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
     assert not first.transition_pending_input(
         session.id, queued.id, expected="in_progress", status="incomplete"
@@ -210,6 +220,142 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri, conver
         assert list(
             db.scalars(select(SqlConversationItem.id).order_by(SqlConversationItem.position))
         ) == [committed.id, second.id]
+
+
+@pytest.mark.parametrize("status", ["in_progress", "failed"])
+def test_factory_receipt_queries_are_absent_from_ordinary_inputs(db_uri, status, monkeypatch):
+    # Keep updated_at unchanged so a second boundary cannot add an ORM flush.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: 1_800_000_000
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    query_counts = []
+    for factory_source in (False, True):
+        item = _input(factory_source=factory_source)
+        with recorded_statements(engines=[store._conv_engine]) as append_queries:
+            saved = store.append(conversation.id, [item])[0]
+        with recorded_statements(engines=[store._conv_engine]) as delete_queries:
+            if status == "failed":
+                assert store.transition_pending_input(
+                    conversation.id, saved.id, expected="in_progress", status=status
+                )
+            assert store.transition_pending_input(
+                conversation.id, saved.id, expected=status, status=None
+            )
+        query_counts.append((len(append_queries), len(delete_queries)))
+        if factory_source:
+            assert store.append(conversation.id, [item])[0].deduplicated
+            assert store.factory_delivery_saved(conversation.id, saved.id)
+            assert store.list_pending_inputs(conversation.id) == []
+    ordinary, factory = query_counts
+    if db_uri.startswith("sqlite"):
+        assert ordinary == (10, 5 if status == "in_progress" else 10)
+    assert factory == (ordinary[0] + 2, ordinary[1])
+    assert not any("conversation_labels" in statement for statement in delete_queries)
+
+
+def test_full_factory_receipt_bucket_defers_then_prunes(db_uri):
+    import time
+
+    from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
+    from omnigent.stores.factory_delivery import (
+        RECEIPT_MAX_AGE,
+        FactoryDeliveryCollision,
+        FactoryDeliveryDeferred,
+        delivery_fingerprint,
+        reserve_receipt,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    originals = []
+    key = receipt_bucket("0" * 32)
+    for candidate in (0, 823, 2333, 3588, 3883, 7971):
+        item = _input(factory_source=True)
+        item.stable_id = f"{candidate:032x}"
+        assert receipt_bucket(item.stable_id) == key
+        originals.append(item)
+    for original in originals[:5]:
+        saved = store.append(conversation.id, [original])[0]
+        assert store.transition_pending_input(
+            conversation.id, saved.id, expected="in_progress", status=None
+        )
+    with pytest.raises(OmnigentError, match="receipt bucket is full"):
+        store.append(conversation.id, [originals[-1]])
+    assert store.list_pending_inputs(conversation.id) == []
+    # A pre-receipt server can already have saved this id while the bucket is full.
+    legacy = originals[-1].model_copy(
+        update={"data": originals[-1].data.model_copy(update={"startup_options": None})}
+    )
+    [saved] = store.append(conversation.id, [legacy])
+    assert store.append(conversation.id, [originals[-1]])[0].deduplicated
+    assert store.list_pending_inputs(conversation.id) == [saved]
+    assert not store.factory_delivery_saved(conversation.id, saved.id)
+    changed = originals[-1].model_copy(update={"created_by": "another@example.com"})
+    with pytest.raises(FactoryDeliveryCollision):
+        store.append(conversation.id, [changed])
+    assert store.transition_pending_input(
+        conversation.id, saved.id, expected="in_progress", status=None
+    )
+    # Age the stored evidence, then exercise the production admission/prune path.
+    now = int(time.time())
+    old = now - RECEIPT_MAX_AGE - 1
+    value = None
+    for original in originals[:5]:
+        value, _ = reserve_receipt(
+            value, original.stable_id, delivery_fingerprint(original), old, LABEL_VALUE_MAX_LEN
+        )
+    with store._conv_session("age_delivery_receipts") as session:
+        session.get(SqlConversationLabel, (0, conversation.id, key)).value = value
+    assert not store.append(conversation.id, [originals[-1]])[0].deduplicated
+    # A reduced admission budget may remain full after an expired entry is pruned.
+    value = None
+    for original in originals[:4]:
+        value, _ = reserve_receipt(
+            value, original.stable_id, delivery_fingerprint(original), now, LABEL_VALUE_MAX_LEN
+        )
+    value, _ = reserve_receipt(
+        value, originals[4].stable_id, delivery_fingerprint(originals[4]), old, LABEL_VALUE_MAX_LEN
+    )
+    with pytest.raises(FactoryDeliveryDeferred) as deferred:
+        reserve_receipt(
+            value,
+            originals[-1].stable_id,
+            delivery_fingerprint(originals[-1]),
+            now,
+            len(value) - 1,
+        )
+    assert deferred.value.retry_after > 0
+
+
+def test_factory_fingerprint_streams_content_and_preserves_identity(monkeypatch):
+    import json
+
+    from omnigent.stores.factory_delivery import delivery_fingerprint
+
+    item = _input("🧪" * 1_000_000, factory_source=True, created_by="author@example.com")
+    dumps = json.dumps
+
+    def bounded(value, *args, **kwargs):
+        assert not isinstance(value, (list, dict)), "fingerprint must not encode a whole container"
+        assert not isinstance(value, str) or len(value) <= 4096
+        return dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", bounded)
+    expected = delivery_fingerprint(item)
+    assert expected == delivery_fingerprint(
+        item.model_copy(update={"response_id": "another-turn"})
+    )
+    reordered = item.data.model_copy(
+        update={"content": [{"text": item.data.content[0]["text"], "type": "input_text"}]}
+    )
+    assert expected == delivery_fingerprint(item.model_copy(update={"data": reordered}))
+    assert expected != delivery_fingerprint(
+        item.model_copy(update={"created_by": "other@example.com"})
+    )
+    changed = item.data.model_copy(update={"content": [{"type": "input_text", "text": "changed"}]})
+    assert expected != delivery_fingerprint(item.model_copy(update={"data": changed}))
 
 
 @pytest.mark.parametrize("cancel", [False, True])
