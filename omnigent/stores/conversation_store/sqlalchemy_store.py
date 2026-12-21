@@ -42,8 +42,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import QueryableAttribute, Session, load_only
+from sqlalchemy.orm import QueryableAttribute, Session, aliased, load_only
 from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.sql.expression import Executable
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.chrome_browser_desktop_binding import (
@@ -1472,35 +1473,42 @@ def _remap_item_file_references(
     return changed
 
 
-# Most conversations one latest-message statement reads. Each is a UNION ALL
-# branch with its own bound parameters and LIMIT.
-_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT = 50
-# Most rows the branches of one latest-message statement may return together
-# (docs/DATABASE_BEST_PRACTICES.md: UNION ALL branch bounds sum to <= 10,001).
+# Most UNION ALL branches (one per conversation) in a latest-message statement.
+# Every branch adds its full select to the statement text, so past this many
+# conversations the cutoff statement, whose text stays the same size, is used.
+_LATEST_MESSAGE_BRANCHES_PER_STATEMENT = 50
+# Most conversations one cutoff statement reads: the 500-key cap on an IN list
+# (docs/DATABASE_BEST_PRACTICES.md, "Bounded queries and pagination").
+_LATEST_MESSAGE_CUTOFF_CONVERSATIONS_PER_STATEMENT = 500
+# Most rows one latest-message statement may return (same guide: UNION ALL
+# branch bounds, like any bounded read, sum to at most 10,001).
 _LATEST_MESSAGE_ROWS_PER_STATEMENT = 10_000
+# Cutoff for a conversation with fewer messages than the limit: below any position.
+_LATEST_MESSAGE_NO_CUTOFF = -(2**31)
 
 
-def _latest_message_conversations_per_statement(per_conversation_limit: int) -> int:
+def _latest_message_conversations_per_statement(
+    conversation_cap: int, per_conversation_limit: int
+) -> int:
     """
-    How many conversations one latest-message statement reads for this limit.
+    How many conversations one latest-message statement reads.
 
-    Keeps ``branches × per_conversation_limit`` within
-    ``_LATEST_MESSAGE_ROWS_PER_STATEMENT``, down to one conversation per statement.
+    Keeps ``conversations × per_conversation_limit`` within
+    ``_LATEST_MESSAGE_ROWS_PER_STATEMENT`` and the count within
+    ``conversation_cap``, down to one conversation per statement.
 
+    :param conversation_cap: The statement shape's own cap, e.g.
+        ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT``.
     :param per_conversation_limit: Positive per-conversation message limit, e.g. ``50``.
-    :returns: Branch count per statement, e.g. ``50`` for a limit of ``50`` and
-        ``20`` for a limit of ``500``.
+    :returns: Conversations per statement, e.g. ``20`` for a cap of ``50`` and a
+        limit of ``500``.
     """
     return max(
-        1,
-        min(
-            _LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT,
-            _LATEST_MESSAGE_ROWS_PER_STATEMENT // per_conversation_limit,
-        ),
+        1, min(conversation_cap, _LATEST_MESSAGE_ROWS_PER_STATEMENT // per_conversation_limit)
     )
 
 
-@functools.lru_cache(maxsize=_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT)
+@functools.lru_cache(maxsize=_LATEST_MESSAGE_BRANCHES_PER_STATEMENT)
 def _latest_message_items_statement(branch_count: int) -> Select[Any] | CompoundSelect[Any]:
     """
     The newest-messages ``UNION ALL`` for ``branch_count`` conversations, with every value bound.
@@ -1520,7 +1528,7 @@ def _latest_message_items_statement(branch_count: int) -> Select[Any] | Compound
     column is omitted because the message-preview caller never reads it.
 
     :param branch_count: Number of conversations the statement reads, between 1
-        and ``_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT``.
+        and ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT``.
     :returns: Statement binding ``workspace_id``, ``message_type``,
         ``per_conversation_limit`` and ``conversation_id_<index>`` per branch.
     """
@@ -1572,6 +1580,95 @@ def _latest_message_items_parameters(
     parameters["message_type"] = encode_item_type("message")
     parameters["per_conversation_limit"] = per_conversation_limit
     return parameters
+
+
+def _build_latest_message_items_by_cutoff() -> Select[Any]:
+    """
+    Newest ``per_conversation_limit`` messages of many conversations, in fixed-size SQL.
+
+    ``cutoffs`` holds, per requested conversation, the position of its
+    ``per_conversation_limit``-th newest message (``LIMIT 1 OFFSET n - 1`` down
+    ``ix_conversation_items_conv_type_position``), and the join reads that index
+    as the range ``position >= cutoff``. Positions are unique per conversation
+    (the ``next_position`` allocator never reuses one), so the range holds
+    exactly the newest ``n``. The derived table's own ``LIMIT`` (the id count)
+    keeps engines from merging it into the join, which would turn the cutoff
+    back into a per-row subquery. MySQL sorts each conversation's messages to
+    find the cutoff (index-only), so there it reads every message of each;
+    callers with few ids use the ``UNION ALL`` form, which never does.
+    """
+    newer_item = aliased(SqlConversationItem, name="newer_item")
+    cutoff = func.coalesce(
+        select(newer_item.position)
+        .where(
+            newer_item.workspace_id == bindparam("workspace_id"),
+            newer_item.conversation_id == SqlConversation.id,
+            newer_item.type == bindparam("message_type"),
+        )
+        .order_by(desc(newer_item.position))
+        .limit(1)
+        .offset(bindparam("cutoff_offset", type_=Integer))
+        .scalar_subquery(),
+        _LATEST_MESSAGE_NO_CUTOFF,
+    )
+    cutoffs = (
+        select(SqlConversation.id.label("conversation_id"), cutoff.label("cutoff"))
+        .where(
+            SqlConversation.workspace_id == bindparam("workspace_id"),
+            SqlConversation.id.in_(bindparam("conversation_ids", expanding=True)),
+        )
+        .limit(bindparam("conversation_count", type_=Integer))
+        .subquery("cutoffs")
+    )
+    return (
+        select(
+            SqlConversationItem.conversation_id,
+            SqlConversationItem.id,
+            SqlConversationItem.response_id,
+            SqlConversationItem.created_at,
+            SqlConversationItem.status,
+            SqlConversationItem.position,
+            SqlConversationItem.type,
+            SqlConversationItem.data,
+            SqlConversationItem.created_by,
+        )
+        .select_from(cutoffs)
+        .join(
+            SqlConversationItem,
+            and_(
+                SqlConversationItem.workspace_id == bindparam("workspace_id"),
+                SqlConversationItem.conversation_id == cutoffs.c.conversation_id,
+                SqlConversationItem.type == bindparam("message_type"),
+                SqlConversationItem.position >= cutoffs.c.cutoff,
+            ),
+        )
+        # WHY: without it MySQL 8 drives the join from the items primary key and
+        # reads every item row of the workspace before probing the cutoffs.
+        .prefix_with("STRAIGHT_JOIN", dialect="mysql")
+    )
+
+
+_SELECT_LATEST_MESSAGE_ITEMS_BY_CUTOFF = _build_latest_message_items_by_cutoff()
+
+
+def _latest_message_cutoff_parameters(
+    conversation_ids: list[str], per_conversation_limit: int
+) -> dict[str, Any]:
+    """
+    Bind values for :data:`_SELECT_LATEST_MESSAGE_ITEMS_BY_CUTOFF` over these conversations.
+
+    :param conversation_ids: Unique conversation ids, at most
+        ``_LATEST_MESSAGE_CUTOFF_CONVERSATIONS_PER_STATEMENT``, e.g. ``["conv_child1"]``.
+    :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
+    :returns: The statement's parameters.
+    """
+    return {
+        "workspace_id": current_workspace_id(),
+        "message_type": encode_item_type("message"),
+        "conversation_ids": conversation_ids,
+        "conversation_count": len(conversation_ids),
+        "cutoff_offset": per_conversation_limit - 1,
+    }
 
 
 # Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
@@ -5269,13 +5366,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         Return newest message items for multiple conversations.
 
         Reads only the newest ``per_conversation_limit`` message rows of each
-        conversation, one ``UNION ALL`` branch per conversation, so callers
-        asking for many long conversations don't read every message of each.
-        A statement reads up to ``_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT``
-        conversations and ``_LATEST_MESSAGE_ROWS_PER_STATEMENT`` rows; more
-        run as further statements in the same session. Payloads are decoded in one batch after the
-        session closes. This keeps child-session summary rendering to one
-        query instead of an N+1 ``list_items`` fan-out.
+        conversation rather than every message of each. Up to
+        ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT`` conversations (fewer for a
+        large limit) are one ``UNION ALL`` statement with a branch each; more
+        use the fixed-size cutoff statement, in chunks that each stay within
+        ``_LATEST_MESSAGE_ROWS_PER_STATEMENT`` rows, in the same session.
+        Payloads are decoded in one batch after the session closes. This keeps
+        child-session summary rendering to one query instead of an N+1
+        ``list_items`` fan-out.
 
         :param conversation_ids: Conversation ids to fetch messages for,
             e.g. ``["conv_child1", "conv_child2"]``.
@@ -5289,20 +5387,45 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not unique_ids or per_conversation_limit <= 0:
             return result
 
-        rows: list[Row[Any]] = []
-        chunk_size = _latest_message_conversations_per_statement(per_conversation_limit)
-        with self._conv_session("list_latest_message_items_for_conversations") as session:
-            for start in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[start : start + chunk_size]
-                rows.extend(
-                    session.execute(
-                        _latest_message_items_statement(len(chunk)),
-                        _latest_message_items_parameters(chunk, per_conversation_limit),
-                    ).all()
+        statements: list[tuple[Executable, dict[str, Any]]]
+        if len(unique_ids) <= _latest_message_conversations_per_statement(
+            _LATEST_MESSAGE_BRANCHES_PER_STATEMENT, per_conversation_limit
+        ):
+            statements = [
+                (
+                    _latest_message_items_statement(len(unique_ids)),
+                    _latest_message_items_parameters(unique_ids, per_conversation_limit),
                 )
-        rows = sorted(rows, key=lambda row: row.position, reverse=True)
-        decoded = self._decode_item_data_batch([row.data for row in rows])
-        for row, data_json in zip(rows, decoded, strict=True):
+            ]
+        else:
+            chunk_size = _latest_message_conversations_per_statement(
+                _LATEST_MESSAGE_CUTOFF_CONVERSATIONS_PER_STATEMENT, per_conversation_limit
+            )
+            statements = [
+                (
+                    _SELECT_LATEST_MESSAGE_ITEMS_BY_CUTOFF,
+                    _latest_message_cutoff_parameters(
+                        unique_ids[start : start + chunk_size], per_conversation_limit
+                    ),
+                )
+                for start in range(0, len(unique_ids), chunk_size)
+            ]
+        rows: list[Row[Any]] = []
+        with self._conv_session("list_latest_message_items_for_conversations") as session:
+            for statement, parameters in statements:
+                rows.extend(session.execute(statement, parameters).all())
+        # The cutoff range holds exactly the newest n only while positions stay
+        # unique per conversation, which the allocator guarantees but no
+        # constraint enforces; never return more than asked for.
+        newest_rows: list[Row[Any]] = []
+        kept_per_conversation: dict[str, int] = {}
+        for row in sorted(rows, key=lambda row: row.position, reverse=True):
+            kept = kept_per_conversation.get(row.conversation_id, 0)
+            if kept < per_conversation_limit:
+                kept_per_conversation[row.conversation_id] = kept + 1
+                newest_rows.append(row)
+        decoded = self._decode_item_data_batch([row.data for row in newest_rows])
+        for row, data_json in zip(newest_rows, decoded, strict=True):
             result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
         return result
 
