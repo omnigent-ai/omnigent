@@ -85,11 +85,14 @@ class _Server:
         self,
         *,
         refuse_transfer: bool = False,
+        lose_transfer_response: bool = False,
         items_before: list[dict[str, Any]] | None = None,
         items: list[dict[str, Any]] | None = None,
     ) -> None:
         self.calls: list[tuple[str, str, Any]] = []
         self.refuse_transfer = refuse_transfer
+        # The transfer happens but its response never arrives.
+        self.lose_transfer_response = lose_transfer_response
         # Answer to "the items just before the first rewound-away prompt"; ``None`` is unknown.
         self.items_before = items_before
         # Every item of the session, for a cut inside history a cold resume rebuilt.
@@ -121,6 +124,8 @@ class _Server:
         if request.method == "POST" and path == "/v1/sessions/conv_old/fork":
             return httpx.Response(201, json={"id": "conv_fork"})
         if request.method == "POST" and path.endswith("/transfer"):
+            if self.lose_transfer_response:
+                raise httpx.ReadTimeout("response lost", request=request)
             return httpx.Response(409 if self.refuse_transfer else 200, json={})
         return httpx.Response(200, json={})
 
@@ -671,3 +676,55 @@ async def test_items_are_forwarded_only_up_to_the_snapshot(
 
     assert posted == []
     assert result.byte_offset == snapshot_end
+
+
+@pytest.mark.asyncio
+async def test_fork_is_kept_when_the_transfer_result_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A lost transfer response may follow a transfer that happened.
+
+    Deleting the fork then would close the live terminal it now owns, so only a
+    refusal removes it.
+    """
+    new_prompt = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, reworded"},
+    }
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [new_prompt])
+    server = _Server(lose_transfer_response=True)
+
+    assert await _rotate(server, bridge_dir, state, forwarder._ForwardDedupeState()) is None
+
+    assert ("POST", "/v1/sessions/conv_fork") not in server.paths()
+    assert not any(method == "DELETE" for method, _ in server.paths())
+
+
+def test_hooks_cutoff_is_taken_before_the_transcript_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply and its Stop written between the two reads are both left for the next poll."""
+    hooks = tmp_path / "hooks.jsonl"
+    hooks.write_text("one\n", encoding="utf-8")
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("a\n", encoding="utf-8")
+    real_end = forwarder._transcript_end_offset
+
+    def end_after_stop(path: Path) -> int:
+        # Claude finishes the reply and fires Stop just as the transcript is measured.
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.write("reply\n")
+        with hooks.open("a", encoding="utf-8") as handle:
+            handle.write("stop\n")
+        return real_end(path)
+
+    monkeypatch.setattr(forwarder, "_transcript_end_offset", end_after_stop)
+
+    cutoff, end = forwarder._poll_snapshot(hooks, transcript)
+
+    # The Stop is past the cutoff, so it waits for the poll that also sees the reply.
+    assert cutoff == len("one\n")
+    assert end == transcript.stat().st_size

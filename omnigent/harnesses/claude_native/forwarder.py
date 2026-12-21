@@ -1881,10 +1881,8 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             start_at_offset=start_at_offset,
                         )
-                        # One snapshot of the transcript serves the rewind check, the
-                        # items forwarded below and the new session's cursor.
-                        snapshot_end = await asyncio.to_thread(
-                            _transcript_end_offset, transcript_path
+                        hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
+                            _poll_snapshot, bridge_dir / _HOOKS_FILE, transcript_path
                         )
                         rewind_plan = await _plan_session_rewind(
                             state=state,
@@ -1965,13 +1963,6 @@ async def forward_claude_transcript_to_session(
                         # the same poll would lose the boundary. Cursor-keyed, so
                         # the main hook phase below does not re-mint.
                         await _prescan_precompact_edges(bridge_dir, hook_state)
-                        # Claude writes a turn's reply before firing Stop, so hooks
-                        # visible before this transcript read never outrun the items
-                        # they end; later hooks wait for the next poll.
-                        hooks_file = bridge_dir / _HOOKS_FILE
-                        hooks_cutoff_byte_offset = (
-                            hooks_file.stat().st_size if hooks_file.is_file() else None
-                        )
                         state = await _forward_available_items(
                             client=client,
                             session_id=current_session_id,
@@ -4485,8 +4476,13 @@ async def _create_fork_replacement_session(
                 json={"runner_id": runner_id},
             )
             bind_resp.raise_for_status()
+    except BaseException:
+        # Nothing has moved to the fork yet, so removing it loses nothing.
+        await _discard_unplaced_fork(client, new_session_id)
+        raise
 
-        terminal_id = terminal_resource_id("claude", "main")
+    terminal_id = terminal_resource_id("claude", "main")
+    try:
         transfer_resp = await client.post(
             (
                 f"/v1/sessions/{url_component(old_session_id)}"
@@ -4495,8 +4491,12 @@ async def _create_fork_replacement_session(
             json={"target_session_id": new_session_id},
         )
         transfer_resp.raise_for_status()
-    except BaseException:
-        await _discard_unplaced_fork(client, new_session_id)
+    except httpx.HTTPStatusError as exc:
+        # Only a refusal is definitive. A timeout, dropped response or server error
+        # may follow a transfer that happened, and deleting the fork would then
+        # close the live terminal it now owns.
+        if exc.response.status_code < 500:
+            await _discard_unplaced_fork(client, new_session_id)
         raise
 
     write_active_session_id(bridge_dir, new_session_id)
@@ -9633,6 +9633,24 @@ def _hook_end_offset(bridge_dir: Path) -> int:
         ``0`` when no complete hook record exists yet.
     """
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
+
+
+def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None, int]:
+    """
+    Fix what one poll treats as already written: the hooks file, then the transcript.
+
+    Claude writes a turn's reply before firing Stop, so hooks visible by the
+    cutoff never outrun the items they end; the transcript is read after the
+    hooks so a reply and its Stop that land between the reads are both left for
+    the next poll rather than the Stop being forwarded without its reply.
+
+    :param hooks_file: The bridge's ``hooks.jsonl``.
+    :param transcript_path: Claude transcript path.
+    :returns: ``(hooks cutoff, transcript snapshot end)`` byte offsets; the
+        cutoff is ``None`` when there is no hooks file yet.
+    """
+    hooks_cutoff = hooks_file.stat().st_size if hooks_file.is_file() else None
+    return hooks_cutoff, _transcript_end_offset(transcript_path)
 
 
 def _complete_jsonl_end_offset(path: Path) -> int:
