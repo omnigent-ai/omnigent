@@ -111,7 +111,7 @@ function isSinglePathComponent(name: string): boolean {
   );
 }
 
-function friendlyDirectoryError(error: unknown): string {
+export function friendlyDirectoryError(error: unknown): string {
   const message = error instanceof Error ? error.message.toLowerCase() : "";
   if (message.includes("already exists")) {
     return "That folder already exists. Choose a different folder.";
@@ -140,7 +140,7 @@ function friendlyDirectoryError(error: unknown): string {
   return "The folder couldn’t be created. Check the host and try again.";
 }
 
-function friendlyProjectError(error: unknown): string {
+export function friendlyProjectError(error: unknown): string {
   const originalMessage = error instanceof Error ? error.message : "";
   const message = originalMessage.toLowerCase();
   if (message.includes("already exists")) {
