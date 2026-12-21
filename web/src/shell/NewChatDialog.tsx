@@ -8021,6 +8021,7 @@ function NewChatLandingContent({
     info !== "loading" &&
     info.factory_available === true &&
     isFeatureEnabled(info, "factory_home_ideas");
+  const centerNewSessionHome = showNewSessionHome && info !== "loading" && !showFactoryIdeas;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
@@ -8068,7 +8069,10 @@ function NewChatLandingContent({
           floating
             ? "flex-1"
             : showNewSessionHome
-              ? "new-session-home-content"
+              ? cn(
+                  "new-session-home-content",
+                  centerNewSessionHome && "new-session-home-content-centered",
+                )
               : !onProjectHome &&
                 "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
         )}
