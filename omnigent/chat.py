@@ -649,6 +649,17 @@ def run_attach(
     # session's host runner is online; attach never launches one. The same
     # snapshot gives the agent name + harness for an honest banner.
     info = _attach_session_info(base_url=base_url, conversation_id=conversation_id)
+    native_agent = native_coding_agent_for_wrapper_label(info.wrapper_label)
+    if native_agent is not None:
+        raise _server_setup_error(
+            f"Session {conversation_id} on {display_server_url(base_url)} runs in "
+            f"the {native_agent.display_name} terminal wrapper. `attach` only joins a "
+            "session as a co-drive client and won't start that wrapper, because it "
+            "would make this machine a host for the server (letting it read your "
+            "files and launch runners here). To resume it on this machine, run "
+            f"`{cli_invocation()} {native_agent.key} --server {base_url} "
+            f"--resume {conversation_id}`."
+        )
     if not info.runner_online:
         raise click.ClickException(
             f"Session {conversation_id} has no online runner on "
@@ -1165,11 +1176,15 @@ def _chat_with_server(
     # into the native wrapper carrying ``--server`` through. Without
     # this, the REPL renders an empty chat on top of a
     # session whose state lives in a tmux terminal it can't see.
-    if resume_conversation_id is not None and _redirect_native_resume_if_needed(
-        base_url=base_url,
-        conversation_id=resume_conversation_id,
-        auto_open_conversation=auto_open_conversation,
-        progress=progress,
+    if (
+        resume_conversation_id is not None
+        and not attach_only
+        and _redirect_native_resume_if_needed(
+            base_url=base_url,
+            conversation_id=resume_conversation_id,
+            auto_open_conversation=auto_open_conversation,
+            progress=progress,
+        )
     ):
         return
 
@@ -1370,7 +1385,7 @@ def _server_get(url: str, *, wait_out_rate_limits: bool = False, **kwargs: Any) 
     if is_loopback_url(url):
         kwargs["trust_env"] = False
     if wait_out_rate_limits:
-        return send_waiting_out_rate_limits(lambda: httpx.get(url, **kwargs))
+        return send_waiting_out_rate_limits(lambda: httpx.get(url, **kwargs), method="GET")
     return httpx.get(url, **kwargs)
 
 
@@ -1461,6 +1476,7 @@ class _AttachSessionInfo:
     runner_online: bool
     agent_name: str | None
     harness: str | None
+    wrapper_label: str | None = None
 
 
 def _attach_session_info(
@@ -1533,10 +1549,15 @@ def _attach_session_info(
         runner_online = True
     agent_name = body.get("agent_name")
     harness = body.get("harness")
+    labels = body.get("labels")
+    wrapper_label = (
+        labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) if isinstance(labels, dict) else None
+    )
     return _AttachSessionInfo(
         runner_online=runner_online,
         agent_name=agent_name if isinstance(agent_name, str) and agent_name else None,
         harness=harness if isinstance(harness, str) and harness else None,
+        wrapper_label=wrapper_label if isinstance(wrapper_label, str) else None,
     )
 
 

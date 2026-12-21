@@ -25,6 +25,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -258,7 +259,7 @@ class StuckToolCallCheck:
             reason = f"tool call: {call.name} `{call.preview}`, {minutes} min"[:256]
             self._labelled.add((workspace_id, session_id))
             await asyncio.to_thread(store.set_labels, session_id, {STUCK_LABEL_KEY: reason})
-            settings = factory_settings(project.config)
+            settings = await asyncio.to_thread(factory_settings, project.config)
             retired = retired_identities(settings)
             roles = await asyncio.to_thread(
                 self._factory.identities.list_identities, project.id, limit=IDENTITY_PAGE_MAX
@@ -335,8 +336,10 @@ class StuckToolCallCheck:
                 "[Stuck tool call] For the project's router (the Lead by default): "
                 f"session `{session_id}` has been on one tool call for "
                 f"{minutes} min with no output:\n\n{details}\n\n"
-                "If it is stuck, ask the session's owner to open its page and press Stop. "
-                "It keeps its context; then message it about what to do instead."
+                f"If it is stuck, request Stop with {FACTORY_MCP_SERVICE}__session_interrupt. "
+                "It keeps its context and interrupts queued inputs, like a person's Stop."
+                " If the tool is unavailable, ask the session's owner to open its page "
+                "and press Stop."
             )
             accepted = await self._delivery.deliver(
                 router.id,

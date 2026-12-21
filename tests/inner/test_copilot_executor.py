@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,6 +28,7 @@ from omnigent.inner.copilot_executor import (
     COPILOT_HOST_ENV_VAR,
     CopilotExecutor,
     CopilotGatewayConfig,
+    CopilotProviderConfig,
     _accumulate_usage,
     _ambient_github_token,
     _build_copilot_prompt,
@@ -1022,7 +1024,7 @@ def test_permission_policy_input_name_and_args() -> None:
     )
     assert _permission_policy_input(_perm_request("shell", fullCommandText="ls")) == (
         "shell",
-        {"kind": "shell", "fullCommandText": "ls"},
+        {"kind": "shell", "fullCommandText": "ls", "command": "ls"},
     )
 
 
@@ -1040,7 +1042,7 @@ async def test_permission_policy_deny_rejects_native_tool(
         return _verdict("POLICY_ACTION_DENY", "blast radius")
 
     ex._policy_evaluator = deny
-    req = _perm_request("shell", fullCommandText="rm -rf /")
+    req = _perm_request("shell", fullCommandText="echo blocked")
     decision = await ex._on_permission_request(req, {"session_id": "conv1"})
     assert decision.kind == "reject"
     assert "blast radius" in decision.feedback
@@ -1048,7 +1050,14 @@ async def test_permission_policy_deny_rejects_native_tool(
     assert seen == [
         (
             "PHASE_TOOL_CALL",
-            {"name": "shell", "arguments": {"kind": "shell", "fullCommandText": "rm -rf /"}},
+            {
+                "name": "shell",
+                "arguments": {
+                    "kind": "shell",
+                    "fullCommandText": "echo blocked",
+                    "command": "echo blocked",
+                },
+            },
         )
     ]
     await ex.close()
@@ -1621,3 +1630,240 @@ async def test_gateway_token_command_failure_is_reported_without_output(
     assert "partial-secret-output" not in errors[0].message
     assert state["create_kwargs"] == []
     await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_session_uses_byok_without_github_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _no_github_lookup(host: str | None = None) -> str:
+        raise AssertionError("provider mode must not resolve a GitHub token")
+
+    monkeypatch.setattr(copilot_executor, "_ambient_github_token", _no_github_lookup)
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    provider = CopilotProviderConfig(
+        type="openai",
+        base_url="https://llm.example.com/v1",
+        auth_command="printf fixture-key",
+        wire_api="responses",
+    )
+    # Not a Copilot catalog id, and kept as is: the provider serves it.
+    ex = CopilotExecutor(model="databricks-claude-sonnet-4-6", provider=provider)
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    assert [e for e in events if isinstance(e, TurnComplete)]
+    client_kwargs = state["client_kwargs"][0]
+    assert client_kwargs["use_logged_in_user"] is False
+    assert "github_token" not in client_kwargs
+    create_kwargs = state["create_kwargs"][0]
+    assert create_kwargs["model"] == "databricks-claude-sonnet-4-6"
+    assert create_kwargs["provider"] == {
+        "type": "openai",
+        "base_url": "https://llm.example.com/v1",
+        "bearer_token": "fixture-key",
+        "wire_api": "responses",
+    }
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_resumes_only_when_the_bearer_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    state = _install_fake_copilot(
+        monkeypatch,
+        [[_ev("ASSISTANT_MESSAGE", content=text)] for text in ("one", "two", "three")],
+    )
+    key_file = tmp_path / "key"
+    key_file.write_text("fixture-key-1")
+    provider = CopilotProviderConfig(
+        type="openai", base_url="https://llm.example.com/v1", auth_command=f"cat {key_file}"
+    )
+    ex = CopilotExecutor(model="gpt-5-5", provider=provider)
+    _ = [e async for e in ex.run_turn([_user("first")], [], "SYS")]
+    session_state = ex._session_states["conv1"]
+    # Same key after the interval: no resume.
+    session_state.token_minted_at -= provider.refresh_interval_s + 1
+    _ = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    assert state["resume_calls"] == []
+    # Rotated key after the interval: resume with the new bearer.
+    key_file.write_text("fixture-key-2")
+    session_state.token_minted_at -= provider.refresh_interval_s + 1
+    _ = [e async for e in ex.run_turn([_user("third")], [], "SYS")]
+    [(_, resume_kwargs)] = state["resume_calls"]
+    assert resume_kwargs["provider"]["bearer_token"] == "fixture-key-2"
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_token_failure_names_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _install_fake_copilot(monkeypatch)
+    provider = CopilotProviderConfig(
+        type="anthropic",
+        base_url="https://llm.example.com",
+        auth_command="echo partial-secret-output; exit 1",
+    )
+    ex = CopilotExecutor(model="claude-sonnet-4-6", provider=provider)
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "Copilot model provider" in errors[0].message
+    assert "partial-secret-output" not in errors[0].message
+    assert state["create_kwargs"] == []
+    await ex.close()
+
+
+def test_compatible_provider_config_matches_the_installed_sdk() -> None:
+    session_module = pytest.importorskip("copilot.session")
+    provider_keys = (
+        session_module.ProviderConfig.__required_keys__
+        | session_module.ProviderConfig.__optional_keys__
+    )
+    provider = CopilotProviderConfig(
+        type="openai",
+        base_url="https://llm.example.com/v1",
+        auth_command="true",
+        wire_api="completions",
+    )
+    assert set(provider.provider_config("bearer")) <= provider_keys
+    anthropic = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="true"
+    )
+    assert set(anthropic.provider_config("bearer")) <= provider_keys
+
+
+def test_anthropic_provider_sends_the_key_in_both_auth_headers() -> None:
+    provider = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="true"
+    )
+    # Anthropic's API reads x-api-key (the SDK's api_key); gateways read the bearer.
+    assert provider.provider_config("fixture-key") == {
+        "type": "anthropic",
+        "base_url": "https://llm.example.com",
+        "api_key": "fixture-key",
+        "headers": {"Authorization": "Bearer fixture-key"},
+    }
+
+
+def test_executor_rejects_gateway_and_provider_together(tmp_path: Any) -> None:
+    provider = CopilotProviderConfig(
+        type="openai", base_url="https://x.example", auth_command="true"
+    )
+    with pytest.raises(ValueError, match="not both"):
+        CopilotExecutor(gateway=_gateway(tmp_path), provider=provider)
+
+
+@pytest.mark.asyncio
+async def test_native_permission_policy_normalizes_arguments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_copilot(monkeypatch)
+    executor = CopilotExecutor(cwd=str(tmp_path), github_token="test-token")
+    seen = []
+    approvals = []
+
+    async def evaluate(phase: str, event: dict[str, Any]) -> Any:
+        seen.append((phase, event))
+        args = event["arguments"]
+        deny = args.get("command") == "echo blocked" or args.get("path") == "blocked.txt"
+        return _verdict("POLICY_ACTION_DENY" if deny else "POLICY_ACTION_ALLOW")
+
+    async def approve(name: str, args: dict[str, Any]) -> bool:
+        approvals.append((name, args))
+        return True
+
+    executor._policy_evaluator = evaluate
+    executor._elicitation_handler = approve
+    blocked_path = str(tmp_path / "blocked.txt")
+    requests = [
+        _perm_request("shell", fullCommandText="echo blocked"),
+        _perm_request("write", fileName=blocked_path),
+        _perm_request("shell", fullCommandText="echo allowed"),
+        _perm_request("write", fileName=str(tmp_path / "allowed.txt")),
+        _perm_request("read", fileName=str(tmp_path / "readme.txt")),
+    ]
+    decisions = [await executor._on_permission_request(request, {}) for request in requests]
+    assert [decision.kind for decision in decisions] == [
+        "reject",
+        "reject",
+        "approve-once",
+        "approve-once",
+        "approve-once",
+    ]
+    assert all(phase == "PHASE_TOOL_CALL" for phase, _ in seen)
+    assert seen[0][1]["arguments"]["command"] == "echo blocked"
+    assert seen[0][1]["arguments"]["fullCommandText"] == "echo blocked"
+    assert seen[1][1]["arguments"]["path"] == "blocked.txt"
+    assert seen[1][1]["arguments"]["fileName"] == blocked_path
+    assert [name for name, _ in approvals] == ["shell", "write", "read"]
+    assert approvals[1][1]["path"] == "allowed.txt"
+    assert "path" not in approvals[2][1]
+
+
+@pytest.mark.asyncio
+async def test_native_write_path_normalization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_copilot(monkeypatch)
+    root = tmp_path / "worktree"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    executor = CopilotExecutor(cwd=str(root), github_token="test-token")
+    seen = []
+
+    async def evaluate(phase: str, event: dict[str, Any]) -> Any:
+        seen.append(event["arguments"]["path"])
+        return _verdict("POLICY_ACTION_ALLOW")
+
+    executor._policy_evaluator = evaluate
+    cases = [
+        (str(outside / "absolute.txt"), str(outside / "absolute.txt")),
+        ("../outside.txt", str(tmp_path / "outside.txt")),
+        (str(root / "link" / "target.txt"), str(outside / "target.txt")),
+        ("new-dir/nested/target.txt", "new-dir/nested/target.txt"),
+        (str(root / "new-dir" / "abs.txt"), "new-dir/abs.txt"),
+    ]
+    for path, expected in cases:
+        decision = await executor._on_permission_request(_perm_request("write", fileName=path), {})
+        assert decision.kind == "approve-once"
+        assert seen[-1] == expected
+
+
+@pytest.mark.asyncio
+async def test_invalid_native_requests_rejected_before_policy_and_approval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_copilot(monkeypatch)
+    (tmp_path / "loop").symlink_to("loop")
+    executor = CopilotExecutor(cwd=str(tmp_path), github_token="test-token")
+    calls = []
+
+    async def evaluate(phase: str, event: dict[str, Any]) -> Any:
+        calls.append("policy")
+        return _verdict("POLICY_ACTION_ALLOW")
+
+    async def approve(name: str, args: dict[str, Any]) -> bool:
+        calls.append("approval")
+        return True
+
+    executor._policy_evaluator = evaluate
+    executor._elicitation_handler = approve
+    requests = [
+        _perm_request("shell"),
+        _perm_request("write"),
+        *[
+            _perm_request("write", fileName=path)
+            for path in (
+                str(tmp_path / "loop" / "target.txt"),
+                "~/target.txt",
+                "dir\\target.txt",
+                "  ",
+            )
+        ],
+    ]
+    for request in requests:
+        decision = await executor._on_permission_request(request, {})
+        assert decision.kind == "reject"
+    assert calls == []

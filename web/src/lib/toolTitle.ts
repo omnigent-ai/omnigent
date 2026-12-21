@@ -115,12 +115,12 @@ const FORMATTERS: Record<string, ArgFormatter> = {
     return id === null ? verbOnly("Cancel timer") : { verb: "Cancel timer:", body: id };
   },
   sys_reminder_set: (args) => {
+    const title = asString(args.title);
+    const verb = title ? `Set reminder '${title}':` : "Set reminder:";
     const at = asString(args.at);
-    if (at !== null) return { verb: "Set reminder:", body: at };
+    if (at !== null) return { verb, body: at };
     const seconds = asNumber(args.delay_seconds);
-    return seconds === null
-      ? verbOnly("Set reminder")
-      : { verb: "Set reminder:", body: `in ${seconds}s` };
+    return seconds === null ? verbOnly(verb.replace(/:$/, "")) : { verb, body: `in ${seconds}s` };
   },
 
   // Terminal multiplexer.

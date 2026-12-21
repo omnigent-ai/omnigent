@@ -21,6 +21,11 @@ def runner_authorized(
     )
 
 
+def session_turn_user(conversation: Conversation, owner: str | None) -> str | None:
+    """Resolve recorded turn attribution, falling back to the session owner."""
+    return conversation.labels.get(_TURN_ACTOR_LABEL) or owner
+
+
 def mcp_policy_actor(
     request: Request, conversation: Conversation, caller: str | None
 ) -> dict[str, str] | None:
@@ -28,7 +33,7 @@ def mcp_policy_actor(
     server-authorized runner. The cap is passed as written, so the tools refuse one they
     can't read."""
     if runner_authorized(request, conversation):
-        actor = _build_actor(conversation.labels.get(_TURN_ACTOR_LABEL) or caller)
+        actor = _build_actor(session_turn_user(conversation, caller))
         cap = conversation.labels.get(_TURN_LEVEL_CAP_LABEL)
         if cap is not None:
             actor = {**(actor or {}), LEVEL_CAP_ACTOR_KEY: cap}

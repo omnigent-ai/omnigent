@@ -284,6 +284,22 @@ describe("SharedSessionUpdates", () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ["alone", null],
+    ["leading the other tabs", {}],
+  ] as const)(
+    "watches only the server's cap of a long sidebar, its first rows, %s",
+    async (_case, environment) => {
+      // The server drops ids past its cap; sending them only grows the watch frame.
+      const sidebar = Array.from({ length: SERVER_MAX_WATCHED + 100 }, (_, index) => `s${index}`);
+      const tab = openTab(sidebar, environment);
+      await settle();
+
+      expect(tab.transport.running).toBe(true);
+      expect(tab.transport.watched).toEqual(sidebar.slice(0, SERVER_MAX_WATCHED));
+    },
+  );
+
   it("opens one socket for two tabs, watching both tabs' sessions", async () => {
     const first = openTab(["a", "b"]);
     await settle();
