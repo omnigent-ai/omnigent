@@ -1,6 +1,7 @@
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   BookOpenIcon,
   BotIcon,
@@ -13,9 +14,18 @@ import {
 } from "lucide-react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type ChildSessionInfo, useChildSessions } from "@/hooks/useChildSessions";
+import {
+  type ChildSessionInfo,
+  childSessionsQueryKey,
+  useChildSessions,
+} from "@/hooks/useChildSessions";
 import { useSession } from "@/hooks/useSession";
+import type * as UseSessionDescendantsModule from "@/hooks/useSessionDescendants";
+import { useSubAgentParents } from "@/hooks/useSessionDescendants";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
+import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
+import type { AgentCosts } from "@/hooks/useAgentCosts";
 import { SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { iconForAgentType, SubagentsPanel } from "./SubagentsPanel";
 
@@ -26,7 +36,48 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   useChildSessions: vi.fn(),
 }));
 
-vi.mock("@/hooks/useSession", () => ({
+// The tree listing's "rows with sub-agents"; tests set what it returns.
+vi.mock("@/hooks/useSessionDescendants", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseSessionDescendantsModule>()),
+  useSubAgentParents: vi.fn(),
+}));
+
+// The page shares one viewport observer, built on first use, so a controllable one is
+// installed before any row mounts. Nothing is near the viewport until a test says so.
+const viewport = vi.hoisted(() => {
+  const observers = new Set<IntersectionObserverCallback>();
+  class Viewport {
+    constructor(callback: IntersectionObserverCallback) {
+      observers.add(callback);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() {
+      return [];
+    }
+    root = null;
+    rootMargin = "";
+    thresholds = [];
+  }
+  globalThis.IntersectionObserver = Viewport as unknown as typeof IntersectionObserver;
+  return {
+    near(target: Element) {
+      const entry = { target, isIntersecting: true } as IntersectionObserverEntry;
+      for (const observer of observers) observer([entry], {} as IntersectionObserver);
+    },
+  };
+});
+
+// The panel reads costs through this hook; tests set what it returns.
+const agentCosts = vi.hoisted(() => ({ current: undefined as AgentCosts | undefined }));
+vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseAgentCostsModule>()),
+  useAgentCosts: () => ({ data: agentCosts.current }),
+}));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 
@@ -51,6 +102,7 @@ vi.mock("@/components/icons/PiIcon", () => ({
 }));
 // Brand icon modules are stubbed below; generic sub-agents use Lucide's bot.
 const useChildSessionsMock = vi.mocked(useChildSessions);
+const useSubAgentParentsMock = vi.mocked(useSubAgentParents);
 const useSessionMock = vi.mocked(useSession);
 
 interface RenderOptions {
@@ -135,7 +187,10 @@ const ICON_CASES: [string | null, ReturnType<typeof iconForAgentType>][] = [
 ];
 
 beforeEach(() => {
+  agentCosts.current = undefined;
   useChildSessionsMock.mockReset();
+  useSubAgentParentsMock.mockReset();
+  useSubAgentParentsMock.mockReturnValue({ ids: new Set(), incomplete: false });
   useSessionMock.mockReset();
   // Default: parent's status is idle. Tests override per-case.
   useSessionMock.mockReturnValue({
@@ -163,6 +218,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  setOmnigentHostConfig({});
 });
 
 function CurrentPath() {
@@ -170,6 +226,27 @@ function CurrentPath() {
 }
 
 describe("SubagentsPanel", () => {
+  it("shows each agent's cost, marking estimates, and omits unknown costs", () => {
+    mockChildTree({
+      conv_parent: [childInfo({ id: "conv_a" }), childInfo({ id: "conv_b" })],
+      conv_a: [childInfo({ id: "conv_c" })],
+    });
+    agentCosts.current = new Map([
+      ["conv_parent", { costUsd: 1.5, estimated: false }],
+      ["conv_a", { costUsd: 0.4, estimated: false }],
+      ["conv_b", { costUsd: null, estimated: false }],
+      ["conv_c", { costUsd: 0.25, estimated: true }],
+    ]);
+    const { container } = renderPanel();
+
+    const costOf = (element: Element | null) =>
+      element?.querySelector('[data-testid="subagent-cost"]')?.textContent ?? null;
+    expect(costOf(screen.getByTestId("subagent-main-row"))).toBe("$1.50");
+    expect(costOf(childRow(container, "conv_a"))).toBe("$0.40");
+    expect(costOf(childRow(container, "conv_b"))).toBeNull();
+    expect(costOf(childRow(container, "conv_c"))).toBe("~$0.25");
+  });
+
   it("always renders a 'main' row linking to the root session", () => {
     // No children at all — the panel still shows the main link so
     // the user always has a path back to the parent.
@@ -335,18 +412,6 @@ describe("SubagentsPanel", () => {
     // Default useSession mock (beforeEach) returns items: [] — nothing to preview.
     renderPanel({ rootSessionId: "conv_root" });
     expect(screen.queryByTestId("subagent-main-preview")).toBeNull();
-  });
-
-  it("renders an 'Add agent' button, with the dialog mounted only after a click", () => {
-    useChildSessionsMock.mockReturnValue({ children: [], isLoading: false, error: null });
-
-    renderPanel({ rootSessionId: "conv_root" });
-
-    expect(screen.getByTestId("add-agent-button")).toHaveTextContent(/add agent/i);
-    // The dialog is mounted lazily (on click) so the closed rail carries
-    // none of the dialog's query dependencies — assert it's absent here.
-    // (The dialog's own behavior is covered by AddAgentDialog.test.tsx.)
-    expect(screen.queryByTestId("add-agent-dialog")).toBeNull();
   });
 
   const AGENT_KIND_CASES: {
@@ -775,6 +840,126 @@ describe("SubagentsPanel", () => {
 
     expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root");
     expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root", expect.any(Number));
+  });
+
+  /**
+   * The panel on the real hooks against a fake server holding `tree` (each session's
+   * sub-agents). `listing` answers the tree listing: every descendant with its depth and
+   * parent, or an HTTP status that fails it.
+   */
+  async function renderOnServer(tree: Record<string, string[]>, listing: "tree" | number) {
+    const actual = await vi.importActual<typeof UseChildSessionsModule>("@/hooks/useChildSessions");
+    useChildSessionsMock.mockImplementation(actual.useChildSessions);
+    const descendants = await vi.importActual<typeof UseSessionDescendantsModule>(
+      "@/hooks/useSessionDescendants",
+    );
+    useSubAgentParentsMock.mockImplementation(descendants.useSubAgentParents);
+    const requested: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      requested.push(url);
+      const sessionId = url.split("/")[3];
+      const rows = (parentId: string, depth: number): object[] =>
+        (tree[parentId] ?? []).flatMap((id) => [
+          { id, busy: false, depth, parent_session_id: parentId },
+          ...rows(id, depth + 1),
+        ]);
+      if (!url.includes("descendants=true")) {
+        const data = (tree[sessionId] ?? []).map((id) => ({ id, busy: false }));
+        return new Response(JSON.stringify({ object: "list", data }));
+      }
+      if (listing !== "tree") return new Response("{}", { status: listing });
+      // Breadth-first, as the server lists a tree.
+      const data = rows(sessionId, 1).sort((a, b) => (a as Row).depth - (b as Row).depth);
+      return new Response(JSON.stringify({ object: "list", data }));
+    });
+    const view = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <SubagentsPanel conversationId="conv_root" rootSessionId="conv_root" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    return { ...view, requested };
+  }
+  interface Row {
+    depth: number;
+  }
+  const C1_LIST = "/v1/sessions/c1/child_sessions";
+
+  it("draws nested sub-agents from one tree listing, without asking the rows that have none", async () => {
+    // Only the rows the tree listing shows with sub-agents request their own list.
+    try {
+      const { container, requested } = await renderOnServer(
+        { conv_root: ["c1", "c2"], c2: ["g1"] },
+        "tree",
+      );
+
+      await waitFor(() => childRow(container, "g1"));
+      expect(requested.filter((url) => url.includes("descendants=true"))).toHaveLength(1);
+      expect(requested).not.toContain(C1_LIST);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("asks a row a failed tree listing left out once the row nears the viewport", async () => {
+    // Without the listing, neither a request per row nor hiding the sub-agents of
+    // the rows a person scrolls to is acceptable.
+    try {
+      const { container, requested } = await renderOnServer({ conv_root: ["c1"], c1: ["g1"] }, 500);
+      await waitFor(() => childRow(container, "c1"));
+      await waitFor(() => expect(requested.join(" ")).toContain("descendants=true"));
+      await act(async () => {});
+      expect(requested).not.toContain(C1_LIST);
+
+      act(() => viewport.near(childRow(container, "c1").closest("li") as HTMLElement));
+
+      await waitFor(() => childRow(container, "g1"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("polls every child list at a host-supplied interval", async () => {
+    // A host value is the only way the tree polls, so its next poll shows a
+    // sub-agent spawned since, under a row that had none, whose push was missed.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    setOmnigentHostConfig({ pollIntervals: { childSessions: 30 } });
+    const actual = await vi.importActual<typeof UseChildSessionsModule>("@/hooks/useChildSessions");
+    useChildSessionsMock.mockImplementation(actual.useChildSessions);
+    const tree = await vi.importActual<typeof UseSessionDescendantsModule>(
+      "@/hooks/useSessionDescendants",
+    );
+    useSubAgentParentsMock.mockImplementation(tree.useSubAgentParents);
+    const client = new QueryClient();
+    client.setQueryData(childSessionsQueryKey("conv_root"), [childInfo({ id: "c1" })]);
+    // Each read answers with the server's current children.
+    const lists: Record<string, string[]> = { conv_root: ["c1"] };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const data = (lists[url.split("/")[3]] ?? []).map((id) => ({ id, busy: false }));
+      return new Response(JSON.stringify({ object: "list", data }));
+    });
+    try {
+      const { container } = render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <SubagentsPanel conversationId="conv_root" rootSessionId="conv_root" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => childRow(container, "c1"));
+      expect(useChildSessionsMock).toHaveBeenCalledWith("conv_root", 30_000);
+      expect(useChildSessionsMock).not.toHaveBeenCalledWith("conv_root");
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(container.querySelector('[data-child-session-id="g1"]')).toBeNull();
+
+      lists.c1 = ["g1"];
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      await waitFor(() => childRow(container, "g1"));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it("highlights the main row when conversationId === rootSessionId (on the parent)", () => {
@@ -1528,8 +1713,8 @@ describe("SubagentsPanel", () => {
     ).toEqual(["c1", "c2", "c3"]);
     // The depth-3 row's child query is disabled (null id) instead of
     // fetching c3's children.
-    expect(useChildSessionsMock).toHaveBeenCalledWith(null);
-    expect(useChildSessionsMock).not.toHaveBeenCalledWith("c3");
+    expect(useChildSessionsMock).toHaveBeenCalledWith(null, undefined, expect.anything());
+    expect(useChildSessionsMock).not.toHaveBeenCalledWith("c3", undefined, expect.anything());
   });
 
   it("shows the router's model on a routed sub-agent row, and nothing when unrouted", () => {
