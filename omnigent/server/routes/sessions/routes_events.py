@@ -218,6 +218,7 @@ from omnigent.server.routes._sessions.common import (
     _session_active_response_cache,
     _session_last_applied_intake,
     _session_mcp_startup_cache,
+    _session_native_opener_receipts,
     _session_native_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -1625,17 +1626,33 @@ def register_events_routes(
             )
             native_opener = _session_native_response_opener_cache.get(session_id)
             if (
-                body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
-                and request.headers.get("X-Omnigent-Turn-Id")
-                and native_opener is not None
+                native_opener is not None
                 and native_opener[1] is not None
-                and request.headers.get("X-Omnigent-Turn-Id") == native_opener[0]
                 and _session_active_response_cache.get(session_id) == native_opener[0]
                 and _session_status_cache.get(session_id) in {"running", "waiting"}
-                and result.get("item_id") == native_opener[1]
+                and (
+                    (
+                        body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
+                        and request.headers.get("X-Omnigent-Turn-Id") == native_opener[0]
+                        and result.get("item_id") == native_opener[1]
+                    )
+                    or (
+                        body.type == _EXTERNAL_SESSION_STATUS_TYPE
+                        and body.data.get("response_id") == native_opener[0]
+                    )
+                )
             ):
                 response.headers["X-Omnigent-Turn-Id"] = native_opener[0]
                 response.headers["X-Omnigent-Turn-Item-Id"] = native_opener[1]
+            elif (
+                body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
+                and (receipt_state := _session_native_opener_receipts.get(session_id)) is not None
+                and receipt_state.enabled()
+                and (request.headers.get("X-Omnigent-Turn-Id"), result.get("item_id"))
+                in receipt_state.receipts
+            ):
+                response.headers["X-Omnigent-Turn-Id"] = request.headers["X-Omnigent-Turn-Id"]
+                response.headers["X-Omnigent-Turn-Pending-Item-Id"] = str(result["item_id"])
             return result
 
     router.include_router(event_router)
@@ -5072,6 +5089,11 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        factory_live = (
+            await session_sender_context(request.app, conv)
+            if not _has_runner_created_by_authority(request, conv)
+            else None
+        )
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5100,9 +5122,9 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
+            factory_live=factory_live,
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
-            sender_context=not _has_runner_created_by_authority(request, conv)
-            and await session_sender_context(request.app, conv),
+            sender_context=bool(factory_live),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

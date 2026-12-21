@@ -14,6 +14,7 @@ import re
 import time
 import weakref
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
@@ -749,6 +750,56 @@ _session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]
 _session_native_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
     WorkspaceScopedCache()
 )
+
+
+@dataclass
+class _NativeOpenerReceipts:
+    """Bounded proof candidates plus the owning Factory runtime's live, query-free gate."""
+
+    enabled: Callable[[], bool]
+    receipts: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=16))
+
+
+# Eligible receipt IDs survive status/receipt reordering, bounded to 16 per 1024 sessions.
+_session_native_opener_receipts: WorkspaceScopedCache[str, _NativeOpenerReceipts] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=1024))
+)
+
+
+def _reconcile_native_response_opener(
+    session_id: str, response_id: str | None = None, item_id: str | None = None
+) -> tuple[str, str | None] | None:
+    """Join an eligible persisted receipt to the authoritative live native identity."""
+    native = _session_native_response_opener_cache.get(session_id)
+    if native is None:
+        return None
+    state = _session_native_opener_receipts.get(session_id)
+    if state is None or not state.enabled():
+        return None
+    receipts = state.receipts
+    if response_id and item_id and len(response_id) <= 256 and len(item_id) <= 256:
+        if (response_id, item_id) not in receipts:
+            receipts.append((response_id, item_id))
+    if (
+        not native[0]
+        or _session_active_response_cache.get(session_id) != native[0]
+        or _session_status_cache.get(session_id) not in {"running", "waiting"}
+    ):
+        return None
+    if native[1] is not None:
+        return native
+    candidates = [item for turn, item in receipts or () if turn == native[0]]
+    if len(candidates) != 1:
+        return None
+    item = candidates[0]
+    _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16)).append(item)
+    if _session_response_opener_cache.get(session_id) == (native[0], None):
+        _session_response_opener_cache.pop(session_id, None)
+    _record_response_opener(session_id, native[0], item)
+    if _session_response_opener_cache.get(session_id) == (native[0], item):
+        native = _session_native_response_opener_cache[session_id] = (native[0], item)
+        return native
+    return None
 
 
 def _record_response_opener(session_id: str, response_id: str, item_id: str | None) -> None:

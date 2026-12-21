@@ -6802,7 +6802,12 @@ async def _post_external_conversation_item(
                 ) and bool(resp.headers.get("X-Omnigent-Turn-Id"))
                 observe(
                     session_id,
-                    "native_receipt" if verified_receipt else "native_receipt_unverified",
+                    "native_receipt"
+                    if verified_receipt
+                    else "native_receipt_pending"
+                    if resp.headers.get("X-Omnigent-Turn-Pending-Item-Id")
+                    and resp.headers.get("X-Omnigent-Turn-Pending-Item-Id") == reply.get("item_id")
+                    else "native_receipt_unverified",
                     {
                         **(receipt or {}),
                         "persisted_item_id": reply.get("item_id"),

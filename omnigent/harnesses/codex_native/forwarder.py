@@ -9809,7 +9809,13 @@ async def _post_external_item(
                     ) and bool(response.headers.get("X-Omnigent-Turn-Id"))
                     observe(
                         session_id,
-                        "native_receipt" if verified_receipt else "native_receipt_unverified",
+                        "native_receipt"
+                        if verified_receipt
+                        else "native_receipt_pending"
+                        if response.headers.get("X-Omnigent-Turn-Pending-Item-Id")
+                        and response.headers.get("X-Omnigent-Turn-Pending-Item-Id")
+                        == reply.get("item_id")
+                        else "native_receipt_unverified",
                         {
                             "persisted_item_id": reply.get("item_id"),
                             "response_id": response.headers.get("X-Omnigent-Turn-Id"),
@@ -9871,7 +9877,19 @@ async def _post_status(
         )
     _log_failed_session_event_post("external_session_status", response)
     if response is not None and response.status_code < 400:
-        observe(session_id, "native_status", data)
+        observe(
+            session_id,
+            "native_status",
+            {
+                **data,
+                **(
+                    {"persisted_item_id": response.headers["X-Omnigent-Turn-Item-Id"]}
+                    if response.headers.get("X-Omnigent-Turn-Id") == response_id
+                    and response.headers.get("X-Omnigent-Turn-Item-Id")
+                    else {}
+                ),
+            },
+        )
     return response is not None and response.status_code < 400
 
 

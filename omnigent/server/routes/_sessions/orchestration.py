@@ -279,12 +279,14 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_mirror_locks,
     _native_popup_forward_tasks,
+    _NativeOpenerReceipts,
     _next_status_intake,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
     _policy_evaluation_locks,
     _pushed_model_options_cache,
     _recent_mirrored_tool_calls,
+    _reconcile_native_response_opener,
     _record_response_opener,
     _RelayHandle,
     _RelayStatusSnapshot,
@@ -302,6 +304,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_native_opener_receipts,
     _session_native_response_opener_cache,
     _session_response_opener_cache,
     _session_sandbox_status_cache,
@@ -4144,42 +4147,32 @@ async def _persist_external_conversation_item_unlocked(
         )
         raise
     persisted = persisted_items[len(skipped_new_items)]
-    if persisted.deduplicated:
-        # A re-post of an already-committed item: nothing new to render or
-        # title. Every pending entry consumed above belongs to a LATER user
-        # message.
-        _restore_drained_inputs(
-            session_id, [*skipped_pending, *uncertain_pending, *held_older], drained
-        )
-        await record_claude_subagent_return(session_id, persisted, conversation_store)
-        return persisted.id
     # Exact authored receipts enter the same allowlist as persist-before-forward inputs.
     if (
         opening_response_id
-        and _session_active_response_cache.get(session_id) == opening_response_id
-        and _session_status_cache.get(session_id) in {"running", "waiting"}
-        and _session_native_response_opener_cache.get(session_id, (None, None))[0]
-        == opening_response_id
         and drained is not None
         and drained.opener_eligible
         and not drained.uncertain
         and not drained.interrupted
         and match_method in {"normalized_text", "attachment_normalized_text"}
+        and (not persisted.deduplicated or drained.stable_id == persisted.id)
         and persisted.created_by
         and isinstance(persisted.data, MessageData)
         and not persisted.data.is_meta
     ):
-        forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
-        forwarded_ids.append(persisted.id)
-        _record_response_opener(session_id, opening_response_id, persisted.id)
-        if _session_response_opener_cache.get(session_id) == (
-            opening_response_id,
-            persisted.id,
-        ):
-            _session_native_response_opener_cache[session_id] = (
-                opening_response_id,
-                persisted.id,
-            )
+        _reconcile_native_response_opener(session_id, opening_response_id, persisted.id)
+    if persisted.deduplicated:
+        # A saved input's exact echo may establish proof without appending another item.
+        saved_echo = drained is not None and drained.stable_id == persisted.id
+        _restore_drained_inputs(
+            session_id,
+            [*skipped_pending, *uncertain_pending, *held_older],
+            None if saved_echo else drained,
+        )
+        if saved_echo:
+            _release_drained_inputs(session_id, [drained])
+        await record_claude_subagent_return(session_id, persisted, conversation_store)
+        return persisted.id
     # Landed: the drained entries are settled (uncertain ones leave without a
     # record — their mirror may already have been attributed by position);
     # older messages a slash command jumped over are still on their way and
@@ -9435,7 +9428,7 @@ async def _record_turn_actor(
     created_by: str | None,
     *,
     user_authored: bool,
-    factory_live: bool = False,
+    factory_live: bool | None = None,
     factory: FactoryRuntime | None = None,
 ) -> None:
     """Preserve a live Factory turn's actor across non-person inputs."""
@@ -9444,14 +9437,13 @@ async def _record_turn_actor(
     if (
         not user_authored
         and _session_status_cache.get(conv.id, conv.live_status) in _MID_TURN_STATUSES
+        and conv.project_id is not None
+        and factory is not None
+        and factory.may_be_enabled()
         and (
             factory_live
-            or (
-                conv.project_id is not None
-                and factory is not None
-                and factory.may_be_enabled()
-                and await asyncio.to_thread(factory.session_events_open, conv.project_id)
-            )
+            if factory_live is not None
+            else await asyncio.to_thread(factory.session_events_open, conv.project_id)
         )
     ):
         return
@@ -9478,6 +9470,7 @@ async def _forward_event_to_runner(
     *,
     user_authored: bool,
     factory: FactoryRuntime | None,
+    factory_live: bool | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9642,7 +9635,12 @@ async def _forward_event_to_runner(
     # Queued person inputs can still change the fallback label before acceptance;
     # verified opener proof takes precedence over it while the previous turn runs.
     await _record_turn_actor(
-        conversation_store, conv, created_by, user_authored=user_authored, factory=factory
+        conversation_store,
+        conv,
+        created_by,
+        user_authored=user_authored,
+        factory=factory,
+        factory_live=factory_live,
     )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
@@ -10441,6 +10439,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory: FactoryRuntime | None,
     sender_context: bool = False,
     user_authored: bool = False,
+    factory_live: bool | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10816,18 +10815,26 @@ async def _dispatch_session_event_to_runner_impl(
                 and factory is not None
                 and conv.project_id is not None
                 and factory.may_be_enabled()
-                and await asyncio.to_thread(factory.session_events_open, conv.project_id)
+                and (
+                    factory_live
+                    if factory_live is not None
+                    else await asyncio.to_thread(factory.session_events_open, conv.project_id)
+                )
             ):
                 # Pane statuses must establish native identity before replacing lifecycle tracking.
                 _session_native_response_opener_cache.setdefault(session_id, ("", None))
+                _session_native_opener_receipts.setdefault(
+                    session_id, _NativeOpenerReceipts(factory.may_be_enabled)
+                )
                 await _record_turn_actor(
                     conversation_store,
                     conv,
                     created_by,
                     user_authored=user_authored,
                     factory_live=True,
+                    factory=factory,
                 )
-                if pending_id is not None and startup_input is None and user_authored:
+                if pending_id is not None and user_authored:
                     pending_inputs.mark_opener_eligible(session_id, pending_id)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
@@ -10947,6 +10954,7 @@ async def _dispatch_session_event_to_runner_impl(
         sender_context=sender_context,
         user_authored=user_authored and (startup_input is None or startup_input.user_authored),
         factory=factory,
+        factory_live=factory_live,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -11137,6 +11145,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_active_response_cache.pop(session_id, None)
     _session_response_opener_cache.pop(session_id, None)
     _session_native_response_opener_cache.pop(session_id, None)
+    _session_native_opener_receipts.pop(session_id, None)
     _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
@@ -12191,6 +12200,9 @@ async def _relay_runner_stream_once(
                                     )
                                 else:
                                     continue
+                            previous_native_opener = _session_native_response_opener_cache.get(
+                                session_id
+                            )
                             _publish_status(
                                 session_id,
                                 status,
@@ -12228,6 +12240,35 @@ async def _relay_runner_stream_once(
                                     event.get("background_agents")
                                 ),
                             )
+                            native_opener = _session_native_response_opener_cache.get(session_id)
+                            if (
+                                native_opener is not None
+                                and native_opener[1] is not None
+                                and native_opener != previous_native_opener
+                                and status in {"running", "waiting"}
+                                and (
+                                    receipt_state := _session_native_opener_receipts.get(
+                                        session_id
+                                    )
+                                )
+                                is not None
+                                and receipt_state.enabled()
+                            ):
+                                try:
+                                    await runner_client.post(
+                                        f"/v1/sessions/{session_id}/events",
+                                        json={
+                                            "type": "native_turn_opener_receipt",
+                                            "response_id": native_opener[0],
+                                            "persisted_item_id": native_opener[1],
+                                        },
+                                    )
+                                except httpx.HTTPError:
+                                    _logger.warning(
+                                        "Could not acknowledge native opener for session=%s",
+                                        session_id,
+                                        exc_info=True,
+                                    )
                         if status == "running":
                             text_acc.clear()
                             # A new turn invalidates any deny marker a prior

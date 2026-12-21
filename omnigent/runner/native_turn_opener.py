@@ -27,6 +27,9 @@ class _OpeningInput:
     user_authored: bool = False
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     item_id: str | None = None
+    pending_item_id: str | None = None
+    acknowledged_item_id: str | None = None
+    receipt_resolved: bool = False
     native_response_id: str | None = None
     path: str | None = None
     offset: int | None = None
@@ -101,11 +104,21 @@ class NativeTurnOpeners:
         if status in {"running", "waiting"} and (
             current is None or (current.ended and not same_id_resume)
         ):
-            self.forget(session_id)
+            submitted = self._submitted.get(session_id)
+            if submitted is not None and current is not None and current in submitted:
+                self._submitted[session_id] = deque(
+                    list(submitted)[submitted.index(current) + 1 :], maxlen=16
+                )
             response_id = f"native_{uuid4().hex}"
-            self.observe(
-                session_id, "native_status", {"status": status, "response_id": response_id}
+            replacement = self._turns[session_id] = _OpeningInput(
+                [],
+                response_id,
+                native_response_id=response_id,
+                path=current.path if current else None,
+                offset=current.offset if current else None,
+                boundary=current.boundary if current else None,
             )
+            replacement.ready.set()
             return response_id
         response_id = (
             current.native_response_id
@@ -160,6 +173,13 @@ class NativeTurnOpeners:
             or not isinstance(response_id, str)
         ):
             return {}
+        if current.native_response_id is None:
+            active = self._turns.get(session_id)
+            current.native_response_id = (
+                active.native_response_id
+                if active is not None and not active.ended and not active.content
+                else response_id
+            )
         return {"X-Omnigent-Turn-Id": current.native_response_id or response_id}
 
     def observe(self, session_id: str, kind: str, evidence: Mapping[str, object]) -> None:
@@ -176,6 +196,30 @@ class NativeTurnOpeners:
             )
             current.ready.set()
         if current is None:
+            return
+        if kind == "native_opener_verified":
+            item_id = evidence.get("persisted_item_id")
+            response_id = evidence.get("response_id")
+            if not isinstance(response_id, str) or not response_id:
+                return
+            candidates = [
+                entry
+                for entry in self._submitted.get(session_id, ())
+                if entry.native_response_id == response_id
+            ]
+            target = (
+                current
+                if current.native_response_id == response_id
+                else (candidates[0] if len(candidates) == 1 else None)
+            )
+            if isinstance(item_id, str) and len(item_id) <= 256 and target is not None:
+                target.acknowledged_item_id = item_id
+                if item_id == target.pending_item_id:
+                    target.item_id = item_id
+                    target.pending_item_id = None
+                    target.receipt_resolved = True
+                    if not target.status_pending:
+                        target.ready.set()
             return
         if kind == "claude_boundary":
             if (
@@ -215,11 +259,13 @@ class NativeTurnOpeners:
                 current.ready.set()
             elif evidence.get("status") == "failed":
                 self.forget(session_id)
-            if current.item_id is not None:
+            self.observe(session_id, "native_opener_verified", evidence)
+            if current.item_id is not None or current.receipt_resolved:
                 current.ready.set()
             return
         if kind == "native_receipt_unverified":
             if self._receipt_input(session_id, evidence) is current:
+                current.receipt_resolved = True
                 current.ready.set()
             elif isinstance(content := evidence.get("content"), list):
                 submitted = self._submitted.get(session_id, ())
@@ -229,7 +275,7 @@ class NativeTurnOpeners:
                 if len(matched) == 1:
                     self._submitted[session_id].remove(matched[0])
             return
-        if kind != "native_receipt":
+        if kind not in {"native_receipt", "native_receipt_pending"}:
             return
         content = evidence.get("content")
         item_id = input_attributes(evidence).get("persisted_item_id")
@@ -244,12 +290,23 @@ class NativeTurnOpeners:
         if matched is None or matched.native_response_id not in (None, response_id):
             return
         if matched is not current:
-            self.forget(session_id)
+            current.ended = True
+            current.ready.set()
             self._turns[session_id] = current = matched
-            self._submitted[session_id] = deque([matched], maxlen=16)
+            submitted = self._submitted[session_id]
+            self._submitted[session_id] = deque(
+                list(submitted)[submitted.index(matched) :], maxlen=16
+            )
         if matched is not current or current.item_id is not None:
             return
-        current.item_id = item_id
+        if kind == "native_receipt" or current.acknowledged_item_id == item_id:
+            current.item_id = item_id
+            current.pending_item_id = None
+            current.receipt_resolved = True
+        else:
+            current.pending_item_id = item_id
+            current.ready.clear()
+        current.native_response_id = current.native_response_id or response_id
         current.response_id = current.native_response_id or response_id
         path, offset = evidence.get("path"), evidence.get("offset")
         current.path = path if isinstance(path, str) else None
@@ -262,7 +319,7 @@ class NativeTurnOpeners:
             or boundary_anchor <= current.offset
         ):
             current.boundary = None
-        if not current.status_pending:
+        if not current.status_pending and current.receipt_resolved:
             current.ready.set()
 
     async def context(self, session_id: str, *, timeout_s: float = 0) -> McpTurnContext | None:

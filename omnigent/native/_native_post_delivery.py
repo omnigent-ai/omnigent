@@ -246,7 +246,19 @@ async def post_external_session_status(
     )
     resp.raise_for_status()
 
-    observe(session_id, "native_status", data)
+    observe(
+        session_id,
+        "native_status",
+        {
+            **data,
+            **(
+                {"persisted_item_id": resp.headers["X-Omnigent-Turn-Item-Id"]}
+                if resp.headers.get("X-Omnigent-Turn-Id") == response_id
+                and resp.headers.get("X-Omnigent-Turn-Item-Id")
+                else {}
+            ),
+        },
+    )
 
 
 async def post_session_event_with_retry(

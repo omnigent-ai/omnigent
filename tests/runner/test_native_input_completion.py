@@ -94,6 +94,13 @@ async def test_native_opener_without_a_saved_receipt_times_out():
     # Later writes in the same turn don't wait again for a receipt that never came.
     assert await asyncio.wait_for(openers.context("session", timeout_s=30), 1) is None
     openers.forget("session")
+    openers.submit("session", "next-delivery", {"content": content, "user_authored": True})
+    openers.observe("session", "native_receipt_unverified", {"content": content})
+    openers.observe("session", "native_status_pending", {"status": "running"})
+    openers.observe(
+        "session", "native_status", {"status": "running", "response_id": "native-turn"}
+    )
+    assert await asyncio.wait_for(openers.context("session", timeout_s=30), 0.1) is None
     assert await openers.context("session") is None
 
 
@@ -103,15 +110,14 @@ async def test_native_opener_waits_for_an_in_flight_native_status(response_id):
     openers = NativeTurnOpeners()
     content = [{"type": "input_text", "text": "Open the turn"}]
     openers.submit("session", "delivery", {"content": content, "user_authored": True})
-    openers.observe(
-        "session",
-        "native_receipt",
-        {
-            "content": content,
-            "response_id": "native-first",
-            "persisted_item_id": "a" * 32,
-        },
-    )
+    receipt = {
+        "content": content,
+        "response_id": "native-first",
+        "persisted_item_id": "a" * 32,
+    }
+    openers.receipt_headers("session", receipt)
+    openers.observe("session", "native_opener_verified", receipt)
+    openers.observe("session", "native_receipt_pending", receipt)
     openers.observe(
         "session", "native_status", {"status": "running", "response_id": "native-first"}
     )
@@ -162,6 +168,7 @@ async def test_native_opener_keeps_a_stop_that_arrives_before_the_opening_receip
     following = [{"type": "input_text", "text": "Next person's turn"}]
     boundary = {"path": "transcript.jsonl", "anchor": 20}
     openers.submit("session", "delivery-first", {"content": opening, "user_authored": True})
+    openers.submit("session", "delivery-next", {"content": following, "user_authored": True})
     if stop_before_receipt:
         openers.observe("session", "claude_boundary", boundary)
         openers.observe("session", "native_status", {"status": "idle", "turn_completed": True})
@@ -178,7 +185,8 @@ async def test_native_opener_keeps_a_stop_that_arrives_before_the_opening_receip
     )
     if not stop_before_receipt:
         openers.observe("session", "claude_boundary", boundary)
-    openers.submit("session", "delivery-next", {"content": following, "user_authored": True})
+        openers.pane_status("session", "idle")
+    response_id = openers.pane_status("session", "running")
     receipt = {
         "content": following,
         "persisted_item_id": "b" * 32,
@@ -187,10 +195,13 @@ async def test_native_opener_keeps_a_stop_that_arrives_before_the_opening_receip
         "offset": 30,
         "boundaries": [{**boundary, "next_input_offset": 30}],
     }
-    assert openers.receipt_headers("session", receipt) == {"X-Omnigent-Turn-Id": "native-next"}
+    assert openers.receipt_headers("session", receipt) == {"X-Omnigent-Turn-Id": response_id}
+    receipt["response_id"] = response_id
     openers.observe("session", "native_receipt", receipt)
     context = await openers.context("session")
     assert context is not None and context.opening_item_id == "b" * 32
+    openers.submit("session", "steering-delivery", {"content": opening, "user_authored": True})
+    assert await openers.context("session") == context
 
 
 @pytest.mark.asyncio

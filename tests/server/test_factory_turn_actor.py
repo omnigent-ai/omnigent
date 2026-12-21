@@ -31,6 +31,7 @@ from omnigent.runtime import pending_inputs
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import (
+    _runner_relay_tasks,
     _session_active_response_cache,
     _session_forwarded_input_ids,
     _session_native_response_opener_cache,
@@ -38,6 +39,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes._sessions.orchestration import (
+    _cancel_runner_relays,
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
     _relay_runner_stream_once,
@@ -66,6 +68,7 @@ from tests.runner.conftest import (
     _sse,
 )
 from tests.runner.test_comment_relay import _launch_bridged, _switch_app
+from tests.server.helpers import register_test_runner
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     _agent_in,
@@ -114,19 +117,21 @@ async def _deliver_runner_events(
     store: SqlAlchemyConversationStore,
     session_id: str,
     events: list[dict[str, Any]],
+    *,
+    runner: httpx.AsyncClient | None = None,
 ) -> None:
     payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and runner is not None:
+            return await runner.post(request.url.path, json=json.loads(request.content))
+        return httpx.Response(200, text=payload, headers={"content-type": "text/event-stream"})
+
     async with httpx.AsyncClient(
         base_url="http://runner",
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200,
-                text=payload,
-                headers={"content-type": "text/event-stream"},
-            )
-        ),
-    ) as runner:
-        await _relay_runner_stream_once(session_id, runner, store)
+        transport=httpx.MockTransport(respond),
+    ) as relay_runner:
+        await _relay_runner_stream_once(session_id, relay_runner, store)
 
 
 @pytest.mark.asyncio
@@ -642,9 +647,21 @@ async def turn_session(request: pytest.FixtureRequest, client_for: Any, db_uri: 
     conversation = store.get_conversation(session_id)
     assert conversation is not None
     app.state.tunnel_registry = {conversation.runner_id: object()}
+
+    class Heartbeats(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            await asyncio.Future()
+
     async with httpx.AsyncClient(
         base_url="http://runner.example.com",
-        transport=httpx.MockTransport(lambda request: httpx.Response(202, json={"queued": True})),
+        transport=httpx.MockTransport(
+            lambda request: (
+                httpx.Response(200, stream=Heartbeats())
+                if request.method == "GET"
+                else httpx.Response(202, json={"queued": True})
+            )
+        ),
     ) as runner:
         case = SimpleNamespace(
             client=client,
@@ -655,9 +672,12 @@ async def turn_session(request: pytest.FixtureRequest, client_for: Any, db_uri: 
             app=app,
             runner=runner,
             delivered=asyncio.Event(),
+            db_uri=db_uri,
         )
 
         async def forward(event, author, *, person=True, context=None):
+            if context is not None:
+                case.conversation = store.get_conversation(session_id)
             result = await _dispatch_session_event_to_runner_impl(
                 session_id,
                 case.conversation,
@@ -688,6 +708,10 @@ async def turn_session(request: pytest.FixtureRequest, client_for: Any, db_uri: 
             yield case
         finally:
             await inputs.shutdown()
+            relay = _runner_relay_tasks.get(session_id)
+            _cancel_runner_relays([session_id])
+            if relay is not None:
+                await asyncio.gather(relay.task, return_exceptions=True)
             _relinquish_session_live_state(session_id)
             _publish_status(session_id, "idle", persist_live_status=False)
 
@@ -772,18 +796,32 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
         assert not store.get_item(session_id, saved.id).data.startup_options.user_authored
         assert await inputs.deliver_pending(case.app, session_id)
     else:
-        assert (
-            await deliver_turn_result(
-                case.app,
-                inputs,
-                case.conversation,
-                "Another person's notification",
-                user_id=ALICE,
-                stable_id=uuid.uuid4().hex,
-                factory_delivery=True,
+        runner_id = case.conversation.runner_id
+        case.app.state.tunnel_registry = case.app.state.runner_router._registry
+        register_test_runner(case.app, runner_id, harnesses=["claude-sdk"], owner=ALICE)
+        case.app.state.runner_router._clients[runner_id] = case.runner
+
+        async def routed_send(event, author, *, context):
+            return await case.app.state.session_inputs.dispatch(context, session_id, event)
+
+        case.send = routed_send
+        with recorded_statements(case.db_uri, own_work_only=True) as statements:
+            assert (
+                await deliver_turn_result(
+                    case.app,
+                    inputs,
+                    case.conversation,
+                    "Another person's notification",
+                    user_id=ALICE,
+                    stable_id=uuid.uuid4().hex,
+                    factory_delivery=True,
+                )
+                == "delivering"
             )
-            == "delivering"
-        )
+            await asyncio.wait_for(case.delivered.wait(), 10)
+            await poll_until_async(lambda: not inputs._drains, timeout_s=10)
+        project_reads = [sql for sql in statements if "FROM projects" in sql]
+        assert len(project_reads) == 1, project_reads
     if kind != "scheduled":
         await asyncio.wait_for(case.delivered.wait(), 10)
     failed, ticket = await _call(
@@ -868,7 +906,15 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
     tool_headers: list[dict[str, str]] = []
 
     async def capture_tool_headers(request: httpx.Request) -> None:
-        if request.method == "POST" and json.loads(request.content).get("method") == "tools/call":
+        if request.method != "POST":
+            return
+        payload = json.loads(request.content)
+        if payload.get("type") == "external_conversation_item":
+            case.receipt_payload = payload
+            case.receipt_headers = {
+                "X-Omnigent-Turn-Id": request.headers.get("X-Omnigent-Turn-Id", "")
+            }
+        if payload.get("method") == "tools/call":
             tool_headers.append(
                 {
                     key: value
@@ -907,6 +953,7 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     _drain_session_event_queue(
                         runner_app.state.session_event_queues.get(session_id)
                     ),
+                    runner=runner,
                 )
 
             async def status(value: str, turn: str, *, pane: bool = False) -> None:
@@ -1013,13 +1060,23 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                 return json.loads(result["content"][0]["text"])
 
             case.send = lambda event, author, **options: send(
-                event.data["content"][0]["text"], author, "fourth", **options
+                event.data["content"][0]["text"], author, case.queued_turn, **options
             )
             try:
                 fake_harness.reject = True
                 await send("Rejected person input", ALICE, "rejected")
                 fake_harness.reject = False
-                await send("Open the native turn", BOB, "first")
+                case.queued_turn = "first"
+                await inputs.enqueue(
+                    session_id,
+                    SessionEventInput(**_message("Open the native turn")),
+                    user_id=BOB,
+                    headers=Headers(),
+                    user_authored=True,
+                )
+                assert await inputs.deliver_pending(delivery_app, session_id)
+                await asyncio.wait_for(case.delivered.wait(), 10)
+                case.delivered.clear()
                 await status("running", "first")
                 await mirror("Open the native turn", "first")
                 await send("Mid-turn editor input", ALICE, "first")
@@ -1069,6 +1126,19 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     )
                     with pytest.raises(TimeoutError):
                         await asyncio.wait_for(asyncio.shield(before_status), 0.1)
+                    await mirror("Start a follow-up", "third")
+                    retry = await server.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json=case.receipt_payload,
+                        headers=case.receipt_headers,
+                    )
+                    assert retry.status_code == 202, retry.text
+                    assert retry.headers.get("X-Omnigent-Turn-Pending-Item-Id")
+                    after_status = writes.create_task(
+                        tool("ticket_create", {"title": "Before status acknowledgement"})
+                    )
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(after_status), 0.1)
                     await status("running", "third")
                     third_response = _session_active_response_cache[session_id]
                     replayed = await server.post(
@@ -1086,12 +1156,8 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     )
                     assert replayed.status_code == 202, replayed.text
                     assert _session_active_response_cache[session_id] == third_response
-                    after_status = writes.create_task(
-                        tool("ticket_create", {"title": "Before receipt"})
-                    )
-                    with pytest.raises(TimeoutError):
-                        await asyncio.wait_for(asyncio.shield(after_status), 0.1)
-                    await mirror("Start a follow-up", "third")
+                    await send("Another person's steering", ALICE, "third")
+                    await mirror("Another person's steering", "third")
                 after_receipt = await tool("ticket_create", {"title": "After late receipt"})
                 for followup in (before_status.result(), after_status.result(), after_receipt):
                     failed, events = await _call(
@@ -1109,6 +1175,7 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                 await status("running", "fourth")
                 pending_inputs.mark_uncertain(session_id)
                 await mirror("Unverified person input", "fourth")
+                case.queued_turn = "fourth"
                 assert (
                     await deliver_turn_result(
                         delivery_app,

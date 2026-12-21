@@ -9725,6 +9725,10 @@ def create_runner_app(
                 await _settle_codex_native_stop(conversation_id)
             return Response(status_code=204)
 
+        if body_type == "native_turn_opener_receipt":
+            native_turn_openers.observe(conversation_id, "native_opener_verified", body)
+            return Response(status_code=204)
+
         if body_type == "factory_input_receipt":
             input_id, source_id = body.get("input_stable_id"), body.get("source_id")
             if isinstance(input_id, str) and isinstance(source_id, str):

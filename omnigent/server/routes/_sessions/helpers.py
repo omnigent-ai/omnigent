@@ -295,6 +295,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _read_explicit_unread,
     _read_last_seen,
     _read_state_revision,
+    _reconcile_native_response_opener,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -306,6 +307,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
+    _session_native_opener_receipts,
     _session_native_response_opener_cache,
     _session_response_opener_cache,
     _session_sandbox_status_cache,
@@ -6055,10 +6057,12 @@ def _publish_status(
                 _session_response_opener_cache.pop(session_id, None)
         elif response_id is not None:
             _session_active_response_cache[session_id] = response_id
+        _reconcile_native_response_opener(session_id)
     else:
         # Retain only dormant same-response proof for a blocked Stop's continuation.
         if status == "failed":
             _session_native_response_opener_cache.pop(session_id, None)
+            _session_native_opener_receipts.pop(session_id, None)
         _session_active_response_cache.pop(session_id, None)
         _session_response_opener_cache.pop(session_id, None)
         _session_forwarded_input_ids.pop(session_id, None)
