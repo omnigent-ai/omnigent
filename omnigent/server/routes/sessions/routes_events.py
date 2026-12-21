@@ -232,6 +232,7 @@ from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _build_skill_slash_command_policy_body,
     _delete_session_tree_files,
+    _delete_stored_read_state,
     _dispatch_skill_slash_command_to_runner,
     _evaluate_output_policy,
     _extract_user_text_from_event,
@@ -5535,6 +5536,7 @@ def register_events_routes(
         # caches so they don't accumulate orphan entries for the process
         # lifetime.
         _prune_session_read_state(session_id)
+        await _delete_stored_read_state(conversation_store, session_id)
         # Same for the tracker's entry — a deleted session's launch can
         # never be rendezvoused again (access checks 404 first), so a
         # retained failure is dead weight. ``finish`` also settles a

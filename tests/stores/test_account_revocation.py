@@ -2883,3 +2883,32 @@ def test_a_late_draft_or_space_session_write_is_still_cleaned_up(
     DeletedAccountSpaces(store, access).resume()
     with pytest.raises(SpaceNotFound):
         files.list_page("spaces", after=None, limit=1)
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["on", "off"])
+def test_deletion_removes_read_state_only_for_user_in_workspace(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, durable: bool
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.server import feature_flags
+    from omnigent.stores.session_read_state_store import SessionReadStateStore
+
+    enabled = frozenset({feature_flags.Feature.DURABLE_READ_STATE} if durable else ())
+    monkeypatch.setattr(
+        feature_flags, "_serving_feature_flags", lambda: feature_flags.FeatureFlags(enabled)
+    )
+    accounts = SqlAlchemyAccountStore(db_uri)
+    read_states = SessionReadStateStore(db_uri)
+    session_id = uuid.uuid4().hex
+    for workspace_id in (101, 102):
+        with workspace_scope(workspace_id):
+            for user_id in ("alice", "bob"):
+                accounts.create_user_with_password(user_id, "test-password-hash")
+                read_states.put(user_id, session_id, last_seen=1, unread=True, revision=1)
+
+    with workspace_scope(101):
+        assert accounts.delete_user("alice") is True
+        assert bool(read_states.get_many("alice", [session_id])) is not durable
+        assert list(read_states.get_many("bob", [session_id])) == [session_id]
+    with workspace_scope(102):
+        assert list(read_states.get_many("alice", [session_id])) == [session_id]

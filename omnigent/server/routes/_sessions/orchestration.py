@@ -553,6 +553,7 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
+from omnigent.stores.session_read_state_store import StoredReadState
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon
@@ -1482,6 +1483,7 @@ def _build_session_list_item(
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
+    read_state: StoredReadState | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1533,6 +1535,8 @@ def _build_session_list_item(
     :param pull_requests_synced: Whether the server has imported the
         conversation's PRs, or ``None`` without PR storage.
     :param project_level: The level the session's project gives *user_id*, if any.
+    :param read_state: *user_id*'s stored read state for the session, when durable
+        read state is on.
     :returns: The assembled :class:`SessionListItem`.
     """
     # ``conv.agent_id`` is guaranteed non-None by the caller (sessions
@@ -1553,7 +1557,7 @@ def _build_session_list_item(
     # dots straight from the list (no separate fetch). Built per-user here —
     # `user_id` is the requesting caller, never broadcast to other viewers.
     viewer_last_seen, viewer_unread, viewer_read_state_revision = _read_state_entry(
-        user_id, conv.id
+        user_id, conv.id, read_state
     )
     return SessionListItem(
         id=conv.id,

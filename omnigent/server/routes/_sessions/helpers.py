@@ -46,7 +46,7 @@ from starlette.datastructures import UploadFile
 
 from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
-from omnigent.db.utils import generate_task_id, now_epoch_us
+from omnigent.db.utils import generate_task_id, now_epoch_us, rollback_shared_reads
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
@@ -148,6 +148,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
 from omnigent.server.creation_logging import record_runner_connect_wait
+from omnigent.server.feature_flags import durable_read_state_enabled
 from omnigent.server.host_registry import (
     HostConnection,
     HostLaunchResult,
@@ -408,6 +409,10 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.session_read_state_store import (
+    StoredReadState,
+    open_session_read_state_store,
+)
 from omnigent.tools.builtins.session_message import LAUNCH_FAILED_MESSAGE_PREFIX
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
@@ -687,22 +692,28 @@ def _claude_native_remember_host(tool_name: str, tool_input: Any) -> str | None:
     return host
 
 
-def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None, bool, int | None]:
+def _read_state_entry(
+    user_id: str | None, session_id: str, stored: StoredReadState | None = None
+) -> tuple[int | None, bool, int | None]:
     """
     Read the caller's read-state for one session, for embedding in the
     per-user ``GET /v1/sessions`` list items.
 
     :param user_id: Authenticated user id, or ``None`` in single-user mode.
     :param session_id: Session/conversation identifier.
+    :param stored: The caller's state from the database, when durable read
+        state is on; it wins unless this replica holds a newer write.
     :returns: ``(last_seen, unread, revision)`` — the wall-clock baseline (or
         ``None`` when the user has never seen the session), the explicit-unread
         flag, and the epoch-microsecond revision of the latest write (or
         ``None`` when there is none).
     """
     key = _discovery_key(user_id)
+    revision = _read_state_revision.get(session_id, {}).get(key)
+    if stored is not None and (revision is None or stored.revision >= revision):
+        return stored.last_seen, stored.unread, stored.revision
     last_seen = _read_last_seen.get(key, {}).get(session_id)
     unread = session_id in _read_explicit_unread.get(key, set())
-    revision = _read_state_revision.get(session_id, {}).get(key)
     return last_seen, unread, revision
 
 
@@ -750,6 +761,95 @@ def _prune_session_read_state(session_id: str) -> None:
     for unread in _read_explicit_unread.values():
         unread.discard(session_id)
     _read_state_revision.pop(session_id, None)
+
+
+def _stored_read_states(
+    conversation_store: object, user_id: str | None, session_ids: Sequence[str]
+) -> dict[str, StoredReadState]:
+    """
+    Read the caller's durable read state for several sessions in one query.
+
+    Safe inside :func:`shared_read_scope`: a failed read rolls the shared
+    session back, and callers fall back to this replica's memory.
+
+    :param conversation_store: The server's conversation store; read state
+        lives in its database.
+    :param user_id: Authenticated user id, or ``None`` in single-user mode.
+    :param session_ids: Sessions to read, e.g. ``["0f8e…"]``.
+    :returns: Stored state by session id; empty when the flag is off, without
+        SQL storage, or on failure.
+    """
+    if not session_ids or not durable_read_state_enabled():
+        return {}
+    store = open_session_read_state_store(conversation_store)
+    if store is None:
+        return {}
+    try:
+        return store.get_many(user_id, session_ids)
+    except Exception:  # noqa: BLE001 - the list must load even if read-state storage fails
+        rollback_shared_reads()
+        _logger.warning("Could not load stored session read state", exc_info=True)
+        return {}
+
+
+async def _store_read_state(
+    conversation_store: object,
+    user_id: str | None,
+    session_id: str,
+    *,
+    last_seen: int,
+    unread: bool,
+    revision: int,
+) -> int:
+    """
+    Write the caller's read state to the database when durable read state is on.
+
+    A storage failure is logged and leaves the write in this replica's memory.
+
+    :param conversation_store: The server's conversation store.
+    :param user_id: Authenticated user id, or ``None`` in single-user mode.
+    :param session_id: Session/conversation identifier.
+    :param last_seen: Wall-clock baseline in seconds.
+    :param unread: Whether the session is explicitly flagged unread.
+    :param revision: The revision :func:`_set_read_state` assigned in memory.
+    :returns: The stored revision, or ``revision`` when nothing was stored.
+    :raises OmnigentError: The caller's account was revoked.
+    """
+    if not durable_read_state_enabled():
+        return revision
+    store = open_session_read_state_store(conversation_store)
+    if store is None:
+        return revision
+    try:
+        stored = await asyncio.to_thread(
+            store.put, user_id, session_id, last_seen=last_seen, unread=unread, revision=revision
+        )
+    except OmnigentError:
+        raise
+    except Exception:  # noqa: BLE001 - the write is kept in memory
+        _logger.warning("Could not store session read state", exc_info=True)
+        return revision
+    return revision if stored is None else stored
+
+
+async def _delete_stored_read_state(conversation_store: object, session_id: str) -> None:
+    """
+    Delete every user's durable read state for a session that left the default view.
+
+    Best effort, like :func:`_prune_session_read_state`: a failure is logged.
+
+    :param conversation_store: The server's conversation store.
+    :param session_id: Session/conversation identifier.
+    """
+    if not durable_read_state_enabled():
+        return
+    store = open_session_read_state_store(conversation_store)
+    if store is None:
+        return
+    try:
+        await asyncio.to_thread(store.delete_session, session_id)
+    except Exception:  # noqa: BLE001 - best effort, like the in-memory prune
+        _logger.warning("Could not delete stored session read state", exc_info=True)
 
 
 def _discovery_key(user_id: str | None) -> str:
@@ -14529,6 +14629,7 @@ __all__ = [
     "_create_and_publish_devin_child",
     "_create_session_worktree",
     "_delete_session_tree_files",
+    "_delete_stored_read_state",
     "_delete_stored_session_bundle_after_failure",
     "_derive_terminal_launch_args_from_spec",
     "_devin_subagent_display_tool",
@@ -14710,7 +14811,9 @@ __all__ = [
     "_stop_session_host_runner",
     "_stop_session_via_runner",
     "_stop_superseded_loops",
+    "_store_read_state",
     "_stored_file_to_resource",
+    "_stored_read_states",
     "_stream_live_events",
     "_structured_ask_user_question",
     "_targeted_elicitation_event",

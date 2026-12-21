@@ -28,6 +28,7 @@ from omnigent.errors import OmnigentError
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes.sessions import create_sessions_router
+from omnigent.stores.session_read_state_store import StoredReadState
 
 
 class _ConversationStore:
@@ -78,7 +79,9 @@ def _make_conversation(conv_id: str = "conv_a") -> Conversation:
     )
 
 
-def _build_item(user_id: str | None, conv: Conversation) -> object:
+def _build_item(
+    user_id: str | None, conv: Conversation, read_state: StoredReadState | None = None
+) -> object:
     """Call the list-item builder the way ``GET /v1/sessions`` does."""
     return sessions_mod._build_session_list_item(
         conv,
@@ -90,6 +93,7 @@ def _build_item(user_id: str | None, conv: Conversation) -> object:
         pending_count=0,
         child_session_ids=[],
         comments_fingerprint=None,
+        read_state=read_state,
     )
 
 
@@ -157,6 +161,37 @@ def test_list_item_embeds_viewer_read_state() -> None:
     item = _build_item(None, _make_conversation("conv_a"))
     assert item.viewer_last_seen == 4_999  # type: ignore[attr-defined]
     assert item.viewer_unread is True  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("stored_revision", "expected"),
+    [(None, (4_999, True, 1_000)), (999, (4_999, True, 1_000)), (1_000, (7_000, False, 1_000))],
+)
+def test_list_item_prefers_the_newer_of_memory_and_stored_read_state(
+    monkeypatch: pytest.MonkeyPatch, stored_revision: int | None, expected: tuple
+) -> None:
+    """Stored state written by another replica wins unless this replica's write is newer."""
+    monkeypatch.setattr(session_helpers, "now_epoch_us", lambda: 1_000)
+    sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
+    stored = (
+        None
+        if stored_revision is None
+        else StoredReadState(last_seen=7_000, unread=False, revision=stored_revision)
+    )
+
+    item = _build_item("alice@example.com", _make_conversation("conv_a"), stored)
+    assert (
+        item.viewer_last_seen,  # type: ignore[attr-defined]
+        item.viewer_unread,  # type: ignore[attr-defined]
+        item.viewer_read_state_revision,  # type: ignore[attr-defined]
+    ) == expected
+    from_storage_only = _build_item(
+        "bob@example.com",
+        _make_conversation("conv_a"),
+        StoredReadState(last_seen=7_000, unread=True, revision=5),
+    )
+    assert from_storage_only.viewer_last_seen == 7_000  # type: ignore[attr-defined]
+    assert from_storage_only.viewer_unread is True  # type: ignore[attr-defined]
 
 
 def test_list_item_reports_a_booting_session_as_running() -> None:

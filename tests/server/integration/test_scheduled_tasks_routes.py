@@ -3957,6 +3957,45 @@ def clean_session_read_state() -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("clean_session_read_state")
+async def test_list_runs_reads_stored_read_state_while_durable(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run rows carry read state another replica stored, with durable read state on."""
+    import uuid
+
+    from omnigent.server import feature_flags
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.session_read_state_store import SessionReadStateStore
+
+    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    _make_user(db_uri)
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    conv = SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=uuid.uuid4().hex
+    )
+    SessionReadStateStore(db_uri).put(
+        "alice@example.com", conv.id, last_seen=conv.updated_at - 1, unread=True, revision=1
+    )
+    run_id = uuid.uuid4().hex
+    _seed_run(
+        db_uri,
+        created["id"],
+        run_id,
+        scheduled_at=1000,
+        status="succeeded",
+        conversation_id=conv.id,
+    )
+
+    resp = await auth_client.get(f"/v1/scheduled-tasks/{created['id']}/runs", headers=_headers())
+    assert resp.status_code == 200, resp.text
+    [run] = [r for r in resp.json()["runs"] if r["id"] == run_id]
+    assert (run["viewer_last_seen"], run["viewer_unread"]) == (conv.updated_at - 1, True)
+
+
+@pytest.mark.usefixtures("clean_session_read_state")
 async def test_list_runs_includes_conversation_read_state_fields(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:

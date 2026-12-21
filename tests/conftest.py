@@ -795,6 +795,7 @@ _DATABASE_STORE_CACHE_MODULES = (
     "omnigent.server.session_pull_requests",
     "omnigent.server.session_journal",
     "omnigent.server.workflows",
+    "omnigent.stores.session_read_state_store",
     "omnigent.stores.user_settings_store",
 )
 

@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlScheduledTask,
     SqlSessionPermission,
+    SqlSessionReadState,
     SqlUser,
     SqlUserDailyCost,
     SqlWorkflow,
@@ -59,6 +60,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Account, AccountToken
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import durable_read_state_enabled
 from omnigent.spaces.access import workspace_registration
 from omnigent.stores.permission_store.sqlalchemy_store import (
     delete_deleted_account_grants,
@@ -549,7 +551,8 @@ class SqlAlchemyAccountStore:
         refusing to remove the last admin.
 
         In the same transaction as the tombstone this also removes
-        the user's ``session_permissions`` rows, marks their scheduled
+        the user's ``session_permissions`` rows (and ``session_read_states``
+        rows while durable read state is on), marks their scheduled
         tasks ``deleted`` (so the scheduler never fires them again),
         revokes their device/refresh grants (so no further access tokens
         can be minted), and deletes or tombstones their hosts (so an
@@ -575,6 +578,8 @@ class SqlAlchemyAccountStore:
             ``user_id`` is the last remaining admin, ``None`` if no such
             user exists.
         """
+
+        delete_read_states = durable_read_state_enabled()
 
         def write(session: Session) -> bool | None:
             # Acquire the complete lock set in username order, including the
@@ -603,6 +608,13 @@ class SqlAlchemyAccountStore:
                     SqlPreference.user_id == user_id,
                 )
             )
+            if delete_read_states:
+                session.execute(
+                    delete(SqlSessionReadState).where(
+                        SqlSessionReadState.workspace_id == current_workspace_id(),
+                        SqlSessionReadState.user_id == user_id,
+                    )
+                )
             target.deleted_at = int(time.time())
             target.password_hash = None
             target.is_admin = False

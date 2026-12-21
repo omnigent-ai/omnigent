@@ -212,6 +212,7 @@ from omnigent.server.routes._sessions.helpers import (
     _authorize_bundled_parent_and_inherit_runner,
     _codex_plan_mode_enabled,
     _create_session_worktree,
+    _delete_stored_read_state,
     _delete_stored_session_bundle_after_failure,
     _discovery_key,
     _enforce_filesystem_attachment_policy,
@@ -257,6 +258,8 @@ from omnigent.server.routes._sessions.helpers import (
     _spec_harness,
     _start_managed_launch_task,
     _stop_superseded_loops,
+    _store_read_state,
+    _stored_read_states,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_terminal_launch_args,
@@ -367,6 +370,7 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.session_pull_request_store import SessionSummary
+from omnigent.stores.session_read_state_store import StoredReadState
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -915,6 +919,7 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    read_states: dict[str, StoredReadState] = dataclasses.field(default_factory=dict)
     # Resolved after the read scope closes: a harness lookup may fetch a bundle.
     agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
     harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
@@ -939,6 +944,7 @@ class _WatchedRowReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    read_states: dict[str, StoredReadState] = dataclasses.field(default_factory=dict)
 
 
 # Request work running on after its request was cancelled.
@@ -3516,6 +3522,14 @@ def register_core_routes(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
         revision = _set_read_state(user_id, session_id, body.last_seen, body.unread)
+        revision = await _store_read_state(
+            conversation_store,
+            user_id,
+            session_id,
+            last_seen=body.last_seen,
+            unread=body.unread,
+            revision=revision,
+        )
         return Response(
             status_code=204,
             headers={
@@ -3980,6 +3994,7 @@ def register_core_routes(
                             ),
                             comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                            read_states=_stored_read_states(conversation_store, user_id, conv_ids),
                         )
                     )
             # Harness resolution may load agent bundles, so it runs after the
@@ -4053,6 +4068,7 @@ def register_core_routes(
                         pull_request=pull_requests.get(conv.id, (None, None))[0],
                         pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
                         project_level=batch.project_levels.get(conv.id),
+                        read_state=batch.read_states.get(conv.id),
                     )
                     for conv in list_batch
                     if conv.agent_id is not None
@@ -4268,6 +4284,7 @@ def register_core_routes(
                     ),
                     comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                     pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                    read_states=_stored_read_states(conversation_store, user_id, conv_ids),
                 )
                 return convs, perms_by_conv, user_is_admin, project_levels, family_info, rows
 
@@ -4306,6 +4323,7 @@ def register_core_routes(
                 comments_fingerprint=comments_fingerprints.get(conv.id),
                 pull_request=pull_requests.get(conv.id, (None, None))[0],
                 pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                read_state=rows.read_states.get(conv.id),
             )
             for conv in convs
         ]
@@ -4940,6 +4958,7 @@ def register_core_routes(
 
             forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
+            await _delete_stored_read_state(conversation_store, session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
             # A session that archives itself is still mid-turn, so its teardown also

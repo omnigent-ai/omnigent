@@ -31,6 +31,7 @@ import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
 import omnigent.server.session_pull_requests as server_prs
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server import feature_flags
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -465,6 +466,65 @@ def test_read_state_put_pushes_changed_frame(app: FastAPI, stores, fast_rescan: 
             assert item["viewer_read_state_revision"] == int(
                 response.headers["X-Omnigent-Read-State-Revision"]
             )
+    finally:
+        sessions_routes._prune_session_read_state(s1)
+
+
+def test_read_state_is_served_by_a_replica_that_did_not_take_the_write(
+    app: FastAPI, stores, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Durable read state reaches a replica without the write in memory, and stops when off."""
+    enabled = {feature_flags.Feature.DURABLE_READ_STATE}
+    monkeypatch.setattr(
+        feature_flags,
+        "_serving_feature_flags",
+        lambda: feature_flags.FeatureFlags(frozenset(enabled)),
+    )
+    s1 = _seed_session(stores, owner=ALICE, title="read on another device")
+    stores[2].grant(BOB, s1, LEVEL_READ)
+    client = TestClient(app)
+    alice = {"X-Forwarded-Email": ALICE}
+
+    def listed(user: str) -> tuple[object, ...]:
+        response = client.get("/v1/sessions", headers={"X-Forwarded-Email": user})
+        [item] = [item for item in response.json()["data"] if item["id"] == s1]
+        return tuple(
+            item.get(key)
+            for key in ("viewer_last_seen", "viewer_unread", "viewer_read_state_revision")
+        )
+
+    try:
+        response = client.put(
+            f"/v1/sessions/{s1}/read-state",
+            json={"last_seen": 4_999, "unread": True},
+            headers=alice,
+        )
+        assert response.status_code == 204, response.text
+        revision = int(response.headers["X-Omnigent-Read-State-Revision"])
+        sessions_routes._prune_session_read_state(s1)
+
+        assert listed(ALICE) == (4_999, True, revision)
+        assert listed(BOB) == (None, False, None)
+        with client.websocket_connect("/v1/sessions/updates", headers=alice) as ws:
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+            [item] = _recv_until(ws, {"snapshot"})["items"]  # type: ignore[misc]
+        assert (
+            item["viewer_last_seen"],
+            item["viewer_unread"],
+            item["viewer_read_state_revision"],
+        ) == (4_999, True, revision)
+
+        enabled.clear()
+        with recorded_statements(db_uri) as statements:
+            assert listed(ALICE) == (None, False, None)
+            response = client.put(
+                f"/v1/sessions/{s1}/read-state",
+                json={"last_seen": 6_000, "unread": False},
+                headers=alice,
+            )
+            assert response.status_code == 204, response.text
+            assert listed(ALICE)[:2] == (6_000, False)
+        assert statements and not [sql for sql in statements if "session_read_states" in sql]
     finally:
         sessions_routes._prune_session_read_state(s1)
 
