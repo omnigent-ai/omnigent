@@ -134,6 +134,20 @@ def test_state_roundtrip_active_turn_none(bridge_dir: Path) -> None:
     assert read_back.active_turn_id is None
 
 
+def test_completed_turn_marker_roundtrips_and_clears(bridge_dir: Path) -> None:
+    """The reader's completion marker is scoped to the current bridge launch."""
+    cascade_id = "90468e33-38c3-4e48-ae9f-03c843196227"
+    user_input_time = "2026-06-01T12:00:00Z"
+
+    _mod.record_completed_agy_turn(
+        bridge_dir, cascade_id=cascade_id, last_user_input_time=user_input_time
+    )
+
+    assert _mod.read_completed_agy_turn(bridge_dir) == (cascade_id, user_input_time)
+    clear_bridge_state(bridge_dir)
+    assert _mod.read_completed_agy_turn(bridge_dir) is None
+
+
 def test_state_roundtrip_conversation_id(bridge_dir: Path) -> None:
     """
     The conversation_id field roundtrips verbatim.

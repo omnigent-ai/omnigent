@@ -78,6 +78,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id,
     read_bridge_state,
     read_tmux_info,
+    record_completed_agy_turn,
     update_conversation_id,
     write_bridge_state,
 )
@@ -480,6 +481,20 @@ def _summary_activity(summary: dict[str, object]) -> datetime | None:
     return _parse_activity_timestamp(
         summary.get("lastUserInputTime")
     ) or _parse_activity_timestamp(summary.get("lastModifiedTime"))
+
+
+def _cascade_last_user_input_time(port: int, cascade_id: str) -> str | None:
+    """Return the cascade summary's parseable user-input timestamp, if available."""
+    try:
+        body = get_all_cascade_trajectories(port)
+    except (httpx.HTTPError, ValueError):
+        return None
+    summaries = body.get("trajectorySummaries") if isinstance(body, dict) else None
+    summary = summaries.get(cascade_id) if isinstance(summaries, dict) else None
+    if not isinstance(summary, dict):
+        return None
+    value = summary.get("lastUserInputTime")
+    return value if isinstance(value, str) and _parse_activity_timestamp(value) else None
 
 
 def _cascade_is_idle(summaries: dict[str, object], bound_cascade_id: str) -> bool:
@@ -1239,10 +1254,19 @@ async def supervise_reader(
     # One set of cross-poll/cross-frame trackers per reader run, shared by BOTH
     # the stream path and the poll fallback so a fall-through after a partial
     # stream does not re-post already-mirrored steps or re-open turns.
+    def _record_turn_completion(completed_cascade_id: str, user_input_at: str) -> None:
+        record_completed_agy_turn(
+            bridge_dir,
+            cascade_id=completed_cascade_id,
+            last_user_input_time=user_input_at,
+        )
+
     state = _ReaderState(
         seen=set(),
         interacted=set(),
         port=port,
+        active_turn_cascade_id=cascade_id,
+        turn_completion_recorder=_record_turn_completion,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1290,6 +1314,16 @@ async def supervise_reader(
             cascade_id,
         )
         await _post_event(client, session_id, _status_event(_STATUS_IDLE))
+        completion_cascade_id = state.active_turn_cascade_id or cascade_id
+        user_input_at = state.active_turn_input_at or await asyncio.to_thread(
+            _cascade_last_user_input_time, port, completion_cascade_id
+        )
+        if user_input_at is not None and state.turn_completion_recorder is not None:
+            await asyncio.to_thread(
+                state.turn_completion_recorder, completion_cascade_id, user_input_at
+            )
+        state.active_turn_cascade_id = None
+        state.active_turn_input_at = None
 
     def _body_should_stop() -> bool:
         # The reader body stops either on the caller's stop OR once a rotation was
@@ -1490,6 +1524,9 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
+    :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
+    :param active_turn_input_at: Its ``lastUserInputTime`` for completion correlation.
+    :param turn_completion_recorder: Callback that records a cleanly completed root turn.
     """
 
     seen: set[_StepKey]
@@ -1498,6 +1535,9 @@ class _ReaderState:
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
+    active_turn_cascade_id: str | None = None
+    active_turn_input_at: str | None = None
+    turn_completion_recorder: Callable[[str, str], None] | None = None
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1723,6 +1763,12 @@ async def _process_committed_step(
     """
     key = _step_key(step)
     if key not in state.seen:
+        was_turn_active = state.turn_active
+        if _is_user_turn_step(step) and not was_turn_active:
+            state.active_turn_cascade_id = cascade_id
+            state.active_turn_input_at = await asyncio.to_thread(
+                _cascade_last_user_input_time, state.port, cascade_id
+            )
         if _is_settled(step):
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done
@@ -1746,6 +1792,23 @@ async def _process_committed_step(
             turn_active=state.turn_active,
             close_on_reply=close_on_reply,
         )
+        if was_turn_active and not state.turn_active:
+            completion_cascade_id = state.active_turn_cascade_id or cascade_id
+            user_input_at = state.active_turn_input_at
+            if user_input_at is None and not _step_is_error_planner(step):
+                user_input_at = await asyncio.to_thread(
+                    _cascade_last_user_input_time, state.port, completion_cascade_id
+                )
+            if (
+                user_input_at is not None
+                and not _step_is_error_planner(step)
+                and state.turn_completion_recorder is not None
+            ):
+                await asyncio.to_thread(
+                    state.turn_completion_recorder, completion_cascade_id, user_input_at
+                )
+            state.active_turn_cascade_id = None
+            state.active_turn_input_at = None
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
