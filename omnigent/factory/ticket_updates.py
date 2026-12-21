@@ -76,7 +76,7 @@ UNKNOWN_OWNER = _Unknown()
 
 
 class ProjectSubscriptionEnded(Exception):
-    """A settings subscription ends; the socket closes with *code* and the client reconnects."""
+    """Close a socket with *code*. 4020 ends the subscription; 1011 allows reconnecting."""
 
     def __init__(self, code: int) -> None:
         super().__init__(code)
@@ -94,13 +94,76 @@ class OwnerUnresolvedError(Exception):
 _T = TypeVar("_T")
 
 
+class SettingsDispatch:
+    """Routes this process's settings hints to the admitted sockets of each project.
+
+    One listener is registered with the runtime at app setup. Its writer-thread call reads
+    only an immutable tuple of the event loops that have admitted sockets, and schedules
+    :meth:`_dispatch` on each. The socket map is mutated only on the loop that admits or
+    removes a socket, so admission and removal take no lock.
+    """
+
+    def __init__(self) -> None:
+        self._subscribers: dict[tuple[int, str], dict[SocketTickets, None]] = {}
+        self._loop_counts: dict[asyncio.AbstractEventLoop, int] = {}
+        self._loops: tuple[asyncio.AbstractEventLoop, ...] = ()
+
+    def on_hint(self, hint: SettingsHint) -> None:
+        """Runs on the writer's thread; it touches no loop-owned state."""
+        for loop in self._loops:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._dispatch, hint)
+
+    def _dispatch(self, hint: SettingsHint) -> None:
+        """Runs on one event loop: delivers to the hint's project's sockets that it owns."""
+        here = asyncio.get_running_loop()
+        for socket in list(self._subscribers.get((hint.workspace_id, hint.project_id), ())):
+            if socket._loop is here:
+                socket.settings_written(hint)
+
+    def add(self, socket: SocketTickets, key: tuple[int, str]) -> None:
+        """On the event loop that admitted *socket* only."""
+        self._subscribers.setdefault(key, {})[socket] = None
+        loop = socket._loop
+        self._loop_counts[loop] = self._loop_counts.get(loop, 0) + 1
+        self._loops = tuple(self._loop_counts)
+
+    def remove(self, socket: SocketTickets, key: tuple[int, str]) -> None:
+        """On the event loop that admitted *socket* only."""
+        members = self._subscribers.get(key)
+        if members is not None:
+            members.pop(socket, None)
+            if not members:
+                del self._subscribers[key]
+        loop = socket._loop
+        count = self._loop_counts.get(loop, 0) - 1
+        if count > 0:
+            self._loop_counts[loop] = count
+        else:
+            self._loop_counts.pop(loop, None)
+        self._loops = tuple(self._loop_counts)
+
+
+def install_settings_dispatch(state: Any) -> None:
+    """Register this process's one settings listener with its runtime, at app setup."""
+    dispatch = SettingsDispatch()
+    state.factory_settings_dispatch = dispatch
+    state.factory.on_settings_changed(dispatch.on_hint)
+
+
 class SocketTickets:
     """One loop-owned, bounded ticket watch set; writer threads only set its wake."""
 
     def __init__(
-        self, runtime: FactoryRuntime, user_id: str | None, *, project_id: str | None = None
+        self,
+        runtime: FactoryRuntime,
+        user_id: str | None,
+        *,
+        project_id: str | None = None,
+        settings_dispatch: SettingsDispatch | None = None,
     ) -> None:
         self._runtime = runtime
+        self._settings_dispatch = settings_dispatch
         self._user_id = user_id
         self._project_id = project_id
         self._workspace = current_workspace_id()
@@ -127,8 +190,8 @@ class SocketTickets:
         # The watch generation whose unknown owners this socket last asked a read for.
         self._owner_read_generation = -1
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
-        # Registered with the runtime only while this socket is a settings subscription.
-        self._settings_unsubscribe: Callable[[], None] | None = None
+        # The (workspace, project) this socket is registered under, while it is a subscription.
+        self._settings_key: tuple[int, str] | None = None
         # Opted-in project changes, and those pending or last sent per kind.
         self._changes: frozenset[str] = frozenset()
         self._pending_changes: set[str] = set()
@@ -152,14 +215,8 @@ class SocketTickets:
             self._read_needed = True
             self._wake.set()
 
-    def _settings_hinted(self, hint: SettingsHint) -> None:
-        if hint.workspace_id == self._workspace:
-            with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(
-                    self._settings_changed, hint, context=factory_background_context()
-                )
-
-    def _settings_changed(self, hint: SettingsHint) -> None:
+    def settings_written(self, hint: SettingsHint) -> None:
+        """A settings write to this socket's project; on the event loop, from the dispatch."""
         if not self._closed and self._project_id == hint.project_id:
             if CHANGE_SETTINGS in self._changes:
                 self.mark_change(CHANGE_SETTINGS)
@@ -438,18 +495,21 @@ class SocketTickets:
         self.unregister_settings()
 
     def sync_settings_registration(self) -> None:
-        """Register for this project's settings writes while this is a subscription, else not."""
-        if not self.settings_subscribed():
-            self.unregister_settings()
-        elif self._settings_unsubscribe is None and self._project_id is not None:
-            self._settings_unsubscribe = self._runtime.on_settings_changed(
-                self._settings_hinted, self._workspace, self._project_id
-            )
+        """Register under this project while this is a settings subscription. On the loop."""
+        project_id = self._project_id
+        key = (self._workspace, project_id) if project_id and self.settings_subscribed() else None
+        if key == self._settings_key:
+            return
+        self.unregister_settings()
+        if key is not None and self._settings_dispatch is not None:
+            self._settings_dispatch.add(self, key)
+            self._settings_key = key
 
     def unregister_settings(self) -> None:
-        if self._settings_unsubscribe is not None:
-            self._settings_unsubscribe()
-            self._settings_unsubscribe = None
+        """Remove this socket's settings registration, if any. On the loop."""
+        key, self._settings_key = self._settings_key, None
+        if key is not None and self._settings_dispatch is not None:
+            self._settings_dispatch.remove(self, key)
 
     def attach(self, sweep: TicketSweep | None) -> None:
         self._sweep = sweep
@@ -831,7 +891,12 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             )
         set_current_user_id(user_id)
         await websocket.accept()
-        tickets = SocketTickets(runtime, user_id, project_id=project_id)
+        tickets = SocketTickets(
+            runtime,
+            user_id,
+            project_id=project_id,
+            settings_dispatch=getattr(websocket.app.state, "factory_settings_dispatch", None),
+        )
         emit_lock = asyncio.Lock()
         last_sent = time.monotonic()
 
@@ -879,6 +944,9 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 return []
             if CHANGE_SETTINGS not in requested or message.get("tickets"):
                 return []
+            # The viewer must be the owner, so the gate is read in memory before any project read.
+            if not _factory_on_for(runtime, user_id):
+                raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
             try:
                 owner = await asyncio.to_thread(
                     tickets.in_context, _owner_check, runtime, project_id, user_id
@@ -896,12 +964,16 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 project_id_ = tickets.project_id
                 if project_id_ is None:
                     continue
+                if not _factory_on_for(runtime, user_id):
+                    # A hint pending after Factory went off: end, with no project read.
+                    raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
                 try:
                     owner = await asyncio.to_thread(
                         tickets.in_context, _owner_check, runtime, project_id_, user_id
                     )
                 except Exception as error:
-                    # Close rather than drop it silently; the timed re-read reconciles.
+                    # 1011 reconnects, and the reconnect re-reads settings when it opens, so the
+                    # missed change is picked up.
                     raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
                 if not owner:
                     # The viewer no longer owns the project: the subscription ends for good.

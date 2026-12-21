@@ -16,6 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 import omnigent.factory.ticket_updates as ticket_updates
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import SettingsHint
@@ -226,7 +227,7 @@ def test_a_reader_without_ownership_is_refused_with_the_terminal_code(
     with client.websocket_connect(_path(project), headers=AS_BOB) as reader:
         reader.send_json({"type": "watch", "session_ids": [], "changes": ["settings"]})
         assert _closed_code(reader) == SETTINGS_ENDED_CLOSE_CODE
-    assert not app.state.factory._settings_listeners.get(_key(app, project))
+    assert _key(app, project) not in app.state.factory_settings_dispatch._subscribers
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -258,7 +259,7 @@ def test_a_transferred_owner_loses_the_subscription_and_the_new_owner_gains_it(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_an_operational_ownership_check_failure_closes_and_the_reconnect_delivers_the_change(
+def test_a_failed_send_closes_and_a_later_write_is_delivered_after_reconnect(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ticket = board
@@ -319,11 +320,11 @@ def test_a_burst_of_hints_yields_one_frame_per_gap() -> None:
         tickets.set_changes(["settings"])
         hint = SettingsHint(current_workspace_id(), project)
         for _ in range(5):
-            tickets._settings_changed(hint)
+            tickets.settings_written(hint)
         ready, _wait = tickets.take_project_changes(now=100.0)
         assert ready == ["settings"]
         for _ in range(3):
-            tickets._settings_changed(hint)
+            tickets.settings_written(hint)
         ready, wait = tickets.take_project_changes(now=100.5)
         assert ready == []
         assert wait == pytest.approx(ticket_updates.PROJECT_CHANGE_GAP_S - 0.5)
@@ -355,9 +356,7 @@ def test_a_watch_with_ticket_interests_ignores_settings_changes(board: Any, db_u
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_write_reaches_only_its_projects_registered_sockets(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_write_reaches_only_its_projects_registered_sockets(board: Any, db_uri: str) -> None:
     app, client, project, _ticket = board
     response = client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
     assert response.status_code == 200, response.text
@@ -365,14 +364,7 @@ def test_a_write_reaches_only_its_projects_registered_sockets(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         other, actor_user_id=ALICE, changes={"enabled": True}
     )
-    deliveries: list[str] = []
-    original = ticket_updates.SocketTickets._settings_hinted
-
-    def counted(self: Any, hint: Any) -> None:
-        deliveries.append(hint.project_id)
-        original(self, hint)
-
-    monkeypatch.setattr(ticket_updates.SocketTickets, "_settings_hinted", counted)
+    registry = app.state.factory_settings_dispatch._subscribers
     with (
         client.websocket_connect(_path(project), headers=AS_ALICE) as watched,
         client.websocket_connect(_path(other), headers=AS_ALICE) as unrelated,
@@ -380,12 +372,86 @@ def test_a_write_reaches_only_its_projects_registered_sockets(
     ):
         _watch(watched, ["settings"])
         _watch(unrelated, ["settings"])
-        # Registered under its own project's key, one listener each.
-        assert len(app.state.factory._settings_listeners[_key(app, project)]) == 1
         plain.send_json({"type": "watch", "session_ids": []})
         _recv_until(plain, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
+        # Each project's registration holds only its own admitted socket.
+        assert len(registry[_key(app, project)]) == 1
+        assert len(registry[_key(app, other)]) == 1
         _local_mandate(app, project, "Only this project")
-        _settings_frame(watched)
-        assert deliveries == [project]
-    assert _key(app, project) not in app.state.factory._settings_listeners
-    assert _key(app, other) not in app.state.factory._settings_listeners
+        assert _settings_frame(watched) == {"type": SETTINGS_FRAME, "project_id": project}
+        assert SETTINGS_FRAME not in _types(_quiet(plain, 0.5))
+        assert project not in [item.get("project_id") for item in _quiet(unrelated, 0.5)]
+    # Closing removes the registrations.
+    assert _key(app, project) not in registry
+    assert _key(app, other) not in registry
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_registering_and_removing_a_socket_does_not_touch_the_runtime_listener_list(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ticket = board
+    calls: list[str] = []
+    original = app.state.factory.on_settings_changed
+
+    def counted(listener: Any) -> Any:
+        calls.append("registered")
+        return original(listener)
+
+    monkeypatch.setattr(app.state.factory, "on_settings_changed", counted)
+    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        _watch(owner, ["settings"])
+    assert calls == []
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_an_owner_disabled_admission_closes_with_4020_and_reads_nothing(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ticket = board
+    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner_id: False)
+    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        with recorded_statements(db_uri) as statements:
+            owner.send_json({"type": "watch", "session_ids": [], "changes": ["settings"]})
+            assert _closed_code(owner) == SETTINGS_ENDED_CLOSE_CODE
+    assert statements == []
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_pending_hint_after_the_owner_is_disabled_sends_nothing_and_reads_nothing(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ticket = board
+    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        _watch(owner, ["settings"])
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner_id: False)
+        # A hint with no write: the dispatch delivers it to the owner's socket.
+        with recorded_statements(db_uri) as statements:
+            app.state.factory.settings_hinted(project)
+            assert _closed_code(owner) == SETTINGS_ENDED_CLOSE_CODE
+    assert statements == []
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_cleanup_ends_the_owners_subscription_with_4020(board: Any) -> None:
+    app, client, project, _ticket = board
+    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        _watch(owner, ["settings"])
+        app.state.factory.settings.disable_for_cleanup(project, actor_user_id=ALICE)
+        assert _closed_code(owner) == SETTINGS_ENDED_CLOSE_CODE
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_rolled_back_settings_write_sends_nothing(board: Any) -> None:
+    app, client, project, _ticket = board
+    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        _watch(owner, ["settings"])
+        # A stale expected config makes the write refuse under its lock, so it rolls back.
+        with pytest.raises(OmnigentError):
+            app.state.factory.settings.update(
+                project,
+                actor_user_id=ALICE,
+                changes={"mandate": "Never stored"},
+                expected_config={"stale": True},
+            )
+        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))

@@ -88,9 +88,12 @@ export function useOwnerSettingsPush(projectId: string, enabled: boolean): void 
   useEffect(() => {
     if (!watching) return;
     return watchProjectSettings((frame) => {
-      if (frame.type === "settings_changed" && frame.project_id === projectId) {
-        void client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
-      }
+      // A snapshot is the acknowledgment of each (re)opened connection: re-read once, so a change
+      // missed while a 1011 reconnect was in flight is picked up.
+      const relevant =
+        (frame.type === "settings_changed" && frame.project_id === projectId) ||
+        frame.type === "snapshot";
+      if (relevant) void client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
     });
   }, [client, projectId, watching]);
 }

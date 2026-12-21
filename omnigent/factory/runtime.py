@@ -295,10 +295,8 @@ class SettingsHint:
 
 
 def _tell_settings(runtime: Any, hint: SettingsHint) -> None:
-    # Only the listeners registered for this workspace and project are called.
-    key = (hint.workspace_id, hint.project_id)
     with runtime._lock:
-        listeners = tuple(runtime._settings_listeners.get(key, ()))
+        listeners = tuple(runtime._settings_listeners)
     for listener in listeners:
         try:
             listener(hint)
@@ -539,8 +537,7 @@ class FactoryRuntime:
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
-        # (workspace, project) -> the listeners for that project's settings writes.
-        self._settings_listeners: dict[tuple[int, str], list[Callable[[SettingsHint], None]]] = {}
+        self._settings_listeners: list[Callable[[SettingsHint], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -1252,26 +1249,19 @@ class FactoryRuntime:
             return
         _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
 
-    def on_settings_changed(
-        self, listener: Callable[[SettingsHint], None], workspace_id: int, project_id: str
-    ) -> Callable[[], None]:
-        """Call *listener* after each committed settings write to one project on this server.
+    def on_settings_changed(self, listener: Callable[[SettingsHint], None]) -> Callable[[], None]:
+        """Call *listener* with a hint after each committed settings write on this server.
 
-        Registration is per (workspace, project), so a write touches only that project's
-        listeners. It runs on the writer's thread, so it must be quick. Writes on other
-        servers are not reported; the board's timed re-read covers them.
+        It runs on the writer's thread, so it must be quick. Writes on other servers are
+        not reported; the board's timed re-read covers them.
         """
-        key = (workspace_id, project_id)
         with self._lock:
-            self._settings_listeners.setdefault(key, []).append(listener)
+            self._settings_listeners.append(listener)
 
         def remove() -> None:
             with self._lock:
-                listeners = self._settings_listeners.get(key, [])
-                if listener in listeners:
-                    listeners.remove(listener)
-                if not listeners:
-                    self._settings_listeners.pop(key, None)
+                if listener in self._settings_listeners:
+                    self._settings_listeners.remove(listener)
 
         return remove
 

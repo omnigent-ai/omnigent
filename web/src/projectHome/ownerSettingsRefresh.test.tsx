@@ -40,6 +40,15 @@ class FakeWebSocket {
     this.onopen?.();
   }
 
+  drop(): void {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.({ code: 1011, reason: "" } as CloseEvent);
+  }
+
+  acknowledge(): void {
+    this.onmessage?.({ data: JSON.stringify({ type: "snapshot", items: [] }) });
+  }
+
   pushSettingsChanged(): void {
     const frame = { type: "settings_changed", project_id: PROJECT };
     this.onmessage?.({ data: JSON.stringify(frame) });
@@ -143,6 +152,26 @@ describe("owner board settings refresh", () => {
     mandate = "second";
     act(() => latestWs().pushSettingsChanged());
     await until(() => screen.getByTestId("mandate").textContent === "second");
+  });
+
+  it("re-reads on reopen, so a change missed while a 1011 reconnect was in flight shows up", async () => {
+    const client = new QueryClient();
+    renderBoard(client, info);
+    await until(() => screen.getByTestId("mandate").textContent === "first");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    act(() => {
+      latestWs().open();
+      latestWs().acknowledge();
+    });
+    // The connection drops and the change lands before the client reconnects.
+    act(() => latestWs().drop());
+    mandate = "changed while disconnected";
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 10_000 });
+    act(() => {
+      latestWs().open();
+      latestWs().acknowledge();
+    });
+    await until(() => screen.getByTestId("mandate").textContent === "changed while disconnected");
   });
 
   it("keeps the timed re-read running while the connection is open", async () => {

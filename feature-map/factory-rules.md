@@ -135,20 +135,23 @@ with another of the owner's Spaces only when the owner asks or it rebuilds the p
 Space; it never deletes it. An open board without a Home space re-reads the project's settings on
 its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
 seconds without a reload. An owner's displayed board also keeps a settings connection to its
-project's updates route (`changes: ["settings"]`, on a settings-only watch, no ticket watch) while
-the board is visible, when the server advertises `factory_project_settings_changes`. The server
-admits that opt-in only for the project's live owner; a watch that also carries ticket interests
-ignores `changes`. An admitted socket registers only for its project's settings writes, so one
-write touches only that project's sockets. The connection sends `settings_changed` for a settings
-write made on this server (settings, stage edits, identity retirement) and the board re-reads on
-it. Cleanup disables the project, so its subscriptions end instead of receiving a frame. Writes
-made on another server are not pushed: the 30 s clock picks them up as before. A refused or ended
-subscription closes with the application code 4020, and the web settings socket stays stopped on
-it until its watchers or project change. Factory turned off for the deployment or the owner ends a
-subscription at its heartbeat with the same code. A failed ownership check closes with 1011 and
-reconnects. The PR adds no background job, loop or recurring read. Other viewers never opt in.
-Ticket writes don't push a project-level frame yet. A shared project gets no Home space guidance
-from the Lead.
+project's updates route (`changes: ["settings"]`, on a watch that carries no tickets) while the
+board is visible, when the server advertises `factory_project_settings_changes`. The server admits
+that opt-in only for the project's live owner: Factory must be on for the viewer in memory before
+any project read. Exclusion is per watch message: a watch that also carries ticket interests
+ignores `changes`, and a later watch without `changes` keeps the settings subscription it has.
+Ownership is always enforced. One process-level settings listener, registered at app setup,
+dispatches each committed settings write (settings, stage edits, identity retirement) on the event
+loop to that project's admitted sockets only. The connection sends `settings_changed` to them, and
+the board re-reads on it and again when the connection reopens. Cleanup disables the project, so
+its subscriptions end with 4020 instead of receiving a frame. Writes made on another server are
+not pushed: the 30 s clock picks them up as before. A refused or ended subscription closes with
+the application code 4020, and the web settings socket stays stopped on it until its watchers or
+project change. Factory turned off for the deployment or the owner ends a subscription at its
+heartbeat, or when a pending hint is dispatched, with the same code. A failed ownership check
+closes with 1011, and the reconnect re-reads settings when it reopens. The PR adds no background
+job, loop or recurring read. Other viewers never opt in. Ticket writes don't push a project-level
+frame yet. A shared project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

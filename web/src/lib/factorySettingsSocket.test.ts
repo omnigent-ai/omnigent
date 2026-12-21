@@ -125,3 +125,18 @@ it("stays stopped after the terminal close, and restarts when the project change
   stopOther();
   stopRoute();
 });
+
+it("restarts after the terminal close when a watcher for the same project mounts again", () => {
+  vi.useFakeTimers();
+  const stopRoute = showFactoryProject("project-one");
+  const first = watchProjectSettings(() => {});
+  const refused = latestWs();
+  refused.open();
+  refused.onclose?.({ code: SETTINGS_ENDED_CLOSE_CODE, reason: "" } as CloseEvent);
+  first();
+  const second = watchProjectSettings(() => {});
+  expect(FakeWebSocket.instances).toHaveLength(2);
+  expect(new URL(latestWs().url).pathname).toBe("/v1/projects/project-one/factory/updates");
+  second();
+  stopRoute();
+});
