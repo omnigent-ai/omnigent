@@ -196,6 +196,19 @@ def test_native_setup_project_skill_follows_only_the_session_s_own_offer(tmp_pat
         assert skill.is_file() is bool(offer)
 
 
+def test_native_delegate_skill_follows_the_spawn_grant(tmp_path: Path) -> None:
+    """Claude Code and Codex bundles link ``delegate`` only while ``spawn`` is on."""
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    groups = ToolGroupsConfig(journal=False, memory=False, spaces=False)
+    skill = tmp_path / "skills" / "delegate" / "SKILL.md"
+    for spawn in (True, False):
+        spec = AgentSpec(spec_version=1, spawn=spawn, tool_groups=groups)
+        _ensure_orchestrator_skills_in_bundle(tmp_path, spec)
+        # A reused bundle loses the link once the agent can no longer create sessions.
+        assert skill.is_file() is spawn
+
+
 def test_a_disabled_orchestrator_skill_leaves_the_persistent_codex_home(tmp_path: Path) -> None:
     """A Codex home kept across launches loses the framework link, not a user's skill."""
     from omnigent.inner.codex_executor import populate_codex_skills_from_bundle

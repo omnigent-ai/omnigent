@@ -168,6 +168,19 @@ def _non_lifecycle_schemas(
     ]
 
 
+@pytest.mark.parametrize("spawn", [True, False])
+def test_the_delegate_skill_comes_with_session_create(spawn: bool) -> None:
+    """An in-process agent (claude-sdk) that can create sessions can load ``delegate``."""
+    spec = _make_spec(spaces=False)
+    spec.spawn = spawn
+    manager = ToolManager(spec)
+    names = {schema["function"]["name"] for schema in manager.get_tool_schemas()}
+
+    assert ("sys_session_create" in names) is spawn
+    loaded = manager.call_tool("load_skill", json.dumps({"name": "delegate"}), _TEST_CTX)
+    assert ("# Delegate to Omnigent child sessions" in loaded) is spawn
+
+
 @pytest.mark.parametrize("peer_messaging", [True, False])
 @pytest.mark.parametrize("spawn", [True, False])
 def test_session_tools_are_registered_for_every_agent(

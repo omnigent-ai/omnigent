@@ -1016,7 +1016,8 @@ class SysSessionCreateTool(Tool):
             "and project_name for an independent session; the "
             "session runs asynchronously — monitor it with "
             "sys_session_get_history / sys_session_get_info or drive it "
-            "with sys_session_send for children or sys_session_message for independent sessions."
+            "with sys_session_send for children or sys_session_message for independent sessions. "
+            "Load the delegate skill for how to pick an agent, brief it and collect its result."
         )
 
     def get_schema(self) -> dict[str, Any]:
