@@ -525,6 +525,15 @@ class SqlConnection(OmnigentBase):
     metadata_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Refresh coordination for rotating-token providers: at most one replica
+    # holds the lease (owner token + expiry epoch) and every acquisition or
+    # reconnect bumps the generation, so a stale refresher's write-back is
+    # fenced out by (generation, owner) mismatch. NULL lease = unheld.
+    refresh_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default="0", default=0
+    )
+    refresh_lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    refresh_lease_expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class SqlDeviceGrant(OmnigentBase):

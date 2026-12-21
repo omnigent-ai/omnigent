@@ -58,11 +58,18 @@ def connection_providers() -> list[ConnectionProvider]:
     )
     from omnigent.server.github_app_client import GitHubAppClient
     from omnigent.server.github_identity import resolve_github_credential
+    from omnigent.server.harness_logins import (
+        HARNESS_LOGIN_CLIS,
+        resolve_harness_login_credential,
+    )
     from omnigent.server.routes.connections_databricks import (
         create_connections_databricks_router,
     )
     from omnigent.server.routes.connections_github import (
         create_connections_github_router,
+    )
+    from omnigent.server.routes.connections_harness_logins import (
+        create_connections_harness_login_router,
     )
 
     return [
@@ -81,6 +88,18 @@ def connection_providers() -> list[ConnectionProvider]:
                 resolve_databricks_credential,
                 refresh_margin_s=OWNER_IDENTITY_REFRESH_MARGIN_S,
             ),
+        ),
+        # Per-user enterprise harness logins (#18240). The config object is
+        # also the client: it carries the operator allowlists and the live
+        # feature-flag check the broker resolver enforces at vend time.
+        *(
+            ConnectionProvider(
+                name=cli,
+                client_factory=lambda config: config,
+                router_factory=create_connections_harness_login_router,
+                credential_resolver=resolve_harness_login_credential,
+            )
+            for cli in HARNESS_LOGIN_CLIS
         ),
     ]
 

@@ -12,12 +12,13 @@ from omnigent.stores.credential_store.secret_cipher import (
     SecretContext,
     build_secret_cipher,
 )
-from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore, RefreshLease
 
 __all__ = [
     "CREDENTIAL_KMS_KEY_ENV_VAR",
     "CredentialStore",
     "KmsSecretCipher",
+    "RefreshLease",
     "SecretCipher",
     "SecretContext",
     "build_secret_cipher",
