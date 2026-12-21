@@ -4921,6 +4921,19 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
   });
 
+  it("closes from the panel's own X and reopens from the header's toggle", () => {
+    writeSessionWorkspaceState("conv_close_x", { open: true });
+    mockConversations([{ id: "conv_close_x", permission_level: null }]);
+    renderShell("/c/conv_close_x");
+    const header = document.querySelector<HTMLElement>("header.chat-header")!;
+
+    const panel = screen.getByRole("complementary", { name: "Workspace" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Close right panel" }));
+    expect(railOpenState()).toBe("closed");
+    fireEvent.click(within(header).getByRole("button", { name: "Expand right panel" }));
+    expect(railOpenState()).toBe("open");
+  });
+
   it("keeps the pane mounted and transitions its width target to zero", () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: false, root: null, home: null },

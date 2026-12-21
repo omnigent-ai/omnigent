@@ -2273,8 +2273,8 @@ describe("WorkspacePanel maximize", () => {
     expect(onToggleMaximized).toHaveBeenCalledTimes(1);
   });
 
-  it("ends the header with a Close right panel X after Full screen", () => {
-    const { onHide } = renderWorkspace();
+  it("ends the header with a Close right panel X after Full screen, only when it can hide", () => {
+    const { rerender } = renderWorkspace();
 
     const fullScreen = screen.getByRole("button", { name: "Full screen" });
     const close = screen.getByRole("button", { name: "Close right panel" });
@@ -2282,14 +2282,8 @@ describe("WorkspacePanel maximize", () => {
     expect(
       fullScreen.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    fireEvent.click(close);
 
-    expect(onHide).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows no Close right panel X without a way to hide the panel", () => {
-    renderWorkspace({ withHide: false });
-
+    rerender({ withHide: false });
     expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
   });
 

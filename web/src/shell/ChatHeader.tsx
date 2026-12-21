@@ -964,7 +964,7 @@ export function ChatHeader({
         ) : null}
         {/* Beside the right-panel toggle: both show or hide a panel on the right. */}
         {!pending && conversationId && sessionOverviewControl}
-        {/* Open or closed, the toggle keeps this spot beside Share; the panel's own X also closes it. */}
+        {/* Shown open or closed, after Share and the overview control; the panel's X also closes it. */}
         {conversationId && hasRailContent && (
           <Tooltip>
             <TooltipTrigger asChild>

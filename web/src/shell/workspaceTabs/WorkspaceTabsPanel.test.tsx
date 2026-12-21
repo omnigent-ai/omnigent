@@ -508,23 +508,16 @@ describe("the strip's Close right panel button", () => {
     Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
 
   // The header's toggle beside Share collapses the panel; the corner holds a distinct X.
-  it.each([
-    ["wide", true],
-    ["narrow", false],
-  ])("in a %s strip, closes the sidebar from an X after Full screen", (_, wide) => {
-    wideStrip.layout = wide;
+  it("closes the sidebar from an X after Full screen, not a Collapse", () => {
     const onHide = vi.fn();
     renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
     expect(close().querySelector(".lucide-x")).not.toBeNull();
-    expect(close().querySelector(".lucide-panel-right-close")).toBeNull();
     expect(
       screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
     ).not.toBeInTheDocument();
     expect(
       precedes(screen.getByRole("button", { name: "Full screen", hidden: true }), close()),
     ).toBe(true);
-    // A cramped strip leaves its room to "+"; the header's toggle still collapses the panel.
-    expect(close().className).toContain("@max-[240px]/rail:hidden");
     fireEvent.click(close());
     expect(onHide).toHaveBeenCalledTimes(1);
   });

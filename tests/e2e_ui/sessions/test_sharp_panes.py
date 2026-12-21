@@ -182,13 +182,24 @@ def test_a_narrow_desktop_window_keeps_the_header_toggle_reachable(
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
     """The desktop app keeps both sidebars open in a narrow window, which squeezes the workspace
-    sidebar. At every width the header's Collapse right panel shows whole and takes clicks."""
+    sidebar. At every width the header's Collapse right panel shows whole and takes clicks, and
+    the sidebar's own X shows only while the sidebar is at least 240px wide."""
     base_url, session_id = seeded_session
     page.add_init_script(MAC_SHELL_INIT_SCRIPT)
     _open(page, base_url, session_id, scheme="light")
     open_right_rail(page)
     _workspace_width(page)
+    close = page.locator(_WORKSPACE).get_by_role("button", name="Close right panel", exact=True)
+    shown_by_sidebar_width: dict[float, bool] = {}
     for width in range(800, 1201, 40):
         page.set_viewport_size({"width": width, "height": 900})
         page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
         assert page.evaluate(_HEADER_TOGGLE_JS), width
+        sidebar_width = _workspace_width(page)
+        shown_by_sidebar_width[sidebar_width] = close.is_visible()
+        assert shown_by_sidebar_width[sidebar_width] == (sidebar_width >= 240), (
+            width,
+            shown_by_sidebar_width,
+        )
+    # The sweep crosses the 240px boundary, so both sides of it were checked.
+    assert set(shown_by_sidebar_width.values()) == {True, False}, shown_by_sidebar_width
