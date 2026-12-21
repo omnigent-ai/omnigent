@@ -1348,7 +1348,7 @@ describe("ForkSessionDialog", () => {
     });
 
     // A same-agent fork copies the source's model unless the request names one, so a
-    // Cursor fork names Default exactly when the new host lacks the model it would carry.
+    // host-catalog fork names Default exactly when the new host lacks the model it would carry.
     it.each([
       {
         name: "a pick the new host lacks",
@@ -1371,6 +1371,14 @@ describe("ForkSessionDialog", () => {
         host2: [...CURSOR_MODELS, { id: "gpt-5.3-codex", displayName: "GPT 5.3 Codex" }],
         label: "GPT 5.3 Codex",
         config: {},
+      },
+      {
+        // agy ids aren't Cursor variants, so the host's base id doesn't offer the source's.
+        name: "a native agy source model the new host lacks",
+        source: ["antigravity-native", "gemini-3.1-pro-low"],
+        host2: [{ id: "gemini-3.1-pro", displayName: "Gemini 3.1 Pro" }],
+        label: "Default",
+        config: { modelOverride: "default" },
       },
       {
         // A Claude row's picker id ("opus") differs from the wire id a session persists.
