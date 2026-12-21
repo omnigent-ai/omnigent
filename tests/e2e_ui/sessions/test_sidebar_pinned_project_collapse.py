@@ -28,6 +28,7 @@ from playwright.sync_api import Locator, Page, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.session import send_user_text
 from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.sessions._archived_sessions import project_id_for_name
 
 
 def _set_title(base_url: str, session_id: str, title: str) -> None:
@@ -42,14 +43,10 @@ def _set_title(base_url: str, session_id: str, title: str) -> None:
 
 
 def _file_into_project(base_url: str, session_id: str, project: str) -> None:
-    """File a session under *project* via the reserved ``omni_project`` label.
-
-    Mirrors what the row kebab's "Add to project" does, but skips the UI so
-    the test can prepare the fixture state in one call.
-    """
+    """File a session by project id before testing sidebar collapse."""
     resp = httpx.patch(
         f"{base_url}/v1/sessions/{session_id}",
-        json={"labels": {"omni_project": project}},
+        json={"project_id": project_id_for_name(base_url, project)},
         timeout=10.0,
     )
     resp.raise_for_status()

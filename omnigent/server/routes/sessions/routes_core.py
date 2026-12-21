@@ -348,7 +348,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
-    PROJECT_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -3383,31 +3383,20 @@ def register_core_routes(
         """
         Return the caller's project summaries in their preferred display order.
 
-        Dual-reads both project representations and unions them by name:
-        - **First-class projects** (``project_store``) — carry an ``id`` and
-          appear even when empty (the whole point of the first-class entity).
-        - **Legacy label-projects** (implicit ``omni_project`` label) — exist
-          while at least one owned session carries the label; ``id`` is
-          ``None`` until such a project is promoted to first-class.
-
-        A name present in both sources collapses to one entry that keeps the
-        first-class ``id``. Filing is owner-only, so both halves are scoped to
-        the caller (label-projects to their owned sessions, first-class to
-        their owned rows) — a project shared to them but owned by another user
-        does not surface as one of their own folders.
+        Only first-class projects owned by the caller appear, including empty
+        projects. Shared projects do not appear as the caller's own folders.
 
         :returns: Project summaries in custom order, or alphabetical order by default.
         """
         user_id = _require_user(request, auth_provider)
 
-        def _list_union() -> list[SessionProjectSummary]:
+        def _list_projects() -> list[SessionProjectSummary]:
             source = (
                 request.app.state.agent_session_scope.source(request)
                 if agent_scope_enabled(request)
                 else None
             )
-            # First-class first so its id wins when a name exists in both.
-            by_name: dict[str, SessionProjectSummary] = {}
+            summaries: list[SessionProjectSummary] = []
             if project_store is not None:
                 if source is None:
                     projects = project_store.list(user_id=user_id)
@@ -3418,29 +3407,25 @@ def register_core_routes(
                     )
                 for proj in projects:
                     icon = proj.config.get("icon")
-                    by_name[proj.name] = SessionProjectSummary(
-                        id=proj.id,
-                        name=proj.name,
-                        icon=icon if isinstance(icon, str) else None,
-                        muted=proj.config.get("muted") is True,
+                    summaries.append(
+                        SessionProjectSummary(
+                            id=proj.id,
+                            name=proj.name,
+                            icon=icon if isinstance(icon, str) else None,
+                            muted=proj.config.get("muted") is True,
+                        )
                     )
-            # Legacy path: label-derived projects (id=None unless already first-class).
-            legacy_names = (
-                [] if source is not None else conversation_store.list_projects(owned_by=user_id)
-            )
-            for name in sorted(legacy_names):
-                by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
             from omnigent.stores.project_store import apply_project_order
 
             order = project_store.get_order(user_id=user_id) if project_store is not None else None
             return apply_project_order(
-                list(by_name.values()),
+                summaries,
                 order,
                 project_id=lambda p: p.id,
                 project_name=lambda p: p.name,
             )
 
-        return await asyncio.to_thread(_list_union)
+        return await asyncio.to_thread(_list_projects)
 
     # ── PUT /sessions/{session_id}/read-state ─────────────────────
     #
@@ -3853,8 +3838,7 @@ def register_core_routes(
             # A specific project folder ("My sessions"-only) must show only the
             # viewer's own sessions — a session shared with them but filed under a
             # like-named project belongs on "Shared with me", not in this folder.
-            # Passing owned_by here also scopes the dual-read's first-class half:
-            # the store resolves the project NAME to the caller's own project id.
+            # The store resolves the project name to the caller's own project id.
             # The flat list (project=None) and Unfiled (project="") stay unscoped so
             # shared sessions still surface for the "Shared with me" tab.
             owned_by_param = user_id if project else None
@@ -5238,15 +5222,6 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
-        if PROJECT_LABEL_KEY in labels_to_set and (
-            not set_project or labels_to_set[PROJECT_LABEL_KEY]
-        ):
-            project_source = pre_write_conv
-            if project_source and project_source.family_id is not None:
-                raise OmnigentError(
-                    "Move a session family through its representative's project action",
-                    code=ErrorCode.INVALID_INPUT,
-                )
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -6175,14 +6150,13 @@ def register_core_routes(
                 session_triggers.notify("session.archived", session_id)
             elif body.archived is False and archived_before:
                 session_triggers.notify("session.unarchived", session_id)
-        # Some labels are cleared by DELETE, not by upserting an empty value:
-        # the project membership (empty = "remove from project") and the pinned
-        # flag (empty = "unpin"). Split any empty-valued clear keys out before
-        # the bulk upsert so other labels are unaffected. Labels are upsert-only,
-        # so without this an empty string would linger as a stored value.
-        # The pinned key was rewritten to the caller's per-user key above, so
-        # clear that one (not the canonical bare key) on an empty value.
-        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id), muted_label_key(user_id)):
+        # Empty values delete these labels instead of storing "": the caller's pin
+        # and mute, and the retired project label older clients still clear.
+        for _clear_key in (
+            RETIRED_PROJECT_LABEL_KEY,
+            pinned_label_key(user_id),
+            muted_label_key(user_id),
+        ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
