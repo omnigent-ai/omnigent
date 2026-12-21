@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_BROWSER_CONFIG,
+    CAP_CHROME_COPY_ALL_SIGN_INS,
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
@@ -495,6 +496,29 @@ async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported
     assert (response.status_code, response.json()["status"]) == (409, "not_supported")
 
 
+_DEPLOYMENT_PROFILE_SETUP_PATH = "/v1/chrome_browser/profile_setup"
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [None, ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])],
+)
+async def test_any_signed_in_user_reads_the_deployment_setting_without_a_host(
+    db_uri: str, deployment: ChromeBrowserProfileSetup | None
+) -> None:
+    app, _registry, _session_id = _app(db_uri, deployment=deployment)
+    expected = deployment.to_json_object() if deployment is not None else None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for user in (_OWNER, _VIEWER):
+            read = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=user)
+            assert (read.status_code, read.json()) == (200, {"deployment": expected})
+        unauthenticated = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH)
+        assert unauthenticated.status_code == 401
+        app.state.feature_flags = FeatureFlags()
+        turned_off = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=_OWNER)
+        assert turned_off.status_code == 404
+
+
 _HOST_CHROME_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/host_chrome"
 
 
@@ -731,6 +755,41 @@ async def test_owner_copies_sign_ins_for_chosen_sites(db_uri: str) -> None:
         assert refused_copy.json()["reason"] == "keychain_denied"
 
 
+async def test_every_site_goes_only_to_a_host_that_copies_them_all(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[*_COPY_HOST, CAP_CHROME_COPY_ALL_SIGN_INS]
+    )
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        copy = asyncio.create_task(client.post(path, json={"all_sites": True}, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeCopySignInsFrame)
+        assert (sent.all_sites, sent.domains) == (True, None)
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=sent.request_id,
+                status="ok",
+                copied=12,
+                domains=["a.example", "b.example"],
+                domains_copied=["a.example", "b.example"],
+            ),
+        )
+        answer = await copy
+        assert (answer.status_code, answer.json()["copied"]) == (200, 12)
+
+    # A host from before it would read the missing sites as its setting's few: refused here.
+    old_app, old_registry, old_session = _app(db_uri)
+    old_host = await _connect_host(old_app, old_registry, capabilities=_COPY_HOST)
+    old_path = f"/v1/sessions/{old_session}/resources/chrome_browser/copy_sign_ins"
+    async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
+        refused = await client.post(old_path, json={"all_sites": True}, headers=_OWNER)
+    assert refused.status_code == 409
+    assert refused.json()["reason"] == "all_sites_unsupported"
+    conn = old_registry.get(_HOST_ID)
+    assert old_host is not None and conn is not None and not conn.pending_chrome_copy_sign_ins
+
+
 async def test_a_host_without_the_copy_offers_none_and_gets_no_frame(db_uri: str) -> None:
     app, registry, session_id = _app(db_uri)
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
@@ -843,3 +902,8 @@ async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: s
                     assert response.status_code == 200
                     assert response.json()["deployment"] == expected
                 assert calls[before:] == [current]
+            # The host-independent read follows the same gate, once per request.
+            before = len(calls)
+            independent = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=headers)
+            assert (independent.status_code, independent.json()) == (200, {"deployment": expected})
+            assert calls[before:] == [current]

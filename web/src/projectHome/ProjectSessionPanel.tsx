@@ -14,12 +14,15 @@ export function ProjectSessionPanel({
   sessionId,
   panelTitle,
   notice,
+  emptyStatus,
   onClose,
 }: {
   sessionId: string;
   panelTitle?: string;
   /** Shown under the header, above the transcript, such as a prompt to set up the project. */
   notice?: ReactNode;
+  /** Shown with a spinner in place of "No messages yet", such as a queued brief's progress. */
+  emptyStatus?: string;
   onClose: () => void;
 }) {
   const { session } = useSession(sessionId);
@@ -78,6 +81,7 @@ export function ProjectSessionPanel({
             key={sessionId}
             sessionId={sessionId}
             evenComposerPadding
+            emptyStatus={emptyStatus}
             transcriptTopInset={notice ? undefined : HEADER_HEIGHT}
           />
         </RenderErrorBoundary>
