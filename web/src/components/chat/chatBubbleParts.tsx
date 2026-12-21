@@ -241,9 +241,10 @@ function CollapsedSessionMessage({
       data-message-id={bubble.itemId}
       className="max-w-[640px]"
     >
+      {/* The sender keeps its width while it fits; the preview gives way first, down to the chevron. */}
       <div
         data-testid="collapsed-session-message"
-        className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
+        className="ml-auto grid w-fit max-w-full grid-cols-[minmax(0,max-content)_minmax(1rem,1fr)] items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
       >
         {/* Capped beside the preview, so a short sender stays whole and the preview truncates. */}
         <SessionMessageOriginLine
