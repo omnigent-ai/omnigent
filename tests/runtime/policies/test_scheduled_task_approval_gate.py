@@ -53,6 +53,10 @@ def _no_guardrails_spec(
         ("cursor-native", "yolo", PolicyAction.ALLOW),
         ("antigravity-native", "skip", PolicyAction.ALLOW),
         ("devin-native", "dangerous", PolicyAction.ALLOW),
+        ("claude-sdk", "auto", PolicyAction.ALLOW),
+        ("claude-sdk", "bypassPermissions", PolicyAction.ALLOW),
+        ("claude-sdk", "acceptEdits", PolicyAction.ASK),
+        ("claude-sdk", None, PolicyAction.ASK),
         ("claude-native", "plan", PolicyAction.ASK),
         ("claude-native", "default", PolicyAction.ASK),
         ("claude-native", "dontAsk", PolicyAction.ASK),
@@ -74,7 +78,9 @@ async def test_scheduled_change_uses_the_callers_launch_mode(
     conversation_store.update_conversation(
         conv.id,
         harness_override=harness,
-        terminal_launch_args=PERMISSION_LAUNCH_ARGS[harness][mode] if mode else None,
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[harness][mode]
+        if mode and harness != "claude-sdk"
+        else None,
     )
     if mode == "bypass":
         conversation_store.set_labels(conv.id, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"})
@@ -128,6 +134,8 @@ async def test_scheduled_change_uses_the_callers_launch_mode(
                 content={"name": tool, "arguments": arguments},
                 guarded_task_change=tool == "sys_scheduled_task_update"
                 or arguments.get("session_id") == "peer",
+                claude_sdk_preapproved=harness == "claude-sdk"
+                and mode in ("auto", "bypassPermissions"),
             )
         )
         assert result.action == verdict, (tool, arguments, result.reason)

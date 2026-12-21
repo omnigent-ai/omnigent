@@ -126,6 +126,10 @@ _CHECK_SCHEDULED_TASK_UPDATES_SPEC = replace(
     _CHECK_SCHEDULED_TASK_CHANGE_SPEC, config={"allow_routine_changes": "true"}
 )
 
+_CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC = replace(
+    _CHECK_SCHEDULED_TASK_CHANGE_SPEC, config={"require_sdk_preapproval": "true"}
+)
+
 # Native Claude Code and Codex run a valid reminder without the review, like their timers.
 _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
@@ -163,6 +167,8 @@ def _required_approval_specs(
     from omnigent.server.scheduled.harness_settings import scheduled_task_review
 
     review = scheduled_task_review(conversation, harness) if conversation is not None else "ask"
+    if review == "check_sdk_mode":
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC)
     if review == "check_updates":
         return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_UPDATES_SPEC)
     if review == "check":

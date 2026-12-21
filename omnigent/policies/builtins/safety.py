@@ -842,6 +842,11 @@ def check_scheduled_task_change(
     :returns: DENY for a malformed change, ASK for one whose runs could skip approval
         in a mode no person picked, ALLOW otherwise.
     """
+    if (config or {}).get("require_sdk_preapproval") == "true":
+        relaxed = bool((event.get("context") or {}).get("claude_sdk_preapproved"))
+        return _scheduled_task_change_verdict(
+            event, ask=not relaxed, allow_routine_changes=relaxed
+        )
     return _scheduled_task_change_verdict(
         event,
         ask=False,

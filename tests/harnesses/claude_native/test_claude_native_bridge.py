@@ -5137,7 +5137,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 
 
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
-# changes get Omnigent's human review, and the rest are called unattended or only read or
+# changes get Omnigent's policy check, and the rest are called unattended or only read or
 # change the session's own work. Memory tools go through a hook instead.
 _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_session_compact",
@@ -5229,6 +5229,7 @@ def test_augment_claude_args_allows_reading_session_attachments(
 
     permissions = settings.get("permissions", {})
     assert permissions.get("defaultMode") == default_mode
+    assert claude_native_bridge.claude_launch_permission_mode(launch_args) == default_mode
     assert permissions.get("allow") == [
         f"Read(/{attachment.parent.as_posix()}/**)",
         *_OMNIGENT_ALLOW_RULES,

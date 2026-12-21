@@ -239,6 +239,7 @@ class EventContext(TypedDict, total=False):
     # None preserves callers that do not distinguish segments.
     turn_final: bool | None
     guarded_task_change: bool
+    claude_sdk_preapproved: bool
 
 
 class PolicyEvent(TypedDict, total=False):

@@ -6320,13 +6320,26 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
             event
             async for event in executor.run_turn(
                 [{"role": "user", "content": "hi", "session_id": "sandboxed-skill"}],
-                [{"name": "sys_ping", "description": "Ping", "parameters": {"type": "object"}}],
+                [
+                    {"name": name, "description": name, "parameters": {"type": "object"}}
+                    for name in (
+                        "sys_ping",
+                        "sys_scheduled_task_create",
+                        "sys_scheduled_task_update",
+                    )
+                ],
                 "",
             )
         ]
         assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
         expected_allowed = (
-            ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
+            [
+                "mcp__omnigent__sys_ping",
+                "mcp__omnigent__sys_scheduled_task_create",
+                "mcp__omnigent__sys_scheduled_task_update",
+            ]
+            if permission_mode in ("auto", "bypassPermissions")
+            else []
         )
         assert captured_options["allowed_tools"] == expected_allowed
         assert any(m.matcher == "Bash" for m in captured_options["hooks"]["PreToolUse"])

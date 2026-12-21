@@ -14,6 +14,7 @@ from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
+    CLAUDE_PREAPPROVED_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
     SPEC_PERMISSION_MODE_KEYS,
@@ -346,7 +347,7 @@ def source_permission_mode(source: Conversation) -> str | None:
 
 def scheduled_task_review(
     session: Conversation, harness: str | None
-) -> Literal["ask", "check", "check_updates"]:
+) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
     """Select the built-in review from the launch settings of a session a person started.
 
     Editor-writable labels may restore review after a mode switch, never waive it.
@@ -364,12 +365,16 @@ def scheduled_task_review(
     harness = canonicalize_harness(harness)
     if started_by_an_agent or harness is None:
         return "ask"
+    if harness == "claude-sdk":
+        return "check_sdk_mode"
     if harness in _HARNESSES_WITHOUT_APPROVAL:
         return "check"
     mode = _launch_permission_mode(session, harness)
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     if mode is None or (reported is not None and reported != mode):
         return "ask"
+    if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
+        return "check_updates"
     if (
         mode not in APPROVAL_SKIPPING_PERMISSION_MODES
         and PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) != "automatic"

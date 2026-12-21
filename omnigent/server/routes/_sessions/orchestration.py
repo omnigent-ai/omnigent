@@ -16790,12 +16790,31 @@ async def _handle_mcp_tools_call(
         "sys_scheduled_task_update",
     )
 
+    from omnigent.runner.identity import (
+        GUARDED_TASK_CHANGE_HEADER,
+        GUARDED_TASK_CHANGE_SDK_V1,
+        GUARDED_TASK_CHANGE_V1,
+        ORCHESTRATION_SOURCE_HEADER,
+    )
+    from omnigent.server.mcp_identity import runner_authorized
+
+    # Only the bound runner advertises the private envelope and its active SDK mode.
+    # A replaced or downgraded runner cannot execute an envelope it does not recognize.
+    task_protocol = (
+        request.headers.get(GUARDED_TASK_CHANGE_HEADER)
+        if scheduled_change
+        and request is not None
+        and execute_tool is None
+        and (actor or {}).get("run_as") == credential_user
+        and request.headers.get(ORCHESTRATION_SOURCE_HEADER) == session_id
+        and runner_authorized(request, conv, bound_only=True)
+        else None
+    )
+
     async def can_guard_change() -> bool:
         # Only runner dispatch supports the second check at the point of mutation.
         return (
-            scheduled_change
-            and (actor or {}).get("run_as") == credential_user
-            and execute_tool is None
+            task_protocol in (GUARDED_TASK_CHANGE_V1, GUARDED_TASK_CHANGE_SDK_V1)
             and request is not None
             and isinstance(arguments, dict)
             and await _can_guard_task_change(
@@ -16874,6 +16893,7 @@ async def _handle_mcp_tools_call(
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16931,6 +16951,7 @@ async def _handle_mcp_tools_call(
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,

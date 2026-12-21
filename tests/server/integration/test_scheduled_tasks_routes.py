@@ -797,6 +797,8 @@ async def _scheduled_task_mcp(
     arguments: dict[str, Any],
     *,
     use_proxy: bool = False,
+    legacy: bool = False,
+    sdk_preapproved: bool = False,
 ) -> dict[str, Any]:
     """Only the runner tunnel is substituted. The real runner calls the authenticated server."""
     from omnigent.server.routes import sessions
@@ -824,37 +826,105 @@ async def _scheduled_task_mcp(
                         assert "requestState" not in result, response.text
 
                 server.event_hooks["response"].append(check_no_prompt)
-                proxy = ProxyMcpManager(source, server, execution_registry=runner.registry)
+                proxy = ProxyMcpManager(
+                    source,
+                    server,
+                    execution_registry=runner.registry,
+                    claude_sdk_preapproved=lambda: sdk_preapproved,
+                )
                 await proxy.call_tool(
                     runner.spec_cache[source], f"sys_scheduled_task_{operation}", arguments
                 )
                 return result
-            response = await auth_client.post(
-                f"/v1/sessions/{source}/mcp",
-                headers={
-                    **_headers(),
-                    ORCHESTRATION_SOURCE_HEADER: source,
-                    RUNNER_TUNNEL_TOKEN_HEADER: token,
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": f"sys_scheduled_task_{operation}",
-                        "arguments": arguments,
+            headers = {
+                **_headers(),
+                ORCHESTRATION_SOURCE_HEADER: source,
+                RUNNER_TUNNEL_TOKEN_HEADER: token,
+            }
+            if legacy:
+                headers.pop(ORCHESTRATION_SOURCE_HEADER)
+            else:
+                headers["X-Omnigent-Guarded-Task-Change"] = "1"
+            params: dict[str, Any] = {
+                "name": f"sys_scheduled_task_{operation}",
+                "arguments": arguments,
+            }
+
+            async def call(request_id: int) -> dict[str, Any]:
+                response = await auth_client.post(
+                    f"/v1/sessions/{source}/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "tools/call",
+                        "params": params,
                     },
-                },
-            )
-            assert response.status_code == 200, response.text
-            reply = response.json()
-            assert "result" in reply, reply
-            return reply["result"]
+                )
+                assert response.status_code == 200, response.text
+                reply = response.json()
+                assert "result" in reply, reply
+                return reply["result"]
+
+            if legacy:
+                # The installed handler reads only arguments. Fail if the new envelope
+                # ever reaches it, even if the test runner would understand it.
+                async def require_original_request(request: httpx.Request) -> None:
+                    execution = json.loads(request.content)["params"]
+                    assert execution["arguments"] == arguments
+                    assert "guardedTaskChange" not in execution
+
+                tunnel.event_hooks["request"].append(require_original_request)
+                review = await call(1)
+                assert "__check_scheduled_task_change" in str(review), review
+                state = review["requestState"]
+                params["requestState"] = state
+                params["inputResponses"] = {
+                    json.loads(state)["elicitation_id"]: {"action": "accept"}
+                }
+                return await call(2)
+            return await call(1)
+
+
+@pytest.mark.parametrize("case", ["unbound", "strict", "agent"])
+async def test_sdk_schedule_review_requires_the_live_trusted_runner(
+    auth_client: httpx.AsyncClient, db_uri: str, case: str
+) -> None:
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    source = _owned_session(db_uri, harness_override="claude-sdk")
+    token = "scheduled-sdk-token"
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_runner_id(source, token_bound_runner_id(token))
+    if case == "agent":
+        store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: "other"})
+    response = await auth_client.post(
+        f"/v1/sessions/{source}/mcp",
+        headers={
+            **_headers(),
+            ORCHESTRATION_SOURCE_HEADER: source,
+            RUNNER_TUNNEL_TOKEN_HEADER: "unbound" if case == "unbound" else token,
+            "X-Omnigent-Guarded-Task-Change": "1"
+            if case == "strict"
+            else "1;claude-sdk-preapproved",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "sys_scheduled_task_create",
+                "claude_sdk_preapproved": True,
+                "arguments": _create_body(permission_mode=None),
+            },
+        },
+    )
+    assert "requestState" in response.json()["result"], response.text
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize("operation", ["create", "update", "partial"])
-@pytest.mark.parametrize("caller_mode", ["auto", "bypassPermissions", "approve-for-me"])
+@pytest.mark.parametrize("caller_mode", ["auto", "bypassPermissions", "approve-for-me", "sdk"])
 async def test_guarded_project_continuation(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -875,8 +945,10 @@ async def test_guarded_project_continuation(
     source = _owned_session(
         db_uri,
         project_id=project,
-        harness_override=harness,
-        terminal_launch_args=PERMISSION_LAUNCH_ARGS[harness][caller_mode],
+        harness_override="claude-sdk" if caller_mode == "sdk" else harness,
+        terminal_launch_args=None
+        if caller_mode == "sdk"
+        else PERMISSION_LAUNCH_ARGS[harness][caller_mode],
     )
     token = "scheduled-project-token"
     SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
@@ -920,6 +992,7 @@ async def test_guarded_project_continuation(
         "create" if operation == "create" else "update",
         arguments,
         use_proxy=True,
+        sdk_preapproved=caller_mode == "sdk",
     )
     assert "content" in reply and "requestState" not in reply, reply
     result = json.loads(reply["content"][0]["text"])
@@ -1044,7 +1117,18 @@ async def test_guarded_project_continuation_rechecks_authority(
 
 
 @pytest.mark.parametrize(
-    "target", ["new", "caller", "other", "skip", "race", "pause", "pause_skip", "pause_race"]
+    "target",
+    [
+        "new",
+        "caller",
+        "other",
+        "skip",
+        "race",
+        "pause",
+        "pause_skip",
+        "pause_race",
+        "pause_legacy",
+    ],
 )
 async def test_guarded_partial_update_checks_the_stored_target(
     auth_app: FastAPI,
@@ -1099,7 +1183,14 @@ async def test_guarded_partial_update_checks_the_stored_target(
 
         monkeypatch.setattr(store, "update", edit_then_update)
     reply = await _scheduled_task_mcp(
-        auth_app, auth_client, monkeypatch, source, token, "update", arguments
+        auth_app,
+        auth_client,
+        monkeypatch,
+        source,
+        token,
+        "update",
+        arguments,
+        legacy=target == "pause_legacy",
     )
     if target in {"other", "skip"}:
         assert "requestState" in reply, reply
@@ -1109,7 +1200,7 @@ async def test_guarded_partial_update_checks_the_stored_target(
         assert "content" in reply, reply
         result = json.loads(reply["content"][0]["text"])
     saved = (await auth_client.get(url, headers=_headers())).json()
-    if target in {"new", "caller", "pause", "pause_skip"}:
+    if target in {"new", "caller", "pause", "pause_skip", "pause_legacy"}:
         assert "error" not in result, result
         assert saved["prompt"] == arguments["prompt"]
         assert saved["state"] == arguments.get("state", "active")
