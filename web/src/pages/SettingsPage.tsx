@@ -2490,6 +2490,7 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const codingAgentMode = info !== "loading" && info.coding_agent_mode === true;
   const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
@@ -2514,7 +2515,7 @@ function GeneralSection() {
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
-          <CodingAgentModeControl />
+          {codingAgentMode && <CodingAgentModeControl />}
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />

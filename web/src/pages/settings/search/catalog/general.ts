@@ -63,6 +63,9 @@ export const CODING_AGENT_MODE_ENTRY = settingsEntry({
   description:
     "On: new sessions open the Claude Code or Codex terminal app. Off: they run through the SDK in the chat view. Existing sessions keep how they started.",
   keywords: ["claude code", "codex", "terminal", "tmux", "sdk", "harness", "native"],
+  parts: { retry: "Retry loading the coding agent mode" },
+  presence: { retry: { states: ["load failed"] } },
+  available: (availability) => availability.codingAgentMode,
 });
 
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
