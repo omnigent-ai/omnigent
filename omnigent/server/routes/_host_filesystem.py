@@ -39,13 +39,16 @@ class HostFsError(Exception):
     :param status: HTTP status, e.g. ``404``.
     :param code: Machine-readable error code, e.g. ``"not_found"``.
     :param message: Human-readable detail.
+    :param reason: The host's reason class for a ``git_status_failed``, e.g. ``"timeout"``;
+        ``None`` when the host sent none.
     """
 
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str, reason: str | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.reason = reason
 
 
 class HostFsUnavailableError(Exception):
@@ -133,9 +136,10 @@ async def read_workspace_from_host(
     status = result.get("error_status")
     code = result.get("error_code") or "fs_read_failed"
     message = result.get("error") or "host filesystem read failed"
+    reason = result.get("error_reason")
     if not isinstance(status, int):
         status = 500
-    raise HostFsError(status, str(code), str(message))
+    raise HostFsError(status, str(code), str(message), reason if isinstance(reason, str) else None)
 
 
 async def write_workspace_from_host(

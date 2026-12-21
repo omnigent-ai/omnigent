@@ -324,6 +324,16 @@ def set_current_request_id(request_id: str | None) -> None:
     _request_id_var.set(request_id or None)
 
 
+def current_request_id() -> str | None:
+    """The server HTTP request id :func:`set_current_request_id` bound, the one access
+    and audit rows carry.
+
+    An embedding application's logging may stamp its own ``request_id`` on each record,
+    which the sink prefers; a row that must join to its request passes this explicitly.
+    """
+    return _request_id_var.get()
+
+
 def set_current_runner_id(runner_id: str | None) -> None:
     """Bind a known runner without looking up a session on every log record."""
     _runner_id_var.set(runner_id or None)
