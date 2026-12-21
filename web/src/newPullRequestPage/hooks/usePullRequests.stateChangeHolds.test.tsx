@@ -66,6 +66,7 @@ import {
   stateChainKey,
   stateChainState,
 } from "@/pullRequestPage/pullRequestStateChain";
+import { requestLifecycleChange } from "@/pullRequestPage/lifecycleRequests";
 import {
   captureStateChange,
   checkStateChangeAgain,
@@ -146,6 +147,23 @@ describe("state changes to one pull request", () => {
       expect(await closed).toBeDefined();
     },
   );
+
+  it.each([
+    ["github.com", PR],
+    ["a GitHub Enterprise host", ENTERPRISE_PR],
+  ])("sends Ready for review on %s through the session's host", async (_host, prUrl) => {
+    const owner = draftOwner();
+    const unused = { change: vi.fn() };
+    const ready = { change: vi.fn(async () => ({ kind: "changed" as const })) };
+    const outcome = await requestLifecycleChange(
+      { key: stateChainKey(owner, prUrl), owner, prUrl, number: 42, conversationId: SESSION },
+      "ready_for_review",
+      { availability: { kind: "mac" }, surface: null },
+      { convert: unused, ready, enable: unused, disable: unused, toasts: false, origin: null },
+    );
+    expect(outcome).toBe("changed");
+    expect(ready.change).toHaveBeenCalledWith({ prUrl });
+  });
 
   it("holds the PR after a lost merge answer, until a fresh read shows where it stands", async () => {
     const { result, client } = renderHooks();

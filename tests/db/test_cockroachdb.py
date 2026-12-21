@@ -192,11 +192,10 @@ def test_account_generation_backfill_resumes_after_schema_commit(db_uri) -> None
         created_at=100,
     )
     config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+    # Let Alembic commit each revision so catalog reads don't span unrelated schema changes.
+    with engine.connect().execution_options(isolation_level="SERIALIZABLE") as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "hh1b2c3d4e5f")
-        connection.commit()
 
     def interrupt_backfill(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("UPDATE users SET account_generation"):

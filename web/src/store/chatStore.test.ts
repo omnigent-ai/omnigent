@@ -45,7 +45,7 @@ import {
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
-  ACK_SETTLE_MS,
+  SUBMIT_TIMEOUT_MS,
   getLocalElicitationResolutions,
   observeSessionPendingCounts,
 } from "@/lib/localElicitationResolutions";
@@ -18972,9 +18972,11 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     const retry = useChatStore.getState().submitApproval("elic_retry", "accept");
     finishes[0]?.(mockResponse({ queued: false }, init));
     await earlier;
-    vi.advanceTimersByTime(ACK_SETTLE_MS);
-
+    vi.advanceTimersByTime(SUBMIT_TIMEOUT_MS - 1);
     expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(false);
+
     finishes[1]?.(mockResponse({ queued: false }, { ok: true, status: 202 }));
     await retry;
   });

@@ -1904,20 +1904,24 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("empty,discovery_fails", [(False, False), (True, False), (False, True)])
 async def test_claude_native_model_options_use_session_launch_catalog(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     empty: bool,
+    discovery_fails: bool,
 ) -> None:
     """The session listing is the launch catalog from one cached Claude config.
 
     The harness probe's rows are served with the harness's own default
     marked, both reads agree (the second is the session cache), and the
-    launch-time config resolution is shared — the spec resolves once.
+    healthy launch config is shared; failed discovery retries until it recovers.
     """
     from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
+    from tests._helpers.providers import isolate_provider_resolution
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
     )
@@ -1936,7 +1940,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
 
     def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
         resolved_specs.append(spec)
-        return config
+        return replace(config, catalog_stale=discovery_fails and len(resolved_specs) <= 2)
 
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config", _resolve
@@ -1980,6 +1984,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
         recorder = kwargs.get("record_launch_config")
         assert callable(resolver)
         assert callable(recorder)
+        await resolver()
         recorder(session_id, await resolver())
         return SessionResourceView(
             id="terminal_claude_main",
@@ -2023,9 +2028,8 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     assert first.status_code == 200
     assert first.json() == expected
     assert second.json() == expected
-    # Auto-create and both UI reads shared one launch-time live query, and
-    # the store's fingerprint cache kept the probe to a single boot.
-    assert resolved_specs == [claude_spec]
+    # Neither resolution nor launch recording may memoize failed discovery.
+    assert resolved_specs == [claude_spec] * (3 if discovery_fails else 1)
     assert probe_calls == [1]
 
 

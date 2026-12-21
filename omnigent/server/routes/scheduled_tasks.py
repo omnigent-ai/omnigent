@@ -53,6 +53,7 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joine
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
+    AgentSessionScope,
     agent_scope_enabled,
     require_automation_scope,
     require_session_scope,
@@ -986,23 +987,23 @@ _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 def _refuse_agent_approval_skip(
     factory: Any,
-    conversation_store: ConversationStore,
     agent_source_id: str | None,
     permission_mode: str | None,
+    *,
+    agent_session_scope: AgentSessionScope,
 ) -> None:
     """Refuse a skip mode an agent in a Factory project sets on an automation."""
     if agent_source_id is None or permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
         return
     if factory is None or not factory.may_be_enabled():
         return
-    # Only the project is needed, so no labels are read.
-    source = conversation_store.get_conversation(agent_source_id, label_keys=())
-    project_id = source.project_id if source is not None else None
-    if project_id is None:
-        return
-    project = factory.project(project_id)
-    if project is None or not factory.project_active(project):
-        return
+    resolved, project_id = agent_session_scope.filed_project(agent_source_id)
+    if resolved:
+        if project_id is None:
+            return
+        project = factory.project(project_id)
+        if project is None or not factory.project_active(project):
+            return
     raise OmnigentError(
         "An agent can't set an automation to a mode that skips approval",
         code=ErrorCode.INVALID_INPUT,
@@ -1469,8 +1470,8 @@ def create_scheduled_tasks_router(
                 if session is None:
                     return
                 held_by = session.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
-            # The label goes on first and comes off last, and only while it is still this
-            # task's, so the task's next run retries a change that failed part way.
+            # The label goes on after the policies and comes off last, and only while it
+            # is still this task's, so the task's next run retries a change that failed.
             await keep_task_policies_on_session(
                 conversation_store, policy_store, task_id, policies, session_id, held_by=held_by
             )
@@ -2162,9 +2163,9 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(
             _refuse_agent_approval_skip,
             getattr(request.app.state, "factory", None),
-            conversation_store,
             agent_source_id,
             permission_mode,
+            agent_session_scope=request.app.state.agent_session_scope,
         )
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
@@ -2871,16 +2872,21 @@ def create_scheduled_tasks_router(
         if pull_request_store is None or not served:
             return {**empty, "next_cursor": next_cursor}
         conversation_ids = list(dict.fromkeys(run.conversation_id or "" for run in served))
-        stored, initial_runs = await asyncio.gather(
-            asyncio.to_thread(pull_request_store.read_many, conversation_ids),
-            asyncio.to_thread(pull_request_store.initial_run_ids, conversation_ids),
+        stored = await asyncio.to_thread(pull_request_store.read_many, conversation_ids)
+        # Only user links and legacy PRs need the session's initial run. A recorded
+        # null run means the PR came from chat and belongs to no run.
+        need_initial_run = [
+            session_id
+            for session_id, prs in stored.items()
+            if any(not entry.run_recorded for entry in prs.entries)
+        ]
+        initial_runs = (
+            await asyncio.to_thread(pull_request_store.initial_run_ids, need_initial_run)
+            if need_initial_run
+            else {}
         )
         now = time.time()
-        refresh_pending = False
-        for conversation_id, prs in stored.items():
-            if server_prs.has_stale_state(prs, now=now):
-                server_prs.request_refresh(conversation_id)
-                refresh_pending = True
+        refreshing: set[str] = set()
         rows: list[dict[str, Any]] = []
         for run in served:
             conversation_id = run.conversation_id or ""
@@ -2890,6 +2896,12 @@ def create_scheduled_tasks_router(
             picked = server_prs.run_pull_requests(
                 run.id, prs, created_session=initial_runs.get(conversation_id) == run.id
             )
+            # A continued session can also hold stale PRs from chat or other pages.
+            if conversation_id not in refreshing and server_prs.has_stale_state(
+                replace(prs, entries=picked), now=now
+            ):
+                server_prs.request_refresh(conversation_id)
+                refreshing.add(conversation_id)
             if picked:
                 rows.append(
                     {
@@ -2897,7 +2909,7 @@ def create_scheduled_tasks_router(
                         "pull_requests": [server_prs.entry_payload(entry) for entry in picked],
                     }
                 )
-        return {"runs": rows, "refresh_pending": refresh_pending, "next_cursor": next_cursor}
+        return {"runs": rows, "refresh_pending": bool(refreshing), "next_cursor": next_cursor}
 
     @router.get(
         "/scheduled-tasks/{scheduled_task_id}/run-stats", response_model=ScheduledTaskRunStats
@@ -3167,9 +3179,9 @@ def create_scheduled_tasks_router(
                 await asyncio.to_thread(
                     _refuse_agent_approval_skip,
                     getattr(request.app.state, "factory", None),
-                    conversation_store,
                     agent_source_id,
                     new_mode,
+                    agent_session_scope=request.app.state.agent_session_scope,
                 )
             fields["permission_mode"] = new_mode
         if "mcp_services" in fields or (
