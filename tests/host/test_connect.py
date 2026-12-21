@@ -3576,6 +3576,7 @@ async def test_live_host_does_not_repeat_unchanged_readiness(
 
     monkeypatch.setattr("omnigent.host.connect.configured_harness_map", _unchanged_map)
     monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", lambda: None)
     monkeypatch.setattr(
         "omnigent.host.connect.HARNESS_READINESS_FULL_REFRESH_INTERVAL_S",
         0.01,
@@ -3606,6 +3607,7 @@ async def test_live_host_repushes_when_only_gateway_inference_changes(
 ) -> None:
     """A gateway-inference flip alone must reach the server, readiness unchanged."""
     gateway = iter(({"codex": False}, {"codex": True}))
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", lambda: None)
     monkeypatch.setattr(
         "omnigent.host.connect.configured_harness_map",
         lambda: {"codex": True},
@@ -3635,6 +3637,60 @@ async def test_live_host_repushes_when_only_gateway_inference_changes(
     assert isinstance(refresh, HostHarnessReadinessFrame)
     assert refresh.configured_harnesses == {"codex": True}
     assert refresh.gateway_inference == {"codex": True}
+    _cleanup_host(host)
+
+
+@pytest.mark.parametrize(
+    ("initial", "updated"),
+    [
+        (
+            {"codex-native": False, "pi-native": False},
+            {"codex-native": True, "pi-native": False},
+        ),
+        (
+            {"codex-native": True, "pi-native": False},
+            {"codex-native": False, "pi-native": False},
+        ),
+    ],
+    ids=["qualification", "disqualification"],
+)
+async def test_live_host_publishes_nexus_change_without_readiness_change(
+    monkeypatch: pytest.MonkeyPatch,
+    initial: dict[str, bool],
+    updated: dict[str, bool],
+) -> None:
+    """A provider-config change alone replaces the published Nexus snapshot."""
+    nexus_probe = Mock(side_effect=[updated])
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.nexus_auto.host_nexus_auto_map", nexus_probe)
+    monkeypatch.setattr(
+        "omnigent.host.connect.HARNESS_READINESS_FULL_REFRESH_INTERVAL_S",
+        0.01,
+    )
+    host = _make_host_process()
+    host._configured_harnesses = {"codex": True}
+    host._harness_accounts = {}
+    host._gateway_inference = {"codex": True}
+    host._nexus_auto = initial
+    generation = host._capability_generation
+    ws = _RecordingWS()
+
+    task = asyncio.create_task(host._harness_readiness_loop(ws))
+    try:
+        await asyncio.wait_for(ws.first_send.wait(), timeout=2.0)
+    finally:
+        await _cancel(task)
+
+    assert len(ws.sent) == 1
+    refresh = decode_host_frame(ws.sent[0])
+    assert isinstance(refresh, HostHarnessReadinessFrame)
+    assert refresh.configured_harnesses == {"codex": True}
+    assert refresh.gateway_inference == {"codex": True}
+    assert refresh.nexus_auto == updated
+    assert host._nexus_auto == updated
+    assert host._capability_generation == generation + 1
+    assert nexus_probe.call_count == 1
     _cleanup_host(host)
 
 
@@ -8112,16 +8168,13 @@ async def test_dispatch_refresh_harnesses_updates_capabilities(
         status="ok",
         configured_harnesses={"codex-native": True},
         gateway_inference={"codex-native": False},
+        nexus_auto={"codex-native": True, "pi-native": False},
     )
 
     async def _refresh(frame: HostRefreshHarnessesFrame) -> HostRefreshHarnessesResultFrame:
         return result
 
     monkeypatch.setattr(host, "_handle_refresh_harnesses", _refresh)
-    monkeypatch.setattr(
-        "omnigent.nexus_auto.host_nexus_auto_map",
-        lambda: {"codex-native": True, "pi-native": False},
-    )
     tunnel = _FakeTunnel()
 
     await host._dispatch_host_frame(tunnel, request)  # type: ignore[arg-type]
@@ -8547,6 +8600,25 @@ def test_account_only_update_does_not_invalidate_readiness_generation() -> None:
 
     assert host._capability_generation == generation
     assert host._account_generation == 1
+
+
+def test_nexus_only_update_replaces_snapshot_and_bumps_generation() -> None:
+    host = _make_host_process()
+    host._configured_harnesses = {"codex": True}
+    host._gateway_inference = {"codex": False}
+    host._nexus_auto = {"codex-native": False, "pi-native": False}
+    generation = host._capability_generation
+
+    host._replace_capabilities(None, None, nexus_auto={"codex-native": True, "pi-native": False})
+
+    assert host._configured_harnesses == {"codex": True}
+    assert host._gateway_inference == {"codex": False}
+    assert host._nexus_auto == {"codex-native": True, "pi-native": False}
+    assert host._capability_generation == generation + 1
+
+    host._replace_capabilities(None, None, accounts={})
+    assert host._nexus_auto == {"codex-native": True, "pi-native": False}
+    assert host._capability_generation == generation + 1
 
 
 async def test_stale_account_probe_cannot_overwrite_newer_login_state(

@@ -135,6 +135,9 @@ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
 # (``host.import_local``), and counts them as skipped on its done frame:
 CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
+# The host reports execution-host Nexus Auto qualification (``nexus_auto``) on
+# hello, readiness, install, refresh, and credential results:
+CAP_NEXUS_AUTO = "nexus_auto"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -167,6 +170,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
     CAP_IMPORT_SKIP_KNOWN,
+    CAP_NEXUS_AUTO,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -4384,6 +4388,7 @@ def _decode_install_harness_result(msg: _JsonObject) -> HostInstallHarnessResult
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         version=_optional_nullable_str(msg, "version"),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         error=_optional_nullable_str(msg, "error"),
     )
 

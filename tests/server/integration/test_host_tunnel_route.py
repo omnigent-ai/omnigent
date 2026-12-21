@@ -24,6 +24,7 @@ from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
+    CAP_NEXUS_AUTO,
     CAP_SKILL_CONTENT,
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
@@ -1212,6 +1213,71 @@ async def test_host_tunnel_refreshes_harness_readiness_without_reconnect(
     assert conn is not None
     assert conn.hello.configured_harnesses == {"pi": True}
     assert updates == [_HOST_ID]
+
+
+@pytest.mark.parametrize(
+    ("initial", "updated"),
+    [
+        (
+            {"codex-native": False, "pi-native": False},
+            {"codex-native": True, "pi-native": False},
+        ),
+        (
+            {"codex-native": True, "pi-native": False},
+            {"codex-native": False, "pi-native": False},
+        ),
+    ],
+    ids=["qualification", "disqualification"],
+)
+async def test_host_tunnel_replaces_nexus_capability_with_unchanged_readiness(
+    db_uri: str,
+    initial: dict[str, bool],
+    updated: dict[str, bool],
+) -> None:
+    """A Nexus-only change reaches the registry without a readiness difference."""
+    registry = HostRegistry()
+    store = HostStore(db_uri)
+    app = FastAPI()
+    app.include_router(create_host_tunnel_router(registry, store), prefix="/v1")
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostHelloFrame(
+                    version="0.1.0-test",
+                    frame_protocol_version=1,
+                    name="test-laptop",
+                    configured_harnesses={"pi-native": True},
+                    gateway_inference={"pi-native": False},
+                    nexus_auto=initial,
+                    capabilities=[CAP_NEXUS_AUTO],
+                )
+            ),
+        }
+    )
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    assert registry.nexus_auto(_HOST_ID) == initial
+
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostHarnessReadinessFrame(
+                    configured_harnesses={"pi-native": True},
+                    gateway_inference={"pi-native": False},
+                    nexus_auto=updated,
+                )
+            ),
+        }
+    )
+
+    await poll_until_async(lambda: registry.nexus_auto(_HOST_ID) == updated, timeout_s=budget(0.5))
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    assert conn.hello.configured_harnesses == {"pi-native": True}
+    assert conn.hello.gateway_inference == {"pi-native": False}
+    assert conn.hello.nexus_auto == updated
 
 
 async def test_host_tunnel_sets_offline_on_disconnect(

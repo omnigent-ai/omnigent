@@ -1035,6 +1035,13 @@ def create_hosts_router(
             conn.hello.configured_harnesses = dict(result_configured)
         if isinstance(result_accounts, dict):
             update_harness_accounts(conn, result_accounts)
+        # Only results that carry the field update Nexus qualification: a legacy
+        # host omits it, and logout never changes provider bindings. An explicit
+        # ``None`` from a current host still clears a stale report.
+        if "nexus_auto" in result:
+            nexus_report = optional_str_bool_map(result, "nexus_auto")
+            conn.hello.nexus_auto = dict(nexus_report) if nexus_report is not None else None
+            host_registry.record_nexus_auto(host_id, nexus_report)
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
     @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
@@ -2102,7 +2109,6 @@ def create_hosts_router(
         refreshed_gateway = optional_str_bool_map(result, "gateway_inference")
         if refreshed_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, refreshed_gateway)
-        host_registry.record_nexus_auto(host.host_id, optional_str_bool_map(result, "nexus_auto"))
         refreshed_configured, refreshed_accounts = await apply_harness_snapshot(
             host.host_id, conn, result
         )
@@ -2501,7 +2507,6 @@ def create_hosts_router(
         # Decoded through the same tolerant reader the tunnel path uses: this
         # is a host-supplied reply body, so a non-mapping is "unknown", not a
         # 500 out of ``dict(...)``.
-        host_registry.record_nexus_auto(host.host_id, optional_str_bool_map(result, "nexus_auto"))
         installed_gateway = optional_str_bool_map(result, "gateway_inference")
         if installed_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, installed_gateway)
@@ -2618,7 +2623,6 @@ def create_hosts_router(
         # does, so record the recomputed map now rather than on the host's next
         # readiness push.
         # Same tolerant decode as the install route above.
-        host_registry.record_nexus_auto(host.host_id, optional_str_bool_map(result, "nexus_auto"))
         written_gateway = optional_str_bool_map(result, "gateway_inference")
         if written_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, written_gateway)

@@ -693,6 +693,10 @@ _SILENT_CONNECT_ESCALATE_ATTEMPTS = 10
 # Capability discovery is advisory and must not delay the host channel forever.
 _HOST_CAPABILITY_INIT_TIMEOUT_S = 15.0
 
+# Distinguishes an omitted Nexus snapshot from an explicit ``None`` (probe
+# failure), so capability replacement can keep the two independent.
+_NEXUS_AUTO_UNSET = object()
+
 # Host-environment variables a spawned runner is allowed to inherit.
 # Deliberately an allowlist (not ``{**os.environ}``): the host runs as the
 # user, so its environment holds the user's personal secrets (API keys,
@@ -3939,6 +3943,8 @@ class HostProcess:
             # current readiness (which may still be "needs-auth", e.g. codex).
             _logger.info("Harness %s already installed; skipping install", frame.harness)
             configured, accounts = self._fresh_harness_state()
+            from omnigent.nexus_auto import host_nexus_auto_map
+
             return HostInstallHarnessResultFrame(
                 request_id=frame.request_id,
                 status="ok",
@@ -3946,6 +3952,7 @@ class HostProcess:
                 harness_accounts=accounts,
                 version=harness_cli_version(key)[0],
                 gateway_inference=gateway_inference_map(),
+                nexus_auto=host_nexus_auto_map(),
             )
         installed, reason = try_install_harness_cli(key)
         if not installed:
@@ -3956,6 +3963,8 @@ class HostProcess:
             )
         _logger.info("Installed harness %s via UI request", frame.harness)
         configured, accounts = self._fresh_harness_state()
+        from omnigent.nexus_auto import host_nexus_auto_map
+
         return HostInstallHarnessResultFrame(
             request_id=frame.request_id,
             status="ok",
@@ -3963,6 +3972,7 @@ class HostProcess:
             harness_accounts=accounts,
             version=harness_cli_version(key)[0],
             gateway_inference=gateway_inference_map(),
+            nexus_auto=host_nexus_auto_map(),
         )
 
     async def _handle_refresh_harnesses(
@@ -3972,10 +3982,13 @@ class HostProcess:
         account_generation = self._account_generation
         try:
             invalidate_harness_probe_caches()
-            configured, accounts, gateway = await asyncio.gather(
+            from omnigent.nexus_auto import host_nexus_auto_map
+
+            configured, accounts, gateway, nexus_auto = await asyncio.gather(
                 self._probe_configured_harnesses(startup=False),
                 self._probe_harness_accounts(explicit_refresh=True),
                 self._probe_gateway_inference(startup=False),
+                asyncio.to_thread(host_nexus_auto_map),
             )
         except Exception as exc:
             _logger.exception("Forced harness readiness refresh failed")
@@ -3998,6 +4011,7 @@ class HostProcess:
             configured_harnesses=configured,
             harness_accounts=self._harness_accounts,
             gateway_inference=gateway,
+            nexus_auto=nexus_auto,
         )
 
     async def _handle_probe_harness_accounts(
@@ -4147,7 +4161,15 @@ class HostProcess:
                     await session.cancel(vendor_login_id)
             configured = await self._probe_configured_harnesses(startup=False)
             accounts = await self._probe_harness_accounts(explicit_refresh=False)
-            self._replace_capabilities(configured, self._gateway_inference, accounts)
+            from omnigent.nexus_auto import host_nexus_auto_map
+
+            nexus_auto = await asyncio.to_thread(host_nexus_auto_map)
+            self._replace_capabilities(
+                configured,
+                self._gateway_inference,
+                accounts,
+                nexus_auto=nexus_auto,
+            )
             await self._send_text(
                 ws,
                 self._encode_frame(
@@ -4262,7 +4284,15 @@ class HostProcess:
             self._owned_subprocess_ops -= 1
         configured = await self._probe_configured_harnesses(startup=False)
         accounts = await self._probe_harness_accounts(explicit_refresh=False)
-        self._replace_capabilities(configured, self._gateway_inference, accounts)
+        from omnigent.nexus_auto import host_nexus_auto_map
+
+        nexus_auto = await asyncio.to_thread(host_nexus_auto_map)
+        self._replace_capabilities(
+            configured,
+            self._gateway_inference,
+            accounts,
+            nexus_auto=nexus_auto,
+        )
         return HostHarnessLogoutResultFrame(
             request_id=frame.request_id,
             status="ok",
@@ -4764,12 +4794,15 @@ class HostProcess:
             family,
         )
         configured, accounts = self._fresh_harness_state()
+        from omnigent.nexus_auto import host_nexus_auto_map
+
         return HostStoreSecretResultFrame(
             request_id=frame.request_id,
             status="ok",
             configured_harnesses=configured,
             harness_accounts=accounts,
             gateway_inference=gateway_inference_map(),
+            nexus_auto=host_nexus_auto_map(),
         )
 
     def _handle_detect_credentials(
@@ -6117,16 +6150,19 @@ class HostProcess:
         if self._capabilities_initialized:
             return
         generation = self._capability_generation
+        from omnigent.nexus_auto import host_nexus_auto_map
+
         try:
-            configured, gateway = await asyncio.wait_for(
+            configured, gateway, nexus_auto = await asyncio.wait_for(
                 asyncio.gather(
                     self._probe_configured_harnesses(startup=True),
                     self._probe_gateway_inference(startup=True),
+                    asyncio.to_thread(host_nexus_auto_map),
                 ),
                 timeout=_HOST_CAPABILITY_INIT_TIMEOUT_S,
             )
         except TimeoutError:
-            configured = gateway = None
+            configured = gateway = nexus_auto = None
             _logger.error(
                 "Host capability discovery exceeded %.0fs; continuing with unknown metadata",
                 _HOST_CAPABILITY_INIT_TIMEOUT_S,
@@ -6136,7 +6172,7 @@ class HostProcess:
                 stderr=True,
             )
         if self._capability_generation == generation:
-            self._replace_capabilities(configured, gateway)
+            self._replace_capabilities(configured, gateway, nexus_auto=nexus_auto)
         self._capabilities_initialized = True
 
     def _replace_capabilities(
@@ -6144,9 +6180,12 @@ class HostProcess:
         configured: dict[str, HarnessAvailability] | None,
         gateway: dict[str, bool] | None,
         accounts: HarnessAccounts | None = None,
+        *,
+        nexus_auto: object = _NEXUS_AUTO_UNSET,
     ) -> None:
         """Replace the advisory snapshot and invalidate older probe results."""
         readiness_changed = configured is not None or gateway is not None
+        nexus_changed = nexus_auto is not _NEXUS_AUTO_UNSET
         if configured is not None:
             self._configured_harnesses = dict(configured)
         if gateway is not None:
@@ -6154,10 +6193,11 @@ class HostProcess:
         if accounts is not None:
             self._harness_accounts = dict(accounts)
             self._account_generation += 1
-        if readiness_changed:
-            from omnigent.nexus_auto import host_nexus_auto_map
-
-            self._nexus_auto = host_nexus_auto_map()
+        if nexus_changed:
+            self._nexus_auto = (
+                None if nexus_auto is None else dict(cast(Mapping[str, bool], nexus_auto))
+            )
+        if readiness_changed or nexus_changed:
             self._capability_generation += 1
 
     def _start_capability_discovery(self) -> None:
@@ -7303,7 +7343,11 @@ class HostProcess:
                     or new_gateway != gateway
                     or latest_nexus != self._nexus_auto
                 ):
-                    self._replace_capabilities(new_configured, new_gateway)
+                    self._replace_capabilities(
+                        new_configured,
+                        new_gateway,
+                        nexus_auto=latest_nexus,
+                    )
             configured = self._configured_harnesses
             gateway = self._gateway_inference
             # Gateway backing without readiness waits: the readiness frame needs
@@ -7604,6 +7648,7 @@ class HostProcess:
                 self._replace_capabilities(
                     install_result.configured_harnesses,
                     install_result.gateway_inference,
+                    nexus_auto=install_result.nexus_auto,
                 )
             await self._send_text(ws, self._encode_frame(install_result))
         elif isinstance(frame, HostProbeAccountsFrame):
@@ -7641,8 +7686,8 @@ class HostProcess:
                 self._replace_capabilities(
                     refresh_result.configured_harnesses,
                     refresh_result.gateway_inference,
+                    nexus_auto=refresh_result.nexus_auto,
                 )
-                refresh_result.nexus_auto = self._nexus_auto
             await self._send_text(ws, self._encode_frame(refresh_result))
         elif isinstance(frame, HostHarnessLoginFrame):
             await self._send_text(
@@ -7669,6 +7714,7 @@ class HostProcess:
                 self._replace_capabilities(
                     secret_result.configured_harnesses,
                     secret_result.gateway_inference,
+                    nexus_auto=secret_result.nexus_auto,
                 )
             await self._send_text(ws, self._encode_frame(secret_result))
         elif isinstance(frame, HostDetectCredentialsFrame):

@@ -40,6 +40,7 @@ from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
+    CAP_NEXUS_AUTO,
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
@@ -529,7 +530,8 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
-            host_registry.record_nexus_auto(host_id, frame.nexus_auto)
+            if frame.nexus_auto is not None or CAP_NEXUS_AUTO in frame.capabilities:
+                host_registry.record_nexus_auto(host_id, frame.nexus_auto)
             if (
                 chrome_profile_setup is not None
                 and CAP_CHROME_PROFILE_SETUP in frame.capabilities
@@ -1168,7 +1170,11 @@ async def _receive_loop(
                 dict(frame.gateway_inference) if frame.gateway_inference is not None else None
             )
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
-            host_registry.record_nexus_auto(host_id, frame.nexus_auto)
+            if frame.nexus_auto is not None or CAP_NEXUS_AUTO in conn.hello.capabilities:
+                conn.hello.nexus_auto = (
+                    dict(frame.nexus_auto) if frame.nexus_auto is not None else None
+                )
+                host_registry.record_nexus_auto(host_id, frame.nexus_auto)
             if on_host_update is not None:
                 try:
                     await on_host_update(host_id, conn.owner)
@@ -1332,7 +1338,12 @@ async def _receive_loop(
                         "harness_accounts": frame.harness_accounts,
                         "version": frame.version,
                         "gateway_inference": frame.gateway_inference,
-                        "nexus_auto": frame.nexus_auto,
+                        **(
+                            {"nexus_auto": frame.nexus_auto}
+                            if frame.nexus_auto is not None
+                            or CAP_NEXUS_AUTO in conn.hello.capabilities
+                            else {}
+                        ),
                         "error": frame.error,
                     }
                 )
@@ -1347,7 +1358,12 @@ async def _receive_loop(
                         "configured_harnesses": frame.configured_harnesses,
                         "harness_accounts": frame.harness_accounts,
                         "gateway_inference": frame.gateway_inference,
-                        "nexus_auto": frame.nexus_auto,
+                        **(
+                            {"nexus_auto": frame.nexus_auto}
+                            if frame.nexus_auto is not None
+                            or CAP_NEXUS_AUTO in conn.hello.capabilities
+                            else {}
+                        ),
                         "error": frame.error,
                     }
                 )
@@ -1482,7 +1498,12 @@ async def _receive_loop(
                         "configured_harnesses": frame.configured_harnesses,
                         "harness_accounts": frame.harness_accounts,
                         "gateway_inference": frame.gateway_inference,
-                        "nexus_auto": frame.nexus_auto,
+                        **(
+                            {"nexus_auto": frame.nexus_auto}
+                            if frame.nexus_auto is not None
+                            or CAP_NEXUS_AUTO in conn.hello.capabilities
+                            else {}
+                        ),
                         "error": frame.error,
                     }
                 )
