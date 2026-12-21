@@ -1,4 +1,4 @@
-// Golden Keyboard shortcuts rows for macOS and other platforms across all 8,192 runtime contexts,
+// Golden Keyboard shortcuts rows for macOS and other platforms across all 16,384 runtime contexts,
 // pinning the page's output independently of the registry that builds it.
 
 /** A recorded row: keys as space-separated caps on macOS, then on other platforms. */
@@ -31,7 +31,7 @@ export const GOLDEN_GROUP_FLAGS = {
   General: ["native", "siblingSessions", "desktopCommands"],
   "In chats": ["submitWithModEnter", "preventsKeyboardSubmit", "alwaysSteer"],
   Navigation: ["electron", "native", "quickPick"],
-  View: ["native", "browser", "contentSearch", "desktopCommands", "preventsKeyboardSubmit"],
+  View: ["native", "browser", "contentSearch", "desktopCommands", "mobileLayout"],
   Panes: ["grids", "splitTerminal", "panesView"],
   "Slash commands": [],
 } as const;
@@ -210,52 +210,52 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
     title: "View",
     rows: [23, 33, 34, 41, 42, 58, 27, 55, 56, 57, 59, 60, 62],
   },
-  "View: preventsKeyboardSubmit": { title: "View", rows: [23, 24, 25, 26, 27] },
-  "View: native+preventsKeyboardSubmit": { title: "View", rows: [23, 33, 34, 26, 27] },
-  "View: browser+preventsKeyboardSubmit": { title: "View", rows: [23, 24, 25, 26, 27] },
-  "View: native+browser+preventsKeyboardSubmit": { title: "View", rows: [23, 33, 34, 26, 27] },
-  "View: contentSearch+preventsKeyboardSubmit": { title: "View", rows: [23, 24, 25, 41, 42, 27] },
-  "View: native+contentSearch+preventsKeyboardSubmit": {
+  "View: mobileLayout": { title: "View", rows: [23, 24, 25, 26, 27] },
+  "View: native+mobileLayout": { title: "View", rows: [23, 33, 34, 26, 27] },
+  "View: browser+mobileLayout": { title: "View", rows: [23, 24, 25, 26, 27] },
+  "View: native+browser+mobileLayout": { title: "View", rows: [23, 33, 34, 26, 27] },
+  "View: contentSearch+mobileLayout": { title: "View", rows: [23, 24, 25, 41, 42, 27] },
+  "View: native+contentSearch+mobileLayout": {
     title: "View",
     rows: [23, 33, 34, 41, 42, 27],
   },
-  "View: browser+contentSearch+preventsKeyboardSubmit": {
+  "View: browser+contentSearch+mobileLayout": {
     title: "View",
     rows: [23, 24, 25, 41, 42, 27],
   },
-  "View: native+browser+contentSearch+preventsKeyboardSubmit": {
+  "View: native+browser+contentSearch+mobileLayout": {
     title: "View",
     rows: [23, 33, 34, 41, 42, 27],
   },
-  "View: desktopCommands+preventsKeyboardSubmit": {
+  "View: desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 24, 25, 26, 27, 55, 56, 57],
   },
-  "View: native+desktopCommands+preventsKeyboardSubmit": {
+  "View: native+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 33, 34, 26, 27, 55, 56, 57],
   },
-  "View: browser+desktopCommands+preventsKeyboardSubmit": {
+  "View: browser+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 24, 25, 26, 58, 27, 55, 56, 57, 59, 60],
   },
-  "View: native+browser+desktopCommands+preventsKeyboardSubmit": {
+  "View: native+browser+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 33, 34, 26, 58, 27, 55, 56, 57, 59, 60],
   },
-  "View: contentSearch+desktopCommands+preventsKeyboardSubmit": {
+  "View: contentSearch+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 24, 25, 41, 42, 27, 55, 56, 57],
   },
-  "View: native+contentSearch+desktopCommands+preventsKeyboardSubmit": {
+  "View: native+contentSearch+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 33, 34, 41, 42, 27, 55, 56, 57],
   },
-  "View: browser+contentSearch+desktopCommands+preventsKeyboardSubmit": {
+  "View: browser+contentSearch+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 24, 25, 41, 42, 58, 27, 55, 56, 57, 59, 60],
   },
-  "View: native+browser+contentSearch+desktopCommands+preventsKeyboardSubmit": {
+  "View: native+browser+contentSearch+desktopCommands+mobileLayout": {
     title: "View",
     rows: [23, 33, 34, 41, 42, 58, 27, 55, 56, 57, 59, 60],
   },

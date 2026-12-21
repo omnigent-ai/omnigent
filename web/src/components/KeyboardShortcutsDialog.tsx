@@ -59,6 +59,7 @@ export function useShortcutPageContext(): ShortcutPageContext {
     browser: supportsBrowser(),
     submitWithModEnter: readSubmitWithModEnter(),
     preventsKeyboardSubmit,
+    mobileLayout: isMobileViewport,
     alwaysSteer,
     contentSearch: !isMobileViewport && isFeatureEnabled(serverInfo, "workspace_content_search"),
     grids: !isMobileViewport && isFeatureEnabled(serverInfo, "grid_sessions_display_ui"),
