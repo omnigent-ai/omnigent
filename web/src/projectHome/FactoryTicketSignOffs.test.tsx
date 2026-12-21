@@ -248,6 +248,8 @@ it("shows each approval once and withdraws the owner's decision with the current
             ...requirement,
             key,
             name: "Legal",
+            approvers: { roles: ["manager"], members: ["alex@example.com"] },
+            approved_by: recorded ? "alex@example.com" : undefined,
             required: false,
             applies: true,
             recorded,
@@ -258,6 +260,8 @@ it("shows each approval once and withdraws the owner's decision with the current
     ];
   });
   fireEvent.click(await screen.findByRole("button", { name: "Approve Legal" }));
+  expect(screen.getByText("Approvers · Managers or @alex@example.com")).toBeVisible();
+  expect(await screen.findByText("Approved by alex@example.com")).toBeVisible();
   expect(screen.getAllByText("Risk approval")).toHaveLength(1);
   fireEvent.click(await screen.findByRole("button", { name: "Withdraw Legal" }));
   expect(await screen.findByText("Approval withdrawn.")).toBeVisible();
@@ -265,4 +269,29 @@ it("shows each approval once and withdraws the owner's decision with the current
     { key, snapshot: "0".repeat(64) },
     { key, snapshot: "1".repeat(64), withdraw: true },
   ]);
+});
+
+it("requires the full reviewed commit for a delegated technical approval", async () => {
+  const writes: unknown[] = [];
+  const row = {
+    ...approval,
+    name: "Technical review",
+    key: "approved",
+    scope: "commit",
+    approvers: { roles: ["editor"], members: [] },
+    recorded: false,
+  };
+  setup((method, body) => {
+    if (method === "POST") writes.push(body);
+    return [200, { ...initial, approvals: [row], pending: [row] }];
+  });
+  const button = await screen.findByRole("button", { name: "Approve Technical review" });
+  expect(button).toBeDisabled();
+  const sha = "b".repeat(40);
+  fireEvent.change(screen.getByLabelText("Technical review commit SHA"), {
+    target: { value: sha },
+  });
+  fireEvent.click(button);
+  await screen.findByText("Sign-off recorded.");
+  expect(writes).toEqual([{ key: "approved", sha, snapshot: initial.snapshot }]);
 });

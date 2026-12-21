@@ -162,13 +162,16 @@ def _settings_response(
 ) -> dict[str, Any]:
     """The settings response for *project*. Opening its seal may call the key service,
     so routes run this in a thread rather than on the event loop."""
-    return settings_view(
+    view = settings_view(
         factory.settings.snapshot(project),
         caller,
         factory.tickets.filter_groups,
         beta_available=factory.beta_ready(),
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
+    if caller.is_owner:
+        view["approval_delegation"] = factory.uses_sql_sharing()
+    return view
 
 
 def gate(
@@ -333,6 +336,14 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
+        if (
+            isinstance(body.work_rules, WorkRules)
+            and body.work_rules.delegates_approvals()
+            and not factory.uses_sql_sharing()
+        ):
+            raise OmnigentError(
+                "Delegation requires built-in Factory sharing", code=ErrorCode.CONFLICT
+            )
         if not changes:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 

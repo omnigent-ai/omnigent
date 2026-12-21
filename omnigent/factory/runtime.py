@@ -2232,14 +2232,18 @@ class FactoryRuntime:
 
     def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
         """Notify external providers even when SQL cleanup is unavailable."""
+        if tables_ready or not self.uses_sql_sharing():
+            self._access_provider.on_project_deleted(project)
+
+    def uses_sql_sharing(self) -> bool:
+        """Whether membership changes participate in the project's SQL transaction."""
         from omnigent.factory.share_provider import SqlProjectShareProvider
         from omnigent.factory.sharing_policy import SharingPolicyProvider
 
         provider = self._access_provider
         while isinstance(provider, SharingPolicyProvider):
             provider = provider.inner
-        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
-            self._access_provider.on_project_deleted(project)
+        return isinstance(provider, SqlProjectShareProvider)
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""

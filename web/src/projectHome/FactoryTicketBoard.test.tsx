@@ -12771,6 +12771,16 @@ describe("Config contents", () => {
       fireEvent.change(section.getByLabelText("Approval name"), {
         target: { value: "Legal" },
       });
+      fireEvent.pointerDown(section.getByRole("button", { name: "Approvers" }), {
+        button: 0,
+        pointerType: "mouse",
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
+      expect(section.getByText("Save")).toBeDisabled();
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
       await chooseRule(section.getByRole("button", { name: "Risk label" }), "Without risk");
       await chooseRule(section.getByRole("button", { name: "Action" }), "Ask before starting");
       fireEvent.pointerDown(section.getByRole("button", { name: "Ticket kinds" }), {
@@ -12802,6 +12812,7 @@ describe("Config contents", () => {
             {
               key: "",
               name: "Legal",
+              approvers: { roles: ["editor"], members: ["editor@example.com"] },
               required: true,
               ask_at: "start",
               when: [{ risk: false, kinds: ["bug", "feature"] }],
@@ -12902,6 +12913,14 @@ describe("Config contents", () => {
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
+          if (path === project + "/factory/shares")
+            return [
+              200,
+              {
+                data: [{ user_id: "editor@example.com", level: "editor", factory_enabled: true }],
+                next_cursor: null,
+              },
+            ];
           if (path === project)
             return [200, { config: { factory: { enabled: true, work_rules: server.saved } } }];
           if (method === "PATCH" && path === `${project}/factory/settings`) {

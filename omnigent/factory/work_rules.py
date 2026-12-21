@@ -2,7 +2,7 @@
 
 The settings API and advisory policy readers share this document. Ticket filing,
 classification authority and stage moves remain independent of it. Start rules
-are guidance text. Approval conditions are configurable. Signer authority remains separate.
+are guidance text. Approval conditions are configurable.
 """
 
 from __future__ import annotations
@@ -67,6 +67,24 @@ APPROVAL_NAMES = {
 }
 
 
+class Approvers(_Rule):
+    """Any one selected person or exact project role may approve."""
+
+    roles: list[Literal["owner", "manager", "editor"]] = Field(default_factory=list, max_length=3)
+    members: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
+        default_factory=list, max_length=20
+    )
+    revision: str = Field(default="", pattern="^([a-f0-9]{32})?$")
+
+    @model_validator(mode="after")
+    def check_choices(self) -> Approvers:
+        if not self.roles and not self.members:
+            raise ValueError("select at least one approver")
+        if len(set(self.roles)) != len(self.roles) or len(set(self.members)) != len(self.members):
+            raise ValueError("choose each approver once")
+        return self
+
+
 class ApprovalRule(_Rule):
     """Stable decision identity, independent of display name and applicability."""
 
@@ -75,6 +93,7 @@ class ApprovalRule(_Rule):
     enabled: bool = True
     required: bool = False
     ask_at: Literal["start", "completion"] = "completion"
+    approvers: Approvers | None = Field(default=None, exclude_if=lambda value: value is None)
     when: list[ApprovalCondition] = Field(min_length=1, max_length=8)
 
 
@@ -172,6 +191,12 @@ class WorkRules(_Rule):
         """The canonical JSON document used by settings storage and API reads."""
         return self.model_dump(mode="json")
 
+    def delegates_approvals(self) -> bool:
+        return any(
+            rule.approvers and (rule.approvers.members or set(rule.approvers.roles) - {"owner"})
+            for rule in self.approvals
+        )
+
     def approval_rules(self) -> list[ApprovalRule]:
         return self.approvals
 
@@ -212,6 +237,10 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
         ) from exc
     if not draft and any(not rule.key for rule in rules.approvals or ()):
         raise OmnigentError("Missing stored approval key", code=ErrorCode.INVALID_INPUT)
+    if not draft and any(
+        rule.approvers and not rule.approvers.revision for rule in rules.approvals
+    ):
+        raise OmnigentError("Missing approver revision", code=ErrorCode.INVALID_INPUT)
     registry = rules.model_dump(exclude={"approvals"})
     if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
         raise OmnigentError(
@@ -400,7 +429,26 @@ def check_work_rules_change(
     ):
         raise OmnigentError("Add a ticket kind by name", code=ErrorCode.INVALID_INPUT)
     saved = after.document()
-    for rule in saved["approvals"]:
+    prior = {r.key: r for r in before.approvals} if isinstance(before, WorkRules) else {}
+    for candidate, rule in zip(after.approvals, saved["approvals"], strict=True):
+        old = prior.get(candidate.key)
+        choices = candidate.approvers
+        if old and old.approvers and not choices:
+            raise OmnigentError("Select approvers for this rule", code=ErrorCode.INVALID_INPUT)
+        if choices:
+            unchanged = (
+                old
+                and old.approvers
+                and set(old.approvers.roles) == set(choices.roles)
+                and set(old.approvers.members) == set(choices.members)
+                and old.enabled == candidate.enabled
+                and old.when == candidate.when
+                and old.required == candidate.required
+                and old.ask_at == candidate.ask_at
+            )
+            rule["approvers"]["revision"] = (
+                old.approvers.revision if unchanged and old and old.approvers else uuid4().hex
+            )
         rule["key"] = rule["key"] or uuid4().hex
         rule["name"] = rule["name"].strip()
     return validate_work_rules(saved).document()
