@@ -934,15 +934,19 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
 
         sweep = _sweep_for(websocket.app.state)
 
-        async def admitted_changes(message: dict[str, Any]) -> list[str]:
-            """The change kinds this watch may subscribe to: settings, on a settings-only watch
-            from the project's owner. A watch with ticket interests runs its own access check,
-            so it ignores ``changes``.
+        async def admitted_changes(message: dict[str, Any]) -> list[str] | None:
+            """The change kinds this watch sets: settings for its owner on a settings-only watch,
+            an empty list to unsubscribe, or ``None`` to leave the subscription as it is.
+
+            A watch with ticket interests runs its own access check and ignores ``changes``, so
+            it returns ``None``; the subscription it already has stays.
             """
             requested = message.get("changes")
+            if message.get("tickets"):
+                return None
             if project_id is None or not isinstance(requested, list):
                 return []
-            if CHANGE_SETTINGS not in requested or message.get("tickets"):
+            if CHANGE_SETTINGS not in requested:
                 return []
             # The viewer must be the owner, so the gate is read in memory before any project read.
             if not _factory_on_for(runtime, user_id):

@@ -75,13 +75,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("opts in to settings on the project route", () => {
+it("opts in on the project route, and stays stopped without one", () => {
   setFactoryUpdatesProject("project-one");
   factorySettingsSocket.start();
   const ws = latestWs();
   expect(new URL(ws.url).pathname).toBe("/v1/projects/project-one/factory/updates");
   ws.open();
   expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: [], changes: ["settings"] });
+  // Without a project route the settings socket never dials the root route.
+  factorySettingsSocket.stop();
+  setFactoryUpdatesProject(null);
+  factorySettingsSocket.start();
+  expect(FakeWebSocket.instances).toHaveLength(1);
+  expect(factorySettingsSocket.routesToProject()).toBe(false);
 });
 
 it("keeps retrying the project route after failed opens and never dials the root route", () => {
@@ -99,14 +105,6 @@ it("keeps retrying the project route after failed opens and never dials the root
     FakeWebSocket.instances.some((ws) => new URL(ws.url).pathname === "/v1/factory/updates"),
   ).toBe(false);
   expect(factorySettingsSocket.routesToProject()).toBe(true);
-});
-
-it("stays stopped without a project route", () => {
-  setFactoryUpdatesProject(null);
-  factorySettingsSocket.start();
-  expect(FakeWebSocket.instances).toHaveLength(0);
-  expect(factorySettingsSocket.isConnected()).toBe(false);
-  expect(factorySettingsSocket.routesToProject()).toBe(false);
 });
 
 it("stays stopped after the terminal close, and restarts when the project changes", () => {

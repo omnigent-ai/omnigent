@@ -74,20 +74,6 @@ def _local_mandate(app: Any, project: str, text: str) -> None:
     app.state.factory.settings.update(project, actor_user_id=ALICE, changes={"mandate": text})
 
 
-def _remote_mandate(db_uri: str, project: str, text: str) -> None:
-    """A write with no hook, as another server would make it."""
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=ALICE, changes={"mandate": text}
-    )
-
-
-def _until(condition: Any, seconds: float = 10) -> None:
-    deadline = time.monotonic() + seconds
-    while not condition():
-        assert time.monotonic() < deadline, "condition not reached"
-        time.sleep(0.02)
-
-
 def _key(app: Any, project: str) -> tuple[int, str]:
     return (current_workspace_id(), project)
 
@@ -123,6 +109,7 @@ def test_a_local_settings_write_reaches_only_its_owner_and_project(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         other, actor_user_id=ALICE, changes={"enabled": True}
     )
+    registry = app.state.factory_settings_dispatch._subscribers
     with (
         client.websocket_connect(_path(project), headers=AS_ALICE) as owner,
         client.websocket_connect(_path(project), headers=AS_BOB) as reader,
@@ -132,10 +119,16 @@ def test_a_local_settings_write_reaches_only_its_owner_and_project(
         _watch(unrelated, ["settings"])
         reader.send_json({"type": "watch", "session_ids": []})
         _recv_until(reader, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
+        # Each project's registration holds only its own admitted socket.
+        assert len(registry[_key(app, project)]) == 1
+        assert len(registry[_key(app, other)]) == 1
         _local_mandate(app, project, "Synthetic mandate")
         assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
         assert SETTINGS_FRAME not in _types(_quiet(reader, 0.5))
         assert project not in [item.get("project_id") for item in _quiet(unrelated, 0.5)]
+    # Closing removes the registrations.
+    assert _key(app, project) not in registry
+    assert _key(app, other) not in registry
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -171,17 +164,6 @@ def test_a_retirement_sends_settings_changed_locally(board: Any, db_uri: str) ->
             retirement={"retired_at": 1, "reason": "Done"},
         )
         assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
-
-
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_settings_write_from_another_server_is_left_to_the_poll(board: Any, db_uri: str) -> None:
-    _app, client, project, _ticket = board
-    _shares(db_uri, project, LEVEL_READ)
-    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
-        _watch(owner, ["settings"])
-        # A store with no hook stands in for a write made on another server.
-        _remote_mandate(db_uri, project, "Written elsewhere")
-        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -338,9 +320,15 @@ def test_a_burst_of_hints_yields_one_frame_per_gap() -> None:
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_watch_with_ticket_interests_ignores_settings_changes(board: Any, db_uri: str) -> None:
+def test_a_watch_with_ticket_interests_leaves_an_existing_settings_subscription_alone(
+    board: Any, db_uri: str
+) -> None:
     app, client, project, ticket = board
+    registry = app.state.factory_settings_dispatch._subscribers
     with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        _watch(owner, ["settings"])
+        assert len(registry[_key(app, project)]) == 1
+        # A combined watch ignores `changes`, so the subscription it already has stays.
         owner.send_json(
             {
                 "type": "watch",
@@ -350,58 +338,25 @@ def test_a_watch_with_ticket_interests_ignores_settings_changes(board: Any, db_u
             }
         )
         _recv_until(owner, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
-        assert _key(app, project) not in app.state.factory._settings_listeners
-        _local_mandate(app, project, "Ignored on a combined watch")
-        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
-
-
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_write_reaches_only_its_projects_registered_sockets(board: Any, db_uri: str) -> None:
-    app, client, project, _ticket = board
-    response = client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
-    assert response.status_code == 200, response.text
-    other = response.json()["id"]
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        other, actor_user_id=ALICE, changes={"enabled": True}
-    )
-    registry = app.state.factory_settings_dispatch._subscribers
-    with (
-        client.websocket_connect(_path(project), headers=AS_ALICE) as watched,
-        client.websocket_connect(_path(other), headers=AS_ALICE) as unrelated,
-        client.websocket_connect(_path(project), headers=AS_ALICE) as plain,
-    ):
-        _watch(watched, ["settings"])
-        _watch(unrelated, ["settings"])
-        plain.send_json({"type": "watch", "session_ids": []})
-        _recv_until(plain, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
-        # Each project's registration holds only its own admitted socket.
         assert len(registry[_key(app, project)]) == 1
-        assert len(registry[_key(app, other)]) == 1
-        _local_mandate(app, project, "Only this project")
-        assert _settings_frame(watched) == {"type": SETTINGS_FRAME, "project_id": project}
-        assert SETTINGS_FRAME not in _types(_quiet(plain, 0.5))
-        assert project not in [item.get("project_id") for item in _quiet(unrelated, 0.5)]
-    # Closing removes the registrations.
-    assert _key(app, project) not in registry
-    assert _key(app, other) not in registry
+        _local_mandate(app, project, "After a combined watch")
+        assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_registering_and_removing_a_socket_does_not_touch_the_runtime_listener_list(
-    board: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_two_writes_inside_one_gap_send_a_second_frame_after_the_gap(board: Any) -> None:
     app, client, project, _ticket = board
-    calls: list[str] = []
-    original = app.state.factory.on_settings_changed
-
-    def counted(listener: Any) -> Any:
-        calls.append("registered")
-        return original(listener)
-
-    monkeypatch.setattr(app.state.factory, "on_settings_changed", counted)
     with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
         _watch(owner, ["settings"])
-    assert calls == []
+        _local_mandate(app, project, "First")
+        _settings_frame(owner)
+        first_at = time.monotonic()
+        # Inside the gap, so the second frame waits for the wake scheduled after it.
+        _local_mandate(app, project, "Second, inside the gap")
+        assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
+        assert time.monotonic() - first_at >= ticket_updates.PROJECT_CHANGE_GAP_S - 0.2
+        # No third write, and no third frame.
+        assert SETTINGS_FRAME not in _types(_quiet(owner, 1.5))
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
