@@ -528,6 +528,10 @@ the header menu), and each place is a separate entry point.
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
   row; a rejected name shows a toast and keeps the old name.
+  On desktop, owners can also click a Factory board's title to rename it inline.
+  Other projects rename from the project menu or sidebar.
+  Enter or blur saves, Escape cancels, and editing stays disabled until the rename
+  finishes. A saved rename follows the new project URL without waiting for the list refresh.
   Agents rename projects and set their emoji with `sys_project_update`, and
   rename, pin or archive
   sessions with `sys_session_update` (see
