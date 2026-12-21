@@ -22,7 +22,7 @@ from omnigent.db.utils import _get_current_db_revision, clear_engine_cache, get_
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
-_PREVIOUS = "2f989bb985f7"
+_PREVIOUS = "c41f7a92d5b6"
 _REVISION = "5c1956797b51"
 _TABLE = "session_read_states"
 _INDEX = "ix_session_read_states_session_id"

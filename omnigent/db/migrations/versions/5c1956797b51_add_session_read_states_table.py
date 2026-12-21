@@ -1,7 +1,7 @@
 """add session_read_states table
 
 Revision ID: 5c1956797b51
-Revises: 2f989bb985f7
+Revises: c41f7a92d5b6
 Create Date: 2026-12-07 00:00:00.000000
 
 Adds ``session_read_states``, one row per user and session they have read or
@@ -15,7 +15,7 @@ application code that writes it. Rollout and rollback order:
 - The upgrade runs at startup. A server started against the upgraded database
   needs a build that knows this revision; older builds refuse to start.
 - To roll back to a build without this revision, first downgrade to
-  ``2f989bb985f7`` with a build that knows it. The downgrade drops the table and
+  ``c41f7a92d5b6`` with a build that knows it. The downgrade drops the table and
   every read state stored in it.
 
 There are no foreign-key constraints (schema Rule R032).
@@ -32,7 +32,7 @@ from sqlalchemy.dialects.mysql import VARCHAR as MySQLVarchar
 from omnigent.db.db_models import Uuid16
 
 revision: str = "5c1956797b51"
-down_revision: str | None = "2f989bb985f7"
+down_revision: str | None = "c41f7a92d5b6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
