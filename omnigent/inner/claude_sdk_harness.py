@@ -50,7 +50,10 @@ Env vars read at startup:
   (from :func:`dataclasses.asdict`) controlling the SDK's
   native OS-tool exposure. When set, the inner executor builds
   the OSEnvSpec from this payload and the SDK exposes
-  ``Bash/Read/Edit/Write/Glob/Grep`` to the LLM. When unset,
+  Claude Code's workspace tools (``Read``, ``Glob``, ``Grep``,
+  ``NotebookEdit``, ``WebFetch``, ``WebSearch``, worktrees, and ``Bash``
+  when the CLI is sandboxed) to the LLM beside ``sys_os_*``.
+  When unset,
   the wrap falls back to a default
   ``OSEnvSpec(type="caller_process", sandbox=type="none")`` so
   Omnigent mode parity with the legacy non-AP path holds for
