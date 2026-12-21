@@ -2635,7 +2635,11 @@ def _answer_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: 
 
 @pytest.mark.parametrize("seen_by", ["message_delivery", "terminal_watcher"])
 def test_trust_answered_at_agy_menu_carries_to_later_sessions(
-    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, seen_by: str
+    agy_trust_root: Path,
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    caplog: pytest.LogCaptureFixture,
+    seen_by: str,
 ) -> None:
     """
     The user's answer at a menu the bridge saw is recorded and outlives its session.
@@ -2643,6 +2647,7 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
     The terminal watcher sees the menu when the user answers in the attached TUI
     with no message waiting on agy.
     """
+    caplog.set_level(logging.INFO, logger=_mod.__name__)
     repo = tmp_path / "repo"
     repo.mkdir()
     session = prepare_bridge_dir("bridge_session")
@@ -2668,6 +2673,13 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         assert _mod.native_input_ready("conv", terminal) is False
         terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
         assert _mod.native_input_ready("conv", terminal) is True
+    _mod._add_to_host_trust_record(str(repo))
+    notices = [record.getMessage() for record in caplog.records if "will remember" in record.message]
+    assert notices == [
+        "Omnigent will remember that you trusted "
+        f"{repo} for later Antigravity sessions on this host. Run `omni agy "
+        "--forget-trusted-folders` to forget it."
+    ]
     assert not (session / "trust_pending.json").exists()
     shutil.rmtree(session)
     later = prepare_bridge_dir("bridge_later")
