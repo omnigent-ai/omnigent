@@ -1952,6 +1952,17 @@ _AGY_ACTIVITY_WINDOW_ROWS = 3
 _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
+# agy 1.6 draws its mode hint on the prompt row of a fresh composer that has no draft, e.g.
+# ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these exact
+# texts are the empty composer; any other text after the ``>`` is a draft.
+_AGY_MODE_PLACEHOLDERS = frozenset(
+    {
+        "Plan mode: research & plan only (shift+tab to cycle)",
+        "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+        "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+    }
+)
 _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
@@ -2935,7 +2946,8 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     """Return composer lines that can represent editable draft text.
 
     A line carrying agy's ``>`` prompt glyph is editable draft content and is
-    kept verbatim (after the glyph is stripped) even when the user's own text
+    kept verbatim (after the glyph is stripped), except agy's mode placeholder on an
+    empty composer (:data:`_AGY_MODE_PLACEHOLDERS`), even when the user's own text
     contains a word like ``Generating`` or a footer phrase — otherwise a
     legitimate message would be filtered out and misread as "never rendered".
     Status/footer rows (idle/active/"Generating …") carry no ``>`` prompt, so the
@@ -2948,7 +2960,7 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if line.startswith(">"):
             draft = line[1:].strip()
-            if draft:
+            if draft and draft not in _AGY_MODE_PLACEHOLDERS:
                 candidates.append(draft)
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
