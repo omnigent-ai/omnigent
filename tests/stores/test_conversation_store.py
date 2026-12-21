@@ -12345,6 +12345,31 @@ async def test_live_family_limit_cleans_up_rejected_creation(
     assert {member.id for member in store.get_session_family(source.id)} == retained
 
 
+@pytest.mark.parametrize("above_default", [False, True], ids=["below-default", "above-default"])
+def test_sibling_room_check_uses_configured_family_cap(
+    conversation_store, above_default: bool
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    store = conversation_store
+    cap = MAX_SESSION_FAMILY_MEMBERS + 2 if above_default else 4
+    current_size = MAX_SESSION_FAMILY_MEMBERS + 1 if above_default else cap - 1
+    store.max_session_family_members = cap
+    source = store.create_conversation()
+    for _ in range(current_size - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(source.id, worker.id, user_id="alice")
+
+    # The configured cap leaves one slot, even when it is below or above 100.
+    store.check_sibling_room(source.id)
+    admitted = store.create_conversation()
+    store.add_new_sibling(source.id, admitted.id, user_id="alice")
+    assert len(store.get_session_family(source.id)) == cap
+    with pytest.raises(OmnigentError, match=f"Session family full: {cap} sessions"):
+        store.check_sibling_room(source.id)
+
+
 def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_store):
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.stores.conversation_store import (

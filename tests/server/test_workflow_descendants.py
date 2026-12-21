@@ -41,14 +41,11 @@ def test_sessions_below_keeps_first_visit_order(
         for session_id, child_ids in started_ids.items()
     }
 
-    assert workflows._sessions_below(direct, started) == expected
+    assert workflows._sessions_below(direct, started, 100) == expected
 
 
 @pytest.mark.parametrize("limit", [0, 1, 2, 3, 4, 5])
-def test_sessions_below_cap_counts_only_unique_ids(
-    monkeypatch: pytest.MonkeyPatch, limit: int
-) -> None:
-    monkeypatch.setattr(workflows, "MAX_SESSION_FAMILY_MEMBERS", limit)
+def test_sessions_below_cap_counts_only_unique_ids(limit: int) -> None:
     direct = [_session(session_id) for session_id in ["first", "fourth", "second"]]
     started = {
         "first": [_session(session_id) for session_id in ["first", "second", "third"]],
@@ -56,7 +53,7 @@ def test_sessions_below_cap_counts_only_unique_ids(
     }
 
     expected = ["first", "second", "third", "fourth"][:limit]
-    assert workflows._sessions_below(direct, started) == expected
+    assert workflows._sessions_below(direct, started, limit) == expected
 
 
 @pytest.mark.parametrize("count", [25, 50, 100])
@@ -78,7 +75,7 @@ def test_sessions_below_duplicate_checks_scale_linearly(count: int, shape: str) 
         direct = sessions
         started = {}
 
-    result = workflows._sessions_below(direct, started)
+    result = workflows._sessions_below(direct, started, count)
     comparisons = CountingSessionId.comparisons
 
     assert result == [session.id for session in sessions]

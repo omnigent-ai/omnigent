@@ -145,7 +145,6 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_PREFIX,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
-    MAX_SESSION_FAMILY_MEMBERS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
@@ -259,12 +258,6 @@ _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
 _CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
-# Runners show agents only the first 200 characters of an error body; this fits.
-FAMILY_FULL_MESSAGE = (
-    f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
-    "Archive finished sessions to free room; the oldest archived workers leave the family "
-    "automatically."
-)
 
 
 def family_full_message(cap: int) -> str:
@@ -3355,10 +3348,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source is None or source.family_id is None or source.archived:
             return
         family_id = source.family_id
+        cap = self.max_session_family_members
         # Admission counts the members, the source and the newcomer. A store may leave
         # out stored members, never add any, so a family with at most cap - 2 stored
         # members has room. The read stops one past that, on the family index.
-        room_bound = MAX_SESSION_FAMILY_MEMBERS - 2
+        room_bound = cap - 2
         with self._session("count_sibling_family") as session:
             stored = session.scalars(
                 select(SqlConversationMetadata.id)
@@ -3401,7 +3395,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 members = self._family_member_ids(session, family_id)
                 if source_id not in members:
                     return False
-                overflow = len(set(members) | {source_id}) + 1 - MAX_SESSION_FAMILY_MEMBERS
+                overflow = len(set(members) | {source_id}) + 1 - cap
                 if overflow <= 0:
                     return False
                 with self._profile_label_session(
@@ -3425,7 +3419,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.rollback()
 
         if run_write_transaction(self._session_immediate, "check_sibling_room", full):
-            raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+            raise OmnigentError(family_full_message(cap), code=ErrorCode.INVALID_INPUT)
 
     def _conversation_storage_id(self, conversation_id: str) -> str:
         """
