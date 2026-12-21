@@ -9,7 +9,7 @@
   "omnigent/harnesses/claude_native/main.py": 7,
   "omnigent/harnesses/codex_native/forwarder.py": 11,
   "omnigent/harnesses/codex_native/main.py": 6,
-  "omnigent/harnesses/codex_native/side_chat.py": 4,
+  "omnigent/harnesses/codex_native/side_chat.py": 3,
   "omnigent/harnesses/cursor_native/forwarder.py": 7,
   "omnigent/harnesses/cursor_native/permissions.py": 2,
   "omnigent/harnesses/cursor_native/usage.py": 1,

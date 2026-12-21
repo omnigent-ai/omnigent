@@ -197,6 +197,7 @@ function delayIdentity(): (user: string) => void {
 
 beforeEach(() => {
   serverInfo.factory_available = false;
+  serverInfo.features = {};
   vi.mocked(useHosts).mockReturnValue({
     data: [{ host_id: "host_1", name: "box", owner: "me", status: "online" } as Host],
   } as ReturnType<typeof useHosts>);
@@ -283,13 +284,18 @@ async function submitWhenReady() {
   );
 }
 
+function showFactoryIdeas(): void {
+  serverInfo.factory_available = true;
+  serverInfo.features = { factory_home_ideas: true };
+}
+
 describe("embedded prompt link", () => {
   // Choosing an idea must not let a host remount restore an older linked prompt.
   it.each([true, false])(
     "replaces the draft and survives a host remount (linked prompt: %s)",
     async (linked) => {
       if (!linked) searchParams = new URLSearchParams();
-      serverInfo.factory_available = true;
+      showFactoryIdeas();
       const { rerender } = renderLanding();
       fireEvent.change(composer(), { target: { value: "My existing draft" } });
       fireEvent.click(await screen.findByRole("button", { name: /^Codebase migration/ }));
@@ -313,6 +319,16 @@ describe("embedded prompt link", () => {
     },
   );
 
+  it("hides the Factory starter cards while factory_home_ideas is off", () => {
+    serverInfo.factory_available = true;
+    renderLanding();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    fireEvent.change(composer(), { target: { value: "My own project idea" } });
+    expect(composer()).toHaveValue("My own project idea");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeVisible();
+  });
+
   it("keeps the composer usable when Factory is unavailable", () => {
     renderLanding();
     expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
@@ -323,7 +339,7 @@ describe("embedded prompt link", () => {
   });
 
   it("keeps hidden category panels out of keyboard navigation and switches tabs with arrows", async () => {
-    serverInfo.factory_available = true;
+    showFactoryIdeas();
     renderLanding();
     const user = userEvent.setup();
     const buildTab = await screen.findByRole("tab", { name: "Build & Migrate" });

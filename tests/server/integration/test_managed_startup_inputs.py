@@ -1935,11 +1935,15 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     host_id = uuid4().hex
     env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
     env.conv_store.set_runner_id(session_id, uuid4().hex)
+    # A late fragment without a settlement marker cannot attach to pending startup.
+    env.conv_store.set_labels(session_id, {"omnigent.startup.failure.0": "previous launch failed"})
+    assert not env.conv_store.get_labels(session_id, ("omnigent.startup.failure.0",))
     connection = _connect_host(env, host_id)
     startup = env.app.state.startup_inputs
     assert await startup._recover_session(env.app, session_id, connection) is False
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None and STARTUP_LABEL not in conv.labels
+    assert not any(key.startswith("omnigent.startup.failure.") for key in conv.labels)
 
     saved = await startup.enqueue(
         session_id,

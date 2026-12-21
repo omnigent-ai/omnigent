@@ -76,6 +76,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
   },
   {
+    feature: "pull_request_metadata_sdk",
+    label: "Pull request metadata catalog",
+    description:
+      "Keep pull request list fields in one catalog in this browser. Off deletes the catalog. Nothing reads it yet.",
+  },
+  {
     feature: "comparison_patch_diffs",
     label: "Changes diffs from the host's patch",
     description:
