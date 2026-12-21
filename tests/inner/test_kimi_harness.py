@@ -34,6 +34,7 @@ from omnigent.inner.kimi_executor import (
     _resolve_kimi_binary,
     _resolve_skills_dirs,
 )
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.spec._omnigent_compat import OMNIGENT_HARNESS_ALIASES, OMNIGENT_HARNESSES
 
@@ -66,7 +67,7 @@ def test_kimi_canonical_alias_resolution() -> None:
 
 def test_create_app_returns_fastapi_with_required_routes() -> None:
     app = kimi_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     assert "/health" in paths
     assert "/v1/sessions/{conversation_id}/events" in paths
 

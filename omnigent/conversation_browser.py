@@ -177,9 +177,9 @@ def _open_desktop_url(url: str) -> bool:
                 if accepted.is_set() or time.monotonic() >= deadline:
                     self.send_error(410)
                     return
+                accepted.set()
                 self.send_response(204)
                 self.end_headers()
-                accepted.set()
 
         def log_message(self, format: str, *args: object) -> None:
             """Keep the one-shot handoff out of CLI output."""

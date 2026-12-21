@@ -58,6 +58,10 @@ class ProjectStore(ABC):
         """Whether deletion may clean up historical SQL grants and member markers."""
         return self.factory_tables_ready()
 
+    def ticket_numbers_ready(self) -> bool:
+        """Whether stable ticket-number storage may be read or cleaned up."""
+        return self.factory_tables_ready()
+
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
         """Allow stores with a readiness gate to snapshot it for a project deletion."""
@@ -112,6 +116,22 @@ class ProjectStore(ABC):
         """
         ...
 
+    def get_many(
+        self, project_ids: Sequence[str], *, user_id: str | None
+    ) -> builtins.list[Project]:
+        """
+        Return the owner's projects among ``project_ids`` in ``list`` order.
+
+        Ids that are unknown or owned by someone else are skipped. This default
+        filters ``list``; the SQL store reads only the given ids.
+
+        :param project_ids: Candidate project ids, e.g. a caller's session projects.
+        :param user_id: The owner whose projects to return.
+        :returns: The matching owned projects.
+        """
+        wanted = set(project_ids)
+        return [project for project in self.list(user_id=user_id) if project.id in wanted]
+
     @abstractmethod
     def list_page(
         self, *, user_id: str | None, limit: int, after_id: str | None = None
@@ -135,6 +155,7 @@ class ProjectStore(ABC):
         user_id: str | None,
         name: str | None = None,
         config: dict[str, Any] | None = None,
+        expected_runtime_config: dict[str, Any] | None = None,
     ) -> Project | None:
         """
         Update mutable fields of an owned project.
@@ -148,6 +169,8 @@ class ProjectStore(ABC):
             non-empty, unique among the owner's projects.
         :param config: New config object to replace the stored one, or ``None``
             to leave it unchanged. An empty dict clears the stored defaults.
+        :param expected_runtime_config: If set, reject the write when the locked
+            row's Factory enabled state or runtime target no longer matches it.
         :returns: The updated :class:`Project`, or ``None`` if not found.
         :raises OmnigentError: ``ALREADY_EXISTS`` if the new name collides with
             another of the owner's projects.

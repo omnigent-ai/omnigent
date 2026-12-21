@@ -41,6 +41,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_tmux_target,
 )
 from omnigent.process_logging import data_dir
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1880,6 +1881,13 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     (fake_home / ".gemini" / "antigravity-cli" / "installation_id").write_text(
         "cli-install-id", encoding="utf-8"
     )
+    # agy 1.6 file-backed storage (no OS keyring) needs both files to be signed in.
+    unified_token = Path("antigravity-cli") / "antigravity-oauth-token-unified"
+    unified_session = Path("antigravity-cli") / "antigravity-oauth-token-unified-session"
+    (fake_home / ".gemini" / unified_token).write_text(
+        '{"token":{"access_token":"unified-token"},"unified":true}', encoding="utf-8"
+    )
+    (fake_home / ".gemini" / unified_session).write_text("", encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
     bridge_dir = tmp_path / "bridge"
@@ -1888,6 +1896,10 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
 
     iso_gemini = agy_gemini_dir(bridge_dir)
     assert env == {}
+    assert (iso_gemini / unified_token).read_text(encoding="utf-8") == (
+        '{"token":{"access_token":"unified-token"},"unified":true}'
+    )
+    assert (iso_gemini / unified_session).is_file()
     # OAuth credentials are COPIED (never moved) into the isolated tree.
     macos_token = iso_gemini / "oauth_creds.json"
     linux_token = iso_gemini / "antigravity-cli" / "antigravity-oauth-token"
@@ -1910,10 +1922,10 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     assert (iso_gemini / "config" / ".migrated").is_file()
 
 
-def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
+def test_seed_isolated_agy_home_preserves_existing_isolated_trust(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Workspace trust is seeded under isolated --gemini_dir, not real ~/.gemini."""
+    """Existing isolated trust remains unchanged."""
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_settings.parent.mkdir(parents=True)
@@ -1935,11 +1947,12 @@ def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
         encoding="utf-8",
     )
 
-    seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
+    seed_isolated_agy_home(bridge_dir)
 
     isolated = json.loads(isolated_settings.read_text(encoding="utf-8"))
     assert isolated["colorScheme"] == "solarized dark"
-    assert isolated["trustedWorkspaces"] == ["/existing", str(workspace.resolve())]
+    assert isolated["trustedWorkspaces"] == ["/existing"]
+    assert str(workspace.resolve()) not in isolated["trustedWorkspaces"]
     # The user's real agy settings are never modified by this bridge-scoped seed.
     assert json.loads(real_settings.read_text(encoding="utf-8")) == {
         "colorScheme": "dark",
@@ -1976,14 +1989,15 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
     bridge_dir.mkdir()
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
+    seed_isolated_agy_home(bridge_dir)
 
     iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
-    # Backend config survives the copy; the trust seeder merged on top of it.
+    # Backend config and explicit trust survive the copy.
     assert isolated["gcp"] == {"project": "acme-prod", "location": "global"}
     assert isolated["theme"] == "dark"
-    assert isolated["trustedWorkspaces"] == ["/real/repo", str(workspace.resolve())]
+    assert isolated["trustedWorkspaces"] == ["/real/repo"]
+    assert str(workspace.resolve()) not in isolated["trustedWorkspaces"]
     # The real settings file is never modified.
     assert json.loads(real_settings.read_text(encoding="utf-8"))["trustedWorkspaces"] == [
         "/real/repo"
@@ -2797,6 +2811,42 @@ def test_seed_isolated_agy_home_skill_links_never_mutate_real_home(
     assert sorted(p.name for p in real_shared.iterdir()) == []
 
 
+def test_seed_isolated_agy_home_exposes_user_global_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy's global rule files and ``config/rules/`` resolve under ``--gemini_dir``.
+
+    agy reads global rules only from the Gemini dir it runs under, so an
+    unlinked isolated dir silently drops every rule the user's interactive agy
+    applies. Links (not copies) keep a mid-session edit visible; a rule path the
+    user lacks seeds nothing; re-seeding an existing bridge dir is a no-op.
+    """
+    fake_home = tmp_path / "real-home"
+    real_gemini = fake_home / ".gemini"
+    (real_gemini / "config" / "rules").mkdir(parents=True)
+    (real_gemini / "GEMINI.md").write_text("root gemini", encoding="utf-8")
+    (real_gemini / "config" / "AGENTS.md").write_text("config agents", encoding="utf-8")
+    (real_gemini / "config" / "rules" / "style.md").write_text("always on", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    for rel in ("GEMINI.md", "config/AGENTS.md", "config/rules"):
+        assert (iso_gemini / rel).is_symlink(), rel
+    assert (iso_gemini / "GEMINI.md").read_text(encoding="utf-8") == "root gemini"
+    assert (iso_gemini / "config" / "rules" / "style.md").read_text(
+        encoding="utf-8"
+    ) == "always on"
+    (real_gemini / "GEMINI.md").write_text("edited", encoding="utf-8")
+    assert (iso_gemini / "GEMINI.md").read_text(encoding="utf-8") == "edited"
+    assert not (iso_gemini / "AGENTS.md").exists()
+    assert not (iso_gemini / "config" / "GEMINI.md").exists()
+
+
 def test_agy_home_dir_is_under_bridge_dir(tmp_path: Path) -> None:
     """The isolated state parent is a child of the per-session bridge dir."""
     bridge_dir = tmp_path / "bridge"
@@ -3172,7 +3222,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = _mod.prepare_bridge_dir("bridge_owner")
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 _RETENTION_NOW = 2_000_000_000.0
@@ -3196,7 +3248,7 @@ def _dead_owner_bridge(
     bridge_dir = root / "deadowner"
     bridge_dir.mkdir(parents=True)
     owner_marker = bridge_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     marked_at = _RETENTION_NOW - owner_marker_age_s
     os.utime(owner_marker, (marked_at, marked_at))
     return bridge_dir
@@ -3213,8 +3265,9 @@ def test_prune_orphaned_bridge_dirs_retains_recent_dead_owner_bridge(
     (dead_dir / "state.json").write_text("{}", encoding="utf-8")
     (dead_dir / "bridge.json").write_text("secret", encoding="utf-8")
 
+    owner_text = (dead_dir / "owner.pid").read_text(encoding="utf-8")
     assert _mod.prune_orphaned_bridge_dirs() == 0
-    assert (dead_dir / "owner.pid").read_text(encoding="utf-8") == "999999"
+    assert (dead_dir / "owner.pid").read_text(encoding="utf-8") == owner_text
     assert (dead_dir / "bridge.json").read_text(encoding="utf-8") == "secret"
 
 
