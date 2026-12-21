@@ -99,7 +99,6 @@ def supersession_notice_text(
     *,
     outcome: str = "This conversation was ended by `/clear`.",
     link_text: str = "the new chat",
-    resumable: bool = True,
 ) -> str:
     """
     Return the notice a superseded session keeps, linking to its successor.
@@ -107,13 +106,12 @@ def supersession_notice_text(
     :param new_session_id: Conversation the work moved to, e.g. ``"conv_new"``.
     :param outcome: Sentence saying what happened to this conversation.
     :param link_text: Text of the link to the successor.
-    :param resumable: Whether a message sent here resumes this conversation.
     :returns: Markdown notice text.
     """
-    notice = f"{outcome} Continue in [{link_text}](/c/{new_session_id})."
-    if resumable:
-        notice += " You can also send a message here to resume this conversation."
-    return notice
+    return (
+        f"{outcome} Continue in [{link_text}](/c/{new_session_id}). "
+        "You can also send a message here to resume this conversation."
+    )
 
 
 async def post_clear_supersession(

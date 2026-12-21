@@ -343,6 +343,34 @@ async def test_side_chat_fork_stays_private(
 
 
 @pytest.mark.asyncio
+async def test_share_as_source_fork_keeps_source_sharing(
+    db_uri: str, tmp_path: Path, client_factory: Any
+) -> None:
+    write_default_public_sessions_override(DefaultPublicSessions.ALL)
+    app, perms = _build_app(db_uri, tmp_path)
+    alice = client_factory(app, _USER)
+    agent = await create_test_agent(alice, name="share-as-source-agent", user=_USER)
+    source = await _json_create(alice, agent["id"])
+    revoke = await alice.delete(f"/v1/sessions/{source}/permissions/__public__")
+    assert revoke.status_code == 204, revoke.text
+    reader = "bob@public-default.test"
+    perms.ensure_user(reader)
+    perms.grant(reader, source, LEVEL_READ)
+
+    fork = await alice.post(f"/v1/sessions/{source}/fork", json={"share_as_source": True})
+
+    assert fork.status_code == 201, fork.text
+    fork_id = fork.json()["id"]
+    assert not _is_public(perms, fork_id)
+    bob = client_factory(app, reader)
+    assert (await bob.get(f"/v1/sessions/{fork_id}")).status_code == 200
+    carol = client_factory(app, "carol@public-default.test")
+    assert (await carol.get(f"/v1/sessions/{fork_id}")).status_code in (403, 404)
+    refused = await bob.post(f"/v1/sessions/{source}/fork", json={"share_as_source": True})
+    assert refused.status_code == 403, refused.text
+
+
+@pytest.mark.asyncio
 async def test_fork_stays_private_under_restricted_read_only(
     db_uri: str, tmp_path: Path, client_factory: Any
 ) -> None:

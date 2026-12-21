@@ -3227,6 +3227,10 @@ class SessionForkRequest(_SandboxProfileSelection):
         Mutually exclusive with ``workspace``; explicitly sending ``[]`` or
         ``null`` gives the fork an empty sandbox. Only valid with
         ``host_type: "managed"``.
+    :param share_as_source: Give the fork the source's sharing, less any grant
+        the sharing policy now refuses, instead of the creation default, as a
+        native terminal ``/rewind`` does when it moves the conversation to the
+        fork. Only the source's owner may set it; not valid with ``side_chat``.
     """
 
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
@@ -3245,6 +3249,7 @@ class SessionForkRequest(_SandboxProfileSelection):
     # it is hidden from the left sidebar (it surfaces only as a Workspace-rail
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
+    share_as_source: bool = False
 
     model_config = ConfigDict(extra="forbid")
 
@@ -3265,9 +3270,12 @@ class SessionForkRequest(_SandboxProfileSelection):
         :returns: The validated instance.
         :raises ValueError: On a managed workspace that isn't a valid
             repository URL, a malformed managed ``host_id``, or
-            conflicting or oversized workspace selections, or ``host_id`` /
-            ``sandbox_provider`` / workspace(s) without ``host_type: "managed"``.
+            conflicting or oversized workspace selections, ``host_id`` /
+            ``sandbox_provider`` / workspace(s) without ``host_type: "managed"``,
+            or ``share_as_source`` on a side chat.
         """
+        if self.share_as_source and self.side_chat:
+            raise ValueError("a side chat stays private; it cannot share_as_source")
         if self.host_type == "managed":
             if {"workspace", "workspaces"} <= self.model_fields_set:
                 raise ValueError(

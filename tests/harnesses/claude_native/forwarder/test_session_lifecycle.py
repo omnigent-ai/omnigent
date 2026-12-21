@@ -1044,8 +1044,10 @@ async def _observe_terminal_prompt_change(
 
 _TERMINAL_REWIND_NOTICE = (
     "This conversation was rewound with `/rewind` in the terminal. "
-    "Continue in [the rewound chat](/c/{session_id})."
+    "Continue in [the rewound chat](/c/{session_id}). "
+    "You can also send a message here to resume this conversation."
 )
+_OLD_SESSION_RELEASE = {"runner_id": "", "labels": {BRIDGE_ID_LABEL_KEY: "conv_old-cleared"}}
 
 
 @pytest.mark.asyncio
@@ -1060,7 +1062,8 @@ async def test_terminal_rewind_moves_the_chat_to_a_fork_before_the_restored_prom
     restored prompt back in the input box. The forwarder finds that prompt
     in the chat, paging back through it, and forks the chat up to the
     response before it. The fork is named after the live bridge before the
-    runner binds it, so the runner waits for the terminal transfer.
+    runner binds it, so the runner waits for the terminal transfer. The old
+    chat moves to its own bridge dir, as after ``/clear``.
     """
     monkeypatch.setattr(forwarder, "_REWIND_SEARCH_PAGE_SIZE", 2)
 
@@ -1076,7 +1079,11 @@ async def test_terminal_rewind_moves_the_chat_to_a_fork_before_the_restored_prom
         ("GET", items_path, {"type": "message", "order": "desc", "limit": "2", "after": "msg_5"}),
         ("GET", items_path, {"order": "desc", "limit": "2", "after": "msg_3"}),
         ("GET", "/v1/sessions/conv_old", {}),
-        ("POST", "/v1/sessions/conv_old/fork", {"up_to_response_id": "resp_2"}),
+        (
+            "POST",
+            "/v1/sessions/conv_old/fork",
+            {"up_to_response_id": "resp_2", "share_as_source": True},
+        ),
         ("PATCH", "/v1/sessions/conv_fork", {"labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"}}),
         ("PATCH", "/v1/sessions/conv_fork", {"runner_id": "runner_one"}),
         (
@@ -1084,7 +1091,7 @@ async def test_terminal_rewind_moves_the_chat_to_a_fork_before_the_restored_prom
             "/v1/sessions/conv_old/resources/terminals/terminal_claude_main/transfer",
             {"target_session_id": "conv_fork"},
         ),
-        ("PATCH", "/v1/sessions/conv_old", {"runner_id": ""}),
+        ("PATCH", "/v1/sessions/conv_old", _OLD_SESSION_RELEASE),
     ]
     events = [body for method, path, body in calls[9:]]
     assert all(path == "/v1/sessions/conv_old/events" for _, path, _ in calls[9:])
@@ -1104,12 +1111,7 @@ async def test_terminal_rewind_to_the_first_prompt_moves_the_chat_to_an_empty_se
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """
-    Restoring the first prompt leaves nothing to fork, so the chat starts empty.
-
-    The old chat keeps its bridge id, unlike after ``/clear``: it still
-    shares the live Claude session rather than owning a resumable one.
-    """
+    """Restoring the first prompt leaves nothing to fork, so the chat starts empty."""
     rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
         tmp_path, monkeypatch, draft="Firstprompt"
     )
@@ -1129,7 +1131,7 @@ async def test_terminal_rewind_to_the_first_prompt_moves_the_chat_to_an_empty_se
             "/v1/sessions/conv_old/resources/terminals/terminal_claude_main/transfer",
             {"target_session_id": "conv_new"},
         ),
-        ("PATCH", "/v1/sessions/conv_old", {"runner_id": ""}),
+        ("PATCH", "/v1/sessions/conv_old", _OLD_SESSION_RELEASE),
     ]
     assert writes[5][2]["data"]["item_data"]["content"][0]["text"] == (
         _TERMINAL_REWIND_NOTICE.format(session_id="conv_new")

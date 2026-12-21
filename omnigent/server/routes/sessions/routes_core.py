@@ -6333,8 +6333,9 @@ def register_core_routes(
         :raises OmnigentError: 404 if *source_id* does not exist or
             ``body.agent_id`` names no agent; 403/404 if the caller
             lacks read access on the source, or on the session that
-            owns a session-scoped ``body.agent_id``; 403 for a side chat
-            unless the caller owns the source's root session; 400 if the source
+            owns a session-scoped ``body.agent_id``; 403 for a side chat or
+            ``body.share_as_source`` unless the caller owns the source's root
+            session; 400 if the source
             has no agent binding, ``body.up_to_response_id`` names
             no response in the source session, or a managed fork asks
             for a sandbox this server has not configured; 409 if
@@ -6408,6 +6409,17 @@ def register_core_routes(
         ):
             raise OmnigentError(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
+            )
+        if body.share_as_source and not await asyncio.to_thread(
+            _is_session_owner,
+            user_id,
+            source,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            raise OmnigentError(
+                "Only the session's owner can share a fork as the session",
+                code=ErrorCode.FORBIDDEN,
             )
         if source.agent_id is None:
             raise OmnigentError(
@@ -7215,7 +7227,11 @@ def register_core_routes(
         # Default-public grant only after the managed launch was accepted (see
         # the create paths). A side chat is a private scratch fork of the
         # caller's own view; a continuation takes its source's sharing instead.
-        if user_id is not None and not body.side_chat and not continue_source:
+        if body.share_as_source:
+            await _copy_session_grants(
+                source.root_conversation_id, new_conv.id, request.app.state, new_conv.workspace
+            )
+        elif user_id is not None and not body.side_chat and not continue_source:
             await _grant_default_public(
                 request.app.state,
                 permission_store,

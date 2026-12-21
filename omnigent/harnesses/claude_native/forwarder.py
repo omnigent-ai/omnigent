@@ -4202,8 +4202,7 @@ async def _create_clear_replacement_session(
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
     :param command: Claude command that emptied the conversation, e.g.
-        ``"/rewind"``. Only ``/clear`` moves the old session to its own
-        bridge dir: after a rewind it shares the live Claude session.
+        ``"/rewind"``.
     :returns: New Omnigent session id, e.g. ``"conv_new"``.
     :raises httpx.HTTPError: If Omnigent rejects session creation, new-session
         binding, or terminal transfer. Clearing the old runner binding is
@@ -4251,9 +4250,10 @@ async def _create_clear_replacement_session(
     transfer_resp.raise_for_status()
 
     write_active_session_id(bridge_dir, new_session_id)
-    old_session_patch: dict[str, object] = {"runner_id": ""}
-    if command == "/clear":
-        old_session_patch["labels"] = {
+    clear_resp = await client.patch(
+        f"/v1/sessions/{url_component(old_session_id)}",
+        json={
+            "runner_id": "",
             # Re-key the superseded session onto a DISTINCT "-cleared" bridge id.
             # The new session keeps the original bridge id (set above) and owns
             # the live terminal/pane in D(original); the old session must NOT
@@ -4264,11 +4264,8 @@ async def _create_clear_replacement_session(
             # recognises this exact marker and cold-resumes the old session in
             # its own isolated D("{id}-cleared"); the executor spawn_env resolves
             # the same label, so both agree.
-            BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared",
-        }
-    clear_resp = await client.patch(
-        f"/v1/sessions/{url_component(old_session_id)}",
-        json=old_session_patch,
+            "labels": {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"},
+        },
     )
     if clear_resp.status_code >= 400:
         _logger.warning(
@@ -4371,7 +4368,8 @@ async def _create_fork_replacement_session(
     :param up_to_response_id: Last response the fork keeps, e.g.
         ``"resp_abc"``, or ``None`` to copy the whole history.
     :param command: Claude command being followed, e.g. ``"/rewind"``. A
-        rewind labels the fork with the live bridge id before binding it.
+        rewind shares the fork as the old session and labels it with the live
+        bridge id before binding it.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
         labelling, new-session binding, or terminal transfer. Clearing the old
@@ -4381,9 +4379,13 @@ async def _create_fork_replacement_session(
     old = await _fetch_session_snapshot(client, old_session_id)
     runner_id = old.get("runner_id")
 
+    fork_body: dict[str, object] = {}
+    if up_to_response_id is not None:
+        fork_body["up_to_response_id"] = up_to_response_id
+    if command == "/rewind":
+        fork_body["share_as_source"] = True
     fork_resp = await client.post(
-        f"/v1/sessions/{url_component(old_session_id)}/fork",
-        json={} if up_to_response_id is None else {"up_to_response_id": up_to_response_id},
+        f"/v1/sessions/{url_component(old_session_id)}/fork", json=fork_body
     )
     fork_resp.raise_for_status()
     forked = _parse_json_response(fork_resp, context=f"fork of session {old_session_id!r}")
@@ -4416,9 +4418,13 @@ async def _create_fork_replacement_session(
     transfer_resp.raise_for_status()
 
     write_active_session_id(bridge_dir, new_session_id)
+    old_session_patch: dict[str, object] = {"runner_id": ""}
+    if command == "/rewind":
+        # Both sessions name the live Claude session, so the old one resumes in its own dir.
+        old_session_patch["labels"] = {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}
     clear_resp = await client.patch(
         f"/v1/sessions/{url_component(old_session_id)}",
-        json={"runner_id": ""},
+        json=old_session_patch,
     )
     if clear_resp.status_code >= 400:
         _logger.warning(
@@ -4540,7 +4546,6 @@ async def _maybe_rotate_session_on_terminal_rewind(
             new_session_id,
             outcome="This conversation was rewound with `/rewind` in the terminal.",
             link_text="the rewound chat",
-            resumable=False,
         ),
     )
     return new_session_id
