@@ -38,6 +38,7 @@ ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR"
 ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID"
 
 _STATE_FILE = "state.json"
+_TURN_COMPLETION_FILE = "turn_completion.json"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
 # the tmux/TUI section at the end of this module). Written by the runner after
@@ -1096,10 +1097,9 @@ def _add_to_host_trust_record(workspace: str) -> None:
             record[_TRUSTED_WORKSPACES_KEY] = [*entries, workspace]
             _write_private_json(record_path, record)
         _logger.info(
-            "Recorded agy workspace trust for %s in %s (`omni agy --forget-trusted-folders` "
-            "clears it)",
+            "Omnigent will remember that you trusted %s for later Antigravity sessions on this "
+            "host. Run `omni agy --forget-trusted-folders` to forget it.",
             workspace,
-            record_path,
         )
     except OSError:
         _logger.warning("Could not record agy trust for %s", workspace, exc_info=True)
@@ -1244,8 +1244,9 @@ def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> 
     Sources are the user's real agy ``settings.json`` (read only, honored as agy wrote
     it) and the host record of answers seen at agy's trust menu. Seeding never writes
     the record, and a seeded entry never shows the menu, so it is never recorded as a
-    decision. Entries are compared verbatim, never resolved, so trust does not follow a
-    moved symlink. Merge-only; malformed files are left untouched and failures logged.
+    decision. Entries are compared verbatim, never resolved; retargeting a symlink therefore
+    keeps the trust, matching agy's own trust list. Merge-only; malformed files are left untouched
+    and failures logged.
 
     :param bridge_dir: Native Antigravity bridge directory being seeded.
     :param real_home: The user's real home directory, read only.
@@ -1611,7 +1612,13 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE, _LAUNCH_ID_FILE):
+        for runtime_file in (
+            _STATE_FILE,
+            _TURN_COMPLETION_FILE,
+            _TMUX_FILE,
+            _TRUST_PENDING_FILE,
+            _LAUNCH_ID_FILE,
+        ):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1656,6 +1663,40 @@ def read_bridge_state(bridge_dir: Path) -> AntigravityNativeBridgeState | None:
         conversation_id=conversation_id,
         active_turn_id=parsed_active_turn_id,
     )
+
+
+def record_completed_agy_turn(
+    bridge_dir: Path, *, cascade_id: str, last_user_input_time: str
+) -> None:
+    """Record the reader's completed cascade input for the web-turn observer."""
+    if not cascade_id or not last_user_input_time:
+        return
+    with _STATE_UPDATE_LOCK:
+        try:
+            _write_private_json(
+                bridge_dir / _TURN_COMPLETION_FILE,
+                {"cascade_id": cascade_id, "last_user_input_time": last_user_input_time},
+            )
+        except OSError:
+            _logger.warning("Could not record agy turn completion for %s", bridge_dir, exc_info=True)
+
+
+def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
+    """Read the last completed cascade id and its user-input timestamp."""
+    path = bridge_dir / _TURN_COMPLETION_FILE
+    try:
+        data = _read_owned_json_object(path)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    cascade_id = data.get("cascade_id")
+    last_user_input_time = data.get("last_user_input_time")
+    if not isinstance(cascade_id, str) or not cascade_id:
+        return None
+    if not isinstance(last_user_input_time, str) or not last_user_input_time:
+        return None
+    return cascade_id, last_user_input_time
 
 
 def update_conversation_id(
@@ -2541,14 +2582,14 @@ def _agy_prompt_row_at(
     """
     Return whether ``rows[index]`` is agy's ``>`` prompt row.
 
-    A numbered ``> 1. Yes`` row is a menu's cursor, unless no menu key hints are drawn
-    from it down and it opens agy's ruled box or shows the first line Omnigent pasted,
-    as a message such as ``1. run the tests`` does.
+    A numbered ``> 1. Yes`` row is a menu's cursor unless no menu key hints are drawn
+    from it down and it opens agy's ruled box. A matching pasted line is not enough:
+    an approval menu may replace the composer with the same text.
 
     :param rows: Screen rows.
     :param index: Row to check.
     :param pasted: First line of the message Omnigent pasted, or ``""`` before a paste.
-    :param opens_box: Whether the row is the first one inside agy's ruled box.
+    :param opens_box: Whether the row is inside agy's ruled composer box.
     :returns: Whether the row is agy's prompt row.
     """
     stripped = rows[index].strip()
@@ -2558,7 +2599,7 @@ def _agy_prompt_row_at(
         hint in row for row in rows[index:] for hint in _AGY_MENU_KEY_HINTS
     ):
         return False
-    return opens_box or _agy_shows_pasted_line(stripped, pasted)
+    return opens_box
 
 
 def _agy_input_box_marker_at(
@@ -2590,7 +2631,7 @@ def _agy_prompt_box(lines: list[str], *, pasted: str = "") -> tuple[int, int, in
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
         filled = [row for row in range(top + 1, bottom) if lines[row].strip()]
         for row in filled:
-            if _agy_input_box_marker_at(lines, row, pasted=pasted, opens_box=row == filled[0]):
+            if _agy_input_box_marker_at(lines, row, pasted=pasted, opens_box=True):
                 return top, bottom, row
     return None
 

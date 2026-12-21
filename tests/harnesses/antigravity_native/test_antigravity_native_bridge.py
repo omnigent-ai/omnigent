@@ -135,6 +135,20 @@ def test_state_roundtrip_active_turn_none(bridge_dir: Path) -> None:
     assert read_back.active_turn_id is None
 
 
+def test_completed_turn_marker_roundtrips_and_clears(bridge_dir: Path) -> None:
+    """The reader's completion marker is scoped to the current bridge launch."""
+    cascade_id = "90468e33-38c3-4e48-ae9f-03c843196227"
+    user_input_time = "2026-06-01T12:00:00Z"
+
+    _mod.record_completed_agy_turn(
+        bridge_dir, cascade_id=cascade_id, last_user_input_time=user_input_time
+    )
+
+    assert _mod.read_completed_agy_turn(bridge_dir) == (cascade_id, user_input_time)
+    clear_bridge_state(bridge_dir)
+    assert _mod.read_completed_agy_turn(bridge_dir) is None
+
+
 def test_state_roundtrip_conversation_id(bridge_dir: Path) -> None:
     """
     The conversation_id field roundtrips verbatim.
@@ -2722,6 +2736,23 @@ def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(
     assert not isinstance(raised.value, AgyMessageNotSentError)
 
 
+def test_matching_draft_on_unframed_approval_menu_is_not_submitted(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A menu replacing a matching draft gets no Enter or Alt+M."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _IDLE
+    agy_pane.reactions = {"paste-buffer": "Run `echo ok`?\n> 1. Yes\n  2. No\n"}
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="1. Yes", timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
 def test_leftover_draft_starting_with_a_number_is_quoted_as_an_earlier_draft(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
 ) -> None:
@@ -3582,7 +3613,11 @@ def _answer_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: 
 
 @pytest.mark.parametrize("seen_by", ["message_delivery", "terminal_watcher"])
 def test_trust_answered_at_agy_menu_carries_to_later_sessions(
-    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, seen_by: str
+    agy_trust_root: Path,
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    caplog: pytest.LogCaptureFixture,
+    seen_by: str,
 ) -> None:
     """
     The user's answer at a menu the bridge saw is recorded and outlives its session.
@@ -3590,6 +3625,7 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
     The terminal watcher sees the menu when the user answers in the attached TUI
     with no message waiting on agy.
     """
+    caplog.set_level(logging.INFO, logger=_mod.__name__)
     repo = tmp_path / "repo"
     repo.mkdir()
     session = prepare_bridge_dir("bridge_session")
@@ -3615,6 +3651,13 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         assert _mod.native_input_ready("conv", terminal) is False
         terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
         assert _mod.native_input_ready("conv", terminal) is True
+    _mod._add_to_host_trust_record(str(repo))
+    notices = [record.getMessage() for record in caplog.records if "will remember" in record.message]
+    assert notices == [
+        "Omnigent will remember that you trusted "
+        f"{repo} for later Antigravity sessions on this host. Run `omni agy "
+        "--forget-trusted-folders` to forget it."
+    ]
     assert not (session / "trust_pending.json").exists()
     shutil.rmtree(session)
     later = prepare_bridge_dir("bridge_later")

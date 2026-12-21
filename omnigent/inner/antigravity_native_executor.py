@@ -84,11 +84,13 @@ from omnigent.harnesses.antigravity_native.bridge import (
     interrupt_turn_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
+    read_completed_agy_turn,
 )
 from omnigent.harnesses.antigravity_native.reader import (
     _QUIESCENT_TICKS_TO_CLOSE,
     _cascade_is_idle,
     _parse_activity_timestamp,
+    _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
     get_all_cascade_trajectories,
@@ -201,7 +203,7 @@ class AntigravityNativeExecutor(Executor):
         # enqueue_session_message (mid-turn steer, live message queue) don't send
         # to agy at once or deliver out of order.
         self._send_lock = asyncio.Lock()
-        # Cascade id and connect-RPC port the turn wait last read agy's status from.
+        # Conversation id used to discover the agy connect-RPC port.
         self._status_target: tuple[str, int] | None = None
         # The latest running turn's interrupt; None while no turn runs.
         self._turn_interrupt: _TurnInterrupt | None = None
@@ -409,13 +411,13 @@ class AntigravityNativeExecutor(Executor):
         The turn has started once agy reports it running, or records user input
         after *typed_at* (a turn that ran between two reads). It has finished once
         agy then reports the cascade idle on consecutive reads, like the reader's
-        idle backstop. A permission prompt keeps the cascade running, and a steer
-        being typed holds the turn open. An interrupt stops agy and ends the wait, or
-        fails it when agy keeps running. A stop that lands before agy shows the turn
-        running waits up to :data:`_STOP_PENDING_TIMEOUT_S` for it, so the key does
-        not land on an idle agy that is about to start the message.
-        A turn agy still runs at the wait budget ends without failing, since agy's
-        reader still mirrors its reply and reports its end.
+        idle backstop. If the terminal exits after an idle reading, that observed
+        completion is retained; an exit while the cascade is still running fails.
+        A turn still running when the wait budget ends is unconfirmed and fails.
+        A permission prompt keeps the cascade running, and a steer being typed holds
+        the turn open. An interrupt stops agy and ends the wait, or fails it when agy
+        keeps running. A stop that arrives before agy shows the turn running waits up
+        to :data:`_STOP_PENDING_TIMEOUT_S`, so the RPC does not target an idle turn.
 
         One of agy's own commands, such as ``/clear``, never starts a turn. It is done
         after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
@@ -442,7 +444,16 @@ class AntigravityNativeExecutor(Executor):
             )
             now = time.monotonic()
             if status is None:
+                completed_turn = await asyncio.to_thread(
+                    read_completed_agy_turn, self._bridge_dir
+                )
+                if completed_turn is not None:
+                    completed_input_at = _parse_activity_timestamp(completed_turn[1])
+                    if completed_input_at is not None and completed_input_at >= typed_at:
+                        return None
                 if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
+                    if started and idle_reads:
+                        return None
                     return "the agy terminal exited before agy finished the turn"
                 if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
                     unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
@@ -487,11 +498,10 @@ class AntigravityNativeExecutor(Executor):
                 if not started:
                     return f"agy did not start a turn within {budget_s:.0f}s"
                 _logger.warning(
-                    "antigravity native turn still running after %.0fs; agy's reader reports "
-                    "the rest",
+                    "antigravity native turn still running after %.0fs; completion is unconfirmed",
                     budget_s,
                 )
-                return None
+                return f"agy's turn was still running after {budget_s:.0f}s"
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(turn_interrupt.requested.wait(), _TURN_POLL_INTERVAL_S)
 
@@ -507,12 +517,12 @@ class AntigravityNativeExecutor(Executor):
         state = read_bridge_state(self._bridge_dir)
         if state is None or is_placeholder_conversation_id(state.conversation_id):
             return None
-        cascade_id = state.conversation_id
-        if self._status_target is None or self._status_target[0] != cascade_id:
-            port = resolve_language_server_port(cascade_id)
+        conversation_id = state.conversation_id
+        if self._status_target is None or self._status_target[0] != conversation_id:
+            port = resolve_language_server_port(conversation_id)
             if port is None:
                 return None
-            self._status_target = (cascade_id, port)
+            self._status_target = (conversation_id, port)
         try:
             summaries = get_all_cascade_trajectories(
                 self._status_target[1],
@@ -524,6 +534,7 @@ class AntigravityNativeExecutor(Executor):
             return None
         if not isinstance(summaries, dict):
             return None
+        cascade_id = _typed_root_cascade(summaries) or conversation_id
         summary = summaries.get(cascade_id)
         if not isinstance(summary, dict):
             return None
