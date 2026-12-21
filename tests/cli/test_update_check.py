@@ -1808,6 +1808,15 @@ def test_resolve_index_url_ignores_non_default_uv_index(
     """A supplementary ``[[index]]`` (no ``default``) does not override pypi.org."""
     from omnigent.update_check import _resolve_index_url
 
+    # Isolate the host's system mirror while exercising the real user config parser.
+    read_text = Path.read_text
+
+    def isolated_read_text(path: Path, *args, **kwargs):
+        if path == Path("/etc/uv/uv.toml"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", isolated_read_text)
     _delenv_index(monkeypatch)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr("omnigent.update_check._index_from_pip_config", lambda: "")
@@ -2234,7 +2243,7 @@ def test_run_upgrade_command_returns_minus_one_when_binary_missing(
 
 
 # ------------------------------------------------------------------
-# Version line formatting (cli._format_version)
+# Version line formatting (update_check.format_version)
 # ------------------------------------------------------------------
 
 
@@ -2247,9 +2256,9 @@ def test_format_version_falls_back_to_bare_version_when_build_info_missing() -> 
     """
     # The autouse fixture has already blocked sys.modules['omnigent._build_info']
     # via the None sentinel, so _read_build_info returns None.
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
-    out = _format_version()
+    out = format_version()
     # Exact prefix match — if the format ever gains extra content
     # in the no-build-info case, scripts that look for "omnigent
     # X.Y.Z" at the start of the line still work.
@@ -2272,7 +2281,7 @@ def test_format_version_includes_sha_and_build_time_when_present(
     """
     import types
 
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
     fake_module = types.ModuleType("omnigent._build_info")
     # 2026-05-20T14:34:45Z exactly.
@@ -2280,7 +2289,7 @@ def test_format_version_includes_sha_and_build_time_when_present(
     fake_module.COMMIT_SHA = "0123456789abcdef" + "0" * 24  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "omnigent._build_info", fake_module)
 
-    out = _format_version()
+    out = format_version()
     # Short SHA = first 8 chars of the full SHA.
     assert "(01234567, " in out
     # UTC ISO-8601 with the "Z" suffix.
@@ -2299,14 +2308,14 @@ def test_format_version_omits_sha_when_build_info_has_empty_sha(
     """
     import types
 
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
     fake_module = types.ModuleType("omnigent._build_info")
     fake_module.BUILD_TIME_EPOCH = 1779287685  # type: ignore[attr-defined]
     fake_module.COMMIT_SHA = ""  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "omnigent._build_info", fake_module)
 
-    out = _format_version()
+    out = format_version()
     assert "built 2026-05-20T14:34:45Z" in out
     # Critical: no orphan comma or empty parens from the missing SHA.
     assert "(, " not in out

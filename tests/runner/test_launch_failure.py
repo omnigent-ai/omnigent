@@ -7,6 +7,7 @@ import pytest
 from omnigent.errors import ErrorCategory
 from omnigent.llms.errors import REQUEST_SIZE_OVERFLOW_GUIDANCE
 from omnigent.runner.launch_failure import (
+    HOST_PROCESS_LIMIT,
     FailureDiagnosis,
     classify_native_turn_error,
     classify_terminal_failure,
@@ -36,8 +37,15 @@ _CLIENT_UPDATE_OUTPUT = (
     'desktop app, then try again."}'
 )
 
+# A gateway-served OpenAI model's cybersecurity safeguard, as Claude Code relays it.
+_CYBER_SAFEGUARD_REFUSAL_OUTPUT = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request. If you’re doing authorized security work that requires more "
+    "cyber permissive safeguards, apply for Daybreak access via "
+    "https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
 # Claude Code's turn error when the model's safeguards refuse a request: two 2.1.283
-# wordings, then the wording older releases print.
+# wordings, the wording older releases print, then the cyber safeguard in each prefix form.
 _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup\n\n"
@@ -47,6 +55,9 @@ _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "conversations. Claude Code can't respond to this message with Claude Opus 4.7.",
     "Claude Code is unable to respond to this request, which appears to violate our Usage "
     "Policy. Please double press esc to edit your last message or start a new session.",
+    _CYBER_SAFEGUARD_REFUSAL_OUTPUT,
+    f"API Error: {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
+    f"API Error: 400 {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
 )
 # Codex's turn error when a custom model provider's token command fails its refresh.
 _PROVIDER_AUTH_OUTPUT = (
@@ -260,6 +271,130 @@ def test_unclassified_failure_returns_none() -> None:
     )
 
 
+# What a Claude Code pane shows when the host is at its process limit: hooks
+# and MCP servers fail to spawn, then Claude Code aborts.
+_PROCESS_LIMIT_OUTPUT = (
+    "PreToolUse:Bash hook error\n"
+    "Failed with non-blocking status code: Error occurred while executing hook\n"
+    "command: EAGAIN: resource temporarily unavailable, posix_spawn '/bin/sh'\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _PROCESS_LIMIT_OUTPUT,
+        "RuntimeError: can't start new thread",
+        "bash: fork: retry: try again",
+        "sh: 1: Cannot fork",
+    ],
+)
+def test_classifies_host_process_limit_from_output(output: str) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=134, output=output)
+    assert diagnosis == HOST_PROCESS_LIMIT
+    assert diagnosis.category is ErrorCategory.HOST
+
+
+@pytest.mark.parametrize("exit_status", [1, None])
+def test_host_process_limit_output_matches_any_crash_status(exit_status: int | None) -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude", exit_status=exit_status, output=_PROCESS_LIMIT_OUTPUT
+    )
+    assert diagnosis == HOST_PROCESS_LIMIT
+
+
+def test_thread_creation_denied_by_permissions_is_not_a_process_limit() -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude",
+        exit_status=None,
+        output="pthread_create: Operation not permitted",
+        exit_signal="SIGABRT",
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == "The agent CLI crashed"
+    assert diagnosis.category is ErrorCategory.RUNNER
+
+
+def test_classifies_host_process_limit_from_the_runners_own_refusal() -> None:
+    # The pane only shows Claude Code's exit banner; the runner's refused spawn says why.
+    diagnosis = classify_terminal_failure(
+        command="env",
+        exit_status=134,
+        output="Claude Code exited with code 134",
+        process_start_refused=True,
+    )
+    assert diagnosis == HOST_PROCESS_LIMIT
+
+
+def test_a_clean_exit_is_not_a_process_limit_failure() -> None:
+    assert (
+        classify_terminal_failure(
+            command="claude",
+            exit_status=0,
+            output=_PROCESS_LIMIT_OUTPUT,
+            process_start_refused=True,
+        )
+        is None
+    )
+
+
+def test_pane_text_wins_over_the_runners_host_wide_refusal() -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude",
+        exit_status=1,
+        output="Not logged in · Please run /login",
+        process_start_refused=True,
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == "Agent isn't signed in"
+
+
+@pytest.mark.parametrize(
+    ("exit_status", "output", "title"),
+    [
+        (
+            127,
+            "bash: claude: command not found\nresource temporarily unavailable",
+            "Agent command not found",
+        ),
+        (
+            1,
+            "EAGAIN while reading the config\nNot logged in · Please run /login",
+            "Agent isn't signed in",
+        ),
+    ],
+)
+def test_specific_pane_error_wins_over_an_earlier_process_limit_message(
+    exit_status: int, output: str, title: str
+) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=exit_status, output=output)
+    assert diagnosis is not None
+    assert diagnosis.title == title
+
+
+@pytest.mark.parametrize(
+    ("exit_status", "exit_signal", "title"),
+    [
+        (137, None, "The agent CLI was killed"),
+        (None, "SIGKILL", "The agent CLI was killed"),
+        (143, None, "The agent CLI was stopped from outside Omnigent"),
+        (None, "SIGTERM", "The agent CLI was stopped from outside Omnigent"),
+        (134, None, "The agent CLI crashed"),
+        (None, "SIGABRT", "The agent CLI crashed"),
+        (None, "SIGSEGV", "The agent CLI crashed"),
+    ],
+)
+def test_classifies_signal_exits(
+    exit_status: int | None, exit_signal: str | None, title: str
+) -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude", exit_status=exit_status, output="", exit_signal=exit_signal
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == title
+    assert diagnosis.category is ErrorCategory.RUNNER
+
+
 def test_none_inputs_do_not_raise() -> None:
     assert classify_terminal_failure(command=None, exit_status=None, output=None) is None
 
@@ -464,6 +599,10 @@ def test_sized_request_size_rejection_keeps_its_text() -> None:
         "Budget X has reached its limit of $0.",
         # Claude Code's retry row, cut to an 80-column pane before the key phrase.
         'API Error: 403 Budget "example-budget" (00000000-0000-…',
+        # The same row in a narrow pane, cut to Claude Code's 10-column minimum.
+        "API Error: 403 Budge…",
+        "API Error: 403 Budget…",
+        "API Error: 403 Budget …",
         # Disabled per-user rate limit (rate limit is set to 0).
         (
             'unexpected status 403 Forbidden: {"error_code":"PERMISSION_DENIED",'

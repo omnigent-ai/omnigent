@@ -103,6 +103,26 @@ def test_a_breadcrumb_folder_becomes_the_tree_root_and_the_tree_returns(
     run_palette(page, "Back to working folder")
     expect(_row(place, "README.md")).to_be_visible(timeout=30_000)
 
+    # The header's Go to parent folder steps the tree up a folder, as its ⋯ does.
+    run_palette(page, "Show active file’s folder as tree root")
+    expect(_row(place, "README.md")).to_have_count(0, timeout=30_000)
+    header.get_by_role("button", name="Go to parent folder").click()
+    expect(_row(place, "other")).to_be_visible(timeout=30_000)
+    expect(_row(place, "widgets")).to_have_attribute("aria-level", "1")
+    expect(_row(place, "README.md")).to_have_count(0)
+
+    # The path's root closes the file in the Files tab, for its list of the working folder.
+    selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
+    files_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    tabs = sidebar.locator("[data-workspace-tab-id]").count()
+    place.get_by_role("navigation", name="File path").get_by_role(
+        "button", name="Show all files"
+    ).click()
+    expect(place.get_by_role("navigation", name="File path")).to_have_count(0, timeout=15_000)
+    expect(_row(place, "README.md")).to_be_visible(timeout=30_000)
+    expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
+    expect(sidebar.locator("[data-workspace-tab-id]")).to_have_count(tabs)
+
 
 def test_a_breadcrumb_root_opens_the_hidden_tree_on_a_narrow_page(
     page: Page, nested_session: tuple[str, str]

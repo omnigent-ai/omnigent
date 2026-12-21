@@ -10,6 +10,8 @@ from typing import Any, TypeAlias, cast
 
 import yaml
 
+from omnigent.util import yaml_load
+
 from .datamodel import (
     AgentDef,
     ExecutorSpec,
@@ -25,6 +27,7 @@ from .policies import (
     Policy,
     PromptPolicy,
 )
+from .sandbox import has_unresolved_symlink
 from .tools import (
     AgentTool,
     CancellableFunctionTool,
@@ -109,7 +112,7 @@ def load_agent_def(
     if isinstance(path_or_dict, (str, Path)):
         path = Path(path_or_dict)
         with open(path) as f:
-            data = yaml.load(f, Loader=_OmnigentYamlLoader)
+            data = yaml_load.load(f, _OmnigentYamlLoader)
         instructions_root: Path | None = path.parent
     else:
         data = path_or_dict
@@ -204,7 +207,11 @@ def _read_contained_file(root: Path, value: str) -> str | None:
     candidate = root / value
     try:
         resolved = candidate.resolve()
-        if resolved.is_relative_to(root.resolve()) and resolved.is_file():
+        if (
+            resolved.is_relative_to(root.resolve())
+            and not has_unresolved_symlink(str(resolved))
+            and resolved.is_file()
+        ):
             return resolved.read_text()
     except OSError:
         # Path too long or invalid characters — fall through to inline text.
@@ -828,6 +835,8 @@ def _parse_terminal_env_spec(data: YamlData | str | bool | None) -> TerminalEnvS
 
 
 def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandboxSpec:
+    from .datamodel import parse_docker_build
+
     if isinstance(data, str):
         from .sandbox import _resolve_sandbox_type
 
@@ -850,7 +859,16 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
         not isinstance(p, str) and p.copy_on_write for p in parsed_write_paths or []
     ):
         raise ValueError("copy_on_write requires sandbox.type=linux_bwrap")
-    egress_rules = data.get("egress_rules")
+    # Reuse the canonical spec parsers (lazy-imported to avoid an import cycle
+    # with the spec layer) so single-file YAML and bundle/config.yaml cannot drift.
+    from omnigent.spec.parser import (
+        _credential_proxy_macos_unsupported_reason,
+        _parse_credential_proxy,
+        _parse_egress_rules,
+        _parse_git_ssh,
+    )
+
+    egress_rules = _parse_egress_rules(data.get("egress_rules"))
     # Mirror the Omnigent parser's hard reject of ``egress_rules`` paired with
     # a backend that cannot enforce them at spawn time. Without this
     # check the loader would happily accept a YAML that declares an
@@ -873,21 +891,6 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
             "os_env.sandbox.egress_allow_private_destinations must be a "
             f"boolean, got {type(allow_private).__name__}"
         )
-    # Secretless credential proxy. Reuse the single canonical parser
-    # (``omnigent.spec.parser._parse_credential_proxy``) rather than a
-    # second copy so the single-file omnigent-YAML path and the
-    # bundle/config.yaml path can never drift — a duplicated parser here
-    # is exactly what silently dropped ``credential_proxy`` on this path
-    # before. Lazy-imported to avoid an import-time cycle with the spec
-    # layer (which imports inner.datamodel). The two cross-field guards
-    # below mirror the spec parser so an inert credential_proxy (no
-    # hardened backend / no egress rules) is rejected on both paths.
-    from omnigent.spec.parser import (
-        _credential_proxy_macos_unsupported_reason,
-        _parse_credential_proxy,
-        _parse_git_ssh,
-    )
-
     from .tcp_egress_policy import parse_tcp_egress
 
     credential_proxy = _parse_credential_proxy(data.get("credential_proxy"))
@@ -924,6 +927,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
     mask_paths_raw = data.get("mask_paths")
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=parse_docker_build(data.get("docker_build", False)),
         read_paths=data.get("read_paths"),
         write_paths=parsed_write_paths,
         write_files=(

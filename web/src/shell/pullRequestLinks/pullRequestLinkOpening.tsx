@@ -80,22 +80,56 @@ export function pullRequestLinkOpening(
     removal: "hidden",
     workspaceTab,
   });
-  const at = (destination: PullRequestOpenDestination) =>
-    commands.find(
-      (command) =>
-        command.id === DESTINATION_COMMANDS[destination] && command.availability.available,
-    ) ?? null;
-  const available = new Set(
-    PULL_REQUEST_OPEN_DESTINATIONS.filter((destination) => at(destination)),
-  );
-  const destination = resolvePullRequestOpenDestination({ intent, automatic, available });
-  const click = at(destination);
+  const destination = clickDestination(commands, { intent, automatic });
+  const click = commandAt(commands, destination);
   if (!click) return null;
   return {
     destination,
     click,
-    card: at(ALTERNATE_PULL_REQUEST_OPEN_DESTINATION[destination]),
+    card: commandAt(commands, ALTERNATE_PULL_REQUEST_OPEN_DESTINATION[destination]),
   };
+}
+
+/** The available command opening the PR at `destination`, or null. */
+function commandAt(
+  commands: readonly PullRequestCommand[],
+  destination: PullRequestOpenDestination,
+): PullRequestCommand | null {
+  return (
+    commands.find(
+      (command) =>
+        command.id === DESTINATION_COMMANDS[destination] && command.availability.available,
+    ) ?? null
+  );
+}
+
+/** Where a plain click opens the PR, among the places `commands` can open it. */
+function clickDestination(
+  commands: readonly PullRequestCommand[],
+  { intent, automatic }: Pick<PullRequestLinkOpeningFacts, "intent" | "automatic">,
+): PullRequestOpenDestination {
+  const available = new Set(
+    PULL_REQUEST_OPEN_DESTINATIONS.filter((destination) => commandAt(commands, destination)),
+  );
+  return resolvePullRequestOpenDestination({ intent, automatic, available });
+}
+
+/**
+ * A link menu's commands without the one its plain click runs, led by the one opening the PR at
+ * the other destination; the rest keep their order.
+ */
+export function leadWithOtherDestination<Entry extends { command: PullRequestCommand }>(
+  entries: readonly Entry[],
+  facts: Pick<PullRequestLinkOpeningFacts, "intent" | "automatic">,
+): Entry[] {
+  const commands = entries.map(({ command }) => command);
+  const destination = clickDestination(commands, facts);
+  const otherCommand = commandAt(commands, ALTERNATE_PULL_REQUEST_OPEN_DESTINATION[destination]);
+  const other = entries.find(({ command }) => command === otherCommand);
+  const rest = entries.filter(
+    (entry) => entry !== other && entry.command.id !== DESTINATION_COMMANDS[destination],
+  );
+  return other ? [other, ...rest] : rest;
 }
 
 /**

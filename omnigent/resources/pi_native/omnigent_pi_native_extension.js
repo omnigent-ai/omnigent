@@ -1680,6 +1680,13 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  if (appendInstructionsPath) {
+    const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${instructions}`,
+    }));
+  }
   const history = createHistoryQueue(config);
   pi.on("session_shutdown", () => history.close());
   pi.on("session_compact", async (_event, ctx) => {
@@ -1986,6 +1993,8 @@ module.exports = function (pi) {
   let cumulativeOutputTokens = 0;
   let cumulativeCacheReadTokens = 0;
   let cumulativeCostUsd = 0;
+  // Current context occupancy (latest message's prompt + output), not a sum.
+  let lastContextTokens = 0;
   let completeCost = true;
   let usageModel = null;
   let lastPostedUsageKey = "";
@@ -2032,6 +2041,8 @@ module.exports = function (pi) {
     cumulativeInputTokens += usage.input + usage.cacheRead + usage.cacheWrite;
     cumulativeOutputTokens += usage.output;
     cumulativeCacheReadTokens += usage.cacheRead;
+    lastContextTokens =
+      usage.total || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
     if (usage.cost === null) completeCost = false;
     else cumulativeCostUsd += usage.cost;
     if (usage.model) usageModel = usage.model;
@@ -2039,7 +2050,7 @@ module.exports = function (pi) {
   }
 
   function usagePostKey() {
-    return `${cumulativeInputTokens}-${cumulativeOutputTokens}-${cumulativeCacheReadTokens}-${completeCost ? cumulativeCostUsd : "unknown"}-${usageModel || ""}`;
+    return `${cumulativeInputTokens}-${cumulativeOutputTokens}-${cumulativeCacheReadTokens}-${lastContextTokens}-${completeCost ? cumulativeCostUsd : "unknown"}-${usageModel || ""}`;
   }
 
   // Persist before reporting; unchanged totals need no additional POST.
@@ -2058,6 +2069,7 @@ module.exports = function (pi) {
       cumulative_cache_read_input_tokens: cumulativeCacheReadTokens,
     };
     if (completeCost) data.cumulative_cost_usd = cumulativeCostUsd;
+    if (lastContextTokens > 0) data.context_tokens = lastContextTokens;
     if (usageModel) data.model = usageModel;
     await postEvent(config, { type: "external_session_usage", data });
   }
@@ -2395,6 +2407,13 @@ module.exports = function (pi) {
         ctx.ui.notify(`Omnigent: ${config.conversationUrl}`, "info");
       }
     },
+  });
+
+  // Pi checks saved decisions and settings, then prompts on this same context.
+  // Wrapping it moves only that remaining prompt into chat.
+  pi.on("project_trust", (_event, ctx) => {
+    wrapExtensionUi(ctx, config);
+    return { trusted: "undecided" };
   });
 
   pi.on("session_start", async (_event, ctx) => {

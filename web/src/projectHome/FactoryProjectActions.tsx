@@ -1,10 +1,12 @@
 import { PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
 } from "./projectHomeNavigation";
 
@@ -17,43 +19,70 @@ export function focusNewTicketTrigger() {
 export function FactoryNewTicketTrigger({
   appearance = "primary",
   compact = false,
+  collapseBelowXl = false,
   onOpen,
 }: {
-  appearance?: "primary" | "lane";
+  appearance?: "primary" | "secondary" | "lane";
   compact?: boolean;
+  collapseBelowXl?: boolean;
   onOpen?: () => void;
 }) {
   const [search] = useSearchParams();
   const replace = useReplaceSearchParams();
-  return (
+  const trigger = (
     <Button
+      aria-label="New ticket"
       onClick={(event) => {
         lastNewTicketTrigger = event.currentTarget;
         const next = new URLSearchParams(search);
         next.set(PROJECT_PANEL_TICKET_PARAM, FACTORY_NEW_TICKET);
+        next.delete(PROJECT_PANEL_SESSION_PARAM);
         next.delete(PROJECT_PANEL_CHAT_PARAM);
         onOpen?.();
         replace(next);
       }}
-      variant={appearance === "lane" ? "ghost" : "default"}
-      size={compact ? "icon" : appearance === "lane" ? "sm" : "default"}
+      variant={appearance === "lane" ? "ghost" : appearance === "secondary" ? "outline" : "default"}
+      size={compact ? "icon" : "sm"}
       className={cn(
         appearance === "lane" && "justify-start text-muted-foreground",
         compact && "justify-center",
+        collapseBelowXl && "w-7 px-0 xl:w-auto xl:px-2.5",
       )}
     >
-      <PlusIcon /> <span className={compact ? "sr-only" : undefined}>New ticket</span>
+      <PlusIcon />{" "}
+      <span className={compact ? "sr-only" : collapseBelowXl ? "hidden xl:inline" : undefined}>
+        New ticket
+      </span>
     </Button>
+  );
+  return collapseBelowXl ? (
+    <Tooltip>
+      <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+      <TooltipContent side="bottom" className="xl:hidden">
+        New ticket
+      </TooltipContent>
+    </Tooltip>
+  ) : (
+    trigger
   );
 }
 
 export function FactoryProjectActions({
   onNewTicket,
   compact = false,
+  secondary = false,
 }: {
   projectId: string;
   onNewTicket?: () => void;
   compact?: boolean;
+  secondary?: boolean;
 }) {
-  return <FactoryNewTicketTrigger onOpen={onNewTicket} compact={compact} />;
+  return (
+    <FactoryNewTicketTrigger
+      onOpen={onNewTicket}
+      compact={compact}
+      collapseBelowXl={!compact}
+      appearance={secondary ? "secondary" : "primary"}
+    />
+  );
 }

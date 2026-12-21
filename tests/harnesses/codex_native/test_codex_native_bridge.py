@@ -206,12 +206,13 @@ def test_shell_reconciliation_requires_idle_or_the_original_parent(
 
 
 @pytest.mark.parametrize(
-    "changed_field", ["pending_shell_command_id", "session_id", "thread_id", "socket_path"]
+    "changed_field",
+    ["pending_shell_command_id", "session_id", "thread_id", "socket_path", "active_turn_id"],
 )
-def test_shell_reconciliation_does_not_clear_a_newer_submission_or_session(
+def test_shell_reconciliation_ignores_stale_idle_responses(
     tmp_path: Path, changed_field: str
 ) -> None:
-    """A delayed fence response cannot change state that replaced its captured submission."""
+    """A turn can start while an idle response is in flight."""
     from dataclasses import replace
 
     _seed_active_turn(tmp_path, None)
@@ -222,10 +223,12 @@ def test_shell_reconciliation_does_not_clear_a_newer_submission_or_session(
     assert observed is not None
     newer = replace(observed, **{changed_field: "newer_value"})
     write_bridge_state(tmp_path, newer)
+    snapshot = read_bridge_state(tmp_path)
+    assert snapshot is not None
 
     codex_native_bridge.reconcile_shell_command_state(tmp_path, observed, None)
 
-    assert read_bridge_state(tmp_path) == newer
+    assert read_bridge_state(tmp_path) == snapshot
 
 
 def test_shell_reconciliation_never_restores_a_completed_turn(tmp_path: Path) -> None:

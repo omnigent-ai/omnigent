@@ -1,11 +1,13 @@
 import {
   BellIcon,
   BellOffIcon,
+  BrainIcon,
   ClockIcon,
   Columns3Icon,
   FolderIcon,
   HouseIcon,
   MessageCirclePlusIcon,
+  MessageCircleIcon,
   MoreHorizontalIcon,
   PencilIcon,
   RefreshCwIcon,
@@ -34,6 +36,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { ENABLED_COMPOSER_INPUT_SELECTOR } from "@/components/composer/engine/composerInput";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canManageShares, type FactoryStage } from "@/lib/factoryApi";
@@ -45,6 +48,7 @@ import { useProjectFolderMenu } from "@/shell/Sidebar";
 import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_ID_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
   projectHomePath,
   projectToolSearch,
 } from "./projectHomeNavigation";
@@ -57,9 +61,13 @@ import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
-import { teamAccess } from "./FactoryTeamDialog";
+import { reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
+import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import { AttentionCount, AttentionDot } from "./FactoryAttentionBadges";
+import { ProjectLeadButton, useProjectLeadToggle } from "./ProjectLeadButton";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
+import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
 interface ProjectComposerState {
   open: boolean;
@@ -140,11 +148,15 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         }
         small
       />
-      <h1 className="min-w-0 truncate text-xl font-medium text-foreground">{projectName}</h1>
+      <div className={cn("flex-1", factoryProjectId !== null ? "min-w-24" : "min-w-0")}>
+        <h1 title={projectName} className="min-w-0 truncate text-xl font-medium text-foreground">
+          {projectName}
+        </h1>
+      </div>
       <div
         className={cn(
-          "flex shrink-0 items-center gap-2",
-          factoryProjectId !== null && "ml-auto pl-3",
+          "flex items-center gap-2",
+          factoryProjectId !== null ? "ml-auto min-w-0 pl-3" : "shrink-0",
         )}
       >
         {factoryProjectId !== null && betaAvailable && (
@@ -169,10 +181,21 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     betaAvailable,
     initialStage,
   } = useFactoryProject(projectName);
+  const [searchParams] = useSearchParams();
+  const boardOpen = !searchParams.has("tab");
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
-  if (projectId !== null && canEdit) {
+  if (projectId !== null && !isMobile && canEdit) {
+    createAction = (
+      <FactoryHeaderBoardActions
+        key={projectId}
+        projectId={projectId}
+        canEdit={canEdit}
+        boardOpen={boardOpen}
+      />
+    );
+  } else if (projectId !== null && canEdit) {
     createAction = (
       <FactoryProjectActions
         key={projectId}
@@ -190,19 +213,88 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
       {projectId === null && <ProjectBoardSearch label={searchLabel} />}
       {projectId !== null && (
-        <FactoryHeaderConnections
-          key={`connections-${projectId}`}
-          projectId={projectId}
-          projectName={projectName}
-          owner={owner}
-          betaAvailable={betaAvailable === true}
-          initialStage={initialStage}
-          compact={isMobile}
-        />
+        <>
+          {/* Phones keep their compact Lead control. */}
+          {boardOpen && isMobile && (
+            <ProjectLeadButton
+              projectId={projectId}
+              onOpen={() => useProjectComposerStore.getState().setOpen(false)}
+            />
+          )}
+          <FactoryHeaderConnections
+            key={`connections-${projectId}`}
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            betaAvailable={betaAvailable === true}
+            initialStage={initialStage}
+            compact={isMobile}
+          />
+        </>
       )}
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </div>
+  );
+}
+
+function FactoryHeaderBoardActions({
+  projectId,
+  canEdit,
+  boardOpen,
+}: {
+  projectId: string;
+  canEdit: boolean;
+  boardOpen: boolean;
+}) {
+  const closeComposer = () => useProjectComposerStore.getState().setOpen(false);
+  const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, {
+    enabled: boardOpen,
+    onOpen: closeComposer,
+  });
+  const hasLead = canEdit && boardOpen && lead !== null && Boolean(sessionId);
+  return (
+    <>
+      {hasLead && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              size="sm"
+              aria-expanded={open}
+              aria-controls={open ? "project-session-panel" : undefined}
+              className="w-7 min-w-0 px-0 xl:w-auto xl:max-w-56 xl:px-2.5"
+              aria-label={`Chat with ${lead.name}`}
+              onClick={() => {
+                if (open) {
+                  closeComposer();
+                  const panel = document.querySelector("[data-project-session-panel]");
+                  const target =
+                    panel
+                      ?.querySelector("[data-composer-input-area]")
+                      ?.querySelector<HTMLElement>(ENABLED_COMPOSER_INPUT_SELECTOR) ??
+                    panel?.querySelector<HTMLButtonElement>("button");
+                  target?.focus();
+                } else void toggle();
+              }}
+            >
+              <MessageCircleIcon />{" "}
+              <span className="hidden truncate xl:block">Chat with {lead.name}</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="xl:hidden">
+            Chat with {lead.name}
+          </TooltipContent>
+        </Tooltip>
+      )}
+      {canEdit && (
+        <FactoryProjectActions
+          projectId={projectId}
+          onNewTicket={closeComposer}
+          secondary={hasLead}
+        />
+      )}
+    </>
   );
 }
 
@@ -230,25 +322,6 @@ function FactoryHeaderConnections({
       slackAvailable={betaAvailable}
       compact={compact}
     />
-  );
-}
-
-/** The board row opens the same stage editor and permission gates as the project menu. */
-export function FactoryEditStagesButton({ projectName }: { projectName: string }) {
-  const { projectId, canEdit, owner } = useFactoryProject(projectName);
-  const [editing, setEditing] = useState<string | null>(null);
-  if (editing !== null && (editing !== projectId || !canEdit)) setEditing(null);
-  if (projectId === null || !canEdit) return null;
-  return (
-    <>
-      <Button size="sm" variant="ghost" onClick={() => setEditing(projectId)}>
-        <Columns3Icon className="size-3.5" />
-        Edit stages
-      </Button>
-      {editing !== null && editing === projectId && (
-        <FactoryStagesDialog projectId={editing} owner={owner} onClose={() => setEditing(null)} />
-      )}
-    </>
   );
 }
 
@@ -324,6 +397,14 @@ function ProjectHomeActionsMenu({
   const factory = useFactoryProject(projectName);
   const spacesEnabled = useSpacesEnabled();
   const unavailableTools = useUnavailableProjectTools();
+  // Phones have no tool rail, so this menu carries the Team tab's mark.
+  const teamNeeds = useReviewerSetupNeeded(
+    isMobile ? factory.projectId : null,
+    factory.owner,
+    factory.reviewWorkflow,
+  )
+    ? reviewerEmptyStateText(true)
+    : null;
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
   const homeSpaceProjectId =
@@ -338,6 +419,13 @@ function ProjectHomeActionsMenu({
   const canEditMandate =
     factory.permissionLevel !== null &&
     teamAccess(factory.owner, factory.permissionLevel).canManage;
+  const pendingProposals = usePendingMandateProposals(
+    mandateProjectId,
+    canEditMandate,
+    factory.betaAvailable === true,
+  );
+  // One dot on ⋯ for anything waiting behind it; the button's name says what.
+  const menuMarked = pendingProposals > 0 || teamNeeds !== null;
   // The project each dialog opened for; losing access to it, or another project,
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
@@ -405,12 +493,15 @@ function ProjectHomeActionsMenu({
             type="button"
             variant="ghost"
             size="icon-sm"
-            aria-label={`Project actions for ${projectName}`}
+            aria-label={`Project actions for ${projectName}${
+              pendingProposals > 0 ? pendingProposalsLabel(pendingProposals) : ""
+            }${teamNeeds ? `, Team: ${teamNeeds}` : ""}`}
             data-testid="project-home-actions"
             {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
-            className={buttonClass}
+            className={cn(buttonClass, menuMarked && "relative")}
           >
             <MoreHorizontalIcon className={iconClass} />
+            {menuMarked && <AttentionDot corner />}
           </MobileHeaderButton>
         </DropdownMenuTrigger>
         <DropdownMenuContent
@@ -462,7 +553,25 @@ function ProjectHomeActionsMenu({
               >
                 <UsersIcon className="size-3.5" />
                 Team
+                {teamNeeds && (
+                  <>
+                    <span className="sr-only">: {teamNeeds}</span>
+                    <AttentionDot className="ml-auto" />
+                  </>
+                )}
               </DropdownMenuItem>
+              {factory.betaAvailable === true && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "memory"));
+                  }}
+                >
+                  <BrainIcon className="size-3.5" />
+                  Memory
+                </DropdownMenuItem>
+              )}
               {!unavailableTools.has("automations") && (
                 <DropdownMenuItem
                   className={itemClass}
@@ -516,6 +625,11 @@ function ProjectHomeActionsMenu({
             >
               <ScrollTextIcon className="size-3.5" />
               {canEditMandate ? "Edit mandate" : "View mandate"}
+              <AttentionCount
+                count={pendingProposals}
+                label={pendingProposalsLabel(pendingProposals)}
+                className="ml-auto"
+              />
             </DropdownMenuItem>
           )}
           {shareProjectId !== null && (
@@ -575,8 +689,10 @@ function ProjectHomeActionsMenu({
           onClose={() => setEditingHomeSpace(null)}
           onSaved={(spaceId) => {
             const next = new URLSearchParams(searchParams);
-            if (spaceId !== null) next.set("tab", "home");
-            else if (next.get("tab") === "home") next.delete("tab");
+            if (spaceId !== null) {
+              next.set("tab", "home");
+              next.delete(PROJECT_PANEL_SESSION_PARAM);
+            } else if (next.get("tab") === "home") next.delete("tab");
             replaceSearchParams(next);
           }}
         />
@@ -601,15 +717,12 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Searching a Factory project returns from Home, Summary or Rules to its ticket results. */
+/** Searching a Factory project returns from Home or Rules to its ticket results. */
 export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
-    if (
-      query.trim() !== "" &&
-      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
-    ) {
+    if (query.trim() !== "" && ["home", "rules"].includes(searchParams.get("tab") ?? "")) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
       replaceSearchParams(next);
