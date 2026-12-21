@@ -161,18 +161,30 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     # Start text is owner-written identity-level guidance, bounded and unable to replace gates.
     from omnigent.errors import OmnigentError
     from omnigent.factory import role_guidance
-    from omnigent.factory.work_rules import default_work_rules
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
+
+    def save_rules() -> None:
+        current = runtime.project(project_id)
+        assert current is not None
+        revision = work_rules_fingerprint(factory_settings(current.config))
+        runtime.settings.update(
+            project_id,
+            actor_user_id=None,
+            changes={"work_rules": rules},
+            expected_config=f'"{revision}"',
+        )
 
     rules = default_work_rules().document()
     before = {role: text(role) for role in (None, reviewer.id, LEAD_IDENTITY_UUID)}
-    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    save_rules()
     assert {role: text(role) for role in before} == before
     assert (
         role_guidance.for_session(reviewer, router_id=reviewer.id, settings={"work_rules": rules})
         == f"{role_guidance.ROUTER_GUIDANCE}\n\n{DEFAULT_HELPERS}"
     )
-    rules["kinds"][6]["start"]["instructions"] = "é" * 256
-    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    rules["kinds"].append({"id": "fix", "name": "Fix", "start": {"instructions": "é" * 256}})
+    save_rules()
     for role in (None, reviewer.id, LEAD_IDENTITY_UUID):
         guidance = text(role)
         assert "Kind fix:" in guidance and "é" * 256 in guidance
@@ -180,11 +192,11 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
         assert guidance.count("<project_identity_instructions>") == (0 if role is None else 1)
         assert "never widen it" in guidance and "or remove any structured gate" in guidance
         assert "approved" in guidance
-    rules["kinds"][6]["start"]["instructions"] += "é"
+    rules["kinds"][0]["start"]["instructions"] += "é"
     with pytest.raises(OmnigentError, match="512 bytes"):
-        runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
-    rules["kinds"][6]["start"]["instructions"] = BREAKOUTS[0]
-    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+        save_rules()
+    rules["kinds"][0]["start"]["instructions"] = BREAKOUTS[0]
+    save_rules()
     assert text(reviewer.id).count("<project_mandate>") == 1
     assert text(reviewer.id).endswith(f"{TICKET_WORK_INSTRUCTIONS}\n\n{DEFAULT_HELPERS}")
 

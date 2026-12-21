@@ -638,6 +638,33 @@ function ConnectingText({ className }: { className?: string }) {
   );
 }
 
+export function ConnectHostDialog({
+  open,
+  onOpenChange,
+  serverUrl,
+  onSshConnected,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  serverUrl: string;
+  onSshConnected?: (hostId: string) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg" data-testid="connect-host-dialog">
+        <DialogHeader>
+          <DialogTitle>Connect a host</DialogTitle>
+        </DialogHeader>
+        <ConnectHostInstructions
+          serverUrl={serverUrl}
+          label="Run this on the machine you want to use, then pick it from the host menu:"
+          onSshConnected={onSshConnected}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function ConnectHostInstructions({
   serverUrl,
   label,
@@ -8020,6 +8047,7 @@ function NewChatLandingContent({
     info !== "loading" &&
     info.factory_available === true &&
     isFeatureEnabled(info, "factory_home_ideas");
+  const centerNewSessionHome = showNewSessionHome && info !== "loading" && !showFactoryIdeas;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
@@ -8067,7 +8095,10 @@ function NewChatLandingContent({
           floating
             ? "flex-1"
             : showNewSessionHome
-              ? "new-session-home-content"
+              ? cn(
+                  "new-session-home-content",
+                  centerNewSessionHome && "new-session-home-content-centered",
+                )
               : !onProjectHome &&
                 "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
         )}
@@ -9157,21 +9188,15 @@ function NewChatLandingContent({
 
       {/* Connect-host instructions, reachable from the host dropdown even when
           no hosts are online — the zero-host escape hatch. */}
-      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
-        <DialogContent className="sm:max-w-lg" data-testid="connect-host-dialog">
-          <DialogHeader>
-            <DialogTitle>Connect a host</DialogTitle>
-          </DialogHeader>
-          <ConnectHostInstructions
-            serverUrl={serverUrl}
-            label="Run this on the machine you want to use, then pick it from the host menu:"
-            onSshConnected={(hostId) => {
-              setConnectOpen(false);
-              selectHost(hostId);
-            }}
-          />
-        </DialogContent>
-      </Dialog>
+      <ConnectHostDialog
+        open={connectOpen}
+        onOpenChange={setConnectOpen}
+        serverUrl={serverUrl}
+        onSshConnected={(hostId) => {
+          setConnectOpen(false);
+          selectHost(hostId);
+        }}
+      />
 
       {fixTarget ? (
         <HarnessFixDialog

@@ -1538,6 +1538,11 @@
       "ChromeBrowserCopySignInsRequest": {
         "description": "Optional body for copying sign-ins.",
         "properties": {
+          "all_sites": {
+            "default": false,
+            "title": "All Sites",
+            "type": "boolean"
+          },
           "domains": {
             "anyOf": [
               {
@@ -16377,6 +16382,18 @@
             "description": "Fixed resource type, always `\"side_chat\"`.",
             "title": "Object",
             "type": "string"
+          },
+          "source_response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The parent response the side chat was forked from, e.g. `\"resp_abc123\"`; the parent's transcript links the side chat under it. `None` when the side chat was not started from a response.",
+            "title": "Source Response Id"
           },
           "title": {
             "anyOf": [
@@ -33488,7 +33505,7 @@
     },
     "/v1/spaces/{app_id}/session": {
       "get": {
-        "description": "The caller's space session: `{\"session_id\", \"version\"}`.",
+        "description": "The caller's space session: `{\"session_id\", \"version\"}`. With `project_id` (the\nHome tab), also `home_session_id`, the project's router session when it routes this\nspace's actions there. This read changes nothing.",
         "operationId": "get_space_session_v1_spaces__app_id__session_get",
         "parameters": [
           {
@@ -33497,6 +33514,13 @@
             "required": true,
             "schema": {
               "title": "App Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "schema": {
               "type": "string"
             }
           }

@@ -29,6 +29,7 @@ import {
   sessionTypesRealInput,
 } from "./relayGate";
 import { BrowserTabsExpired, loadTabs, type TabsRecord } from "./tabStore";
+import { actionData } from "./actionData";
 
 export interface AgentActionResult {
   ok: boolean;
@@ -131,18 +132,6 @@ const DESKTOP_ACTIONS = new Set([
   "select_option",
   "check",
 ]);
-
-/** Parse main's JSON answer into the result's `data`, dropping its own `ok`. */
-function actionData(result: string | undefined): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(result ?? "");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const { ok: _ok, ...data } = parsed as Record<string, unknown>;
-    return Object.keys(data).length > 0 ? data : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 async function performDesktopAction(
   desktop: AgentDesktopBridge,

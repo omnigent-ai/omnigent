@@ -80,10 +80,6 @@ function renderRules(
   owner = false,
 ) {
   const client = new QueryClient();
-  client.setQueryData([...factoryKeys.identities(projectId), "rules"], {
-    pages: [{ data: [], next_cursor: null }],
-    pageParams: [null],
-  });
   client.setQueryData(factoryKeys.identities(projectId), {
     data: identities,
     next_cursor: null,
@@ -789,10 +785,17 @@ it("opens Agent teams at a direct member URL and restores selections with histor
   expect(await screen.findByRole("heading", { name: "Routing" })).toBeVisible();
 });
 
-it("focuses Routing when a read-only user opens Agent teams from the overview", async () => {
+it("lets a read-only user open Routing from the Agent teams summary", async () => {
   renderRules("rules_section=approvals", LEVEL_READ);
-  fireEvent.click(await screen.findByRole("button", { name: "Open Team" }));
-  expect(await screen.findByRole("heading", { name: "Routing" })).toHaveFocus();
+  expect(screen.queryByText(/^Router:/)).toBeNull();
+  fireEvent.click(await screen.findByRole("link", { name: "Agent teams" }));
+  expect(await screen.findByText(/^Router:/)).toBeVisible();
+  fireEvent.click(
+    within(await screen.findByRole("navigation", { name: "Team" })).getByRole("button", {
+      name: "Routing",
+    }),
+  );
+  expect(await screen.findByRole("heading", { name: "Routing" })).toBeVisible();
   expect(screen.getByTestId("location")).toHaveTextContent(
     "tab=rules&rules_section=team&team_member=routing",
   );

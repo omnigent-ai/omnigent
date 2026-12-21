@@ -28,7 +28,6 @@ _RETIRED_FEATURES = frozenset(
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
-        "sidebar_windowed_rows",
     }
 )
 
@@ -69,10 +68,12 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
+    SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
     VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
@@ -94,6 +95,7 @@ class Feature(StrEnum):
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
+    PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
@@ -489,6 +491,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.SIDEBAR_WINDOWED_ROWS,
+        description="Mount only the sidebar session rows near the viewport",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.29.0.
+        review_by_release="0.29.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
         description="Default the sidebar owner filter to All when no choice is saved",
         owner="web",
@@ -512,6 +522,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Session cost sidebar beside chat, toggled from a header cost chip",
         owner="web",
         review_by_release="0.25.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDE_CHAT_ANCHORS,
+        description="Side chat from here on responses and a link under each to its side chats",
+        owner="web",
+        review_by_release="0.29.0",
     ),
     FeatureDefinition(
         feature=Feature.PROJECT_KANBAN,
@@ -631,8 +647,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     # Sessions created while chrome_browser is on are stamped, and only they can use Mac
     # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
     # can be turned off and on again; sessions from before it was on use the embedded browser.
-    # Known gap, live wherever it's on until the server-only provenance table lands: the
-    # stamp is a label that older servers' label PATCH and agent bundles can forge.
+    # The tracked stamp is a .v2 label key, so stamps forged under the first key, which older
+    # servers let clients write, don't count; only the mixed-fleet rollout window remains.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
@@ -673,6 +689,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.29.0",
         follows=Feature.PULL_REQUESTS_V2,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_METADATA_SDK,
+        description=(
+            "Keep pull request list fields in one catalog per browser, revalidated with "
+            "GitHub's ETags through hosts that support it"
+        ),
+        owner="web",
+        review_by_release="0.36.0",
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,

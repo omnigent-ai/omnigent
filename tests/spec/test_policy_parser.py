@@ -741,7 +741,16 @@ policies:
 
 
 @pytest.mark.parametrize(
-    "key", [TURN_LEVEL_CAP_LABEL, CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, FOREIGN_INPUT_LABEL_KEY]
+    "key",
+    [
+        TURN_LEVEL_CAP_LABEL,
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        FOREIGN_INPUT_LABEL_KEY,
+        # Every key under the Chrome browser's prefix, in any letter case.
+        "omnigent.chrome_browser.provenance_tracked.v2",
+        "omnigent.chrome_browser.provenance_tracked",
+        "Omnigent.Chrome_Browser.Any_Later_Key",
+    ],
 )
 @pytest.mark.parametrize("definition", ["1", {"initial": "1"}, {"values": ["1", "2"]}])
 def test_declarative_labels_cannot_declare_server_owned_labels(definition: Any, key: str) -> None:
