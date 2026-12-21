@@ -119,7 +119,8 @@ MCP independent creation.
   from 2 to 500 (see `deploy/README.md`). The independent family-read ceiling
   remains 500, so existing larger families remain readable. With
   `large_session_families` off, new sibling admission and workflow family
-  discovery remain at 100; enable it only after every replica can read 500-member
+  discovery remain at 100; before enabling, ship bounded label hydration and
+  paginated expanded session lists, then upgrade every replica to read 500-member
   families. Before rolling back to older readers, turn it off and shrink families
   to 100 members or fewer. A full family drops its
   oldest archived workers, then refuses with the configured number.

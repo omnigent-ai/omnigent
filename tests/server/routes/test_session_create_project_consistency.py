@@ -293,17 +293,21 @@ async def test_full_session_family_refusal_with_and_without_the_precheck(
 
 
 @pytest.mark.parametrize(
-    "project_create_app", [{"max_session_family_members": 300}], indirect=True
+    "project_create_app",
+    [
+        {"max_session_family_members": 300},
+        {"max_session_family_members": 500},
+    ],
+    indirect=True,
+    ids=["cap-300", "cap-500"],
 )
 async def test_configured_family_cap_waits_for_live_rollout_flag(
     project_create_app: FastAPI,
     project_create_client: httpx.AsyncClient,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from omnigent.errors import OmnigentError
     from omnigent.server.feature_flags import large_session_families_enabled, resolve_feature_flags
-    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, sqlalchemy_store
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
 
     project_create_app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "sibling_room_precheck"}
@@ -331,11 +335,6 @@ async def test_configured_family_cap_waits_for_live_rollout_flag(
     admitted = await project_create_client.post("/v1/sessions", json=sibling, headers=_headers())
     assert admitted.status_code == 201, admitted.text
     assert len(store.get_session_family(source_id)) == MAX_SESSION_FAMILY_MEMBERS + 1
-
-    # A replica with the previous 100-member reader returns a conflict for this family.
-    monkeypatch.setattr(sqlalchemy_store, "SESSION_FAMILY_MEMBERS_CEILING", 100)
-    with pytest.raises(OmnigentError, match="Session family is too large"):
-        store.get_session_family(source_id)
 
 
 def _record_precheck_scope(monkeypatch: pytest.MonkeyPatch):

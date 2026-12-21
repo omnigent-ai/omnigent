@@ -64,7 +64,11 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests._helpers.statements import is_write_statement, recorded_statements
+from tests._helpers.statements import (
+    is_write_statement,
+    recorded_in_clause_sizes,
+    recorded_statements,
+)
 
 _SEARCHER = "searcher@example.com"
 
@@ -12368,41 +12372,40 @@ def test_max_family_hydration_precheck_and_eviction_stay_within_500_keys(
     for _ in range(SESSION_FAMILY_MEMBERS_CEILING - 1):
         store.add_new_sibling(second_source.id, store.create_conversation().id, user_id="alice")
 
-    def largest_in_clause(statements: list[str]) -> int:
-        return max(
-            (
-                match.group(1).count("?")
-                for statement in statements
-                for match in re.finditer(r"\bIN\s*\(([^()]*)\)", statement, re.IGNORECASE)
-            ),
-            default=0,
+    with recorded_in_clause_sizes(store.storage_location) as limited_family_in_sizes:
+        limited = store.get_session_families(
+            [source.id, second_source.id], max_members_per_family=100
         )
+        assert len(limited[source.id]) == 100
+        assert len(limited[second_source.id]) == 100
+    # The bulk conversation hydration may combine both independent 100-member windows.
+    assert max(limited_family_in_sizes, default=0) <= 2 * 100
 
-    with recorded_statements(store.storage_location) as full_family_reads:
+    with recorded_in_clause_sizes(store.storage_location) as full_family_in_sizes:
         families = store.get_session_families([source.id, second_source.id])
         assert len(families[source.id]) == SESSION_FAMILY_MEMBERS_CEILING
         assert len(families[second_source.id]) == SESSION_FAMILY_MEMBERS_CEILING
         with pytest.raises(OmnigentError, match="Session family full: 500 sessions"):
             store.check_sibling_room(source.id)
-    assert largest_in_clause(full_family_reads) <= 500
+    assert max(full_family_in_sizes, default=0) <= 500
 
     # Turning the gate off stops larger admissions but does not hide an existing family.
     large_families_enabled[0] = False
-    with recorded_statements(store.storage_location) as existing_family_reads:
+    with recorded_in_clause_sizes(store.storage_location) as existing_family_in_sizes:
         assert len(store.get_session_family(source.id)) == SESSION_FAMILY_MEMBERS_CEILING
-    assert largest_in_clause(existing_family_reads) <= 500
+    assert max(existing_family_in_sizes, default=0) <= 500
 
     for number, worker in enumerate(workers, start=1):
         store.update_conversation(worker, archived=True)
         store.set_labels(worker, {ARCHIVED_AT_LABEL_KEY: str(number)})
     store.max_session_family_members = 2
-    with recorded_statements(store.storage_location) as downsizing:
+    with recorded_in_clause_sizes(store.storage_location) as downsizing_in_sizes:
         # The precheck sees enough archived workers to make this admission succeed.
         store.check_sibling_room(source.id)
         admitted = store.create_conversation()
         store.add_new_sibling(source.id, admitted.id, user_id="alice")
         assert len(store.get_session_family(source.id)) == 2
-    assert largest_in_clause(downsizing) <= 500
+    assert max(downsizing_in_sizes, default=0) <= 500
 
 
 @pytest.mark.parametrize("above_default", [False, True], ids=["below-default", "above-default"])

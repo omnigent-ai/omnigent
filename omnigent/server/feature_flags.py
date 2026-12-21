@@ -523,8 +523,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Admit and inspect session families above 100, up to max_session_family_members "
             "(2–500). Off, sibling admission and workflow discovery stay at 100; enable only "
-            "after every server replica supports 500-member reads. Workflow runs can add "
-            "two journal statements per additional batch of up to 100 descendants"
+            "after every server replica supports 500-member reads. Before enabling, ship "
+            "bounded member-label hydration and paginated expanded session lists: current "
+            "family reads load every member's labels, and expanded lists include every member. "
+            "Workflow runs can add two journal statements per additional batch of up to 100 "
+            "descendants"
         ),
         owner="server",
         review_by_release="0.35.0",

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import random
-import re
 import string
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -35,7 +34,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.session_journal_store import SessionJournalStore
 from omnigent.stores.workflow_store import WorkflowStore
 from omnigent.tools.builtins.journal import JOURNAL_TOOLS
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import recorded_in_clause_sizes, recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import create_test_agent
@@ -981,35 +980,29 @@ async def test_large_workflow_family_queries_require_the_live_opt_in(
     def journal_statements(statements: list[str]) -> int:
         return sum("session_journal_entries" in statement.lower() for statement in statements)
 
-    def largest_in_clause(statements: list[str]) -> int:
-        return max(
-            (
-                match.group(1).count("?")
-                for statement in statements
-                for match in re.finditer(r"\bIN\s*\(([^()]*)\)", statement, re.IGNORECASE)
-            ),
-            default=0,
-        )
-
     url = f"/v1/workflows/{workflow['id']}/runs/{root_plan.id}/descendant_runs"
     params = {"session_id": root}
-    with recorded_statements(db_uri) as off_statements:
+    with (
+        recorded_statements(db_uri) as off_statements,
+        recorded_in_clause_sizes(db_uri) as off_in_sizes,
+    ):
         off_response = await client.get(url, params=params, headers=_headers())
     assert off_response.status_code == 200, off_response.text
     assert len(off_response.json()["data"]) == 20
     off_journal_statements = journal_statements(off_statements)
-    off_family_keys = largest_in_clause(off_statements)
-    assert off_family_keys <= 100
+    assert max(off_in_sizes, default=0) <= 100
 
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "workflows,large_session_families"}
     )
-    with recorded_statements(db_uri) as on_statements:
+    with (
+        recorded_statements(db_uri) as on_statements,
+        recorded_in_clause_sizes(db_uri) as on_in_sizes,
+    ):
         on_response = await client.get(url, params=params, headers=_headers())
     assert on_response.status_code == 200, on_response.text
     assert len(on_response.json()["data"]) == 20
-    on_family_keys = largest_in_clause(on_statements)
-    assert 100 < on_family_keys <= 500
+    assert 100 < max(on_in_sizes, default=0) <= 500
     # The extra 100th-to-101st descendant batch adds one first-run lookup and
     # one next-run boundary lookup. Removing the gate makes the off count match.
     assert journal_statements(on_statements) == off_journal_statements + 2

@@ -819,6 +819,10 @@ descendant-run request. When enabled, those paths can use the configured cap;
 each additional workflow traversal batch of up to 100 visited descendants can
 add two batched journal statements.
 
+**Before enabling:** family reads currently load all labels for every member,
+and expanded session lists include every family member. Ship bounded label
+hydration and paginated family expansion before turning the flag on.
+
 Upgrade every replica to a release with the 500-member family-read ceiling
 before enabling `large_session_families`. A replica running an older release
 still refuses to read a family with more than 100 members, including when an
