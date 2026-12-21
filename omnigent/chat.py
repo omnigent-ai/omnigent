@@ -1817,9 +1817,12 @@ def _await_accounts_first_run_setup(
     :raises click.ClickException: If setup does not complete in time.
     """
     from omnigent import cli_auth
+    from omnigent.util.server_url import is_workspace_hosted_url
 
     # Already authenticated to this server — nothing to wait for.
     if cli_auth.load_token(base_url) is not None:
+        return
+    if is_workspace_hosted_url(base_url) or cli_auth.load_databricks_workspace_host(base_url):
         return
     try:
         info = _server_get(f"{base_url}/v1/info", timeout=5.0).json()
