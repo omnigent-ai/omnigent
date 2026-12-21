@@ -3463,7 +3463,7 @@ function ComposerImpl(
     }
   }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
-  // From the /rewind picker or Edit and resend on a sent message.
+  // Errors show under the composer; the rewound chat opens on success.
   const rewindToPrompt = (itemId: string) => {
     setCommandError(null);
     void useChatStore

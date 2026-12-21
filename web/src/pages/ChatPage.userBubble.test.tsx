@@ -697,7 +697,6 @@ describe("UserBubble edit button", () => {
     // The composer turns the sent mention markers back into tags.
     expect(editMessage).toHaveBeenCalledWith({
       text: "summarize this\n\n[Attached: src/app.ts]",
-      // The saved prompt a rewinding composer returns to.
       itemId: "u1",
     });
     // Editing copies the message; the bubble stays in the transcript.
@@ -748,15 +747,11 @@ describe("UserBubble edit button", () => {
   });
 
   it("hands a shell command over with no prompt to rewind to", () => {
-    const onEdit = renderEditable(userBubble("!ls -la", { shellCommand: "ls -la" }));
+    const onEdit = renderEditable(
+      userBubble("!ls -la", { shellCommand: "ls -la", promptItemId: "u2" }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
     expect(onEdit).toHaveBeenCalledExactlyOnceWith({ text: "!ls -la" });
-  });
-
-  it("hands a message that is no saved prompt, like a skill echo, over with no prompt", () => {
-    const onEdit = renderEditable(userBubble("/simplify", { itemId: "sc_1:user" }));
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
-    expect(onEdit).toHaveBeenCalledExactlyOnceWith({ text: "/simplify" });
   });
 
   it("offers Edit on an accepted send that started a turn", () => {

@@ -11145,23 +11145,13 @@ describe("Composer — editing a sent message", () => {
       expect(rewindToPrompt).not.toHaveBeenCalled();
     });
 
-    // The server refuses these rewinds, so Edit keeps copying the message.
-    it.each([
-      ["a sub-agent session", { kind: "sub_agent" as const }, {}],
-      ["a side chat", { labels: { [SIDE_CHAT_LABEL_KEY]: "1" } }, {}],
-      ["a collaborator who isn't the owner", {}, { permissionLevel: LEVEL_MANAGE }],
-      ["a viewer whose access is still loading", {}, { permissionPending: true }],
-    ])("copies the message in %s", (_case, session, overrides) => {
-      const { kind, labels } = composerSessionSnapshot;
+    it("copies the message where the server would refuse the rewind, like a sub-agent", () => {
+      const { kind } = composerSessionSnapshot;
       onTestFinished(() => {
-        Object.assign(composerSessionSnapshot, { kind, labels });
+        composerSessionSnapshot.kind = kind;
       });
-      Object.assign(composerSessionSnapshot, session);
-      const { ref, rewindToPrompt } = renderRewindableComposer(
-        "claude-sdk",
-        { session_rewind: true },
-        overrides,
-      );
+      composerSessionSnapshot.kind = "sub_agent";
+      const { ref, rewindToPrompt } = renderRewindableComposer("claude-sdk");
 
       act(() => ref.current?.editSentMessage(savedMessage));
 
@@ -11170,11 +11160,17 @@ describe("Composer — editing a sent message", () => {
       expect(rewindToPrompt).not.toHaveBeenCalled();
     });
 
-    it("rewinds only once the session is known", () => {
-      const topLevel = { kind: "default" as const, labels: {} };
-      expect(composerEditRewinds(true, topLevel, LEVEL_OWNER, false)).toBe(true);
-      expect(composerEditRewinds(true, null, LEVEL_OWNER, false)).toBe(false);
-      expect(composerEditRewinds(false, topLevel, LEVEL_OWNER, false)).toBe(false);
+    it.each([
+      ["the owner's top-level chat", true, {}, LEVEL_OWNER, false, true],
+      ["a session not loaded yet", true, null, LEVEL_OWNER, false, false],
+      ["a session without /rewind", false, {}, LEVEL_OWNER, false, false],
+      ["a sub-agent session", true, { kind: "sub_agent" as const }, LEVEL_OWNER, false, false],
+      ["a side chat", true, { labels: { [SIDE_CHAT_LABEL_KEY]: "1" } }, LEVEL_OWNER, false, false],
+      ["a collaborator who isn't the owner", true, {}, LEVEL_MANAGE, false, false],
+      ["a viewer whose access is still loading", true, {}, null, true, false],
+    ])("decides whether Edit rewinds in %s", (_case, showRewind, session, level, pending, expected) => {
+      const resolved = session === null ? null : { kind: "default" as const, ...session };
+      expect(composerEditRewinds(showRewind, resolved, level, pending)).toBe(expected);
     });
   });
 });
