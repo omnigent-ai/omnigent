@@ -2753,6 +2753,46 @@ def test_matching_draft_on_unframed_approval_menu_is_not_submitted(
     assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
 
 
+@pytest.mark.parametrize(
+    ("content", "start", "reactions"),
+    [
+        (
+            "do the thing",
+            f"{_RULE}\nRun `echo ok`?\n> 1. Yes\n  2. No\n{_RULE}\n? for shortcuts",
+            {},
+        ),
+        (
+            "1. Yes",
+            _IDLE,
+            {
+                "paste-buffer": (
+                    f"{_RULE}\nRun `echo ok`?\n> 1. Yes\n  2. No\n{_RULE}\n? for shortcuts"
+                )
+            },
+        ),
+    ],
+    ids=["without-matching-draft", "matching-pasted-draft"],
+)
+def test_title_row_before_numbered_menu_is_not_the_composer(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    content: str,
+    start: str,
+    reactions: dict[str, str],
+) -> None:
+    """A ruled menu title and matching cursor never become an input box."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = start
+    agy_pane.reactions = reactions
+
+    with pytest.raises(RuntimeError, match=r"input box is not showing|menu"):
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
 def test_leftover_draft_starting_with_a_number_is_quoted_as_an_earlier_draft(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
 ) -> None:
@@ -3652,7 +3692,9 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
         assert _mod.native_input_ready("conv", terminal) is True
     _mod._add_to_host_trust_record(str(repo))
-    notices = [record.getMessage() for record in caplog.records if "will remember" in record.message]
+    notices = [
+        record.getMessage() for record in caplog.records if "will remember" in record.message
+    ]
     assert notices == [
         "Omnigent will remember that you trusted "
         f"{repo} for later Antigravity sessions on this host. Run `omni agy "
