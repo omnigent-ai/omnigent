@@ -2578,6 +2578,120 @@ def _resolve_harness(*args: Any, **kwargs: Any) -> str | None:
     return _facade._resolve_harness(*args, **kwargs)
 
 
+async def require_session_harness_admitted(
+    request: Any,
+    conv: Conversation,
+    *,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    agent: Agent | None = None,
+    agent_loaded: bool = False,
+) -> Agent | None:
+    """Admit *conv*'s launch against the allowlist carried by *request*.
+
+    See :func:`admit_session_harness` for the checks and return value.
+
+    :param request: The incoming request, which carries the allowlist.
+    :param conv: The session being launched.
+    :param agent_store: Store used to resolve the session's agent.
+    :param agent_cache: Cache used to load the agent's spec.
+    :param agent: The session's agent row when the caller already holds it.
+    :param agent_loaded: True when *agent* is the caller's read of *conv*'s agent, so
+        an ``agent`` of ``None`` means the agent is absent and is not read again.
+    :returns: The session's agent row when it was passed in or read here, else ``None``.
+    :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
+        or cannot be determined while an allowlist is active.
+    """
+    from omnigent.server.server_config import resolve_allowed_harnesses
+
+    return await admit_session_harness(
+        resolve_allowed_harnesses(request),
+        conv,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        agent=agent,
+        agent_loaded=agent_loaded,
+    )
+
+
+async def admit_session_harness(
+    allowed: frozenset[str] | None,
+    conv: Conversation,
+    *,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    agent: Agent | None = None,
+    agent_loaded: bool = False,
+) -> Agent | None:
+    """Refuse a launch of *conv*'s harness unless the resolved allowlist admits it.
+
+    Call after authorization and before any side effect of starting the
+    session's harness: a runner bind, a live model wake, a runner launch, or a
+    sandbox provision. Checks the session's wrapper label, then its declared
+    harness. An ``auto`` session launches its declared harness until routing
+    picks one, so that harness (not the override) is checked, and routing needs
+    at least one allowed candidate.
+
+    With no allowlist active this returns before reading the agent or the session.
+    When the harness must come from the agent row, the row is read once here and
+    returned, so the caller can pass it to later launch steps instead of reading
+    it again.
+
+    :param allowed: The resolved allowlist, or ``None`` when unrestricted.
+    :param conv: The session being launched. Its labels and override are used as loaded.
+    :param agent_store: Store used to resolve the session's agent.
+    :param agent_cache: Cache used to load the agent's spec.
+    :param agent: The session's agent row when the caller already holds it.
+    :param agent_loaded: True when *agent* is the caller's read of *conv*'s agent, so
+        an ``agent`` of ``None`` means the agent is absent and is not read again.
+    :returns: The session's agent row when it was passed in or read here, else ``None``.
+    :raises OmnigentError: ``INVALID_INPUT`` (HTTP 400) if the harness is not allowed
+        or cannot be determined while an allowlist is active.
+    """
+    from dataclasses import replace
+
+    from omnigent.server.server_config import (
+        filter_harnesses_in_allowlist,
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+    )
+
+    if allowed is None:
+        return agent
+    require_wrapper_label_allowed(allowed, conv.labels)
+    routes_auto = conv.harness_override == "auto"
+    if routes_auto:
+        from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+        if not filter_harnesses_in_allowlist(allowed, _AUTO_ROUTING_HARNESSES):
+            raise OmnigentError(
+                "No harness allowed on this server is available for auto harness selection",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    # A harness override short-circuits the resolver, so the agent row is needed
+    # only when the harness comes from the agent (no override, or an auto override
+    # that resolves through the declared harness).
+    if (
+        not agent_loaded
+        and agent is None
+        and agent_store is not None
+        and conv.agent_id is not None
+        and (routes_auto or not conv.harness_override)
+    ):
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
+        agent_loaded = True
+    launch_harness = await asyncio.to_thread(
+        _resolve_harness,
+        replace(conv, harness_override=None) if routes_auto else conv,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        agent=agent,
+        agent_loaded=agent_loaded,
+    )
+    require_harness_in_allowlist(allowed, launch_harness)
+    return agent
+
+
 def _resolve_harness_impl(
     conv: Conversation | None,
     *,
@@ -2585,6 +2699,7 @@ def _resolve_harness_impl(
     agent_cache: AgentCache | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
     agent: Agent | None = None,
+    agent_loaded: bool = False,
 ) -> str | None:
     """
     Resolve the canonical harness for a conversation's bound agent.
@@ -2604,6 +2719,8 @@ def _resolve_harness_impl(
     :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
     :param agent: The bound agent row when the caller already holds it, so
         the store is not read again. Ignored unless it is ``conv``'s agent.
+    :param agent_loaded: True when *agent* is the caller's read of ``conv``'s agent,
+        so an ``agent`` of ``None`` means the agent is absent and is not read again.
     :returns: The canonical harness (e.g. ``"openai-agents"`` or
         ``"claude-sdk"``), or ``None`` when unavailable.
     """
@@ -2622,7 +2739,7 @@ def _resolve_harness_impl(
 
         if agents_by_id is not None:
             agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
+        elif not agent_loaded and (agent is None or agent.id != conv.agent_id):
             if agent_store is None:
                 from omnigent.runtime._globals import _agent_store
 
@@ -7411,6 +7528,103 @@ async def _note_workspace_recreated_on_host(
         return
     if persisted:
         _publish_external_conversation_item(conv.id, persisted[0])
+
+
+@dataclass(frozen=True)
+class _HostLaunchRefusal:
+    """Why the allowlist refused a request-less runner launch.
+
+    :param message: The refusal, e.g. ``"Harness 'claude-sdk' is not allowed ..."``.
+    :param unresolved: The harness couldn't be determined, as when an agent or bundle
+        read fails for a moment, rather than determined and refused. A later attempt
+        may succeed, so a caller retries instead of settling the session.
+    """
+
+    message: str
+    unresolved: bool = False
+
+
+async def _host_launch_harness_refusal(
+    conv: Conversation, app_state: Any
+) -> _HostLaunchRefusal | None:
+    """Why the allowlist refuses launching *conv*'s harness, or ``None`` if it may launch.
+
+    For runner launches no request admitted, such as a relaunch after a host
+    returns without its runner. The policy comes from *app_state*, resolved in
+    the caller's workspace scope, so a deployment that pins per workspace sees
+    the session's own pin. Checks the wrapper label, then the harness the launch
+    starts (the declared one for an ``auto`` session).
+    """
+    from dataclasses import replace
+
+    from omnigent.server.server_config import (
+        _normalize_harness_id,
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses_from_state,
+    )
+    from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+    allowed = resolve_allowed_harnesses_from_state(app_state)
+    if allowed is None:
+        return None
+    routes_auto = conv.harness_override == "auto"
+    try:
+        require_wrapper_label_allowed(allowed, conv.labels)
+    except OmnigentError as exc:
+        return _HostLaunchRefusal(exc.message)
+    if routes_auto and not any(
+        _normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES
+    ):
+        return _HostLaunchRefusal(
+            "No harness allowed on this server is available for auto harness selection"
+        )
+    harness_conv = replace(conv, harness_override=None) if routes_auto else conv
+    agent: Agent | None = None
+    agent_read_failed = False
+    if harness_conv.harness_override is None:
+        # Read the row once here. The resolver re-reads when it gets None, so a
+        # known-absent or unreadable agent must not reach it.
+        agent, agent_gone = await _read_session_agent(harness_conv)
+        if agent_gone:
+            # No retry can resolve a harness for an agent that no longer exists.
+            return _HostLaunchRefusal("The session's agent no longer exists")
+        agent_read_failed = agent is None
+    harness = (
+        None
+        if agent_read_failed
+        else await asyncio.to_thread(_resolve_harness, harness_conv, agent=agent)
+    )
+    try:
+        require_harness_in_allowlist(allowed, harness)
+    except OmnigentError as exc:
+        return _HostLaunchRefusal(exc.message, unresolved=harness is None)
+    return None
+
+
+async def _read_session_agent(conv: Conversation) -> tuple[Agent | None, bool]:
+    """The agent row *conv* runs, and whether that agent is known to be absent.
+
+    Reads the agent store once. A session without an agent is absent too. A failed
+    read, a missing store or a present row reads as not absent, so the caller retries.
+    """
+    if conv.agent_id is None:
+        return None, True
+    from omnigent.runtime._globals import _agent_store
+
+    if _agent_store is None:
+        return None, False
+    try:
+        agent = await asyncio.to_thread(_agent_store.get, conv.agent_id)
+    except Exception:  # noqa: BLE001 - a failed read is transient: retry, not settle
+        _logger.warning(
+            "Agent read for session=%s failed; its launch retries",
+            conv.id,
+            exc_info=True,
+            extra={"session_id": conv.id},
+        )
+        return None, False
+    return agent, agent is None
 
 
 async def _launch_runner_on_host_impl(

@@ -100,20 +100,20 @@ async def _fail_unresolved_child(
     error: OmnigentError,
 ) -> None:
     """
-    End an interrupted child's outstanding turn as ``sub_agent_unresolved``.
+    End an interrupted child's outstanding turn as a refused failure.
 
-    The runner refuses to resume a child whose sub-agent is no longer
-    declared. Without a terminal result its parent's work for the child
-    would stay open. The runner is told first; the failure is recorded only
-    once it acknowledges, so a lost notification leaves the child
+    A child cannot resume when its sub-agent is no longer declared or its
+    harness is no longer allowed. Without a terminal result its parent's work
+    for the child would stay open. The runner is told first; the failure is
+    recorded only once it acknowledges, so a lost notification leaves the child
     interrupted and the next recovery delivers it again.
 
-    :param child: The interrupted child the runner refused to initialize.
+    :param child: The interrupted child that was refused.
     :param client: The runner the child was just bound to; it holds the
         parent's work entry for the child.
     :param store: Conversation store for the child's failure labels.
     :param runner_id: That runner's id.
-    :param error: The runner's typed refusal.
+    :param error: The typed refusal, e.g. an unresolved sub-agent or a disallowed harness.
     """
     from omnigent.server.routes._sessions.common import (
         _EXTERNAL_SESSION_STATUS_TYPE,
@@ -328,6 +328,27 @@ async def restore_active_children(
             initializer.require_generation(runner_id, client, generation)
             try:
                 moved = child.runner_id != parent.runner_id
+                mirrored = is_parent_owned_subagent(child)
+                # A running child this tunnel set up, and that recovery didn't just move here,
+                # has a live turn there: resuming it would run the turn again.
+                live = (
+                    not moved
+                    and _running(child)
+                    and await initializer.initialized_on(child, generation)
+                )
+                loaded_agent = None
+                if not mirrored and not live:
+                    # Admit before any rebind; a refused child fails as an unresolved one does.
+                    try:
+                        loaded_agent = await initializer.admit_harness(
+                            child, store_slots=store_slots
+                        )
+                    except OmnigentError as refusal:
+                        if _interrupted(child):
+                            await _fail_unresolved_child(
+                                child, client, store, parent.runner_id, refusal
+                            )
+                        return False
                 if moved:
                     if router is not None and router.runner_is_online(child.runner_id):
                         return False
@@ -344,14 +365,6 @@ async def restore_active_children(
                         *initializer.invalidate_session(child.id, runner_id=previous_runner_id),
                         return_exceptions=True,
                     )
-                mirrored = is_parent_owned_subagent(child)
-                # A running child this tunnel set up, and that recovery didn't just move here,
-                # has a live turn there: resuming it would run the turn again.
-                live = (
-                    not moved
-                    and _running(child)
-                    and await initializer.initialized_on(child, generation)
-                )
                 if not mirrored and not live:
                     response = await initializer.initialize(
                         child,
@@ -362,6 +375,7 @@ async def restore_active_children(
                         generation=generation,
                         store_slots=store_slots,
                         trigger="child_recovery",
+                        loaded_agent=loaded_agent,
                     )
                     if is_session_agent_removed(response):
                         return False  # nothing to restore; already logged as expected

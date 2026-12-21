@@ -265,6 +265,11 @@ _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
 
+# The agent row a timer's admission already loaded, for its kickoff to reuse.
+_TIMER_ADMITTED_AGENT: ContextVar[Agent | None] = ContextVar(
+    "scheduled_timer_admitted_agent", default=None
+)
+
 # How long to wait for a freshly launched runner to connect before giving up on
 # dispatching the prompt this fire. The session + grant are already persisted, so
 # a timeout leaves an owner-visible session the runner can still pick up later.
@@ -1650,6 +1655,13 @@ async def _continue_session(
         )
         return
     assert conv is not None
+    try:
+        await _require_scheduled_harness_allowed(deps, agent, conversation=conv)
+    except _CannotLaunchScheduledFire as exc:
+        await recorder.finish(
+            "failed", conversation_id=session_id, error=str(exc), error_code=exc.error_code
+        )
+        return
     inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
     if inherited is not None:
         reason, error_code = inherited
@@ -2622,16 +2634,20 @@ async def _permission_mode_launch_options(
     return options
 
 
-async def _spec_reasoning_effort(deps: FireDeps, task: ScheduledTask) -> str | None:
+async def _spec_reasoning_effort(
+    deps: FireDeps, task: ScheduledTask, agent: Any | None = None
+) -> str | None:
     """Read ``executor.reasoning_effort`` from the task's agent spec.
 
     A task with no explicit effort inherits the spec default; a load failure
     uses the harness default. The spec value is validated at load time.
+    *agent* is the task's agent row when the caller already read it.
     """
     if deps.agent_cache is None:
         return None
     try:
-        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+        if agent is None:
+            agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if agent is None or getattr(agent, "bundle_location", None) is None:
             return None
         loaded = await asyncio.to_thread(
@@ -2670,7 +2686,8 @@ async def _presentation_labels(
       a terminal), mirroring ``_repl_terminal_ui_labels``.
 
     Fail-safe: any resolution error omits the labels rather than guessing, so
-    the session falls back to Chat-only rather than breaking the fire.
+    the session falls back to Chat-only rather than breaking the fire. *agent*
+    is the task's agent row when the caller already read it.
     """
     from omnigent.native.native_coding_agents import (
         native_coding_agent_for_agent_name,
@@ -2733,9 +2750,16 @@ async def _own_task_agent(
     return moved, bound
 
 
-async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
+async def _kickoff_agent(deps: FireDeps, conv: Conversation) -> Agent | None:
+    """The agent row the kickoff runs; its bundle tells the runner when it later changes."""
+    admitted = _TIMER_ADMITTED_AGENT.get()
+    if admitted is not None and conv.agent_id and admitted.id == conv.agent_id:
+        return admitted
+    return await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if conv.agent_id else None
+
+
+async def _agent_revision(conv: Conversation, agent: Agent | None) -> str | None:
     """The bundle the kickoff runs, so the runner can tell when it later changes."""
-    agent = await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if conv.agent_id else None
     return (
         mcp_selection_revision(agent.bundle_location, conv.labels) if agent is not None else None
     )
@@ -2869,6 +2893,95 @@ async def _create_session(
         raise
 
 
+async def _require_scheduled_harness_allowed(
+    deps: FireDeps,
+    agent: Any | None,
+    *,
+    harness_override: str | None = None,
+    conversation: Any | None = None,
+    agent_id: str | None = None,
+    agent_loaded: bool = False,
+) -> Any | None:
+    """Reject a scheduled fire when the deployment's ``allowed_harnesses`` denies it.
+
+    With no *agent*, *agent_id* is loaded only when an allowlist is active and the
+    harness can't be read from *harness_override* or *conversation*, so an
+    unrestricted server does no extra store read. Returns the agent row it was
+    given or loaded (``None`` when none), so the caller can reuse it.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+    from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
+    from omnigent.server.server_config import (
+        require_harness_in_allowlist,
+        require_wrapper_label_allowed,
+        resolve_allowed_harnesses_from_state,
+    )
+
+    allowed = resolve_allowed_harnesses_from_state(getattr(deps, "app_state", None))
+    if allowed is None:
+        return agent
+    if conversation is not None:
+        # A native wrapper label picks the runtime ahead of the resolved harness.
+        try:
+            require_wrapper_label_allowed(allowed, getattr(conversation, "labels", None))
+        except OmnigentError as exc:
+            raise _CannotLaunchScheduledFire(
+                exc.message, error_code="harness_not_allowed"
+            ) from exc
+    effective_override = (
+        getattr(conversation, "harness_override", None)
+        if conversation is not None and harness_override is None
+        else harness_override
+    )
+    routes_auto = effective_override == "auto"
+    if routes_auto:
+        from omnigent.server.server_config import _normalize_harness_id
+        from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+        if not any(_normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES):
+            raise _CannotLaunchScheduledFire(
+                "No harness allowed on this server is available for auto harness selection",
+                error_code="harness_not_allowed",
+            )
+        # Runner initialization launches the declared harness before routing runs,
+        # so it must be allowed too.
+        effective_override = None
+    resolved: str | None = None
+    try:
+        if conversation is not None and getattr(conversation, "agent_id", None) is not None:
+            import dataclasses
+
+            resolved = await asyncio.to_thread(
+                _resolve_harness,
+                dataclasses.replace(conversation, harness_override=None)
+                if routes_auto
+                else conversation,
+                agent=agent,
+                agent_loaded=agent_loaded,
+            )
+        if resolved is None and effective_override:
+            resolved = effective_override
+        if resolved is None:
+            if not agent_loaded and agent is None and agent_id is not None:
+                agent = await asyncio.to_thread(deps.agent_store.get, agent_id)
+            if agent is not None:
+                resolved = await asyncio.to_thread(
+                    _create_resolved_harness, agent, None, deps.agent_cache
+                )
+        require_harness_in_allowlist(allowed, resolved)
+    except Exception as exc:
+        # An unresolvable harness fails closed like a disallowed one, and goes through
+        # the fire's failure path so the run is recorded as failed.
+        message = (
+            exc.message
+            if isinstance(exc, OmnigentError)
+            else "Could not determine the scheduled session's harness for the allowlist"
+        )
+        raise _CannotLaunchScheduledFire(message, error_code="harness_not_allowed") from exc
+    return agent
+
+
 async def _create_session_resources(
     deps: FireDeps,
     task: ScheduledTask,
@@ -2896,6 +3009,10 @@ async def _create_session_resources(
         worktree_root_fingerprint,
     )
 
+    # Source-session runs call copy_session(..., copy_model_settings=False), which
+    # discards the source's harness_override, so every new run launches task.agent_id's
+    # declared harness (harness_override=None).
+    agent = await _require_scheduled_harness_allowed(deps, agent, agent_id=task.agent_id)
     if agent is None:
         agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     project = await _fire_project(deps, task)
@@ -2991,7 +3108,7 @@ async def _create_session_resources(
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
-            reasoning_effort = await _spec_reasoning_effort(deps, task)
+            reasoning_effort = await _spec_reasoning_effort(deps, task, agent)
         if task.model_override is not None or reasoning_effort is not None:
             updated: Conversation | None = await asyncio.to_thread(
                 deps.conversation_store.update_conversation,
@@ -3787,7 +3904,8 @@ async def _send_prompt(
             conv.id, conv, runner_client, deps.conversation_store
         )
     with fire_stage("prompt_prepare", session_id=conv.id):
-        agent_revision = await _agent_revision(deps, conv)
+        agent = await _kickoff_agent(deps, conv)
+        agent_revision = await _agent_revision(conv, agent)
     with fire_stage("prompt_send", session_id=conv.id):
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
@@ -3796,6 +3914,12 @@ async def _send_prompt(
         dispatch_id = uuid.uuid4().hex
         log_delivery(
             "scheduled_run_prompt_dispatch_started", session_id=conv.id, dispatch_id=dispatch_id
+        )
+        from omnigent.server.server_config import resolve_allowed_harnesses_from_state
+
+        fire_allowed = resolve_allowed_harnesses_from_state(getattr(deps, "app_state", None))
+        fire_policy_kwargs: dict[str, Any] = (
+            {"allowed_harnesses": fire_allowed} if fire_allowed is not None else {}
         )
         result = await _dispatch_session_event_to_runner(
             conv.id,
@@ -3809,6 +3933,8 @@ async def _send_prompt(
             created_by=task.user_id or RESERVED_USER_LOCAL,
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
+            agent=agent,
+            **fire_policy_kwargs,
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
@@ -4526,6 +4652,27 @@ async def _fire_timer(
         await recorder.hand_back_timer_firing(conv.host_id)
         return
     try:
+        # Waking or initializing the runner starts the session's harness, so the
+        # allowlist admits it first, as for a continued session's fire. The row it
+        # loads here is the one the kickoff sends, so it is read once.
+        from omnigent.server.server_config import resolve_allowed_harnesses_from_state
+
+        agent_loaded = bool(conv.agent_id) and (
+            resolve_allowed_harnesses_from_state(deps.app_state) is not None
+        )
+        admitted_agent = (
+            await asyncio.to_thread(deps.agent_store.get, conv.agent_id) if agent_loaded else None
+        )
+        admitted_agent = await _require_scheduled_harness_allowed(
+            deps, admitted_agent, conversation=conv, agent_loaded=agent_loaded
+        )
+    except _CannotLaunchScheduledFire as exc:
+        await recorder.finish(
+            "failed", conversation_id=conv.id, error=str(exc), error_code=exc.error_code
+        )
+        return
+    admitted_token = _TIMER_ADMITTED_AGENT.set(admitted_agent)
+    try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
         _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
@@ -4545,6 +4692,8 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
+    finally:
+        _TIMER_ADMITTED_AGENT.reset(admitted_token)
     await recorder.finish("succeeded", conversation_id=conv.id)
 
 

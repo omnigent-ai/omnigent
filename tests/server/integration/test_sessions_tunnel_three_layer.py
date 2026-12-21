@@ -2485,6 +2485,7 @@ async def test_parent_reconnect_restores_interrupted_child_on_old_runner(
         "host_back_without_runner",
         "host_back_relaunched",
         "host_back_launch_refused",
+        "host_back_harness_not_allowed",
         "host_back_stopped_before_relaunch",
         "host_back_rebound_before_relaunch",
         "remote_idle_during_hold",
@@ -2556,6 +2557,7 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     local_host_return = scenario in {
         "host_back_relaunched",
         "host_back_launch_refused",
+        "host_back_harness_not_allowed",
         "host_back_stopped_before_relaunch",
         "host_back_rebound_before_relaunch",
     }
@@ -2624,6 +2626,12 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     store = get_conversation_store()
     store.replace_runner_id(session_id, runner_id)
     store.set_host_id(session_id, host_id, workspace="/tmp/host-offline")
+    if scenario == "host_back_harness_not_allowed":
+        # The deployment's allowlist now excludes the session's harness: the
+        # server-internal relaunch must not start it.
+        monkeypatch.setattr(
+            ap_app.state, "allowed_harnesses", lambda: ["codex-native"], raising=False
+        )
     snapshot_ids = {session_id}
     if batched_snapshot:
         monkeypatch.setattr(server_app, "_HOST_HOLD_SNAPSHOT_BATCH_SIZE", 2)
@@ -2957,6 +2965,23 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
                 assert sessions_module._session_status_cache.get(session_id) == "running"
             hold_now = hold
         error = await asyncio.wait_for(_failed(), timeout=budget(5.0))
+        if scenario == "host_back_harness_not_allowed":
+            # The turn still settles as interrupted, but no runner is launched for
+            # the excluded harness and the binding is left for a stop.
+            assert error["code"] == "runner_interrupted"
+            hold_task = next(
+                (
+                    task
+                    for task in asyncio.all_tasks()
+                    if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+                ),
+                None,
+            )
+            if hold_task is not None:
+                await asyncio.wait_for(hold_task, timeout=budget(5.0))
+            assert relaunched_session_ids == []
+            assert store.get_conversation(session_id).runner_id == runner_id
+            return
         if local_host_return:
             # Settle the old turn before launch rotates its binding, keeping the cause
             # across a replacement runner's passive reconnect.

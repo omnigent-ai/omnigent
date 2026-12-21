@@ -2195,12 +2195,26 @@ def register_resources_routes(
         timings = StageTimings()
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         body = await request.json()
-        is_native_bootstrap = (
+        native_agent = native_coding_agent_for_terminal_name(body.get("terminal"))
+        # The shape that makes the runner launch the native harness the name selects.
+        launches_native = (
             bool(body.get("ensure_native_terminal") or body.get("bridge_inject_dir"))
-            and native_coding_agent_for_terminal_name(body.get("terminal")) is not None
+            and native_agent is not None
             and body.get("session_key") == "main"
-            and await _caller_owns_session(session_id, request)
         )
+        is_native_bootstrap = launches_native and await _caller_owns_session(session_id, request)
+        if launches_native:
+            from omnigent.server.server_config import (
+                require_harness_in_allowlist,
+                resolve_allowed_harnesses,
+            )
+
+            allowed = resolve_allowed_harnesses(request)
+            if allowed is not None and native_agent is not None:
+                # Checked for an owner's bootstrap and a collaborator's declared
+                # terminal alike; an ordinary terminal sharing the name launches no
+                # native harness.
+                require_harness_in_allowlist(allowed, native_agent.harness)
         if not is_native_bootstrap:
             spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
             declared = list(spec.terminals or {}) if spec is not None else []

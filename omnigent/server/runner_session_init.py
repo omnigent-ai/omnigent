@@ -6,7 +6,7 @@ import asyncio
 import functools
 import logging
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -14,7 +14,7 @@ from uuid import uuid4
 import httpx
 
 from omnigent.debug_logging import debug_event, runner_log_scope
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import (
     SESSION_AGENT_MISSING_MESSAGE,
     SUB_AGENT_UNRESOLVED_MESSAGE,
@@ -180,6 +180,7 @@ class RunnerSessionInitializer:
         file_store: FileStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        allowed_harnesses: Callable[[], frozenset[str] | None] | None = None,
     ) -> None:
         self._registry = registry
         self._server_version = server_version
@@ -192,6 +193,8 @@ class RunnerSessionInitializer:
         self._file_store = file_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
+        # Resolves the server's harness allowlist per call; ``None`` admits every harness.
+        self._allowed_harnesses = allowed_harnesses
         self._tasks: dict[
             tuple[str, int, str, str, str | None, bool],
             asyncio.Task[httpx.Response],
@@ -335,6 +338,30 @@ class RunnerSessionInitializer:
                 return True
         return False
 
+    async def admit_harness(
+        self,
+        conversation: Conversation,
+        *,
+        store_slots: asyncio.Semaphore | None = None,
+    ) -> Agent | None:
+        """Refuse to start *conversation*'s harness when the server allowlist excludes it.
+
+        :raises OmnigentError: ``INVALID_INPUT`` if the harness is not allowed or cannot
+            be determined while an allowlist is active.
+        :returns: The agent row it read, to pass to :meth:`initialize`; ``None`` when
+            no allowlist is active or the harness came from the session override.
+        """
+        from omnigent.server.routes._sessions.helpers import admit_session_harness
+
+        allowed = self._allowed_harnesses() if self._allowed_harnesses is not None else None
+        async with store_slots or nullcontext():
+            return await admit_session_harness(
+                allowed,
+                conversation,
+                agent_store=self._agent_store,
+                agent_cache=self._agent_cache,
+            )
+
     async def initialize(
         self,
         conversation: Conversation,
@@ -348,8 +375,13 @@ class RunnerSessionInitializer:
         generation: int | None = None,
         store_slots: asyncio.Semaphore | None = None,
         trigger: str = "unspecified",
+        loaded_agent: Agent | None = None,
     ) -> httpx.Response:
-        """Initialize once for the current connection and persisted snapshot."""
+        """Initialize once for the current connection and persisted snapshot.
+
+        :param loaded_agent: The conversation's agent row when the caller already read
+            it, so initialization does not read it again.
+        """
         runner_id = conversation.runner_id
         agent_id = conversation.agent_id
         if runner_id is None or agent_id is None:
@@ -384,8 +416,8 @@ class RunnerSessionInitializer:
             resume_interrupted_turn,
         )
         task = self._tasks.get(key)
-        agent = None
-        if task is None and self._agent_store is not None:
+        agent = loaded_agent
+        if task is None and self._agent_store is not None and agent is None:
             async with store_slots or nullcontext():
                 agent = await asyncio.to_thread(self._agent_store.get, agent_id)
             if agent is None:
