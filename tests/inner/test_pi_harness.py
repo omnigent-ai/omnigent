@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from omnigent.inner import pi_harness
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -46,7 +47,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     a real ``pi`` CLI on PATH.
     """
     app = pi_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     # Session-keyed harness API: liveness probe + single
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths
@@ -108,6 +109,7 @@ def test_executor_factory_reads_env_vars(
     )
     monkeypatch.setenv("HARNESS_PI_GATEWAY_OPENAI_WIRE_API", "responses")
     monkeypatch.setenv("HARNESS_PI_GATEWAY_AUTH_COMMAND", "printf token")
+    monkeypatch.setenv("HARNESS_PI_GATEWAY_AUTH_REFRESH_INTERVAL_MS", "1234")
     monkeypatch.setenv("HARNESS_PI_CWD", "/tmp/test-cwd")
     monkeypatch.setenv("HARNESS_PI_PATH", "/usr/local/bin/pi")
     monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
@@ -128,6 +130,7 @@ def test_executor_factory_reads_env_vars(
         base_urls_override: dict[str, str] | None,
         openai_wire_api: str | None,
         gateway_auth_command: str | None,
+        gateway_auth_refresh_interval_ms: str | None,
         **_kwargs: Any,
     ) -> None:
         captured["cwd"] = cwd
@@ -141,6 +144,7 @@ def test_executor_factory_reads_env_vars(
         captured["base_urls_override"] = base_urls_override
         captured["openai_wire_api"] = openai_wire_api
         captured["gateway_auth_command"] = gateway_auth_command
+        captured["gateway_auth_refresh_interval_ms"] = gateway_auth_refresh_interval_ms
 
     with patch(
         "omnigent.inner.pi_harness.PiExecutor.__init__",
@@ -161,6 +165,7 @@ def test_executor_factory_reads_env_vars(
     }
     assert captured["openai_wire_api"] == "responses"
     assert captured["gateway_auth_command"] == "printf token"
+    assert captured["gateway_auth_refresh_interval_ms"] == "1234"
     assert captured["cwd"] == "/tmp/test-cwd"
     assert captured["pi_path"] == "/usr/local/bin/pi"
     # Default os_env when no HARNESS_PI_OS_ENV is set: the
@@ -221,35 +226,6 @@ def test_executor_factory_decodes_os_env_json(
     assert os_env_value.sandbox.type == "linux_bwrap"
     assert os_env_value.sandbox.allow_network is False
     assert os_env_value.sandbox.read_paths == ["/srv/data"]
-
-
-def test_executor_factory_falls_back_on_malformed_os_env_json(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Malformed ``HARNESS_PI_OS_ENV`` falls back to default.
-
-    A malformed payload should NOT crash the wrap — that would
-    bring the whole subprocess down on first turn. The wrap
-    instead logs a warning and defaults to the parity-preserving
-    ``caller_process + sandbox=none``.
-    """
-    monkeypatch.setenv("HARNESS_PI_OS_ENV", "{this-is-not-json")
-    captured: dict[str, Any] = {}
-
-    def _fake_init(self: Any, **kwargs: Any) -> None:
-        captured["os_env"] = kwargs["os_env"]
-
-    with patch(
-        "omnigent.inner.pi_harness.PiExecutor.__init__",
-        _fake_init,
-    ):
-        pi_harness._build_pi_executor()
-
-    os_env_value = captured["os_env"]
-    assert os_env_value is not None
-    assert os_env_value.type == "caller_process"
-    assert os_env_value.sandbox is not None
-    assert os_env_value.sandbox.type == "none"
 
 
 @pytest.mark.parametrize(

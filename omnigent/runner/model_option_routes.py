@@ -24,6 +24,7 @@ from omnigent.runner.native import (
     _claude_native_bridge_id_for_session,
     _CodexNativeModelOptionsNotReady,
 )
+from omnigent.runner.session_instructions import remember_session_skills
 from omnigent.spec.types import AgentSpec, SkillSpec
 from omnigent.tools.builtins.load_skill import (
     find_skill_by_name,
@@ -136,7 +137,7 @@ def register_model_option_routes(
                     "detail": "Codex-native model options are not ready yet.",
                 },
             )
-        except Exception as exc:  # noqa: BLE001 - surface Codex app-server failures to AP.
+        except Exception as exc:  # surface Codex app-server failures to AP.
             _logger.warning(
                 "Codex-native model/list failed for session=%s",
                 session_id,
@@ -159,7 +160,7 @@ def register_model_option_routes(
 
         try:
             models = await asyncio.to_thread(list_kiro_cli_model_options)
-        except Exception as exc:  # noqa: BLE001 - picker failures are retryable.
+        except Exception as exc:  # picker failures are retryable.
             _logger.warning(
                 "Kiro-native model discovery failed for session=%s",
                 session_id,
@@ -186,7 +187,7 @@ def register_model_option_routes(
 
         try:
             models = await asyncio.to_thread(list_devin_cli_model_options)
-        except Exception as exc:  # noqa: BLE001 - picker failures are retryable.
+        except Exception as exc:  # picker failures are retryable.
             _logger.warning(
                 "Devin-native model discovery failed for session=%s",
                 session_id,
@@ -210,7 +211,7 @@ def register_model_option_routes(
 
         try:
             models = await asyncio.to_thread(list_cursor_cli_model_options)
-        except Exception as exc:  # noqa: BLE001 - picker failures are retryable.
+        except Exception as exc:  # picker failures are retryable.
             _logger.warning(
                 "Cursor-native model discovery failed for session=%s",
                 session_id,
@@ -284,7 +285,7 @@ def register_model_option_routes(
                     "detail": exc.message,
                 },
             )
-        except Exception as exc:  # noqa: BLE001 — retryable model-options failure
+        except Exception as exc:  # retryable model-options failure
             _logger.warning(
                 "Claude-native model discovery failed for session=%s",
                 session_id,
@@ -355,7 +356,7 @@ def register_model_option_routes(
                 launch_model=None,
                 picker_values=picker_command_values(rows),
             )
-        except Exception:  # noqa: BLE001 — vocabulary refresh is advisory
+        except Exception:  # vocabulary refresh is advisory
             _logger.debug(
                 "claude-native model options: bridge vocabulary refresh skipped for session=%s",
                 session_id,
@@ -414,6 +415,11 @@ def register_model_option_routes(
                 status_code=400,
                 content={"error": "invalid_request", "detail": "'arguments' must be a string."},
             )
+        # The server's live offer of skills for this session alone, as its menu shows
+        # them; an older server leaves it out, and the init's offer stands.
+        offered = body.get("session_skills")
+        if isinstance(offered, list) and all(isinstance(item, str) for item in offered):
+            remember_session_skills(session_id, offered)
         skills = await _resolve_session_skills(session_id)
         skill = find_skill_by_name(skills, name)
         if skill is None:

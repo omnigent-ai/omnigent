@@ -14,7 +14,7 @@
 // Each row is a Link to the target conversation page so cmd/middle-
 // click opens it in a new tab, matching the sidebar's behavior.
 
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import type { ComponentType, SVGProps } from "react";
 import {
   BookOpenIcon,
@@ -34,7 +34,6 @@ import {
   ListIcon,
   NetworkIcon,
   PauseIcon,
-  PlusIcon,
   ScanSearchIcon,
   SearchIcon,
   UnplugIcon,
@@ -44,27 +43,34 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
-import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  MAX_TREE_DEPTH,
+  treePollArgs,
+  treePollMs,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
+import { type SubAgentParents, useSubAgentParents } from "@/hooks/useSessionDescendants";
+import { useHasBeenNearViewport } from "@/lib/pullRequestReferences/nearViewport";
+import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type { SessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useOpenSubagentInPanel } from "./subagentPanelOpener";
 
 const SubagentsGraphView = lazy(() =>
   import("./SubagentsGraphView").then((m) => ({ default: m.SubagentsGraphView })),
 );
 import {
-  ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER,
-  CODEX_NATIVE_SUBAGENT_WRAPPER,
+  nativeCodingAgentForSubagentWrapper,
   nativeCodingAgentForWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
+import { AgentCostTag } from "./AgentCostTag";
 import { childPrimaryLabel } from "./subagentLabel";
 import { childStatus, type AgentActivity, type AgentStatus } from "./subagentStatus";
-import { AddAgentDialog } from "./AddAgentDialog";
 
-const CODEX_NATIVE_SUBAGENT_ROLE_LABEL = "omnigent.codex_native.agent_role";
-const ANTIGRAVITY_NATIVE_SUBAGENT_ROLE_LABEL = "omnigent.antigravity_native.agent_role";
 // Pi children are scaffold (no wrapper label); the spawn title's agent-type head (``tool``) is the signal.
 const PI_AGENT_NAME = "pi";
 type AgentRowIcon = ComponentType<SVGProps<SVGSVGElement>>;
@@ -83,8 +89,11 @@ interface SubagentsPanelProps {
 type ViewMode = "list" | "graph";
 
 export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanelProps) {
-  const { children, isLoading, error } = useChildSessions(rootSessionId);
-  const [addOpen, setAddOpen] = useState(false);
+  const { children, isLoading, error } = useChildSessions(rootSessionId, ...treePollArgs());
+  // One tree listing says which rows have sub-agents, so only those request their own.
+  const subAgentParents = useSubAgentParents(rootSessionId);
+  // Loaded only with the session overview feature on.
+  const costs = useAgentCosts(rootSessionId).data ?? undefined;
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [collapsedRows, setCollapsedRows] = useState<Record<string, boolean>>({});
   const toggleCollapsedRow = (id: string) => {
@@ -125,7 +134,12 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             </div>
           }
         >
-          <SubagentsGraphView conversationId={conversationId} rootSessionId={rootSessionId} />
+          <SubagentsGraphView
+            conversationId={conversationId}
+            rootSessionId={rootSessionId}
+            subAgentParents={subAgentParents}
+            costs={costs}
+          />
         </Suspense>
       </div>
     );
@@ -134,17 +148,12 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-card">
       <ViewModeToggle viewMode={viewMode} onViewModeChange={setViewMode} />
-      <button
-        type="button"
-        data-testid="add-agent-button"
-        onClick={() => setAddOpen(true)}
-        className="hidden"
-      >
-        <PlusIcon className="size-3.5 shrink-0" />
-        Add agent
-      </button>
       <ul className="relative flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2 pb-2 pt-2">
-        <MainRow rootSessionId={rootSessionId} isActive={conversationId === rootSessionId} />
+        <MainRow
+          rootSessionId={rootSessionId}
+          isActive={conversationId === rootSessionId}
+          cost={costs?.get(rootSessionId)}
+        />
         {children.map((child, index) => (
           <SubagentRow
             key={child.id}
@@ -154,14 +163,11 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             conversationId={conversationId}
             collapsedRows={collapsedRows}
             onToggleCollapsed={toggleCollapsedRow}
+            subAgentParents={subAgentParents}
+            costs={costs}
           />
         ))}
       </ul>
-      {/* Mounted only while open so a closed rail issues no /v1/agents
-          fetch and carries none of the dialog's query dependencies. */}
-      {addOpen && (
-        <AddAgentDialog parentSessionId={rootSessionId} open={addOpen} onOpenChange={setAddOpen} />
-      )}
     </div>
   );
 }
@@ -253,11 +259,9 @@ export function iconForAgentType(tool: string | null): AgentRowIcon {
  * carries enough metadata. The shared harness-selector icon component uses
  * this identity to render the same color variant in the Agents panel.
  *
- * Only full native sessions get the harness glyph. *Sub-agent* wrapper
- * children (``…-subagent``) deliberately fall through to the role icons
- * (and the generic bot fallback) — a native session's sub-agents are all the
- * same brand, so repeating the logo down the tree says nothing, while
- * role icons distinguish what each one is doing.
+ * Both full native sessions and their native sub-agent children
+ * (``…-subagent`` wrappers) get the harness glyph, so every coding agent
+ * reads by the harness it runs on.
  *
  * @param child - One child-session summary from the poll or stream.
  * @returns The agent identity used by the harness selector, or ``null``.
@@ -266,7 +270,8 @@ function harnessAgentForChild(
   child: ChildSessionInfo,
 ): { name: string; harness: string | null } | null {
   const wrapper = child.labels?.[WRAPPER_LABEL_KEY];
-  const nativeAgent = nativeCodingAgentForWrapper(wrapper);
+  const nativeAgent =
+    nativeCodingAgentForWrapper(wrapper) ?? nativeCodingAgentForSubagentWrapper(wrapper);
   if (nativeAgent) {
     return { name: nativeAgent.agentName, harness: nativeAgent.harness };
   }
@@ -275,24 +280,6 @@ function harnessAgentForChild(
     return { name: "pi-native-ui", harness: "pi-native" };
   }
   return null;
-}
-
-/**
- * Resolve the semantic role that chooses a sub-agent's category icon.
- *
- * Native runtimes may give an instance a friendly nickname (for example,
- * Codex's "Archimedes") while carrying its functional role separately. The
- * nickname remains the row label; the role drives iconography.
- */
-function iconRoleForChild(child: ChildSessionInfo): string | null {
-  const wrapper = child.labels?.[WRAPPER_LABEL_KEY];
-  if (wrapper === CODEX_NATIVE_SUBAGENT_WRAPPER) {
-    return child.labels?.[CODEX_NATIVE_SUBAGENT_ROLE_LABEL] ?? child.tool;
-  }
-  if (wrapper === ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER) {
-    return child.labels?.[ANTIGRAVITY_NATIVE_SUBAGENT_ROLE_LABEL] ?? child.tool;
-  }
-  return child.tool;
 }
 
 const STATUS_AVATAR_CLASS: Record<AgentActivity, string> = {
@@ -395,7 +382,15 @@ function mainMessagePreview(items: SessionItem[] | undefined): string | null {
   return null;
 }
 
-function MainRow({ rootSessionId, isActive }: { rootSessionId: string; isActive: boolean }) {
+function MainRow({
+  rootSessionId,
+  isActive,
+  cost,
+}: {
+  rootSessionId: string;
+  isActive: boolean;
+  cost: AgentCost | undefined;
+}) {
   const { session } = useSession(rootSessionId);
   const search = sessionNavigationSearch(useLocation().search);
   // Same wrapper-label probe used by the sidebar (Sidebar.tsx) and
@@ -449,6 +444,7 @@ function MainRow({ rootSessionId, isActive }: { rootSessionId: string; isActive:
                 />
               </span>
               <span className="min-w-0 truncate text-base font-semibold">{label}</span>
+              <AgentCostTag cost={cost} className="ml-auto" />
             </div>
             {preview && (
               <p
@@ -489,6 +485,8 @@ function SubagentRow({
   conversationId,
   collapsedRows,
   onToggleCollapsed,
+  subAgentParents,
+  costs,
 }: {
   child: ChildSessionInfo;
   /** Levels below the root, 1 = direct child of "main". */
@@ -499,26 +497,39 @@ function SubagentRow({
   conversationId: string;
   collapsedRows: Record<string, boolean>;
   onToggleCollapsed: (id: string) => void;
+  /** The rows the tree listing shows with sub-agents of their own. */
+  subAgentParents: SubAgentParents;
+  costs: AgentCosts | undefined;
 }) {
   const collapsed = collapsedRows[child.id] ?? false;
   const status = childStatus(child);
   const search = sessionNavigationSearch(useLocation().search);
   const harnessAgent = harnessAgentForChild(child);
-  const RoleIcon = iconForAgentType(iconRoleForChild(child));
+  const RoleIcon = iconForAgentType(child.tool);
   const primary = childPrimaryLabel(child);
   const isActive = conversationId === child.id;
+  const openInPanel = useOpenSubagentInPanel();
   // De-emphasize settled rows (done/idle) so working/failed agents dominate
   // — but never the row the user is currently viewing.
   const dim = !isActive && SETTLED_STATE[status.activity];
-  // This child's own sub-agents, rendered as the next tree level.
-  // Disabled (null id) at the depth cap so the fan-out of fetches is
-  // bounded; ``useChildSessions`` skips the query entirely for null.
-  const { children: grandchildren } = useChildSessions(depth < MAX_TREE_DEPTH ? child.id : null);
+  // This child's own sub-agents, the next tree level: off at the depth cap,
+  // and requested only when the tree listing shows the row has some, or, when
+  // that listing can't say, once the row nears the viewport.
+  const rowRef = useRef<HTMLLIElement>(null);
+  const nearViewport = useHasBeenNearViewport(rowRef);
+  const { children: grandchildren } = useChildSessions(
+    depth < MAX_TREE_DEPTH ? child.id : null,
+    treePollMs(),
+    {
+      fetchWhenEmpty:
+        subAgentParents.ids.has(child.id) || (subAgentParents.incomplete && nearViewport),
+    },
+  );
   const hasGrandchildren = grandchildren.length > 0;
   const ToggleIcon = collapsed ? ChevronRightIcon : ChevronDownIcon;
   return (
     <>
-      <li className="group/agent relative">
+      <li ref={rowRef} className="group/agent relative">
         {depth === 1 ? (
           <>
             <span
@@ -570,6 +581,9 @@ function SubagentRow({
           to={{ pathname: `/c/${child.id}`, search }}
           data-testid="subagent-row"
           data-child-session-id={child.id}
+          onClick={(event) => {
+            openInPanel(child.id, event);
+          }}
           data-depth={depth}
           // Left gutter (depth-stepped) + connector glyph nests this row
           // under its parent, signaling where it sits in the tree.
@@ -628,6 +642,7 @@ function SubagentRow({
                     {shortModelName(child.routed_model)}
                   </span>
                 ) : null}
+                <AgentCostTag cost={costs?.get(child.id)} />
               </div>
               {child.last_message_preview && (
                 <p className="mt-0.5 truncate text-sm text-muted-foreground">
@@ -648,6 +663,8 @@ function SubagentRow({
             conversationId={conversationId}
             collapsedRows={collapsedRows}
             onToggleCollapsed={onToggleCollapsed}
+            subAgentParents={subAgentParents}
+            costs={costs}
           />
         ))}
     </>

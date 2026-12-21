@@ -2,7 +2,7 @@ import { McpRegistryPicker } from "@/components/McpRegistry";
 // Agent info surface: the MCP-server and policy badges, and the
 // header info-icon popover that displays them.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckIcon,
   CopyIcon,
@@ -58,6 +58,7 @@ import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { copyText } from "@/lib/clipboard";
 import { useChatStore } from "@/store/chatStore";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useSessionHostVersion } from "@/hooks/RunnerHealthProvider";
 
 const MCP_SERVERS_UPDATED_TOAST = (
@@ -245,23 +246,43 @@ function ModelUsageBreakdown({ usageByModel }: { usageByModel: Record<string, Mo
 // Add-policy dialog
 // ---------------------------------------------------------------------------
 
-function AddPolicyDialog({
-  sessionId,
+/** The policy the Add Policy dialog hands back: a registry handler and its arguments. */
+export interface NewPolicy {
+  name: string;
+  type: "python";
+  handler: string;
+  factory_params?: Record<string, unknown>;
+}
+
+/**
+ * Picks a policy from the registry and fills in its arguments. The caller decides
+ * what it is added to: `onAdd` gets the policy and calls `done` once it is added,
+ * which closes the dialog.
+ */
+export function AddPolicyDialog({
   registry,
   open,
   onOpenChange,
+  description,
+  onAdd,
+  pending = false,
+  error = null,
 }: {
-  sessionId: string;
   registry: PolicyRegistryEntry[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** What the policy is added to, e.g. "Choose a policy to apply to this session." */
+  description: string;
+  onAdd: (policy: NewPolicy, done: () => void) => void;
+  pending?: boolean;
+  /** Why the last add failed, shown under the form. */
+  error?: string | null;
 }) {
   const [selected, setSelected] = useState<string>("");
   const [filter, setFilter] = useState("");
   const [policyName, setPolicyName] = useState<string>("");
   const [factoryParams, setFactoryParams] = useState<Record<string, string>>({});
   const [paramError, setParamError] = useState<string | null>(null);
-  const addPolicy = useAddPolicy(sessionId);
   const codexModelOptions = useChatStore((s) => s.codexModelOptions);
 
   const entry = registry.find((r) => r.handler === selected);
@@ -334,20 +355,18 @@ function AddPolicyDialog({
     // ``factory(event)`` instead of ``factory()(event)``.
     const includeFactoryParams =
       entry.kind === "factory" ? { factory_params: parsedParams ?? {} } : {};
-    addPolicy.mutate(
+    onAdd(
       {
         name: policyName || entry.name.toLowerCase().replace(/\s+/g, "_"),
         type: "python",
         handler: entry.handler,
         ...includeFactoryParams,
       },
-      {
-        onSuccess: () => {
-          setSelected("");
-          setPolicyName("");
-          setFactoryParams({});
-          onOpenChange(false);
-        },
+      () => {
+        setSelected("");
+        setPolicyName("");
+        setFactoryParams({});
+        onOpenChange(false);
       },
     );
   }
@@ -369,7 +388,7 @@ function AddPolicyDialog({
       <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Add Policy</DialogTitle>
-          <DialogDescription>Choose a policy to apply to this session.</DialogDescription>
+          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <div className="min-w-0 space-y-3 pt-1">
           {!selected &&
@@ -595,12 +614,12 @@ function AddPolicyDialog({
               })}
             </div>
           )}
-          {(paramError || addPolicy.isError) && (
+          {(paramError || error) && (
             <div
               role="alert"
               className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
             >
-              {paramError ?? addPolicy.error?.message}
+              {paramError ?? error}
             </div>
           )}
           <div className="flex justify-end gap-2 pt-1">
@@ -621,12 +640,7 @@ function AddPolicyDialog({
             >
               Cancel
             </Button>
-            <Button
-              type="button"
-              onClick={handleAdd}
-              loading={addPolicy.isPending}
-              disabled={!selected}
-            >
+            <Button type="button" onClick={handleAdd} loading={pending} disabled={!selected}>
               Add
             </Button>
           </div>
@@ -1207,11 +1221,24 @@ function McpServersSection({
 // Session policies section (user-editable only)
 // ---------------------------------------------------------------------------
 
-function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
+function SessionPoliciesSection({
+  sessionId,
+  onAddOpenChange,
+}: {
+  sessionId: string;
+  onAddOpenChange?: (open: boolean) => void;
+}) {
   const { data: sessionPolicies = [] } = usePolicies(sessionId);
   const { data: registry = [] } = usePolicyRegistry();
   const deletePolicy = useDeletePolicy(sessionId);
+  const addPolicy = useAddPolicy(sessionId);
   const [addOpen, setAddOpen] = useState(false);
+
+  // Tell the enclosing popover a dialog is open so clicks in it don't dismiss the popover.
+  function setAddOpenWithCallback(open: boolean) {
+    setAddOpen(open);
+    onAddOpenChange?.(open);
+  }
 
   const userPolicies = sessionPolicies.filter((p) => p.source === "session");
   const registryByHandler = new Map(registry.map((r) => [r.handler, r]));
@@ -1222,7 +1249,7 @@ function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
         <SectionLabel>Policies</SectionLabel>
         <button
           type="button"
-          onClick={() => setAddOpen(true)}
+          onClick={() => setAddOpenWithCallback(true)}
           className="rounded p-0.5 hover:bg-muted"
           title="Add policy"
         >
@@ -1279,10 +1306,13 @@ function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
         <p className="text-sm text-muted-foreground">No policies added</p>
       )}
       <AddPolicyDialog
-        sessionId={sessionId}
         registry={registry}
         open={addOpen}
-        onOpenChange={setAddOpen}
+        onOpenChange={setAddOpenWithCallback}
+        description="Choose a policy to apply to this session."
+        onAdd={(policy, done) => addPolicy.mutate(policy, { onSuccess: done })}
+        pending={addPolicy.isPending}
+        error={addPolicy.isError ? addPolicy.error.message : null}
       />
     </div>
   );
@@ -1309,6 +1339,8 @@ interface AgentInfoProps {
   mcpDirty?: boolean;
   /** Update the controlled MCP restart-warning state. */
   onMcpDirtyChange?: (dirty: boolean) => void;
+  /** Leave out the cost block when the session overview shows it instead. */
+  hideSessionCost?: boolean;
 }
 
 /**
@@ -1332,6 +1364,7 @@ export function AgentInfoContent({
   onSubdialogOpenChange,
   mcpDirty,
   onMcpDirtyChange,
+  hideSessionCost = false,
 }: AgentInfoProps) {
   const servers = agent?.mcp_servers ?? [];
   const mcpEditable = agent?.mcp_servers_editable === true && isOwnerLevel(permissionLevel);
@@ -1377,7 +1410,9 @@ export function AgentInfoContent({
   // the owner) to know they've granted access to anyone else or made it
   // public. Mirrors the author-label gate in ChatPage.
   const viewerOwnsSession = owner != null && owner === viewerId;
-  const { data: ownerGrants } = usePermissions(viewerOwnsSession ? (sessionId ?? null) : null);
+  const { data: ownerGrants } = usePermissions(
+    viewerOwnsSession && sessionId ? { kind: "session", id: sessionId } : null,
+  );
   const isSessionShared = isSessionSharedWithOthers(owner ?? null, viewerId, ownerGrants);
 
   useEffect(() => {
@@ -1452,6 +1487,7 @@ export function AgentInfoContent({
         </div>
       )}
       {sessionId &&
+        !hideSessionCost &&
         (sessionCostUsd != null ||
           (usageByModel != null && Object.keys(usageByModel).length > 0)) && (
           <div className="flex flex-col gap-2 py-3">
@@ -1480,7 +1516,9 @@ export function AgentInfoContent({
         dirty={mcpDirty}
         onDirtyChange={onMcpDirtyChange}
       />
-      {sessionId && <SessionPoliciesSection sessionId={sessionId} />}
+      {sessionId && (
+        <SessionPoliciesSection sessionId={sessionId} onAddOpenChange={onSubdialogOpenChange} />
+      )}
       {versionFooter && (
         <div className="py-3">
           <span
@@ -1528,7 +1566,11 @@ export const HOVER_CLICK_GRACE_MS = 30;
  * which opens {@link AgentInfoContent} in a dialog. Self-hides when the agent has
  * neither tools nor policies.
  */
-export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfoProps) {
+export const AgentInfoButton = memo(function AgentInfoButton({
+  agent,
+  sessionId,
+  permissionLevel,
+}: AgentInfoProps) {
   const [open, setOpen] = useState(false);
   const [mcpDirty, setMcpDirty] = useState(false);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -1542,6 +1584,9 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
   // the same gesture (pointer arrival + click) and would otherwise toggle the
   // just-hover-opened panel straight back shut. See HOVER_CLICK_GRACE_MS.
   const hoverOpenedAtRef = useRef(0);
+  // WIP(session_overview): desktop cost moves to the session overview; the mobile
+  // Agent info dialog keeps it.
+  const sessionOverview = isFeatureEnabled(useServerInfo(), "session_overview");
 
   useEffect(() => {
     return () => {
@@ -1568,7 +1613,6 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
     cancelClose();
     closeTimeoutRef.current = window.setTimeout(() => {
       closeTimeoutRef.current = null;
-      openedByHoverRef.current = false;
       setOpen(false);
     }, HOVER_CLOSE_DELAY_MS);
   }
@@ -1647,12 +1691,21 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
       </Tooltip>
       <PopoverContent
         align="end"
-        className="w-80"
+        className="menu-surface max-h-[var(--radix-popover-content-available-height)] w-80 overflow-y-auto rounded-[12px] ring-0"
         data-testid="agent-info-panel"
         onPointerEnter={cancelCloseOnEnter}
         onPointerLeave={scheduleCloseOnLeave}
+        onFocusCapture={() => {
+          cancelClose();
+          openedByHoverRef.current = false;
+        }}
         onOpenAutoFocus={(e) => {
           if (openedByHoverRef.current) e.preventDefault();
+        }}
+        onCloseAutoFocus={(e) => {
+          // A hover preview must not steal focus from an input when it closes.
+          if (openedByHoverRef.current) e.preventDefault();
+          openedByHoverRef.current = false;
         }}
         onInteractOutside={(e) => {
           if (subdialogOpenRef.current) e.preventDefault();
@@ -1667,6 +1720,7 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
           permissionLevel={permissionLevel}
           mcpDirty={mcpDirty}
           onMcpDirtyChange={setMcpDirty}
+          hideSessionCost={sessionOverview}
           onSubdialogOpenChange={(isOpen) => {
             subdialogOpenRef.current = isOpen;
           }}
@@ -1674,4 +1728,4 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
       </PopoverContent>
     </Popover>
   );
-}
+});

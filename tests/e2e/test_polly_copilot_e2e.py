@@ -1,8 +1,8 @@
 """Gated real-network e2e: polly's orchestrator brain on the GitHub Copilot SDK.
 
 Unlike the mock-LLM smoke in ``test_polly_e2e.py`` (which swaps polly's brain to
-``openai-agents`` against a fake server), the Copilot SDK talks only to GitHub's
-Copilot backend, so this exercises the REAL harness. It is **skipped** unless a
+``openai-agents`` against a fake server), this runs the Copilot SDK against GitHub's
+Copilot backend, so it exercises the REAL harness. It is **skipped** unless a
 Copilot-capable GitHub token is resolvable — the ``copilot:`` config block
 written by ``omnigent setup``, or an ambient ``COPILOT_GITHUB_TOKEN`` /
 ``GH_TOKEN`` / ``GITHUB_TOKEN`` — so CI without a token skips it, mirroring how
@@ -32,12 +32,12 @@ from pathlib import Path
 
 import pytest
 
+from tests._helpers.live_server import find_free_port
 from tests.e2e.test_polly_e2e import (
     _MIN_REPLY_CHARS,
     _POLLY,
     _REPO,
     _SERVER_BOOT_TIMEOUT_SEC,
-    _free_port,
     _wait_for_health,
 )
 
@@ -81,7 +81,7 @@ def local_polly_server_real(tmp_path: Path) -> Iterator[str]:
     :param tmp_path: pytest-provided per-test temp dir for the DB + artifacts.
     :yields: The base URL of the running server, e.g. ``"http://127.0.0.1:8811"``.
     """
-    port = _free_port()
+    port = find_free_port()
     base_url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(
         [

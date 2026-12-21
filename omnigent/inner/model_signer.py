@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import sys
@@ -13,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
+
+from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 
 from . import _proc
 from ._subprocess_lifecycle import close_subprocess_transport, terminate_subprocess
@@ -26,8 +29,12 @@ from .model_egress import (
     ProviderModelBinding,
     resolve_model_routes,
 )
+from .model_signing import SIGNER_EVENT_PREFIX
+
+logger = logging.getLogger(__name__)
 
 _READINESS_TIMEOUT_SECONDS = 15.0
+_MAX_SIGNER_EVENT_LINE_BYTES = 4096
 _SHUTDOWN_TIMEOUT_SECONDS = 6.0
 _READINESS_KEYS = frozenset(
     {
@@ -149,7 +156,31 @@ class ModelSignerSession(Protocol):
 
 
 def _signer_child_argv() -> list[str]:
-    return [sys.executable, "-m", "omnigent.inner.model_signer_service"]
+    return [sys.executable, "-P", "-m", "omnigent.inner.model_signer_service"]
+
+
+async def _log_signer_events(stream: asyncio.StreamReader) -> None:
+    """Drain the signer's stderr, logging only its bounded, prefixed event lines."""
+    prefix = SIGNER_EVENT_PREFIX.encode()
+    while True:
+        try:
+            line = await stream.readline()
+        except ValueError:
+            # A line past the stream limit is not an event; skip what was buffered.
+            continue
+        if not line:
+            return
+        if len(line) > _MAX_SIGNER_EVENT_LINE_BYTES or not line.startswith(prefix):
+            continue
+        try:
+            event = json.loads(line[len(prefix) :])
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(event, dict) and event.get("event") == "tool_declarations_dropped":
+            logger.warning(
+                "model signer dropped tool declarations of unsupported types %s",
+                event.get("types"),
+            )
 
 
 class SubprocessModelSigner:
@@ -159,6 +190,7 @@ class SubprocessModelSigner:
         self._config = config
         self._proc: asyncio.subprocess.Process | None = None
         self._readiness: SignerReadiness | None = None
+        self._events_task: asyncio.Task[None] | None = None
 
     async def start(self) -> SignerReadiness:
         if self._proc is not None:
@@ -176,7 +208,7 @@ class SubprocessModelSigner:
 
         env = {
             name: value
-            for name in ("HOME", "PATH", "LANG", "LC_ALL", "TZ")
+            for name in ("HOME", "PATH", "LANG", "LC_ALL", "TZ", CLIENT_SURFACE_ENV_VAR)
             if (value := os.environ.get(name)) is not None
         }
         try:
@@ -186,7 +218,8 @@ class SubprocessModelSigner:
                 str(read_fd),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                # Read only for the signer's event lines; the rest is discarded unread.
+                stderr=asyncio.subprocess.PIPE,
                 env=env,
                 pass_fds=(read_fd,),
                 **_proc.spawn_kwargs(),
@@ -195,6 +228,8 @@ class SubprocessModelSigner:
         finally:
             with contextlib.suppress(OSError):
                 os.close(read_fd)
+        if self._proc.stderr is not None:
+            self._events_task = asyncio.create_task(_log_signer_events(self._proc.stderr))
 
         try:
             assert self._proc.stdout is not None
@@ -228,12 +263,12 @@ class SubprocessModelSigner:
                 try:
                     proc.stdin.write(b"shutdown\n")
                     await asyncio.wait_for(proc.stdin.drain(), timeout=1)
-                except (asyncio.TimeoutError, BrokenPipeError, ConnectionError):
+                except (TimeoutError, BrokenPipeError, ConnectionError):
                     pass
             if proc.returncode is None:
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_TIMEOUT_SECONDS)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     await terminate_subprocess(
                         proc,
                         terminate_timeout=2,
@@ -254,11 +289,20 @@ class SubprocessModelSigner:
                 _proc.kill_tree(proc)
             close_subprocess_transport(proc)
             self._readiness = None
+            await self._stop_events()
+
+    async def _stop_events(self) -> None:
+        task, self._events_task = self._events_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
     async def _abort(self) -> None:
         proc = self._proc
         if proc is None:
             return
+        await self._stop_events()
         try:
             await terminate_subprocess(
                 proc,

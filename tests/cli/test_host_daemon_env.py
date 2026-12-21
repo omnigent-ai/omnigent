@@ -31,21 +31,32 @@ _PROXY_ENV: Final = {
     "https_proxy": "http://lower-https-proxy.example.com:3128",
     "all_proxy": "socks5://lower-proxy.example.com:1080",
     "no_proxy": "localhost,127.0.0.2",
+    "Http_Proxy": "http://mixed-http-proxy.example.com:3128",
+    "Https_Proxy": "http://mixed-https-proxy.example.com:3128",
+    "All_Proxy": "http://mixed-proxy.example.com:3128",
+    "No_Proxy": "direct.example.com",
+    "HTTP_proxy": "",
+    "NO_proxy": "",
 }
 
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
-@pytest.mark.parametrize("codex_path", [None, "/selected install/bin/codex"])
-def test_codex_executable_selection_survives_daemon_and_runner_boundaries(
+@pytest.mark.parametrize(
+    "path_env",
+    ["OMNIGENT_CLAUDE_PATH", "OMNIGENT_CODEX_PATH", "OMNIGENT_GENIE_PATH", "OMNIGENT_PI_PATH"],
+)
+@pytest.mark.parametrize("executable_path", [None, "/selected install/bin/harness"])
+def test_executable_selection_survives_daemon_and_runner_boundaries(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
-    codex_path: str | None,
+    path_env: str,
+    executable_path: str | None,
 ) -> None:
     """Keep an explicit executable choice without widening secret forwarding."""
-    monkeypatch.delenv("OMNIGENT_CODEX_PATH", raising=False)
+    monkeypatch.delenv(path_env, raising=False)
     monkeypatch.delenv(RUNNER_ENV_PASSTHROUGH_ENV_VAR, raising=False)
-    if codex_path is not None:
-        monkeypatch.setenv("OMNIGENT_CODEX_PATH", codex_path)
+    if executable_path is not None:
+        monkeypatch.setenv(path_env, executable_path)
     monkeypatch.setenv("OMNIGENT_UNRELATED_SECRET", "synthetic-secret")
     monkeypatch.setenv("UNRELATED_SECRET", "synthetic-secret")
     monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
@@ -54,7 +65,7 @@ def test_codex_executable_selection_survives_daemon_and_runner_boundaries(
     runner_env = _build_runner_env(
         daemon_env,
         server_url=server_url or "http://localhost:6767",
-        runner_id="runner_codex_path",
+        runner_id="runner_harness_path",
         binding_token="synthetic-binding-token",
         workspace="/tmp/workspace",
         parent_pid=12345,
@@ -62,7 +73,7 @@ def test_codex_executable_selection_survives_daemon_and_runner_boundaries(
     terminal_env = strip_runner_auth_secrets(runner_env)
 
     for env in (daemon_env, runner_env, terminal_env):
-        assert env.get("OMNIGENT_CODEX_PATH") == codex_path
+        assert env.get(path_env) == executable_path
         assert "UNRELATED_SECRET" not in env
     assert "OMNIGENT_UNRELATED_SECRET" not in runner_env
     if server_url:
@@ -173,15 +184,19 @@ def test_runner_can_read_keyring_from_cli_desktop_session(
 )
 def test_host_daemon_env_preserves_proxy_vars_and_provider_secret_split(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     server_url: str | None,
     keeps_provider_secret: bool,
 ) -> None:
     """Proxy selectors reach both daemon modes without widening provider secrets."""
     # Given
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv(RUNNER_ENV_PASSTHROUGH_ENV_VAR, raising=False)
     for name, value in _PROXY_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "corp")
     monkeypatch.setenv("OPENAI_API_KEY", "local-provider-secret")
+    monkeypatch.setenv("UNRELATED_PROXY", "private-value")
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
@@ -189,7 +204,10 @@ def test_host_daemon_env_preserves_proxy_vars_and_provider_secret_split(
     # Then
     assert {name: env.get(name) for name in _PROXY_ENV} == _PROXY_ENV
     assert env["DATABRICKS_CONFIG_PROFILE"] == "corp"
-    assert ("OPENAI_API_KEY" in env) is keeps_provider_secret
+    assert env.get("OPENAI_API_KEY") == (
+        "local-provider-secret" if keeps_provider_secret else None
+    )
+    assert "UNRELATED_PROXY" not in env
 
 
 def test_runner_env_excludes_proxy_vars_by_default() -> None:
@@ -214,7 +232,7 @@ def test_runner_env_excludes_proxy_vars_by_default() -> None:
 def test_runner_env_explicit_proxy_passthrough_remains_available() -> None:
     """Runner proxy forwarding remains opt-in through the existing passthrough."""
     # Given
-    explicit_names = {"HTTPS_PROXY", "http_proxy"}
+    explicit_names = {"HTTPS_PROXY", "http_proxy", "Http_Proxy", "HTTP_proxy", "NO_proxy"}
     base_env = {
         "PATH": "/usr/bin",
         **_PROXY_ENV,
@@ -239,14 +257,29 @@ def test_runner_env_explicit_proxy_passthrough_remains_available() -> None:
 
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
-@pytest.mark.parametrize("enabled", ["0", "1"])
-def test_host_slice_key_gate_reaches_daemon_and_runner(
+@pytest.mark.parametrize(
+    ("name", "value", "expected_osc"),
+    [
+        ("OMNIGENT_HOST_SLICE_KEY_ENABLED", "0", True),
+        ("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1", True),
+        ("OMNIGENT_FEATURES", None, True),
+        ("OMNIGENT_FEATURES", "", True),
+        ("OMNIGENT_FEATURES", "usage_page,claude_osc_status", True),
+        ("OMNIGENT_FEATURES", "usage_page,-claude_osc_status", False),
+        ("OMNIGENT_FEATURES", "-claude_osc_status,claude_osc_status", False),
+    ],
+)
+def test_release_controls_reach_daemon_and_runner(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
-    enabled: str,
+    name: str,
+    value: str | None,
+    expected_osc: bool,
 ) -> None:
-    """The host and its spawned runner make the same slice-key decision."""
-    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", enabled)
+    """Operator controls survive both environment boundaries in either server mode."""
+    monkeypatch.delenv(name, raising=False)
+    if value is not None:
+        monkeypatch.setenv(name, value)
 
     daemon_env = _build_host_daemon_env(server_url=server_url)
     runner_env = _build_runner_env(
@@ -258,37 +291,73 @@ def test_host_slice_key_gate_reaches_daemon_and_runner(
         parent_pid=12345,
     )
 
-    assert daemon_env["OMNIGENT_HOST_SLICE_KEY_ENABLED"] == enabled
-    assert runner_env["OMNIGENT_HOST_SLICE_KEY_ENABLED"] == enabled
+    assert daemon_env.get(name) == value
+    assert runner_env.get(name) == value
+    if name == "OMNIGENT_FEATURES":
+        from omnigent.runner.resource_registry import SessionResourceRegistry
+        from omnigent.server.feature_flags import Feature
+
+        with patch.dict(os.environ, runner_env, clear=True):
+            registry = SessionResourceRegistry()
+        assert registry._feature_flags.enabled(Feature.CLAUDE_OSC_STATUS) == expected_osc
 
 
-_CLAUDE_TOOL_SEARCH_ENV: Final = {
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_idle_poll_backoff_switch_reaches_daemon_and_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    """The native idle-poll backoff kill switch survives both env strips.
+
+    Operators roll the watcher back to its pre-backoff cadence by exporting
+    ``OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF=0``; the watcher runs in the runner,
+    so the switch must reach it through both the host->daemon and
+    daemon->runner allowlists.
+    """
+    monkeypatch.setenv("OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF", "0")
+
+    daemon_env = _build_host_daemon_env(server_url=server_url)
+    runner_env = _build_runner_env(
+        daemon_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_idle_backoff",
+        binding_token="binding-idle-backoff",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    assert daemon_env["OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF"] == "0"
+    assert runner_env["OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF"] == "0"
+
+
+_CLAUDE_CODE_FLAG_ENV: Final = {
     "CLAUDE_CODE_USE_GATEWAY": "1",
     "ENABLE_TOOL_SEARCH": "true",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "haiku",
 }
 
 
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
-def test_host_daemon_env_preserves_claude_tool_search_flags(
+def test_host_daemon_env_preserves_claude_code_flags(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
 ) -> None:
-    """USE_GATEWAY / ENABLE_TOOL_SEARCH reach the daemon in both modes (Gate 1)."""
+    """Non-secret Claude Code flags reach the daemon in both modes (Gate 1)."""
     # Given
-    for name, value in _CLAUDE_TOOL_SEARCH_ENV.items():
+    for name, value in _CLAUDE_CODE_FLAG_ENV.items():
         monkeypatch.setenv(name, value)
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
 
     # Then
-    assert {name: env.get(name) for name in _CLAUDE_TOOL_SEARCH_ENV} == _CLAUDE_TOOL_SEARCH_ENV
+    assert {name: env.get(name) for name in _CLAUDE_CODE_FLAG_ENV} == _CLAUDE_CODE_FLAG_ENV
 
 
-def test_runner_env_preserves_claude_tool_search_flags() -> None:
-    """USE_GATEWAY / ENABLE_TOOL_SEARCH reach the runner subprocess (Gate 2)."""
+def test_runner_env_preserves_claude_code_flags() -> None:
+    """Non-secret Claude Code flags reach the runner subprocess (Gate 2)."""
     # Given
-    base_env = {"PATH": "/usr/bin", **_CLAUDE_TOOL_SEARCH_ENV}
+    base_env = {"PATH": "/usr/bin", **_CLAUDE_CODE_FLAG_ENV}
 
     # When
     env = _build_runner_env(
@@ -301,7 +370,7 @@ def test_runner_env_preserves_claude_tool_search_flags() -> None:
     )
 
     # Then
-    assert {name: env.get(name) for name in _CLAUDE_TOOL_SEARCH_ENV} == _CLAUDE_TOOL_SEARCH_ENV
+    assert {name: env.get(name) for name in _CLAUDE_CODE_FLAG_ENV} == _CLAUDE_CODE_FLAG_ENV
 
 
 # The gcloud ADC auth selectors the Antigravity CLI (agy) reads. Non-secret
@@ -451,6 +520,71 @@ def test_runner_env_preserves_claude_telemetry_opt_in() -> None:
     assert env.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1"
 
 
+_IDLE_TIMEOUT_KNOBS: Final = {
+    "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "0",
+    "OMNIGENT_HARNESS_IDLE_TIMEOUT_S": "0",
+    "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S": "0",
+}
+
+
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_host_daemon_env_preserves_idle_timeout_knobs(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    """The runner-tuning idle windows survive the CLI→daemon strip in both modes."""
+    # Given
+    for name, value in _IDLE_TIMEOUT_KNOBS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OMNIGENT_LOG_LEVEL", "INFO")
+
+    # When
+    env = _build_host_daemon_env(server_url=server_url)
+
+    # Then: the knobs travel with the other non-secret OMNIGENT_ tuning vars.
+    assert env.get("OMNIGENT_LOG_LEVEL") == "INFO"
+    assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
+
+
+def test_runner_env_preserves_idle_timeout_knobs() -> None:
+    """The idle windows set on the host reach the runner that reads them."""
+    # Given
+    base_env = {"PATH": "/usr/bin", "OMNIGENT_LOG_LEVEL": "INFO", **_IDLE_TIMEOUT_KNOBS}
+
+    # When
+    env = _build_runner_env(
+        base_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_idle",
+        binding_token="binding-idle",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    # Then
+    assert env.get("OMNIGENT_LOG_LEVEL") == "INFO"
+    assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
+
+
+def test_runner_env_preserves_policy_unavailable_action() -> None:
+    """The policy-server outage fallback set on the host reaches the runner."""
+    # Given
+    base_env = {"PATH": "/usr/bin", "OMNIGENT_POLICY_UNAVAILABLE_ACTION": "deny"}
+
+    # When
+    env = _build_runner_env(
+        base_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_policy",
+        binding_token="binding-policy",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    # Then
+    assert env.get("OMNIGENT_POLICY_UNAVAILABLE_ACTION") == "deny"
+
+
 _TELEMETRY_OPTOUTS = [
     ("CI", "true"),
     ("CI", ""),
@@ -543,3 +677,48 @@ def test_ci_detection_stays_on_the_local_server(
     )
     assert "CI" not in runner_env
     assert "OMNIGENT_DISABLE_TELEMETRY" not in runner_env
+
+
+def test_gemini_gateway_survives_local_daemon_and_runner(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gateway-key")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://gateway.example/gemini")
+    daemon = _build_host_daemon_env(server_url=None)
+    runner = _build_runner_env(
+        daemon,
+        server_url="http://localhost:6767",
+        runner_id="test-gemini",
+        binding_token="fake-binding",
+        workspace=str(tmp_path),
+        parent_pid=os.getpid(),
+    )
+    for env in (daemon, runner):
+        assert env["GEMINI_API_KEY"] == "fake-gateway-key"
+        assert env["GOOGLE_GEMINI_BASE_URL"] == "https://gateway.example/gemini"
+
+
+def test_remote_daemon_and_runners_are_pinned_to_the_selected_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One account host can front many workspaces; each daemon keeps its own."""
+    from omnigent.cli_auth import PINNED_DATABRICKS_ORG_ENV_VAR, store_databricks_org_id
+
+    monkeypatch.setattr(
+        "omnigent.cli_auth._token_file_path", lambda: tmp_path / "auth_tokens.json"
+    )
+    server = "https://acct.example.com/api/2.0/omnigent"
+
+    store_databricks_org_id(server, "111")
+    prod_env = _build_host_daemon_env(server_url=server)
+    store_databricks_org_id(server, "222")
+
+    assert prod_env[PINNED_DATABRICKS_ORG_ENV_VAR] == f"{server}?o=111"
+    runner_env = _build_runner_env(
+        prod_env,
+        server_url=server,
+        runner_id="runner_pinned_org",
+        binding_token="synthetic-binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+    assert runner_env[PINNED_DATABRICKS_ORG_ENV_VAR] == f"{server}?o=111"

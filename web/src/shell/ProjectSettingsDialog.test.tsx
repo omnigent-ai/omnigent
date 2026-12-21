@@ -1,22 +1,66 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
-import { getProject, updateProjectConfig, createProject } from "@/lib/projectsApi";
+import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import { MAX_SANDBOX_WORKSPACE_LENGTH } from "@/lib/sandboxRepositories";
+import {
+  readProjectLaunchDefaults,
+  writeProjectLaunchDefaults,
+} from "@/lib/projectLaunchPreferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
-vi.mock("@/lib/projectsApi", () => ({
-  getProject: vi.fn(),
-  updateProjectConfig: vi.fn(),
-  createProject: vi.fn(),
+const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
+  factoryEnabledMock: {
+    value: false as boolean | null,
+    openLead: null as (() => boolean) | null,
+    report: null as ((enabled: boolean) => void) | null,
+  },
+  serverInfoMock: {
+    value: {
+      managed_sandboxes_enabled: false,
+      sandbox_provider: null,
+      features: { factory: true },
+      factory_project_permission_modes: true as boolean | undefined,
+    } as Record<string, unknown>,
+  },
 }));
+
+vi.mock("@/projectHome/FactoryOptInField", async () => {
+  const { createElement, useEffect } = await import("react");
+  return {
+    FactoryOptInField: ({
+      onEnabledChange,
+      onOpenLead,
+    }: {
+      onEnabledChange?: (enabled: boolean) => void;
+      onOpenLead: () => boolean;
+    }) => {
+      useEffect(() => {
+        factoryEnabledMock.openLead = onOpenLead;
+        factoryEnabledMock.report = onEnabledChange ?? null;
+        if (factoryEnabledMock.value !== null) onEnabledChange?.(factoryEnabledMock.value);
+        return () => {
+          if (factoryEnabledMock.report === onEnabledChange) factoryEnabledMock.report = null;
+        };
+      }, [onEnabledChange, onOpenLead]);
+      return createElement("div", { "data-testid": "factory-opt-in" });
+    },
+  };
+});
+
 // Hoisted so the vi.mock factory can reference it; per-test overrides let
 // cases control the host-resolved model catalog (default: empty, so the
 // Claude static-alias fallback is what populates the picker).
-const { hostModelOptionsMock } = vi.hoisted(() => ({ hostModelOptionsMock: vi.fn() }));
+const { hostModelOptionsMock, hostList } = vi.hoisted(() => ({
+  hostModelOptionsMock: vi.fn(),
+  hostList: { value: [] as { host_id: string; name: string; owner: string; status: string }[] },
+}));
 vi.mock("@/hooks/useHosts", () => ({
-  useHosts: () => ({ data: [{ host_id: "h1", name: "Laptop", owner: "me", status: "online" }] }),
+  useHosts: () => ({
+    data: hostList.value,
+  }),
   useHostModelOptions: hostModelOptionsMock,
 }));
 // Hoisted so the vi.mock factory below can reference it; per-test overrides
@@ -40,7 +84,7 @@ function pickerAgent(overrides: Record<string, unknown> = {}) {
   };
 }
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ managed_sandboxes_enabled: false, sandbox_provider: null }),
+  useServerInfo: () => serverInfoMock.value,
 }));
 // The filesystem browser owns its own data-fetching; stub its explicit commit
 // action so this suite can drive the shared dialog without filesystem plumbing.
@@ -55,44 +99,218 @@ vi.mock("./WorkspacePicker", () => ({
   ),
 }));
 
-const getProjectMock = vi.mocked(getProject);
-const updateMock = vi.mocked(updateProjectConfig);
-const createMock = vi.mocked(createProject);
+// Response handlers run only when the corresponding request reaches fetch.
+const projectGet = vi.fn<() => Promise<Project>>();
+const projectPatch = vi.fn<(id: string, config: ProjectConfig) => Promise<Project>>();
+const projectPost = vi.fn<(name: string) => Promise<Project>>();
 
 function renderDialog(projectId: string | null = "p_1") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const onOpenChange = vi.fn();
+  const view = render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <ProjectSettingsDialog
           open
-          onOpenChange={vi.fn()}
+          onOpenChange={onOpenChange}
           projectId={projectId}
           projectName="Work"
         />
       </TooltipProvider>
     </QueryClientProvider>,
   );
+  return { ...view, onOpenChange };
+}
+
+function chooseHost(name: string) {
+  fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(screen.getByRole("option", { name }));
 }
 
 beforeEach(() => {
-  getProjectMock.mockReset();
-  updateMock.mockReset();
-  createMock.mockReset();
+  hostList.value = [
+    { host_id: "h1", name: "Laptop", owner: "me", status: "online" },
+    { host_id: "h2", name: "Desktop", owner: "me", status: "online" },
+  ];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), "https://example.com").pathname;
+    const method = init?.method ?? "GET";
+    if (method === "GET" && path === "/v1/connections/github/repos") {
+      return Response.json({
+        connected: true,
+        repos: [
+          {
+            full_name: "example-org/other-repo",
+            clone_url: "https://github.com/example-org/other-repo",
+            default_branch: "main",
+            private: false,
+            pushed_at: null,
+          },
+        ],
+      });
+    }
+    if (method === "GET" && path === "/v1/projects/p_1") {
+      try {
+        return Response.json(await projectGet());
+      } catch {
+        return Response.json({ detail: "Couldn't load project" }, { status: 500 });
+      }
+    }
+    if (method === "PATCH" && path.startsWith("/v1/projects/")) {
+      const { config } = JSON.parse(String(init?.body));
+      return Response.json(await projectPatch(path.split("/").at(-1)!, config));
+    }
+    if (method === "POST" && path === "/v1/projects") {
+      const { name } = JSON.parse(String(init?.body));
+      return Response.json(await projectPost(name));
+    }
+    throw new Error(`Unexpected request: ${method} ${path}`);
+  });
+  factoryEnabledMock.value = false;
+  factoryEnabledMock.report = null;
+  serverInfoMock.value = {
+    managed_sandboxes_enabled: false,
+    sandbox_provider: null,
+    features: { factory: true },
+    factory_project_permission_modes: true,
+  };
+  projectGet.mockReset();
+  projectPatch.mockReset();
+  projectPost.mockReset();
   availableAgentsMock.mockReset();
   availableAgentsMock.mockReturnValue({ data: [pickerAgent()] });
   hostModelOptionsMock.mockReset();
   hostModelOptionsMock.mockReturnValue({ data: [] });
-  updateMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+  projectPatch.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
 
 describe("ProjectSettingsDialog", () => {
+  it("validates a cleared draft host when Factory enables against a saved host", async () => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    chooseHost("None, choose for each session");
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent(
+      "None, choose for each session",
+    );
+
+    // Enabling validates the saved runtime, while the form still has unsaved placement edits.
+    act(() => factoryEnabledMock.report?.(true));
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose a host for this Factory project.");
+    expect(screen.getByTestId("project-settings-host")).toHaveAttribute(
+      "aria-describedby",
+      screen.getByRole("alert").id,
+    );
+    expect(projectPatch).not.toHaveBeenCalled();
+    fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    expect(screen.queryByRole("option", { name: "No default" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "None, choose for each session" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: "Laptop" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Browse…"));
+    fireEvent.click(screen.getByText("pick dir"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        host_id: "h1",
+        workspace: "/picked/dir",
+      }),
+    );
+  });
+
+  it.each([
+    { factory: true, label: "Factory" },
+    { factory: false, label: "ordinary" },
+  ])(
+    "selects the host returned by SSH connect and clears the old $label directory",
+    async ({ factory }) => {
+      factoryEnabledMock.value = factory;
+      projectGet.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { host_id: "h1", workspace: "/old-host/repo" },
+      });
+      const desktopWindow = window as { omnigentDesktop?: unknown };
+      const previousDesktop = desktopWindow.omnigentDesktop;
+      desktopWindow.omnigentDesktop = {
+        kind: "electron",
+        connectSshHost: async () => ({
+          ok: true,
+          identity: { serverUrl: window.location.origin, hostId: "h2" },
+        }),
+      };
+      try {
+        renderDialog();
+        await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+        chooseHost("Connect new host");
+        fireEvent.change(await screen.findByTestId("ssh-connect-destination"), {
+          target: { value: "devbox" },
+        });
+        fireEvent.click(screen.getByTestId("ssh-connect-submit"));
+        await waitFor(() => expect(screen.queryByTestId("connect-host-dialog")).toBeNull());
+        expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Desktop");
+        expect(screen.queryByText("/old-host/repo")).not.toBeInTheDocument();
+        expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent("Browse…");
+        expect(projectPatch).not.toHaveBeenCalled();
+        if (factory) {
+          fireEvent.click(screen.getByText("Browse…"));
+          fireEvent.click(screen.getByText("pick dir"));
+        }
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "h2",
+            ...(factory ? { workspace: "/picked/dir" } : {}),
+          }),
+        );
+      } finally {
+        if (previousDesktop === undefined) delete desktopWindow.omnigentDesktop;
+        else desktopWindow.omnigentDesktop = previousDesktop;
+      }
+    },
+  );
+
+  it("opens connect instructions without changing the host when no hosts exist", async () => {
+    factoryEnabledMock.value = true;
+    hostList.value = [];
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+
+    chooseHost("Connect new host");
+    expect(screen.getByRole("dialog", { name: "Connect a host" })).toBeInTheDocument();
+    expect(screen.getByText(/omni host --server/)).toBeInTheDocument();
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+    expect(screen.getByTestId("project-settings-workspace")).toBeInTheDocument();
+    expect(projectPatch).not.toHaveBeenCalled();
+    expect(projectPost).not.toHaveBeenCalled();
+  });
+
   it("seeds fields from the project's stored config", async () => {
     // No stored host → the working directory can't be chosen yet, so it shows
     // the "pick a host first" placeholder rather than a path input / browser.
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { use_worktree: true },
@@ -113,7 +331,7 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it("saves only the fields that are set (unset slots omitted)", async () => {
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     renderDialog();
     // Wait for the config fetch to settle (Save enabled) so the seeding effect
     // has run before we interact — otherwise the seed would clobber our change.
@@ -127,12 +345,12 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
-    await waitFor(() => expect(updateMock).toHaveBeenCalled());
-    expect(updateMock).toHaveBeenCalledWith("p_1", { use_worktree: true });
+    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    expect(projectPatch).toHaveBeenCalledWith("p_1", { use_worktree: true });
   });
 
   it("preserves the project icon when saving settings", async () => {
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { icon: "🔥", use_worktree: true },
@@ -148,25 +366,29 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { icon: "🔥", use_worktree: true }),
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { icon: "🔥", use_worktree: true }),
     );
   });
 
-  it("stores nothing for the worktree toggle when left at its default (OFF)", async () => {
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+  it("lets an ordinary project save with no hosts and no worktree override", async () => {
+    hostList.value = [];
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     renderDialog();
     await waitFor(() =>
       expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
         false,
       ),
     );
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent(
+      "None, choose for each session",
+    );
     // Leave the toggle OFF (default) → config clears to {} (use_worktree absent).
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
   });
 
   it("shows the base-branch field only when the worktree default is on, and saves it", async () => {
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     renderDialog();
     await waitFor(() =>
       expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
@@ -184,14 +406,14 @@ describe("ProjectSettingsDialog", () => {
 
     // Trimmed and stored alongside the worktree default.
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { use_worktree: true, base_branch: "main" }),
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { use_worktree: true, base_branch: "main" }),
     );
   });
 
   it("drops the base branch when the worktree default is off", async () => {
     // A base branch stored from an earlier ON state must not linger as an
     // invisible default once the worktree toggle is turned back off.
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { use_worktree: true, base_branch: "develop" },
@@ -204,11 +426,11 @@ describe("ProjectSettingsDialog", () => {
     // Turn the worktree default OFF → base branch drops, config clears to {}.
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
   });
 
   it("hides the sandbox option when managed sandboxes are disabled", async () => {
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     renderDialog();
     await waitFor(() =>
       expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
@@ -221,20 +443,20 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it("promotes a label-only folder (id=null) on save via createProject", async () => {
-    createMock.mockResolvedValue({ id: "p_new", name: "Work" });
+    projectPost.mockResolvedValue({ id: "p_new", name: "Work" });
     renderDialog(null);
     // No fetch for a label-only folder (nothing to read).
-    expect(getProjectMock).not.toHaveBeenCalled();
+    expect(projectGet).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
-    await waitFor(() => expect(createMock).toHaveBeenCalledWith("Work"));
-    expect(updateMock).toHaveBeenCalledWith("p_new", { use_worktree: true });
+    await waitFor(() => expect(projectPost).toHaveBeenCalledWith("Work"));
+    expect(projectPatch).toHaveBeenCalledWith("p_new", { use_worktree: true });
   });
 
   it("persists host, workspace, and agent from a seeded config on save", async () => {
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { host_id: "h1", workspace: "/repo", agent_id: "ag_1" },
@@ -248,7 +470,7 @@ describe("ProjectSettingsDialog", () => {
     // Save without touching anything — the seeded fields round-trip back out.
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
         host_id: "h1",
         workspace: "/repo",
         agent_id: "ag_1",
@@ -257,7 +479,7 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it("opens the working-directory dialog and commits the confirmed path", async () => {
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: { host_id: "h1" } });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { host_id: "h1" } });
     renderDialog();
     // A stored online host makes the working directory browsable — a compact
     // "Browse…" trigger, collapsed by default (no picker mounted yet).
@@ -273,14 +495,215 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { host_id: "h1", workspace: "/picked/dir" }),
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { host_id: "h1", workspace: "/picked/dir" }),
+    );
+  });
+
+  it("allows unrelated edits on an incomplete legacy Factory runtime", async () => {
+    factoryEnabledMock.value = true;
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { host_id: "h1" } });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { host_id: "h1", use_worktree: true }),
+    );
+  });
+
+  it("saves a model edit on a legacy Factory project with no saved host", async () => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude", model: "sonnet" },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/sonnet/i),
+    );
+    expect(screen.getByTestId("project-settings-host")).toHaveTextContent("Choose a host");
+    await pickSelectOption("project-settings-model", /opus/i);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("preserves mixed managed placement during an unrelated edit", async () => {
+    factoryEnabledMock.value = true;
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: {
+        host_type: "managed",
+        host_id: "h1",
+        workspace: "/work/repo",
+      },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        host_type: "managed",
+        host_id: "h1",
+        workspace: "/work/repo",
+        use_worktree: true,
+      }),
+    );
+  });
+
+  it("clears a host-relative path when the Factory runtime host changes", async () => {
+    factoryEnabledMock.value = true;
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/old-host/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(screen.queryByText("/old-host/repo")).toBeNull();
+    expect(projectPatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { route: "another host", hosts: ["Desktop"], expectedHost: "h2" },
+    { route: "another host and back", hosts: ["Desktop", "Laptop"], expectedHost: "h1" },
+  ])("preserves an ordinary project's workspace after selecting $route", async (scenario) => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/repo")).toBeInTheDocument());
+
+    for (const host of scenario.hosts) chooseHost(host);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        host_id: scenario.expectedHost,
+        workspace: "/repo",
+      }),
+    );
+  });
+
+  it("uses saved Factory state while the opt-in request is unavailable", async () => {
+    factoryEnabledMock.value = null;
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: {
+        factory: { enabled: true },
+        host_id: "h1",
+        workspace: "/old-host/repo",
+      } as ProjectConfig,
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(screen.queryByText("/old-host/repo")).toBeNull();
+    expect(projectPatch).not.toHaveBeenCalled();
+  });
+
+  it("ignores saved Factory state while the owner rollout is off", async () => {
+    factoryEnabledMock.value = null;
+    serverInfoMock.value = {
+      managed_sandboxes_enabled: false,
+      sandbox_provider: null,
+      features: { factory: false },
+      factory_project_permission_modes: true,
+    };
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: {
+        factory: { enabled: true },
+        host_id: "h1",
+        workspace: "/old-host/repo",
+      } as ProjectConfig,
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        factory: { enabled: true },
+        host_id: "h2",
+        workspace: "/old-host/repo",
+      }),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("requires a directory for the selected host when Factory is enabled before Save", async () => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/old-host/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    expect(screen.getByText("/old-host/repo")).toBeInTheDocument();
+    act(() => factoryEnabledMock.report?.(true));
+    expect(factoryEnabledMock.openLead?.()).toBe(false);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(projectPatch).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByText("Browse…"));
+    fireEvent.click(screen.getByText("pick dir"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        host_id: "h2",
+        workspace: "/picked/dir",
+      }),
     );
   });
 
   it("blocks Save (does not clear defaults) when the config load fails", async () => {
     // A transient GET failure must NOT be read as "no config" — otherwise
     // saving the blank draft would send `{}` and wipe the stored defaults.
-    getProjectMock.mockRejectedValue(new Error("500 Server Error"));
+    projectGet.mockRejectedValue(new Error("500 Server Error"));
     renderDialog();
 
     // The load-error notice shows and Save stays disabled.
@@ -291,7 +714,19 @@ describe("ProjectSettingsDialog", () => {
 
     // Even if a submit is forced, onSubmit bails — no clearing PATCH is sent.
     fireEvent.submit(screen.getByTestId("project-settings-save").closest("form")!);
-    expect(updateMock).not.toHaveBeenCalled();
+    expect(projectPatch).not.toHaveBeenCalled();
+  });
+
+  it("shows no tooltip on a healthy picker that no shortcut opens", async () => {
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    fireEvent.focus(await screen.findByTestId("new-chat-landing-agent-select"));
+    // Give a tooltip time to open, then check none did.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect(screen.queryByTestId("new-chat-landing-agent-tooltip")).toBeNull();
+    expect(screen.queryByText("Open model picker")).toBeNull();
   });
 
   it("offers the same agent set as the composer picker (hidden agents excluded)", async () => {
@@ -304,7 +739,7 @@ describe("ProjectSettingsDialog", () => {
         pickerAgent({ id: "ag_nessie", name: "nessie", display_name: "Nessie" }),
       ],
     });
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     renderDialog();
     await waitFor(() =>
       expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
@@ -340,7 +775,7 @@ describe("ProjectSettingsDialog", () => {
 
   it("offers a model default only when the default agent has a model choice", async () => {
     availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { agent_id: "ag_claude" },
@@ -358,9 +793,21 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
+  it("shows the default agent's harness icon in the closed picker", async () => {
+    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude" },
+    });
+    renderDialog();
+    const icon = await screen.findByTestId("project-settings-agent-icon");
+    expect(icon.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+  });
+
   it("round-trips a stored model default on save", async () => {
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { agent_id: "ag_claude", model: "opus" },
@@ -375,7 +822,7 @@ describe("ProjectSettingsDialog", () => {
     // Save untouched — the model rides back out unchanged.
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
     );
   });
 
@@ -383,7 +830,7 @@ describe("ProjectSettingsDialog", () => {
     // A model stored while Claude Code was the default must not linger as an
     // invisible key after the default agent changes to one without a model
     // override (nothing would consume it, and the field can't clear it).
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { agent_id: "ag_1", model: "opus" },
@@ -396,7 +843,50 @@ describe("ProjectSettingsDialog", () => {
     );
     expect(screen.queryByTestId("project-settings-model")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_1" }));
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_1" }));
+  });
+
+  // Cursor has no static vocabulary: its model default comes from the host's catalog.
+  const cursorAgent = () =>
+    pickerAgent({
+      id: "ag_cursor",
+      name: "cursor-native-ui",
+      display_name: "Cursor",
+      harness: "cursor-native",
+    });
+
+  it("offers the host's Cursor catalog as the model default and saves a pick from it", async () => {
+    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), cursorAgent()] });
+    hostModelOptionsMock.mockReturnValue({
+      data: [
+        { id: "auto", displayName: "Auto", isDefault: true },
+        { id: "grok-4.7", displayName: "Grok 4.7" },
+      ],
+    });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_cursor", model: "grok-4.7" },
+    });
+    renderDialog();
+    // The stored id is labelled from the host catalog, not kept as a raw fallback.
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Grok 4.7"),
+    );
+    expect(hostModelOptionsMock).toHaveBeenCalledWith(
+      "h1",
+      "cursor-native",
+      true,
+      expect.anything(),
+    );
+
+    // A model only the catalog knows is offered and can become the default.
+    fireEvent.click(screen.getByTestId("project-settings-model"));
+    fireEvent.click(screen.getByRole("option", { name: "Auto" }));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_cursor", model: "auto" }),
+    );
   });
 
   it("preserves a stored model when the default agent hasn't resolved from discovery", async () => {
@@ -404,10 +894,10 @@ describe("ProjectSettingsDialog", () => {
     // capability is unknowable — an unrelated save in that window must not
     // silently delete a valid stored default.
     availableAgentsMock.mockReturnValue({ data: [] });
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
-      config: { agent_id: "ag_claude", model: "opus" },
+      config: { agent_id: "ag_claude", model: "opus", effort: "high" },
     });
     renderDialog();
     await waitFor(() =>
@@ -417,7 +907,1031 @@ describe("ProjectSettingsDialog", () => {
     );
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        agent_id: "ag_claude",
+        model: "opus",
+        effort: "high",
+      }),
     );
+  });
+
+  // Effort default: offered beside the model for harnesses with an effort
+  // ladder, stored as `effort`, and dropped when it no longer applies.
+  async function pickSelectOption(testId: string, option: string | RegExp): Promise<void> {
+    fireEvent.pointerDown(screen.getByTestId(testId), { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: option }));
+  }
+
+  const codexAgent = () =>
+    pickerAgent({
+      id: "ag_codex",
+      name: "codex-native-ui",
+      display_name: "Codex",
+      harness: "codex-native",
+    });
+  const ladder = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
+
+  it.each([undefined, "auto"])(
+    "lets the owner clear a stored mode without a picker for harness %s",
+    async (harness) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+      const config = { agent_id: "ag_claude", harness };
+      projectGet.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { ...config, permission_mode: "plan" },
+      });
+      renderDialog();
+
+      const clear = await screen.findByRole("button", { name: "Clear saved permission mode" });
+      expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+      fireEvent.click(clear);
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
+    },
+  );
+
+  it("keeps a hidden mode when saving a new base branch", async () => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), pickerAgent()] });
+    const config = { agent_id: "ag_claude", permission_mode: "plan", use_worktree: true };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_1" }, config);
+    renderDialog();
+
+    const branch = await screen.findByTestId("project-settings-base-branch");
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.change(branch, { target: { value: "main" } });
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        ...config,
+        agent_id: "ag_1",
+        base_branch: "main",
+      }),
+    );
+  });
+
+  it.each([
+    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "plan"],
+    ["codex-native", ["Read Only", "Ask for approval", "Approve for me"], "ask-for-approval"],
+  ] as const)("keeps %s modes across agent changes", async (harness, options, mode) => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+    const config = { agent_id: "ag_claude", harness };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
+    renderDialog();
+
+    const field = await screen.findByTestId("project-settings-permission-mode");
+    fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Agent / harness default",
+      ...options,
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: options[1] }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        harness,
+        permission_mode: mode,
+      }),
+    );
+  });
+
+  it.each([
+    ["Factory is off", false, true],
+    ["server support is absent", true, undefined],
+  ])("preserves opaque mode settings when %s", async (_, factory, capability) => {
+    factoryEnabledMock.value = factory;
+    serverInfoMock.value.factory_project_permission_modes = capability;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    renderDialog();
+    const clear = await screen.findByRole("button", { name: "Clear" });
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.click(clear);
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        harness: "claude-native",
+        permission_mode: "plan",
+      }),
+    );
+  });
+
+  it("stores a picked effort for Claude Code and hides the field for an agent without one", async () => {
+    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-effort")).toBeInTheDocument());
+
+    await pickSelectOption("project-settings-effort", "High");
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", effort: "high" }),
+    );
+
+    // A bundle agent has no create-time effort → no field.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_1"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("project-settings-effort")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(projectPatch).toHaveBeenLastCalledWith("p_1", { agent_id: "ag_1" }));
+  });
+
+  it("treats a malformed stored effort as no default", async () => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude", effort: 3 as unknown as string },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default"),
+    );
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude" }),
+    );
+  });
+
+  it("offers Pi's own effort ladder and stores a Pi-only level", async () => {
+    const piAgent = pickerAgent({
+      id: "ag_pi",
+      name: "pi-native-ui",
+      display_name: "Pi",
+      harness: "pi-native",
+    });
+    availableAgentsMock.mockReturnValue({ data: [piAgent] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_pi" } });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-effort")).toBeInTheDocument());
+
+    await pickSelectOption("project-settings-effort", "Minimal");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_pi", effort: "minimal" }),
+    );
+  });
+
+  it("drops a stored Codex effort the loaded ladder lacks, even after a model change", async () => {
+    availableAgentsMock.mockReturnValue({ data: [codexAgent()] });
+    hostModelOptionsMock.mockReturnValue({
+      data: [
+        {
+          id: "gpt-5.5",
+          displayName: "GPT-5.5",
+          supportedReasoningEfforts: ladder("low", "xhigh"),
+        },
+        { id: "gpt-mini", displayName: "GPT mini", supportedReasoningEfforts: ladder("low") },
+      ],
+    });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_codex", model: "gpt-mini", effort: "xhigh" },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent("GPT mini"),
+    );
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+    expect(screen.getByText(/saved effort \(xHigh\) isn't available/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenLastCalledWith("p_1", {
+        agent_id: "ag_codex",
+        model: "gpt-mini",
+      }),
+    );
+
+    // Switching to a model that has xhigh must not bring the hidden level back.
+    await pickSelectOption("project-settings-model", "GPT-5.5");
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+    expect(screen.queryByText(/saved effort/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenLastCalledWith("p_1", {
+        agent_id: "ag_codex",
+        model: "gpt-5.5",
+      }),
+    );
+  });
+
+  it.each([
+    {
+      label: "is cleared",
+      change: () => fireEvent.click(screen.getByRole("button", { name: "Clear" })),
+      saved: {},
+    },
+    {
+      label: "changes",
+      change: () => {
+        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+        fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
+      },
+      saved: { agent_id: "ag_codex" },
+    },
+  ])("drops the effort default when the default agent $label", async ({ change, saved }) => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude", effort: "max" },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("Max"),
+    );
+    change();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", saved));
+  });
+
+  it("offers the Codex model's effort ladder and drops an effort the new model lacks", async () => {
+    availableAgentsMock.mockReturnValue({ data: [codexAgent()] });
+    hostModelOptionsMock.mockReturnValue({
+      data: [
+        {
+          id: "gpt-5.5",
+          displayName: "GPT-5.5",
+          isDefault: true,
+          supportedReasoningEfforts: ladder("low", "medium", "high", "xhigh"),
+        },
+        { id: "gpt-mini", displayName: "GPT mini", supportedReasoningEfforts: ladder("low") },
+      ],
+    });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_codex" } });
+    renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-effort")).toBeInTheDocument());
+
+    // No model pinned → the catalog default's ladder.
+    await pickSelectOption("project-settings-effort", "xHigh");
+    // A model whose ladder lacks xhigh resets the effort to no default.
+    await pickSelectOption("project-settings-model", "GPT mini");
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+    fireEvent.pointerDown(screen.getByTestId("project-settings-effort"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    expect(screen.queryByRole("option", { name: "xHigh" })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("option", { name: "Low" }));
+
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        agent_id: "ag_codex",
+        model: "gpt-mini",
+        effort: "low",
+      }),
+    );
+  });
+
+  it.each([
+    { label: "the catalog is unavailable, plain save", catalog: [], clearModel: false },
+    { label: "the catalog is unavailable, model cleared", catalog: [], clearModel: true },
+    {
+      label: "the catalog lists neither model nor a default, model cleared",
+      catalog: [
+        { id: "gpt-mini", displayName: "GPT mini", supportedReasoningEfforts: ladder("low") },
+      ],
+      clearModel: true,
+    },
+  ])(
+    "keeps a stored Codex effort while its ladder is unknown ($label)",
+    async ({ catalog, clearModel }) => {
+      availableAgentsMock.mockReturnValue({ data: [codexAgent()] });
+      hostModelOptionsMock.mockReturnValue({ data: catalog });
+      projectGet.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { agent_id: "ag_codex", model: "gpt-5.5", effort: "high" },
+      });
+      renderDialog();
+      await waitFor(() =>
+        expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High"),
+      );
+      if (clearModel) await pickSelectOption("project-settings-model", "No default");
+      expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          agent_id: "ag_codex",
+          ...(clearModel ? {} : { model: "gpt-5.5" }),
+          effort: "high",
+        }),
+      );
+    },
+  );
+
+  // The project's last start (remembered in this browser) fills the fields, so
+  // the dialog shows what the project's next session opens with.
+  it("fills the fields from the project's last start and saves them as the settings", async () => {
+    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_1" } });
+    writeProjectLaunchDefaults(
+      "p_1",
+      {
+        agentId: "ag_claude",
+        pickedHarness: null,
+        harness: "claude-native",
+        harnessOptions: { model: "opus", effort: "high", mode: "default" },
+        hostId: "h1",
+        workspace: "/repo-b",
+      },
+      { agent_id: "ag_1" },
+    );
+    renderDialog();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/opus/i),
+    );
+    expect(screen.getByTestId("project-settings-last-start")).toBeInTheDocument();
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        agent_id: "ag_claude",
+        host_id: "h1",
+        workspace: "/repo-b",
+        model: "opus",
+        effort: "high",
+      }),
+    );
+  });
+
+  it("validates a last-start runtime that differs from the stored Factory target", async () => {
+    factoryEnabledMock.value = true;
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_1" } });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_1", hostId: "h1" }, { agent_id: "ag_1" });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(projectPatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stored agent when the last start's agent no longer exists", async () => {
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_1" } });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_gone", hostId: "h1" }, { agent_id: "ag_1" });
+    renderDialog();
+
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_1", host_id: "h1" }),
+    );
+  });
+
+  it("replaces the last start even when the saved settings match the stored ones", async () => {
+    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_1" } });
+    writeProjectLaunchDefaults(
+      "p_1",
+      { agentId: "ag_claude", pickedHarness: null },
+      { agent_id: "ag_1" },
+    );
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-last-start")).toBeInTheDocument(),
+    );
+
+    // Restore the stored agent, so the saved settings match the stored ones.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_1"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", { agent_id: "ag_1" }));
+    await waitFor(() => expect(readProjectLaunchDefaults("p_1", { agent_id: "ag_1" })).toBeNull());
+  });
+
+  it("saves a last-start agent still resolving with its own model and effort", async () => {
+    // Discovery so far holds only catalog rows, without the remembered agent.
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()], isPlaceholderData: true });
+    const stored = { agent_id: "ag_claude", model: "opus", effort: "low" };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: stored });
+    writeProjectLaunchDefaults(
+      "p_1",
+      {
+        agentId: "ag_custom",
+        harness: "claude-native",
+        harnessOptions: { model: "sonnet", effort: "high" },
+      },
+      stored,
+    );
+    renderDialog();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-last-start")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        agent_id: "ag_custom",
+        model: "sonnet",
+        effort: "high",
+      }),
+    );
+  });
+
+  describe("Factory repository", () => {
+    const repoUrl = "https://github.com/example-org/example-repo";
+    const catalog = [
+      { name: "universe", url: "https://github.com/example-org/universe" },
+      { name: "runtime", url: "https://github.com/example-org/runtime" },
+    ];
+
+    async function openSettings(config: ProjectConfig) {
+      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+      const view = renderDialog();
+      await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+      return view;
+    }
+
+    // An owner replaces a Factory project's repository and keeps the rest of its config.
+    it("saves an edited repository and branch with the stored config", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        repository: { url: "https://github.com/example-org/old-repo", branch: "dev" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove old-repo" }));
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.click(screen.getByTestId("project-settings-repo-add"));
+      fireEvent.change(screen.getByLabelText("Branch for example-repo"), {
+        target: { value: "main" },
+      });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          sandbox_provider: "modal",
+          repository: { url: repoUrl, branch: "main" },
+        }),
+      );
+    });
+
+    it("saves a typed repository URL without adding a selection", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({ host_id: "__sandbox__" });
+
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: repoUrl },
+        }),
+      );
+    });
+
+    // An invalid URL blocks Save with the shared problem text; an empty field removes the repository.
+    it("blocks an invalid repository URL and removes a cleared repository", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = { ...serverInfoMock.value, enabled_connections: ["github"] };
+      const { onOpenChange } = await openSettings({
+        host_id: "__sandbox__",
+        repository: { url: repoUrl },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove example-repo" }));
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: "not a url" } });
+      fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      expect(
+        await screen.findByText("Enter a repository URL like https://github.com/org/repo."),
+      ).toBeVisible();
+      expect(screen.getByRole("dialog")).toBeVisible();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(projectPatch).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Finish or clear the repository URL before saving.",
+      );
+      expect(screen.getByRole("dialog")).toBeVisible();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(projectPatch).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: "" } });
+      fireEvent.click(screen.getByRole("button", { name: "Remove example-org/other-repo" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+        }),
+      );
+    });
+
+    // Outside Factory the stored repository saves untouched.
+    it("leaves a non-Factory project's dialog and saved repository unchanged", async () => {
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({
+        host_id: "__sandbox__",
+        workspace: "/work/repo",
+        repository: { url: repoUrl },
+      });
+      expect(screen.getByTestId("project-settings-workspace")).toHaveValue("/work/repo");
+
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          workspace: "/work/repo",
+          repository: { url: repoUrl },
+        }),
+      );
+    });
+
+    it.each([false, true])(
+      "matches main when saving an unrelated change with a stale sandbox working directory (Factory: %s)",
+      async (factoryEnabled) => {
+        factoryEnabledMock.value = factoryEnabled;
+        const config = {
+          host_id: "__sandbox__",
+          workspace: "/work/repo",
+          repository: { url: repoUrl, branch: "dev" },
+        };
+        await openSettings(config);
+
+        if (factoryEnabled) {
+          expect(screen.queryByTestId("project-settings-workspace")).toBeNull();
+          expect(screen.getByTestId("project-settings-repo-picker")).toBeVisible();
+        } else {
+          expect(screen.getByTestId("project-settings-workspace")).toHaveValue(config.workspace);
+          expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+        }
+        fireEvent.click(screen.getByTestId("project-settings-worktree"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            ...config,
+            use_worktree: true,
+          }),
+        );
+      },
+    );
+
+    it("offers only catalog repositories and saves a picked URL without a branch", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({
+        host_id: "__sandbox__",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
+      expect(screen.queryByTestId("project-settings-workspace")).toBeNull();
+      expect(screen.queryByLabelText("Repository URL")).toBeNull();
+      expect(screen.queryByLabelText(/Branch/)).toBeNull();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Provider default",
+        "universe",
+        "runtime",
+      ]);
+      fireEvent.click(screen.getByRole("option", { name: "runtime" }));
+      expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: catalog[1].url },
+        }),
+      );
+    });
+
+    it.each([true, false])(
+      "preserves an unedited saved branch (supported repository: %s)",
+      async (supported) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          sandbox_provider: "modal",
+          sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+        };
+        const repository = { url: supported ? catalog[0].url : repoUrl, branch: "dev" };
+        await openSettings({ host_id: "__sandbox__", repository });
+        const branchNote =
+          "Modal Sandbox can't start roles on a saved branch yet, so roles won't start while dev is saved.";
+        expect(screen.getByText(branchNote)).toBeVisible();
+        expect(screen.getByRole("combobox", { name: "Repository" })).toHaveAccessibleDescription(
+          supported
+            ? `${branchNote} Clear branch`
+            : `Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host. ${branchNote} Clear branch`,
+        );
+        fireEvent.click(screen.getByTestId("project-settings-worktree"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "__sandbox__",
+            repository,
+            use_worktree: true,
+          }),
+        );
+      },
+    );
+
+    it.each([true, false])(
+      "clears the saved branch when requested (supported repository: %s)",
+      async (supported) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          sandbox_provider: "modal",
+          sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+        };
+        const url = supported ? catalog[0].url : repoUrl;
+        await openSettings({
+          host_id: "__sandbox__",
+          repository: { url, branch: "dev" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Clear branch" }));
+        expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
+        expect(screen.queryByRole("button", { name: "Clear branch" })).toBeNull();
+        if (supported) {
+          expect(screen.getByRole("combobox", { name: "Repository" })).not.toHaveAttribute(
+            "aria-describedby",
+          );
+        } else {
+          expect(screen.getByRole("combobox", { name: "Repository" })).toHaveAccessibleDescription(
+            "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
+          );
+        }
+        expect(projectPatch).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "__sandbox__",
+            repository: { url },
+          }),
+        );
+      },
+    );
+
+    it("shows no saved branch note on a local host", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({
+        host_id: "h1",
+        workspace: "/work/repo",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
+      expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+      expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Clear branch" })).toBeNull();
+    });
+
+    it("clears the repository with Provider default", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({
+        host_id: "__sandbox__",
+        repository: { url: catalog[0].url, branch: "dev" },
+      });
+      expect(screen.queryByLabelText(/Branch/)).toBeNull();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "Provider default" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", { host_id: "__sandbox__" }),
+      );
+    });
+
+    it("keeps an unsupported saved repository while saving an unrelated change", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      await openSettings({ host_id: "__sandbox__", repository: { url: repoUrl } });
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(repoUrl);
+      expect(screen.getByTestId("project-settings-repo-note")).toHaveTextContent(
+        "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
+      );
+      fireEvent.click(screen.getByTestId("project-settings-worktree"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: repoUrl },
+          use_worktree: true,
+        }),
+      );
+    });
+
+    it.each([
+      {
+        scenario: "without a provider list",
+        providers: undefined,
+        saved: "modal",
+        defaultProvider: "daytona",
+      },
+      {
+        scenario: "with an empty provider list",
+        providers: [],
+        saved: "modal",
+        defaultProvider: "daytona",
+      },
+      {
+        scenario: "with an offered saved provider",
+        providers: ["modal", "daytona"],
+        saved: "modal",
+        defaultProvider: "daytona",
+      },
+      {
+        scenario: "with a retired saved provider",
+        providers: ["modal"],
+        saved: "retired",
+        defaultProvider: "modal",
+      },
+    ])(
+      "lists the effective provider catalog $scenario",
+      async ({ providers, saved, defaultProvider }) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          sandbox_provider: defaultProvider,
+          sandbox_providers: providers,
+          sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+        };
+        const config = {
+          host_id: "__sandbox__",
+          sandbox_provider: saved,
+          repository: { url: repoUrl },
+        };
+        await openSettings(config);
+
+        fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+        const options = within(screen.getByRole("listbox")).getAllByRole("option");
+        expect(options.map((option) => option.textContent)).toEqual([
+          "Provider default",
+          repoUrl,
+          "universe",
+          "runtime",
+        ]);
+        expect(screen.getByRole("option", { name: repoUrl })).toHaveAttribute("data-disabled");
+      },
+    );
+
+    it("blocks an edited unsupported repository when switching to a catalog sandbox", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "modal",
+      };
+      const { onOpenChange } = await openSettings({ host_id: "__sandbox__" });
+      expect(screen.getByLabelText("Repository URL")).toBeVisible();
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.click(screen.getByTestId("project-settings-repo-add"));
+      chooseHost("Laptop");
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      chooseHost("Modal Sandbox");
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
+      );
+      expect(projectPatch).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeVisible();
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "universe" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: catalog[0].url },
+        }),
+      );
+    });
+
+    it("ignores pending free-form text in catalog mode", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "modal",
+      };
+      await openSettings({ host_id: "__sandbox__" });
+      fireEvent.change(screen.getByLabelText("Repository URL"), {
+        target: { value: "unfinished" },
+      });
+      chooseHost("Laptop");
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      chooseHost("Modal Sandbox");
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      fireEvent.click(screen.getByRole("option", { name: "universe" }));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "__sandbox__",
+          repository: { url: catalog[0].url },
+        }),
+      );
+    });
+
+    it("shows only the working directory on a local host and preserves a stored repository", async () => {
+      factoryEnabledMock.value = true;
+      serverInfoMock.value = {
+        ...serverInfoMock.value,
+        sandbox_provider: "modal",
+        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+      };
+      const repository = { url: repoUrl, branch: "dev" };
+      await openSettings({ host_id: "h1", workspace: "/work/repo", repository });
+      expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
+      expect(screen.queryByText("Repository")).toBeNull();
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+      fireEvent.click(screen.getByTestId("project-settings-worktree"));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          host_id: "h1",
+          workspace: "/work/repo",
+          repository,
+          use_worktree: true,
+        }),
+      );
+    });
+
+    it("hides Repository without a host", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({});
+      expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent(
+        "Pick a host first",
+      );
+      expect(screen.queryByText("Repository")).toBeNull();
+      expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
+    });
+
+    it.each([
+      {
+        scenario: "pending URL",
+        selected: false,
+        pendingUrl: "unfinished",
+        branch: "",
+        repository: undefined,
+      },
+      {
+        scenario: "selected repository with pending URL",
+        selected: true,
+        pendingUrl: "unfinished",
+        branch: "",
+        repository: { url: repoUrl, branch: "dev" },
+      },
+      {
+        scenario: "invalid selected branch",
+        selected: true,
+        pendingUrl: "",
+        branch: "bad branch",
+        repository: { url: repoUrl, branch: "dev" },
+      },
+      {
+        scenario: "overlength repository and branch",
+        selected: true,
+        pendingUrl: "",
+        branch: "x".repeat(MAX_SANDBOX_WORKSPACE_LENGTH),
+        repository: undefined,
+      },
+    ])(
+      "ignores hidden repository edits and keeps drafts across host switches ($scenario)",
+      async ({ selected, pendingUrl, branch, repository }) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          managed_sandboxes_enabled: true,
+          sandbox_provider: "modal",
+          enabled_connections: ["github"],
+        };
+        const { onOpenChange } = await openSettings({
+          host_id: "__sandbox__",
+          ...(repository ? { repository } : {}),
+        });
+        if (repository)
+          fireEvent.click(screen.getByRole("button", { name: "Remove example-repo" }));
+        fireEvent.change(screen.getByLabelText("Repository URL"), {
+          target: { value: pendingUrl || repoUrl },
+        });
+        if (branch) {
+          fireEvent.click(screen.getByTestId("project-settings-repo-add"));
+          fireEvent.change(screen.getByLabelText("Branch for example-repo"), {
+            target: { value: branch },
+          });
+        } else if (selected) {
+          fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+          fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
+        }
+        chooseHost("Laptop");
+        expect(screen.queryByLabelText("Repository URL")).toBeNull();
+        expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
+        chooseHost("Modal Sandbox");
+        if (branch) {
+          expect(screen.getByLabelText("Branch for example-repo")).toHaveValue(branch);
+        } else {
+          expect(screen.getByLabelText("Repository URL")).toHaveValue(pendingUrl);
+          if (selected)
+            expect(
+              screen.getByRole("button", { name: "Remove example-org/other-repo" }),
+            ).toBeVisible();
+        }
+        chooseHost("Laptop");
+        fireEvent.click(screen.getByText("Browse…"));
+        fireEvent.click(screen.getByText("pick dir"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "h1",
+            workspace: "/picked/dir",
+            ...(repository ? { repository } : {}),
+          }),
+        );
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(screen.queryByRole("alert")).toBeNull();
+      },
+    );
+
+    it("keeps the free-form picker on a sandbox without a catalog", async () => {
+      factoryEnabledMock.value = true;
+      await openSettings({ host_id: "__sandbox__" });
+      expect(screen.queryByTestId("project-settings-workspace")).toBeNull();
+      expect(screen.getByLabelText("Repository URL")).toBeVisible();
+      expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+    });
+  });
+
+  it("leaves the last start in place when the filled-in dialog is cancelled", async () => {
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    const launch = { agentId: "ag_1", hostId: "h1", workspace: "/repo-b" };
+    writeProjectLaunchDefaults("p_1", launch, {});
+    renderDialog();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-last-start")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(projectPatch).not.toHaveBeenCalled();
+    expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
   });
 });

@@ -53,7 +53,7 @@ import asyncio
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -128,7 +128,7 @@ def _now_iso() -> str:
     :returns: Timestamp like ``"2026-06-10T17:00:00Z"``, matching
         the convention of :class:`SessionHeartbeatEvent.server_time`.
     """
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def snapshot(root_id: str, conversation_id: str) -> dict[str, Any]:
@@ -194,8 +194,9 @@ def _broadcast(root_id: str) -> None:
             for entry in users.values()
             for connection in entry.connections.values()
         }
+    event = snapshot(root_id, root_id)
     for stream_id in sorted(stream_ids):
-        session_stream.publish(stream_id, snapshot(root_id, stream_id))
+        session_stream.publish(stream_id, {**event, "conversation_id": stream_id})
 
 
 def connect(root_id: str, conversation_id: str, user_id: str, idle: bool) -> str:

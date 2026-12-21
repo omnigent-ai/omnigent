@@ -20,21 +20,39 @@ from fastapi import APIRouter, Request, Response, status
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.live_mcp_limits import (
+    LIVE_MCP_LIMIT_DETAIL,
+    MAX_LIVE_MCP_RESPONSE_BYTES,
+    MAX_LIVE_MCP_SERVERS,
+    LiveMcpInventoryTooLarge,
+)
 from omnigent.mcp_selection import MCP_SELECTION_PREFIX, selected_mcp_spec
 from omnigent.runtime import session_stream
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider, local_single_user_enabled
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    AuthProvider,
+    local_single_user_enabled,
+)
 from omnigent.server.bundles import bundle_location, validate_agent_bundle
 from omnigent.server.routes._auth_helpers import (
+    can_mutate_session_agent,
     get_user_id,
     require_access,
     require_agent_owner,
 )
 from omnigent.server.routes._errors import session_not_found
 from omnigent.server.schemas import (
+    LiveMCPServerStatus,
     MCPServerSummary,
+    ReconnectLiveMCPServerRequest,
     SessionAgentChangedEvent,
+    SessionLiveMCPServers,
+    SetLiveMCPServerEnabledRequest,
     UpsertMCPServerRequest,
+    mcp_server_summary,
 )
 from omnigent.spec import AgentSpec, extract_safe
 from omnigent.spec.types import MCPServerConfig
@@ -44,9 +62,18 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.ssrf import host_is_internal
 
 if TYPE_CHECKING:
+    from omnigent.entities import Conversation
     from omnigent.runner.routing import RunnerRouter
 
 _logger = logging.getLogger(__name__)
+
+# Above the runner's own forwarding budgets (15 s status, 60 s reconnect).
+_LIVE_MCP_STATUS_TIMEOUT_S = 20.0
+_LIVE_MCP_RECONNECT_TIMEOUT_S = 70.0
+_HARNESS_NOT_RUNNING_MESSAGE = (
+    "This session's agent isn't running yet. Send a message to start it, then try again."
+)
+_HARNESS_BUSY_MESSAGE = "The session's agent did not answer in time. Try again in a moment."
 
 
 @dataclass(frozen=True)
@@ -158,13 +185,138 @@ def create_session_mcp_servers_router(
         )
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         assert conv is not None
+        # READ is enough to list servers, but full endpoints and args carry the
+        # author's credentials: only a caller who may edit this agent sees them.
+        reveal_endpoint = not agent.operator_authored and await asyncio.to_thread(
+            can_mutate_session_agent,
+            get_user_id(request, auth_provider),
+            session_id,
+            agent,
+            permission_store,
+            conversation_store,
+            conversation=conv,
+        )
         return {
             "object": "list",
             "data": [
-                _summary_from_config(server).model_dump()
+                _summary_from_config(server, reveal_endpoint=reveal_endpoint).model_dump()
                 for server in selected_mcp_spec(loaded.spec, conv.labels).mcp_servers
             ],
         }
+
+    async def _authorize(
+        request: Request, session_id: str, required_level: int, *, read_conversation: bool = False
+    ) -> Conversation | None:
+        user_id = get_user_id(request, auth_provider)
+        return await require_access(
+            user_id,
+            session_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            read_conversation=read_conversation,
+        )
+
+    @router.get("/sessions/{session_id}/live-mcp-servers")
+    async def get_live_mcp_servers(request: Request, session_id: str) -> SessionLiveMCPServers:
+        """Report the MCP connections the session's running harness holds.
+
+        Never starts a harness; a session whose harness has not started yet
+        answers ``live: false`` with ``reason: "not_running"``.
+        """
+        await _authorize(request, session_id, LEVEL_READ)
+        try:
+            response = await _live_mcp_runner_request(
+                runner_router,
+                session_id,
+                "GET",
+                "live-mcp-servers",
+                timeout=_LIVE_MCP_STATUS_TIMEOUT_S,
+            )
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.WRONG_REPLICA:
+                raise  # The client re-addresses the request to the runner's replica.
+            return SessionLiveMCPServers(live=False, reason="unavailable", detail=exc.message)
+        except httpx.TimeoutException:
+            return SessionLiveMCPServers(
+                live=False, reason="unavailable", detail=_HARNESS_BUSY_MESSAGE
+            )
+        # A closed host tunnel raises the built-in ConnectionError, not an httpx error.
+        except (httpx.HTTPError, ConnectionError):
+            _logger.warning(
+                "live MCP status read failed for session=%s", session_id, exc_info=True
+            )
+            return SessionLiveMCPServers(
+                live=False, reason="unavailable", detail="Could not reach the session's host."
+            )
+        if response is None:
+            return SessionLiveMCPServers(live=False, reason="not_running")
+        if response.status_code == status.HTTP_404_NOT_FOUND:
+            # The harness cannot report MCP status, or the runner predates this route.
+            return SessionLiveMCPServers(live=False, reason="unsupported")
+        if response.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
+            return SessionLiveMCPServers(
+                live=False, reason="unavailable", detail=_HARNESS_BUSY_MESSAGE
+            )
+        if response.is_error:
+            return SessionLiveMCPServers(
+                live=False,
+                reason="unavailable",
+                detail=_runner_error_detail(response) or "The session's agent could not report.",
+            )
+        try:
+            return _live_mcp_servers_from_runner(response)
+        except LiveMcpInventoryTooLarge:
+            return SessionLiveMCPServers(
+                live=False, reason="unavailable", detail=LIVE_MCP_LIMIT_DETAIL
+            )
+
+    @router.post("/sessions/{session_id}/live-mcp-servers/reconnect")
+    async def reconnect_live_mcp_server(
+        request: Request,
+        session_id: str,
+        body: ReconnectLiveMCPServerRequest,
+    ) -> SessionLiveMCPServers:
+        """Reconnect one MCP server in the session's running harness.
+
+        A refused reconnect still answers 200, with the harness's reason in
+        ``reconnect_error`` and the connections as they stand.
+        """
+        await _authorize(request, session_id, LEVEL_EDIT)
+        add_audit_attrs(server_name=body.name)
+        return await _live_mcp_action(
+            runner_router,
+            session_id,
+            "live-mcp-servers/reconnect",
+            {"name": body.name},
+            server_name=body.name,
+            unsupported="This session's agent can't reconnect MCP servers.",
+            failed="The session's agent could not reconnect.",
+        )
+
+    @router.post("/sessions/{session_id}/live-mcp-servers/enabled")
+    async def set_live_mcp_server_enabled(
+        request: Request,
+        session_id: str,
+        body: SetLiveMCPServerEnabledRequest,
+    ) -> SessionLiveMCPServers:
+        """Enable or disable one MCP server in the session's running harness.
+
+        claude-native runs Claude Code's own ``/mcp enable|disable``, which saves
+        the choice for the session's project folder.
+        """
+        conversation = await _authorize(request, session_id, LEVEL_EDIT, read_conversation=True)
+        add_audit_attrs(server_name=body.name)
+        return await _live_mcp_action(
+            runner_router,
+            session_id,
+            "live-mcp-servers/enabled",
+            {"name": body.name, "enabled": body.enabled},
+            conversation=conversation if conversation and conversation.id == session_id else None,
+            server_name=body.name,
+            unsupported="This session's agent can't enable or disable MCP servers.",
+            failed=f"The session's agent could not {'enable' if body.enabled else 'disable'} it.",
+        )
 
     @router.post("/sessions/{session_id}/agent/mcp-servers")
     async def create_mcp_server(
@@ -189,7 +341,7 @@ def create_session_mcp_servers_router(
         await _reset_runner_session_agent_cache(session_id, agent.id, runner_router)
         _publish_agent_changed(session_id, agent)
         add_audit_attrs(server_name=body.name)
-        return _summary_from_spec(spec, body.name)
+        return _summary_from_spec(spec, body.name, reveal_endpoint=True)
 
     @router.put("/sessions/{session_id}/agent/mcp-servers/{server_name}")
     async def update_mcp_server(
@@ -217,7 +369,7 @@ def create_session_mcp_servers_router(
         await _reset_runner_session_agent_cache(session_id, agent.id, runner_router)
         _publish_agent_changed(session_id, agent)
         add_audit_attrs(server_name=server_name)
-        return _summary_from_spec(spec, body.name)
+        return _summary_from_spec(spec, body.name, reveal_endpoint=True)
 
     @router.delete(
         "/sessions/{session_id}/agent/mcp-servers/{server_name}",
@@ -314,11 +466,15 @@ def create_session_mcp_servers_router(
         await _reset_runner_session_agent_cache(session_id, agent.id, runner_router)
         _publish_agent_changed(session_id, agent)
         add_audit_attrs(server_name=body.name)
-        return _summary_from_spec(next_spec, body.name)
+        return _summary_from_spec(
+            next_spec,
+            body.name,
+            reveal_endpoint=agent.session_id is not None and not agent.operator_authored,
+        )
 
     async def _require_registry_runtime(request: Request, session_id: str, service: str) -> None:
         from omnigent.runner.routing import routing_host_id
-        from omnigent.server.mcp_compatibility import require_registry_mcp_runtime
+        from omnigent.server.runtime_compatibility import require_runtime_support
 
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
@@ -328,9 +484,12 @@ def create_session_mcp_servers_router(
                 "Named sub-agents use their authored MCP services",
                 code=ErrorCode.INVALID_INPUT,
             )
-        require_registry_mcp_runtime(
+        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        # The wrong-replica check reads the host store; keep it off the event loop.
+        await asyncio.to_thread(
+            require_runtime_support,
             [service],
-            host_id=await asyncio.to_thread(routing_host_id, conv, conversation_store),
+            host_id=routed_host_id,
             runner_id=conv.runner_id,
             host_registry=getattr(request.app.state, "host_registry", None),
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
@@ -349,6 +508,18 @@ def create_session_mcp_servers_router(
             raise OmnigentError(
                 "Built-in agents are read-only through this endpoint.",
                 code=ErrorCode.INVALID_INPUT,
+            )
+        # A session-scoped agent row can be bound into several sessions, so
+        # editing it through a session that does not own the row needs EDIT on
+        # the owning session; READ there must not be enough to rewrite another
+        # user's private agent.
+        if agent.session_id != session_id:
+            await require_access(
+                get_user_id(request, auth_provider),
+                agent.session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
             )
         if artifact_store is None or agent_cache is None:
             raise OmnigentError(
@@ -389,7 +560,7 @@ def create_session_mcp_servers_router(
 
             current_spec = validate_agent_bundle(
                 bundle_bytes,
-                enforce_handler_allowlist=not local_single_user_enabled(),
+                enforce_handler_allowlist=True,
             )
             current_names = {server.name for server in current_spec.mcp_servers} | {
                 server.name for server in selected_mcp_spec(current_spec, conv.labels).mcp_servers
@@ -421,10 +592,10 @@ def create_session_mcp_servers_router(
                     raise OmnigentError("MCP server not found", code=ErrorCode.NOT_FOUND)
                 _delete_mcp_server(location, target_name)
 
-            new_bundle = _tar_gz_dir(root)
+            new_bundle = _tar_gz_dir(root, original_bundle=bundle_bytes)
             new_spec = validate_agent_bundle(
                 new_bundle,
-                enforce_handler_allowlist=not local_single_user_enabled(),
+                enforce_handler_allowlist=True,
             )
             if new_spec.name != agent.name:
                 raise OmnigentError(
@@ -438,7 +609,17 @@ def create_session_mcp_servers_router(
         # segment (physical artifact key); only the sha encodes content.
         if new_location.rsplit("/", 1)[-1] != agent.bundle_location.rsplit("/", 1)[-1]:
             artifact_store.put(new_location, new_bundle)
-            updated = agent_store.update(agent.id, new_location, created_by)
+            if agent_store.supports_config_edit:
+                updated = agent_store.update_configuration(
+                    agent, new_location, description=agent.description, created_by=created_by
+                )
+                if updated is None:
+                    raise OmnigentError(
+                        "Agent changed during MCP edit; reload before saving",
+                        code=ErrorCode.CONFLICT,
+                    )
+            else:
+                updated = agent_store.update(agent.id, new_location, created_by)
             if updated is None:
                 raise OmnigentError("Agent not found", code=ErrorCode.NOT_FOUND)
             agent_cache.replace(
@@ -461,7 +642,7 @@ async def _reset_runner_session_agent_cache(
     if runner_router is None:
         return
     try:
-        routed = runner_router.client_for_session_resources(session_id)
+        routed = await asyncio.to_thread(runner_router.client_for_session_control, session_id)
     except (LookupError, httpx.HTTPError, OmnigentError):
         # The session may not be runner-bound yet. Persisting the bundle is
         # still correct; the next runner bind resolves the updated spec.
@@ -483,6 +664,161 @@ async def _reset_runner_session_agent_cache(
         )
 
 
+async def _live_mcp_runner_request(
+    runner_router: RunnerRouter | None,
+    session_id: str,
+    method: Literal["GET", "POST"],
+    path: str,
+    *,
+    timeout: float,
+    json: dict[str, Any] | None = None,
+    conversation: Conversation | None = None,
+) -> httpx.Response | None:
+    """Send a live-MCP request to the session's runner; ``None`` when no runner holds it.
+
+    :raises OmnigentError: The session's runner is offline.
+    """
+    if runner_router is None:
+        return None
+    routed = await asyncio.to_thread(
+        runner_router.client_for_existing_conversation, session_id, conversation=conversation
+    )
+    if routed is None:
+        return None
+    response = await routed.client.request(
+        method,
+        f"/v1/sessions/{quote(session_id, safe='')}/{path}",
+        json=json,
+        timeout=timeout,
+    )
+    declared = response.headers.get("content-length")
+    try:
+        too_large = declared is not None and int(declared) > MAX_LIVE_MCP_RESPONSE_BYTES
+    except ValueError:
+        too_large = True
+    if too_large or len(response.content) > MAX_LIVE_MCP_RESPONSE_BYTES:
+        raise OmnigentError(LIVE_MCP_LIMIT_DETAIL, code=ErrorCode.RUNNER_UNAVAILABLE)
+    return response
+
+
+def _runner_error_payload(response: httpx.Response) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _runner_error_code(response: httpx.Response) -> str | None:
+    code = _runner_error_payload(response).get("error")
+    return code if isinstance(code, str) else None
+
+
+def _runner_error_detail(response: httpx.Response) -> str | None:
+    detail = _runner_error_payload(response).get("detail")
+    return detail if isinstance(detail, str) and detail.strip() else None
+
+
+async def _live_mcp_action(
+    runner_router: RunnerRouter | None,
+    session_id: str,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    server_name: str,
+    unsupported: str,
+    failed: str,
+    conversation: Conversation | None = None,
+) -> SessionLiveMCPServers:
+    """Send one live-MCP control to the session's runner and translate its answer.
+
+    :raises OmnigentError: The harness is not running or busy, has no such
+        server, cannot do this, or did not answer.
+    """
+    try:
+        response = await _live_mcp_runner_request(
+            runner_router,
+            session_id,
+            "POST",
+            path,
+            json=payload,
+            timeout=_LIVE_MCP_RECONNECT_TIMEOUT_S,
+            conversation=conversation,
+        )
+    except httpx.TimeoutException as exc:
+        raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
+    except (httpx.HTTPError, ConnectionError) as exc:
+        raise OmnigentError(
+            "Could not reach the session's host.", code=ErrorCode.RUNNER_UNAVAILABLE
+        ) from exc
+    if (
+        response is not None
+        and response.status_code == status.HTTP_409_CONFLICT
+        and _runner_error_code(response) == "harness_busy"
+    ):
+        raise OmnigentError(
+            _runner_error_detail(response) or "The session's agent is busy. Try again soon.",
+            code=ErrorCode.CONFLICT,
+        )
+    if response is None or response.status_code == status.HTTP_409_CONFLICT:
+        raise OmnigentError(_HARNESS_NOT_RUNNING_MESSAGE, code=ErrorCode.CONFLICT)
+    if response.status_code == status.HTTP_404_NOT_FOUND:
+        if _runner_error_code(response) == "mcp_server_unknown":
+            raise OmnigentError(
+                f"This session's agent has no MCP server named {server_name!r}.",
+                code=ErrorCode.NOT_FOUND,
+            )
+        raise OmnigentError(unsupported, code=ErrorCode.NOT_FOUND)
+    if response.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
+        raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE)
+    if response.is_error:
+        raise OmnigentError(
+            _runner_error_detail(response) or failed, code=ErrorCode.RUNNER_UNAVAILABLE
+        )
+    try:
+        return _live_mcp_servers_from_runner(response)
+    except LiveMcpInventoryTooLarge as exc:
+        raise OmnigentError(LIVE_MCP_LIMIT_DETAIL, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
+
+
+def _live_mcp_servers_from_runner(response: httpx.Response) -> SessionLiveMCPServers:
+    """Translate the runner's ``{running, servers, status_unavailable?, reconnect_error?}``."""
+    payload = _runner_error_payload(response)
+    reconnect_error = payload.get("reconnect_error")
+    reconnect_error = reconnect_error if isinstance(reconnect_error, str) else None
+    if payload.get("running") is not True:
+        return SessionLiveMCPServers(
+            live=False, reason="not_running", reconnect_error=reconnect_error
+        )
+    if payload.get("status_unavailable") is True:
+        return SessionLiveMCPServers(
+            live=False,
+            reason="unavailable",
+            detail="The session's agent could not report its MCP connections.",
+            reconnect_error=reconnect_error,
+        )
+    entries = payload.get("servers")
+    if not isinstance(entries, list):
+        entries = []
+    if len(entries) > MAX_LIVE_MCP_SERVERS:
+        raise LiveMcpInventoryTooLarge()
+    servers: list[LiveMCPServerStatus] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            servers.append(LiveMCPServerStatus.model_validate(entry))
+        except ValueError:
+            _logger.debug("skipping malformed live MCP entry %r", entry)
+    return SessionLiveMCPServers(
+        live=True,
+        servers=servers,
+        partial=payload.get("partial") is True,
+        can_toggle=payload.get("can_toggle") is True,
+        reconnect_error=reconnect_error,
+    )
+
+
 def _publish_agent_changed(session_id: str, agent: Agent) -> None:
     """Tell connected clients to refetch the session agent object."""
     event = SessionAgentChangedEvent(
@@ -494,24 +830,16 @@ def _publish_agent_changed(session_id: str, agent: Agent) -> None:
     session_stream.publish(session_id, event.model_dump())
 
 
-def _summary_from_config(server: MCPServerConfig) -> MCPServerSummary:
+def _summary_from_config(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
     """Return the safe API summary for an MCP server config."""
-    return MCPServerSummary(
-        name=server.name,
-        transport=server.transport,
-        description=server.description,
-        url=server.url,
-        headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
-        command=server.command,
-        args=server.args,
-    )
+    return mcp_server_summary(server, reveal_endpoint=reveal_endpoint)
 
 
-def _summary_from_spec(spec: AgentSpec, name: str) -> MCPServerSummary:
+def _summary_from_spec(spec: AgentSpec, name: str, *, reveal_endpoint: bool) -> MCPServerSummary:
     """Find a saved server in a parsed spec and return its summary."""
     for server in spec.mcp_servers:
         if server.name == name:
-            return _summary_from_config(server)
+            return _summary_from_config(server, reveal_endpoint=reveal_endpoint)
     raise OmnigentError("MCP server was not saved", code=ErrorCode.INTERNAL_ERROR)
 
 
@@ -729,12 +1057,19 @@ def _normalize_tarinfo(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo:
     tarinfo.gid = 0
     tarinfo.uname = ""
     tarinfo.gname = ""
-    tarinfo.mode = 0o755 if tarinfo.isdir() else 0o644
+    tarinfo.mode = 0o755 if tarinfo.isdir() or tarinfo.mode & 0o111 else 0o644
     return tarinfo
 
 
-def _tar_gz_dir(bundle_dir: Path) -> bytes:
+def _tar_gz_dir(bundle_dir: Path, *, original_bundle: bytes | None = None) -> bytes:
     """Pack a bundle directory into deterministic ``.tar.gz`` bytes."""
+    # extract_safe drops attributes; restore only executable bits from the validated archive.
+    if original_bundle is not None:
+        with tarfile.open(fileobj=io.BytesIO(original_bundle), mode="r:*") as archive:
+            for member in archive:
+                path = bundle_dir / member.name
+                if member.isfile() and path.is_file():
+                    path.chmod(0o644 | (member.mode & 0o111))
     buf = io.BytesIO()
     with (
         gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
