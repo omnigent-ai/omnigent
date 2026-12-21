@@ -282,3 +282,48 @@ def test_unknown_change_kinds_are_ignored() -> None:
         tickets.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_server_info_advertises_the_settings_capability(board: Any) -> None:
+    _app, client, _project, _ticket = board
+    response = client.get("/v1/info")
+    assert response.status_code == 200, response.text
+    assert response.json()["factory_project_settings_changes"] is True
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_scanner_rotates_through_every_project_across_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ticket_updates, "SWEEP_PROJECTS_PER_PASS", 2)
+    read: list[str] = []
+
+    def fake_read(runtime: Any, project_id: str, reader: Any) -> Any:
+        read.append(project_id)
+        return None
+
+    monkeypatch.setattr(ticket_updates, "_read_settings_state", fake_read)
+    state = Mock()
+    state.factory.may_be_enabled.return_value = True
+    scanner = ticket_updates.ProjectChangeScanner(state)
+    members = []
+    for index in range(3):
+        member = Mock()
+        member.scan_key.return_value = (1, f"project-{index}")
+        member.user_id = ALICE
+        members.append(member)
+
+    async def run() -> None:
+        for member in members:
+            scanner.update(member)
+        for _ in range(2):
+            await scanner.scan()
+        for member in members:
+            scanner.leave(member)
+
+    asyncio.run(run())
+    assert read[:2] == ["project-0", "project-1"]
+    assert set(read[2:4]) == {"project-2", "project-0"}
+    assert {"project-0", "project-1", "project-2"} <= set(read)
+    assert len(read) == 4

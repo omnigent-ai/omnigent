@@ -13,6 +13,7 @@ const link = vi.hoisted(() => ({
   routed: true,
   statusListeners: new Set<() => void>(),
   capable: true,
+  settingsCapable: true,
   settingsListener: null as null | ((frame: unknown) => void),
 }));
 
@@ -33,7 +34,13 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
 }));
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => (link.capable ? { factory_project_updates: true } : {}),
+  useServerInfo: () =>
+    link.capable
+      ? {
+          factory_project_updates: true,
+          factory_project_settings_changes: link.settingsCapable,
+        }
+      : {},
 }));
 
 vi.mock("@/lib/ticketActivityUpdates", () => ({
@@ -64,6 +71,7 @@ beforeEach(() => {
   link.connected = false;
   link.routed = true;
   link.capable = true;
+  link.settingsCapable = true;
   link.statusListeners.clear();
   link.settingsListener = null;
   vi.mocked(watchProjectSettings).mockClear();
@@ -151,6 +159,18 @@ describe("CardStatusProvider settings clock", () => {
 
     setConnected(false);
     act(() => vi.advanceTimersByTime(31_000));
+    expect(settingsRefetches(refetch)).toBeGreaterThan(0);
+  });
+
+  it("keeps the poll when the server lacks the settings capability", () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    const refetch = vi.spyOn(client, "refetchQueries");
+    link.settingsCapable = false;
+    link.connected = true;
+    renderBoard(client);
+    act(() => vi.advanceTimersByTime(31_000));
+    expect(watchProjectSettings).not.toHaveBeenCalled();
     expect(settingsRefetches(refetch)).toBeGreaterThan(0);
   });
 

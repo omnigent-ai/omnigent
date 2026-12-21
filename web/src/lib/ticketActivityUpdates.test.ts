@@ -1,6 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import { getCachedServerInfo } from "./capabilities";
 import { factorySettingsSocket, factoryUpdatesSocket } from "./sessionUpdatesSocket";
 import { watchProjectSettings, watchTicketActivity } from "./ticketActivityUpdates";
+
+vi.mock("./capabilities", () => ({
+  getCachedServerInfo: vi.fn(() => ({ factory_project_settings_changes: true })),
+}));
 
 vi.mock("./sessionUpdatesSocket", () => ({
   factoryUpdatesSocket: {
@@ -57,4 +62,14 @@ it("does not open the settings connection while the route is the root fallback",
   expect(factorySettingsSocket.start).not.toHaveBeenCalled();
   stop();
   expect(factorySettingsSocket.stop).toHaveBeenCalledTimes(1);
+});
+
+it("does not open the settings connection when the server predates the settings capability", () => {
+  vi.mocked(factorySettingsSocket.routesToProject).mockReturnValue(true);
+  vi.mocked(getCachedServerInfo).mockReturnValue({ factory_project_updates: true });
+  const stop = watchProjectSettings(vi.fn());
+  expect(factorySettingsSocket.start).not.toHaveBeenCalled();
+  stop();
+  vi.mocked(getCachedServerInfo).mockReturnValue({ factory_project_settings_changes: true });
+  vi.mocked(factorySettingsSocket.routesToProject).mockReturnValue(false);
 });

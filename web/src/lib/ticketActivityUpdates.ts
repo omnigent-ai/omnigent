@@ -1,3 +1,4 @@
+import { getCachedServerInfo } from "./capabilities";
 import {
   factorySettingsSocket,
   factoryUpdatesSocket,
@@ -57,7 +58,8 @@ export function watchProjectSettings(listener: (frame: SessionUpdatesFrame) => v
 }
 
 function syncSettingsSocket(): void {
-  if (settingsWatchers > 0 && factorySettingsSocket.routesToProject()) {
+  const capable = getCachedServerInfo()?.factory_project_settings_changes === true;
+  if (settingsWatchers > 0 && capable && factorySettingsSocket.routesToProject()) {
     factorySettingsSocket.start();
   } else if (settingsWatchers === 0) {
     factorySettingsSocket.stop();

@@ -83,7 +83,7 @@ it("opts in to settings on the project route", () => {
 
 it("never sends the settings opt-in on the root route", () => {
   setFactoryUpdatesProject(null);
-  const root = new SessionUpdatesSocket("/v1/factory/updates", ["settings"]);
+  const root = new SessionUpdatesSocket("/v1/factory/updates");
   root.start();
   const ws = latestWs();
   expect(new URL(ws.url).pathname).toBe("/v1/factory/updates");
@@ -104,18 +104,27 @@ it("delivers settings_changed frames to subscribers", () => {
   unsubscribe();
 });
 
-it("drops the opt-in on the root fallback after three failed project opens", () => {
+it("keeps retrying the project route after failed opens and never dials the root route", () => {
   vi.useFakeTimers();
   setFactoryUpdatesProject("project-one");
   factorySettingsSocket.start();
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     const ws = latestWs();
     ws.onclose?.({ code: 1006, reason: "" } as CloseEvent);
     vi.advanceTimersByTime(10 * 60_000);
   }
-  const root = latestWs();
-  expect(new URL(root.url).pathname).toBe("/v1/factory/updates");
-  root.open();
-  expect(root.sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+  const retry = latestWs();
+  expect(new URL(retry.url).pathname).toBe("/v1/projects/project-one/factory/updates");
+  expect(
+    FakeWebSocket.instances.some((ws) => new URL(ws.url).pathname === "/v1/factory/updates"),
+  ).toBe(false);
+  expect(factorySettingsSocket.routesToProject()).toBe(true);
+});
+
+it("stays stopped without a project route", () => {
+  setFactoryUpdatesProject(null);
+  factorySettingsSocket.start();
+  expect(FakeWebSocket.instances).toHaveLength(0);
+  expect(factorySettingsSocket.isConnected()).toBe(false);
   expect(factorySettingsSocket.routesToProject()).toBe(false);
 });

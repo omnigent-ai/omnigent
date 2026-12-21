@@ -132,13 +132,16 @@ events), for the project's owner: the Space must be the owner's, published and n
 and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
 `home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
-Space; it never deletes it. An open board without a Home space re-reads the project's settings
-on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
-30 seconds without a reload. An owner's displayed board instead keeps a settings connection to
-its project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible.
-It re-reads settings on `settings_changed`, which the server sends on this server or another one
-(within the rescan interval), and once on each reconnect. While that connection is not live, or
-the route fell back to the root socket, the 30 s clock runs as before. Other viewers never opt in. Ticket writes push no frame yet: a board-level ticket frame, with cross-server detection, comes with the Space host (PR B). A shared project gets no Home space guidance from the Lead.
+Space; it never deletes it. An open board without a Home space re-reads the project's settings on
+its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
+seconds without a reload. An owner's displayed board instead keeps a settings connection to its
+project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible. It
+needs the `factory_project_settings_changes` capability; without it the 30 s clock runs. The
+connection re-reads settings on `settings_changed`, which the server sends for a settings write on
+this server or another one (within the rescan interval), and once on each reconnect. While the
+connection is not live (including while it retries the project route), the 30 s clock runs as
+before. Other viewers never opt in. Ticket writes don't push a project-level frame yet. A shared
+project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

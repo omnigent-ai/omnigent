@@ -797,6 +797,8 @@ class ProjectChangeScanner:
         self._members: dict[tuple[int, str], dict[SocketTickets, None]] = {}
         self._key_of: dict[SocketTickets, tuple[int, str]] = {}
         self._digests: dict[tuple[int, str], str] = {}
+        # Projects in turn: each pass takes from the front and moves them to the back.
+        self._turns: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._task: asyncio.Task[None] | None = None
 
     @property
@@ -816,9 +818,11 @@ class ProjectChangeScanner:
             if not members:
                 del self._members[current]
                 self._digests.pop(current, None)
+                self._turns.pop(current, None)
         if wanted is not None:
             self._key_of[tickets] = wanted
             self._members.setdefault(wanted, {})[tickets] = None
+            self._turns.setdefault(wanted, None)
         if not self._members:
             if self._task is not None:
                 self._task.cancel()
@@ -848,7 +852,13 @@ class ProjectChangeScanner:
         runtime = getattr(self._state, "factory", None)
         if runtime is None or not await asyncio.to_thread(runtime.may_be_enabled):
             return
-        for key in list(self._members)[:SWEEP_PROJECTS_PER_PASS]:
+        # Each pass takes the next projects in turn, so every project is read in turn.
+        taken: list[tuple[int, str]] = []
+        for _ in range(min(len(self._turns), SWEEP_PROJECTS_PER_PASS)):
+            key = next(iter(self._turns))
+            self._turns.move_to_end(key)
+            taken.append(key)
+        for key in taken:
             members = list(self._members.get(key, ()))
             if not members:
                 continue

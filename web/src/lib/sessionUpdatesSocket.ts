@@ -185,9 +185,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   // A restart and a rejected upgrade look alike. Retry on the root route with
   // the same watches and backoff, keeping the tab-sharing group project-specific.
   private get routedProjectId(): string | null {
-    return this.path === FACTORY_UPDATES_PATH && this.failedProjectOpens < MAX_FAILED_PROJECT_OPENS
-      ? factoryProjectId
-      : null;
+    // A settings socket has no root form, so it keeps retrying the project route.
+    const fallsBack =
+      this.failedProjectOpens >= MAX_FAILED_PROJECT_OPENS && this.changes.length === 0;
+    return this.path === FACTORY_UPDATES_PATH && !fallsBack ? factoryProjectId : null;
   }
 
   /** Open the connection (idempotent). */
@@ -195,6 +196,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (this.started) return;
     if (this.path === FACTORY_UPDATES_PATH && getCachedServerInfo()?.ticket_activity_push !== true)
       return;
+    // A settings socket never dials the root route, so with no project route it stays stopped.
+    if (this.changes.length > 0 && this.routedProjectId === null) return;
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);

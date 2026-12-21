@@ -87,7 +87,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
 export function useOwnerSettingsPush(projectId: string, enabled: boolean): boolean {
   const client = useQueryClient();
   const info = useServerInfo();
-  const capable = info !== "loading" && info.factory_project_updates === true;
+  const capable = info !== "loading" && info.factory_project_settings_changes === true;
   const watching = enabled && capable;
   const live = useSyncExternalStore(
     subscribeSettingsStatus,
