@@ -738,6 +738,34 @@ def test_default_chat_model_openrouter_requires_kimi_family() -> None:
     assert default_chat_model("openrouter", allowed_models={"openai/gpt-6"}) is None
 
 
+def test_default_chat_model_fireworks_ai_uses_nexus_auto() -> None:
+    """Fireworks defaults to Nexus Auto, available on every Nexus plan."""
+    assert default_chat_model("fireworks_ai") == "auto"
+
+
+def test_getenv_provider_api_key_prefers_fireworks_api_key_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``FIREWORKS_API_KEY`` wins over ``FIREWORKS_AI_API_KEY`` when both are set."""
+    from omnigent.onboarding.providers import getenv_provider_api_key
+
+    monkeypatch.setenv("FIREWORKS_API_KEY", "fw_from_alias")
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fw_from_canonical")
+    resolved = getenv_provider_api_key("fireworks_ai")
+    assert resolved == ("FIREWORKS_API_KEY", "fw_from_alias")
+
+
+def test_provider_for_env_var_recognizes_fireworks_aliases() -> None:
+    """UI adoption can recover the vendor from canonical and prefixed names."""
+    from omnigent.onboarding.providers import provider_for_env_var
+
+    assert provider_for_env_var("FIREWORKS_API_KEY") == "fireworks_ai"
+    assert provider_for_env_var("FIREWORKS_AI_API_KEY") == "fireworks_ai"
+    assert provider_for_env_var("OMNIGENT_FIREWORKS_API_KEY") == "fireworks_ai"
+    assert provider_for_env_var("OPENAI_API_KEY") == "openai"
+    assert provider_for_env_var("UNRELATED_API_KEY") is None
+
+
 def test_default_chat_model_without_catalog_is_none() -> None:
     """Offline onboarding asks for a model instead of using a source pin."""
     assert default_chat_model("xai") is None

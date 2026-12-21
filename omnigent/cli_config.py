@@ -698,6 +698,24 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         # ordinary detection again (e.g. re-adopts after a config self-heal).
         _clear_detection_dismissal(name)
 
+    elif kind == "nexus":
+        from omnigent.onboarding.configure_models import build_nexus_provider_entry
+        from omnigent.onboarding.nexus_auth import (
+            NEXUS_INSTALL_HINT,
+            nexus_executable,
+            nexus_login,
+        )
+
+        executable = nexus_executable()
+        if executable is None:
+            return f"✗ Nexus CLI not found — install with `{NEXUS_INSTALL_HINT}`"
+        console.print("  [dim]Using Nexus browser sign-in (nexus login if needed)…[/dim]")
+        if not nexus_login(executable=executable):
+            return "✗ Nexus login not completed — provider not added"
+        name = "nexus"
+        entry = build_nexus_provider_entry()
+        _clear_detection_dismissal(name)
+
     elif kind == "key":
         if chosen.provider is not None:
             provider = chosen.provider  # preset by the flat option (OpenAI/Anthropic/OpenRouter)
@@ -783,15 +801,22 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         if endpoint is not None:
             base_url = endpoint.base_url
             key_wire_api: str | None = endpoint.wire_api
+            key_wire_apis = endpoint.wire_apis
         else:
             base_url = default_base_url_for_family(family)
             key_wire_api = None
+            key_wire_apis = frozenset()
+        from omnigent.onboarding.configure_models import key_provider_models_for_wizard
+
+        models_map = key_provider_models_for_wizard(provider, default_model)
         entry = build_key_provider_entry(
             family=family,
             base_url=base_url,
             api_key_ref=api_key_ref,
-            default_model=default_model,
+            default_model=default_model if models_map is None else None,
             wire_api=key_wire_api,
+            wire_apis=key_wire_apis,
+            models=models_map,
         )
 
     elif kind == "subscription":

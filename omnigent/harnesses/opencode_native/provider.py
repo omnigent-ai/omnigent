@@ -89,7 +89,7 @@ def resolve_bound_opencode_gateway(
         resolve_bound_model,
         resolve_bound_provider,
     )
-    from omnigent.onboarding.provider_config import OPENAI_FAMILY
+    from omnigent.onboarding.provider_config import OPENAI_FAMILY, wire_api_for_harness
 
     config = load_runtime_inference_config()
     entry = resolve_bound_provider(config, "opencode-native", auth)
@@ -99,7 +99,7 @@ def resolve_bound_opencode_gateway(
     selected = resolve_bound_model(config, "opencode-native", model)
     if family is None or not selected:
         raise ValueError("OpenCode requires an OpenAI-compatible provider and a default model.")
-    if family.wire_api == "responses":
+    if wire_api_for_harness(family, "opencode-native") == "responses":
         raise ValueError("OpenCode's configured gateway must support the chat wire API.")
     token = model_catalog._resolve_bearer_token(
         model_catalog.ResolvedModelProvider(

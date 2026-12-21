@@ -315,6 +315,10 @@ class FamilyConfig:
     :param wire_api: Wire protocol for the ``openai`` family —
         ``"responses"`` or ``"chat"``. ``None`` lets the consuming harness
         pick its own default. Ignored for the ``anthropic`` family.
+    :param wire_apis: OpenAI wire protocols supported by the same endpoint.
+        Dual-wire gateways such as Fireworks Nexus can declare both so Codex
+        selects Responses while Pi and OpenCode select Chat Completions. Empty
+        preserves the single-``wire_api`` behavior.
     :param models: Map of role/tier to model id, with an optional
         ``default`` key consulted when the spec declares no model, e.g.
         ``{"default": "gpt-4o", "opus": "claude-opus-4"}``.
@@ -338,6 +342,7 @@ class FamilyConfig:
     api_key_ref: str | None = None
     auth_command: str | None = None
     wire_api: str | None = None
+    wire_apis: frozenset[str] = frozenset()
     models: dict[str, str] = field(default_factory=dict)
     pricing: ModelPricingConfig | None = None
     context_window: int | None = None
@@ -373,6 +378,46 @@ class FamilyConfig:
                 return current
             current = alias
         return model_id
+
+
+_RESPONSES_WIRE_HARNESSES = frozenset({"codex", "codex-native", "native-codex"})
+_CHAT_WIRE_HARNESSES = frozenset(
+    {
+        "pi",
+        "pi-native",
+        "native-pi",
+        "opencode",
+        "opencode-native",
+        "native-opencode",
+        "qwen",
+        "qwen-native",
+        "native-qwen",
+        "jcode",
+    }
+)
+
+
+def wire_api_for_harness(family: FamilyConfig, harness: str) -> str | None:
+    """Select a configured wire protocol for *harness*.
+
+    Most providers expose one protocol, so this returns ``family.wire_api``.
+    A dual-wire endpoint lists its capabilities in ``family.wire_apis``; a
+    harness with a documented protocol preference selects that capability
+    without changing the default seen by other consumers.
+
+    :param family: Resolved provider family.
+    :param harness: Harness id, including native aliases.
+    :returns: ``"responses"``, ``"chat"``, or ``None`` for harness defaulting.
+    """
+    canonical = canonicalize_harness(harness) or harness
+    preferred: str | None = None
+    if canonical in _RESPONSES_WIRE_HARNESSES:
+        preferred = RESPONSES_WIRE_API
+    elif canonical in _CHAT_WIRE_HARNESSES:
+        preferred = CHAT_WIRE_API
+    if preferred is not None and preferred in family.wire_apis:
+        return preferred
+    return family.wire_api
 
 
 @dataclass(frozen=True)
@@ -749,6 +794,32 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
                 code=ErrorCode.INVALID_INPUT,
             )
 
+    wire_apis_raw = raw.get("wire_apis")
+    wire_apis: frozenset[str] = frozenset()
+    if wire_apis_raw is not None:
+        if (
+            not isinstance(wire_apis_raw, list)
+            or not wire_apis_raw
+            or any(not isinstance(value, str) for value in wire_apis_raw)
+        ):
+            raise OmnigentError(
+                f"{prefix}.wire_apis must be a non-empty list of wire protocol names.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        invalid = sorted(set(wire_apis_raw) - set(_VALID_WIRE_API))
+        if invalid:
+            raise OmnigentError(
+                f"{prefix}.wire_apis contains unsupported values {invalid!r}; "
+                f"expected values from {_VALID_WIRE_API}.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        wire_apis = frozenset(wire_apis_raw)
+        if wire_api is not None and wire_api not in wire_apis:
+            raise OmnigentError(
+                f"{prefix}.wire_api {wire_api!r} must also appear in wire_apis.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
     models_raw = raw.get("models")
     models = (
         {str(k): str(v) for k, v in models_raw.items()} if isinstance(models_raw, dict) else {}
@@ -819,6 +890,7 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
         api_key_ref=api_key_ref,
         auth_command=auth_command,
         wire_api=wire_api,
+        wire_apis=wire_apis,
         models=models,
         pricing=pricing,
         context_window=context_window,

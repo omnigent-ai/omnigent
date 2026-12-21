@@ -67,6 +67,7 @@ from omnigent.onboarding.provider_config import (
     ProviderEntry,
     default_provider_for_harness,
     load_config,
+    wire_api_for_harness,
 )
 from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 from omnigent.util.reasoning_effort import (
@@ -1570,7 +1571,7 @@ def _inline_family_pi_provider(
         # Determine the API type based on family and wire_api setting.
         if family_name == "anthropic":
             api = "anthropic-messages"
-        elif family.wire_api == CHAT_WIRE_API:
+        elif wire_api_for_harness(family, "pi-native") == CHAT_WIRE_API:
             api = "openai-completions"
         else:
             api = "openai-responses"

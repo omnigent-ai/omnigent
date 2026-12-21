@@ -71,6 +71,7 @@ from omnigent.onboarding.provider_config import (
     harness_family,
     load_config,
     load_providers,
+    wire_api_for_harness,
 )
 from omnigent.onboarding.ucode_state import UcodeAgentState, read_ucode_state
 from omnigent.runtime import (
@@ -840,7 +841,8 @@ def _apply_provider_family(
         the family declares one), or if a Codex provider is configured for
         the unsupported Chat Completions wire API.
     """
-    if harness_type == "codex" and family.wire_api == CHAT_WIRE_API:
+    wire_api = wire_api_for_harness(family, harness_type)
+    if harness_type == "codex" and wire_api == CHAT_WIRE_API:
         raise OmnigentError(
             "The 'codex' harness requires an OpenAI Responses API endpoint, but "
             f"provider endpoint {family.base_url!r} is configured with "
@@ -864,7 +866,7 @@ def _apply_provider_family(
     if harness_type == "codex":
         # Codex defaults to the Responses wire API; OpenRouter-style
         # chat-only gateways set wire_api: chat. See codex_harness.py.
-        env["HARNESS_CODEX_WIRE_API"] = family.wire_api or RESPONSES_WIRE_API
+        env["HARNESS_CODEX_WIRE_API"] = wire_api or RESPONSES_WIRE_API
 
 
 def _apply_provider_to_openai_agents(env: dict[str, str], family: FamilyConfig) -> None:
@@ -988,8 +990,10 @@ def _apply_provider_to_pi(env: dict[str, str], entry: ProviderEntry) -> None:
     assert auth_source is not None  # base_urls non-empty ⇒ one family resolved
     env[_HARNESS_GATEWAY_FLAG["pi"]] = "true"
     env["HARNESS_PI_GATEWAY_BASE_URLS"] = json.dumps(base_urls, sort_keys=True)
-    if openai is not None and openai.wire_api is not None:
-        env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] = openai.wire_api
+    if openai is not None:
+        wire_api = wire_api_for_harness(openai, "pi")
+        if wire_api is not None:
+            env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] = wire_api
     env["HARNESS_PI_GATEWAY_HOST"] = _origin_of(next(iter(base_urls.values())))
     env["HARNESS_PI_GATEWAY_AUTH_COMMAND"] = _provider_auth_command(auth_source)
     # Model precedence: spec model > provider ``models.default`` > catalog
@@ -1655,7 +1659,7 @@ def _build_qwen_spawn_env(
         if (
             binding_for_harness(load_runtime_inference_config(), "qwen") is not None
             and family is not None
-            and family.wire_api == RESPONSES_WIRE_API
+            and wire_api_for_harness(family, "qwen") == RESPONSES_WIRE_API
         ):
             raise ValueError("Qwen's configured gateway must support the chat wire API.")
         configure_agent_harness_with_provider(env, provider, harness_type="qwen")
@@ -1798,7 +1802,7 @@ def _build_acp_cli_spawn_env(
             binding = binding_for_harness(config, harness)
             if family is None or not model:
                 raise ValueError("Jcode requires an OpenAI-compatible provider and default model.")
-            if family.wire_api == RESPONSES_WIRE_API:
+            if wire_api_for_harness(family, "jcode") == RESPONSES_WIRE_API:
                 raise ValueError("Jcode's configured gateway must support the chat wire API.")
             token = _resolve_bearer_token(
                 ResolvedModelProvider(

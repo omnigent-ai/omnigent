@@ -24,7 +24,12 @@ from omnigent.inference_config import (
 from omnigent.models import model_catalog
 from omnigent.models.model_catalog import ModelEntry, ResolvedModelProvider
 from omnigent.models.model_metadata import ModelCapability, ModelWireAPI
-from omnigent.onboarding.provider_config import ProviderEntry, load_providers, resolve_secret
+from omnigent.onboarding.provider_config import (
+    ProviderEntry,
+    load_providers,
+    resolve_secret,
+    wire_api_for_harness,
+)
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.databricks_identity import resolve_databricks_token
 
@@ -81,8 +86,8 @@ def _wire(provider: ProviderEntry, harness: str, model: str | None = None) -> Mo
     family = _family(provider, harness, model)
     if family == "anthropic":
         return ModelWireAPI.ANTHROPIC_MESSAGES
-    protocol = provider.families[family].wire_api
     canonical = canonicalize_harness(normalize_inference_harness(harness))
+    protocol = wire_api_for_harness(provider.families[family], canonical or harness)
     if canonical in {"codex", "codex-native"} and protocol == "chat":
         raise _invalid("Codex requires a Responses endpoint; configure wire_api: responses.")
     if canonical in {"opencode-native", "jcode", "qwen"}:
@@ -100,11 +105,18 @@ def _configured_wires(provider: ProviderEntry) -> set[ModelWireAPI]:
     if "anthropic" in provider.families:
         wires.add(ModelWireAPI.ANTHROPIC_MESSAGES)
     if "openai" in provider.families:
-        wires.add(
-            ModelWireAPI.OPENAI_CHAT
-            if provider.families["openai"].wire_api == "chat"
-            else ModelWireAPI.OPENAI_RESPONSES
-        )
+        family = provider.families["openai"]
+        if family.wire_apis:
+            wires.update(
+                ModelWireAPI.OPENAI_CHAT if wire == "chat" else ModelWireAPI.OPENAI_RESPONSES
+                for wire in family.wire_apis
+            )
+        else:
+            wires.add(
+                ModelWireAPI.OPENAI_CHAT
+                if family.wire_api == "chat"
+                else ModelWireAPI.OPENAI_RESPONSES
+            )
     return wires
 
 

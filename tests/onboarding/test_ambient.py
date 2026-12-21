@@ -35,6 +35,10 @@ _PROVIDER_ENV_VARS = [
     "OMNIGENT_OPENAI_BASE_URL",
     "OPENROUTER_API_KEY",
     "OMNIGENT_OPENROUTER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "OMNIGENT_FIREWORKS_API_KEY",
+    "FIREWORKS_AI_API_KEY",
+    "OMNIGENT_FIREWORKS_AI_API_KEY",
     "GEMINI_API_KEY",
     "OMNIGENT_GEMINI_API_KEY",
     "CLAUDE_CODE_USE_VERTEX",
@@ -65,6 +69,7 @@ def clean_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     for var in _PROVIDER_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(ambient, "_ollama_reachable", lambda: False)
+    monkeypatch.setattr(ambient, "nexus_login_detected", lambda: False)
     # Neutralize the macOS Keychain fallback by default (the file check already
     # sees no creds under the tmp HOME). The detected/absent tests override this.
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key: False)
@@ -78,6 +83,29 @@ def test_no_credentials_detected(clean_env) -> None:
     detection fabricated a provider with no backing signal.
     """
     assert detect_providers() == []
+
+
+def test_nexus_login_is_detected_before_fireworks_api_key(
+    clean_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nexus browser sign-in is preferred over the direct Fireworks fallback."""
+    monkeypatch.setattr(ambient, "nexus_login_detected", lambda: True)
+    monkeypatch.setenv("FIREWORKS_API_KEY", "fw-test")
+
+    assert detect_providers() == [
+        DetectedProvider(
+            name="nexus",
+            kind="key",
+            family="openai",
+            source="nexus CLI login",
+        ),
+        DetectedProvider(
+            name="fireworks_ai",
+            kind="key",
+            family="openai",
+            source="$FIREWORKS_API_KEY",
+        ),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -97,6 +125,12 @@ def test_no_credentials_detected(clean_env) -> None:
             "OPENROUTER_API_KEY",
             DetectedProvider(
                 name="openrouter", kind="key", family="openai", source="$OPENROUTER_API_KEY"
+            ),
+        ),
+        (
+            "FIREWORKS_API_KEY",
+            DetectedProvider(
+                name="fireworks_ai", kind="key", family="openai", source="$FIREWORKS_API_KEY"
             ),
         ),
         (

@@ -1345,6 +1345,42 @@ def test_openai_responses_wire_api_explicit() -> None:
     assert provider.model == "gpt-4o"
 
 
+def test_dual_wire_nexus_uses_chat_and_curated_models() -> None:
+    """Native Pi selects Nexus Chat Completions and keeps the model shortlist."""
+    config = {
+        "providers": {
+            "fireworks_ai": {
+                "kind": "key",
+                "default": True,
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "auth_command": "/usr/bin/nexus --home /tmp/home key export --stored-only",
+                    "wire_api": "responses",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {
+                        "default": "auto",
+                        "glm": "glm-latest",
+                        "kimi": "kimi-latest",
+                    },
+                },
+            }
+        }
+    }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.api == "openai-completions"
+    assert provider.model == "auto"
+    assert provider.api_key == "!/usr/bin/nexus --home /tmp/home key export --stored-only"
+    assert provider.curated_models is True
+    assert [entry["id"] for entry in provider.extra_models] == [
+        "auto",
+        "glm-latest",
+        "kimi-latest",
+    ]
+
+
 def _cli_config_databricks_config() -> dict[str, object]:
     """A config whose default is a cli-config Databricks gateway (openai surface)."""
     return {

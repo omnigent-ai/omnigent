@@ -317,6 +317,21 @@ def test_opencode_uses_bound_gateway_and_exact_model() -> None:
     assert gateway.model_ids == ("model-a", "databricks-literal/model-b")
 
 
+def test_opencode_dual_wire_nexus_binding_uses_chat() -> None:
+    """A Responses-default dual-wire provider still serves OpenCode chat."""
+    profile = _profile()
+    openai = profile["providers"]["bifrost"]["openai"]
+    openai["wire_api"] = "responses"
+    openai["wire_apis"] = ["responses", "chat"]
+
+    with inference_config_scope(profile):
+        gateway = resolve_bound_opencode_gateway(model=None)
+
+    assert gateway is not None
+    assert gateway.base_url == "https://bifrost.example/v1"
+    assert gateway.model_id == "model-a"
+
+
 def test_bound_qwen_rejects_a_responses_only_endpoint() -> None:
     from omnigent.runtime.workflow import _build_qwen_spawn_env
 
@@ -336,6 +351,32 @@ def test_bound_qwen_rejects_a_responses_only_endpoint() -> None:
     }
     with inference_config_scope(profile), pytest.raises(ValueError, match="chat wire API"):
         _build_qwen_spawn_env(_spec("qwen"))
+
+
+def test_bound_qwen_accepts_a_dual_wire_endpoint() -> None:
+    """Qwen selects chat from a dual-wire Nexus-style provider."""
+    from omnigent.runtime.workflow import _build_qwen_spawn_env
+
+    profile = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "api_key_ref": "env:BIFROST_TEST_KEY",
+                    "wire_api": "responses",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {"default": "auto"},
+                },
+            }
+        },
+        "inference": {"harnesses": {"qwen": {"provider": "gateway"}}},
+    }
+    with inference_config_scope(profile):
+        env = _build_qwen_spawn_env(_spec("qwen"))
+
+    assert env["HARNESS_QWEN_GATEWAY_BASE_URL"] == "https://api.fireworks.ai/inference/v1"
+    assert env["HARNESS_QWEN_MODEL"] == "auto"
 
 
 def test_jcode_binding_avoids_connect_and_isolates_session_config(

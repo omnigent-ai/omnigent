@@ -45,6 +45,20 @@ def test_resolve_reads_api_key_from_omnigent_prefixed_env(
     assert selection.credentials["api_key"] == "sk-prefixed"
 
 
+def test_resolve_fireworks_reads_standard_env_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fireworks accepts the standard ``FIREWORKS_API_KEY`` used by Nexus."""
+    monkeypatch.delenv("FIREWORKS_AI_API_KEY", raising=False)
+    monkeypatch.setenv("FIREWORKS_API_KEY", "fw-test")
+
+    selection = resolve_provider_from_model("fireworks_ai/auto")
+
+    assert selection.provider == "fireworks_ai"
+    assert selection.model == "fireworks_ai/auto"
+    assert selection.credentials == {"api_key": "fw-test"}
+
+
 def test_resolve_missing_env_var_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

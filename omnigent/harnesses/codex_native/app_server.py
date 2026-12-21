@@ -3664,6 +3664,7 @@ def _codex_provider_launch(entry: ProviderEntry, model: str | None) -> NativeCod
         KEY_KIND,
         LOCAL_KIND,
         OPENAI_FAMILY,
+        wire_api_for_harness,
     )
 
     if entry.kind == DATABRICKS_KIND:
@@ -3708,7 +3709,7 @@ def _codex_provider_launch(entry: ProviderEntry, model: str | None) -> NativeCod
         model=pinned,
         base_url=family.base_url,
         auth_command=auth_command,
-        wire_api=family.wire_api or "responses",
+        wire_api=wire_api_for_harness(family, "codex-native") or "responses",
     )
     return NativeCodexLaunch(
         config_overrides=overrides,

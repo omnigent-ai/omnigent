@@ -26,10 +26,13 @@ from omnigent.onboarding.ambient import DetectedProvider, detect_providers
 from omnigent.onboarding.configure_models import (
     build_cli_config_provider_entry,
     build_key_provider_entry,
+    build_nexus_provider_entry,
     build_subscription_provider_entry,
     default_base_url_for_family,
     key_provider_endpoint,
+    key_provider_models_for_wizard,
 )
+from omnigent.onboarding.nexus_auth import NEXUS_PROVIDER
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
     GEMINI_FAMILY,
@@ -149,6 +152,8 @@ def _synthesize_entry(det: DetectedProvider) -> dict[str, object] | None:
         return None
 
     if det.kind == "key":
+        if det.name == NEXUS_PROVIDER:
+            return build_nexus_provider_entry()
         # ``det.source`` is the ``$VAR`` reference; persist it as an
         # ``env:`` ref so the entry tracks the live environment variable.
         env_var = det.source[1:] if det.source.startswith("$") else det.source
@@ -160,10 +165,12 @@ def _synthesize_entry(det: DetectedProvider) -> dict[str, object] | None:
         default_model: str | None = None
         if vendor is not None:
             # A third-party OpenAI-compatible vendor (OpenRouter, …): its
-            # OWN base_url + Chat wire, not api.openai.com.
+            # OWN base_url + configured wire, not api.openai.com.
             base_url, wire_api = vendor.base_url, vendor.wire_api
+            wire_apis = vendor.wire_apis
         else:
             base_url, wire_api = default_base_url_for_family(det.family), None
+            wire_apis = frozenset()
             # An ``OPENAI_API_KEY`` detection honors a companion
             # ``OPENAI_BASE_URL`` (the same convention the OpenAI SDK reads,
             # matching the interactive wizard / non-interactive onboarding /
@@ -196,8 +203,15 @@ def _synthesize_entry(det: DetectedProvider) -> dict[str, object] | None:
                 env_model = getenv_nonempty_with_omnigent_prefix("ANTHROPIC_MODEL")
                 if env_model is not None:
                     default_model = env_model[1]
+        models_map = key_provider_models_for_wizard(det.name, default_model)
         return build_key_provider_entry(
-            det.family, base_url, api_key_ref, default_model, wire_api=wire_api
+            det.family,
+            base_url,
+            api_key_ref,
+            default_model if models_map is None else None,
+            wire_api=wire_api,
+            wire_apis=wire_apis,
+            models=models_map,
         )
 
     if det.kind == "local":

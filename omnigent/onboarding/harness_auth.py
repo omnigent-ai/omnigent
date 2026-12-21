@@ -30,6 +30,8 @@ from omnigent.onboarding.configure_models import (
     build_gateway_provider_entry,
     build_key_provider_entry,
     default_base_url_for_family,
+    key_provider_endpoint,
+    key_provider_models_for_wizard,
 )
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
@@ -334,12 +336,28 @@ def adopt_env_credential(*, family: str, env_var: str) -> StoreCredentialResult:
     if env_var not in os.environ:
         return StoreCredentialResult(False, None, f"{env_var} is not set on this host")
 
-    name = family
+    from omnigent.onboarding.providers import provider_for_env_var
+
+    provider = provider_for_env_var(env_var)
+    endpoint = key_provider_endpoint(provider) if provider is not None else None
+    if endpoint is not None:
+        base_url = endpoint.base_url
+        wire_api = endpoint.wire_api
+        wire_apis = endpoint.wire_apis
+    else:
+        base_url = default_base_url_for_family(family)
+        wire_api = None
+        wire_apis = frozenset()
+    models = key_provider_models_for_wizard(provider, None) if provider is not None else None
+    name = provider or family
     entry = build_key_provider_entry(
         family=family,
-        base_url=default_base_url_for_family(family),
+        base_url=base_url,
         api_key_ref=f"env:{env_var.strip()}",
         default_model=None,
+        wire_api=wire_api,
+        wire_apis=wire_apis,
+        models=models,
     )
     _load, _save = _config_writer()
     try:
