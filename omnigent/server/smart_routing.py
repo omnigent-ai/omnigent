@@ -265,6 +265,49 @@ class RoutingClient(Protocol):
         ...
 
 
+@dataclass
+class NexusAutoRoutingClient:
+    """Route only the harness; leave the model to Nexus Auto.
+
+    The optional judge may choose among the offered harnesses, but its model
+    verdict is intentionally discarded. When no judge is configured (or its
+    answer is outside the eligible set), the deterministic fallback picks an
+    eligible harness without credentials or an external routing call.
+    """
+
+    delegate: RoutingClient | None = None
+    last_error: str | None = None
+
+    async def route(
+        self,
+        message: str,
+        available_models: dict[str, list[str]],
+    ) -> RoutingResult | None:
+        eligible = tuple(available_models)
+        if not eligible:
+            return None
+        harness: str | None = None
+        if self.delegate is not None and message:
+            try:
+                judged = await self.delegate.route(message, available_models)
+            except Exception as exc:  # noqa: BLE001 - Nexus Auto still needs a harness
+                self.last_error = failure_detail(exc)
+            else:
+                if judged is not None and judged.harness in available_models:
+                    harness = judged.harness
+                elif judged is None:
+                    self.last_error = getattr(self.delegate, "last_error", None)
+        if harness is None:
+            harness = next(
+                candidate for candidate in ("codex-native", "pi-native") if candidate in eligible
+            )
+        return RoutingResult(
+            model="auto",
+            rationale=(f"Omnigent selected {harness}; Nexus Auto selects its model downstream."),
+            harness=harness,
+        )
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 

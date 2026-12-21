@@ -65,3 +65,17 @@ omnigent pi
 ```
 
 Web UI (when the dev host is running): http://localhost:6767
+
+## Automatic harness and model routing
+
+With Nexus as the default OpenAI provider, Omnigent can choose an eligible
+harness (`codex-native` or `pi-native`) and send model id `auto` to Nexus. Nexus
+then chooses the concrete downstream model. The routing chip reports this as
+`nexus-auto`, separate from Nexus's model choice. Claude is not a Nexus Auto
+harness.
+
+Automatic routing needs Nexus configured on the host that runs the harness. If
+the optional judge is unavailable, Omnigent falls back deterministically to an
+eligible ready harness; it never invents a model id or credential. Keep a pinned
+harness or model by selecting Codex, Pi, `glm-latest`, or `kimi-latest` instead
+of automatic.

@@ -24,6 +24,11 @@ def test_auth_command_is_home_scoped_and_shell_safe() -> None:
     assert command == ("'/opt/Nexus CLI/nexus' --home '/tmp/Test Home' key export --stored-only")
 
 
+def test_default_auth_command_follows_the_execution_host() -> None:
+    """The configured command runs PATH's nexus in the host's own home."""
+    assert nexus_auth.nexus_auth_command() == "nexus key export --stored-only"
+
+
 def test_login_detected_reads_nexus_status(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[list[str]] = []
 

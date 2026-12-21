@@ -159,6 +159,7 @@ _RECONNECT_BINDING_BATCH_SIZE = 128
 class SmartRoutingSourcesInfo(BaseModel):
     external: bool
     oss: bool
+    nexus_auto: bool
 
 
 class BrandingLogosInfo(BaseModel):
@@ -3086,12 +3087,16 @@ def create_app(
         try:
             from omnigent.runtime._globals import _caps
             from omnigent.server.routing_backend import routing_available, routing_sources
+            from omnigent.server.nexus_routing import nexus_auto_harnesses
 
             smart_routing_enabled = routing_available(_caps)
             smart_routing_sources = routing_sources(_caps)
+            if nexus_auto_harnesses(("codex-native", "pi-native")):
+                smart_routing_enabled = True
+                smart_routing_sources = {key: key == "nexus_auto" for key in smart_routing_sources}
         except ImportError:
             smart_routing_enabled = False
-            smart_routing_sources = {"external": False, "oss": False}
+            smart_routing_sources = {"external": False, "oss": False, "nexus_auto": False}
         # The immutable feature snapshot is shared by capability
         # advertisement and route enforcement, so frontend and backend cannot
         # disagree during a process lifetime.

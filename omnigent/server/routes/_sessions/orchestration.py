@@ -10299,7 +10299,19 @@ async def _resolve_fixed_native_model_routing(
     :raises HTTPException: 404 if ``host_id`` is unknown, 403 if it belongs
         to another user.
     """
+    from omnigent.server.nexus_routing import NEXUS_AUTO_MODEL, nexus_auto_harnesses
     from omnigent.server.smart_routing import models_in_family, route_session_harness
+
+    if harness in nexus_auto_harnesses((harness,)):
+        return (
+            NEXUS_AUTO_MODEL,
+            {
+                "model": NEXUS_AUTO_MODEL,
+                "rationale": "Nexus Auto selects this pinned harness's model downstream.",
+                "router_source": "nexus-auto",
+            },
+            None,
+        )
 
     host = await _routing_host_for_create(body, request, user_id)
     # Off the gateway the built-in judge answers, and the static table's
@@ -10366,8 +10378,14 @@ async def _resolve_native_smart_routing(
     :raises HTTPException: 404 if ``host_id`` is unknown, 403 if it belongs
         to another user.
     """
+    from omnigent.server.nexus_routing import (
+        NEXUS_AUTO_MODEL,
+        nexus_auto_harnesses,
+        nexus_launch_model,
+    )
     from omnigent.server.smart_routing import (
         AUTO_NATIVE_ROUTING_HARNESSES,
+        NexusAutoRoutingClient,
         models_in_family,
         route_session_harness,
     )
@@ -10385,6 +10403,47 @@ async def _resolve_native_smart_routing(
     installed = _installed_native_harnesses(host)
     if not installed:
         return None, None, None, "No native CLI is installed on this host."
+
+    nexus_candidates = nexus_auto_harnesses(installed)
+    if nexus_candidates:
+        catalog = await _pre_session_model_catalog(request, host, nexus_candidates)
+        offered: dict[str, list[str]] = {}
+        for candidate in nexus_candidates:
+            candidate_models = catalog.get(candidate, ())
+            offered[candidate] = [
+                model_id
+                for model_id in candidate_models
+                if model_id == NEXUS_AUTO_MODEL or models_in_family(candidate, [model_id])
+            ] or [NEXUS_AUTO_MODEL]
+        from omnigent.runtime._globals import _caps
+        from omnigent.server.routing_backend import backends_from_caps
+
+        backends = backends_from_caps(_caps)
+        router = NexusAutoRoutingClient(delegate=backends.local)
+        result = await router.route(body.smart_routing_message or "", offered)
+        if result is None or result.harness not in offered:
+            return (
+                None,
+                None,
+                None,
+                "No eligible Nexus Auto harness is available on this host.",
+            )
+        pinned_model = getattr(body, "model_override", None)
+        model = nexus_launch_model(pinned_model)
+        rationale = result.rationale
+        if pinned_model not in (None, NEXUS_AUTO_MODEL):
+            rationale = f"{rationale} Model {pinned_model} was pinned explicitly."
+        native_agent = native_coding_agent_for_harness(result.harness)
+        return (
+            native_agent.agent_name if native_agent is not None else None,
+            model,
+            {
+                "model": model,
+                "rationale": rationale,
+                "router_source": "nexus-auto",
+            },
+            None,
+        )
 
     # Choosing BETWEEN native panes belongs to the workspace router: its menu is
     # what ranks two CLIs against one task, and the pick is baked into the

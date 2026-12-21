@@ -30,7 +30,7 @@ _logger = logging.getLogger(__name__)
 
 #: Which router produced a decision. ``"databricks-aigw"`` is the external
 #: ``task_v1`` service; ``"oss-llm"`` is the built-in judge.
-RouterSource = Literal["databricks-aigw", "oss-llm"]
+RouterSource = Literal["databricks-aigw", "oss-llm", "nexus-auto"]
 
 
 @dataclass(frozen=True)
@@ -107,7 +107,10 @@ def select_router(
     if gateway_backed and external is not None:
         return RouterChoice(client=external, source="databricks-aigw")
     if backends.local is not None:
-        return RouterChoice(client=backends.local, source="oss-llm")
+        from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+        source = "nexus-auto" if isinstance(backends.local, NexusAutoRoutingClient) else "oss-llm"
+        return RouterChoice(client=backends.local, source=source)
     return None
 
 
@@ -279,9 +282,13 @@ def routing_sources(caps: Any) -> dict[str, bool]:  # type: ignore[explicit-any]
         (or a managed factory that will supply one).
     """
     backends = backends_from_caps(caps)
+    from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+    nexus_auto = isinstance(backends.local, NexusAutoRoutingClient)
     return {
         "external": usable_external(backends) is not None,
-        "oss": backends.local is not None or _managed_llm_capability(caps),
+        "oss": (backends.local is not None or _managed_llm_capability(caps)) and not nexus_auto,
+        "nexus_auto": nexus_auto,
     }
 
 

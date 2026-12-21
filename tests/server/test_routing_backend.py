@@ -168,6 +168,22 @@ def test_backends_from_caps_derives_an_unknown_client_as_the_oss_judge() -> None
     assert (backends.external, backends.local) == (None, _LOCAL)
 
 
+def test_select_router_names_the_nexus_auto_source() -> None:
+    from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+    client = NexusAutoRoutingClient()
+    choice = select_router(RoutingBackends(local=client), gateway_backed=False)
+    assert choice is not None
+    assert (choice.client, choice.source) == (client, "nexus-auto")
+    caps = _caps(
+        routing_backends=RoutingBackends(local=client),
+        routing_client=None,
+        policy_llm_connection_factory=None,
+    )
+    assert routing_sources(caps) == {"external": False, "oss": False, "nexus_auto": True}
+    assert routing_available(caps) is True
+
+
 def test_backends_from_caps_yields_an_empty_pair_when_nothing_is_configured() -> None:
     assert backends_from_caps(None) == RoutingBackends()
     caps: Any = SimpleNamespace(routing_backends=None, routing_client=None)
@@ -197,7 +213,7 @@ def test_routing_available_from_the_backends_pair_alone() -> None:
         policy_llm_connection_factory=None,
     )
     assert routing_available(caps) is True
-    assert routing_sources(caps) == {"external": True, "oss": False}
+    assert routing_sources(caps) == {"external": True, "oss": False, "nexus_auto": False}
 
 
 def test_routing_available_from_a_local_only_backends_pair() -> None:
@@ -207,7 +223,7 @@ def test_routing_available_from_a_local_only_backends_pair() -> None:
         policy_llm_connection_factory=None,
     )
     assert routing_available(caps) is True
-    assert routing_sources(caps) == {"external": False, "oss": True}
+    assert routing_sources(caps) == {"external": False, "oss": True, "nexus_auto": False}
 
 
 def test_routing_available_from_the_managed_policy_llm_factory() -> None:
@@ -218,13 +234,13 @@ def test_routing_available_from_the_managed_policy_llm_factory() -> None:
         policy_llm_connection_factory=lambda: None,
     )
     assert routing_available(caps) is True
-    assert routing_sources(caps) == {"external": False, "oss": True}
+    assert routing_sources(caps) == {"external": False, "oss": True, "nexus_auto": False}
 
 
 def test_routing_available_from_a_legacy_single_client() -> None:
     caps = _caps(routing_backends=None, routing_client=_LOCAL, policy_llm_connection_factory=None)
     assert routing_available(caps) is True
-    assert routing_sources(caps) == {"external": False, "oss": True}
+    assert routing_sources(caps) == {"external": False, "oss": True, "nexus_auto": False}
 
 
 @pytest.mark.parametrize(
@@ -241,7 +257,7 @@ def test_routing_available_from_a_legacy_single_client() -> None:
 )
 def test_routing_unavailable_when_nothing_is_configured(caps: Any) -> None:
     assert routing_available(caps) is False
-    assert routing_sources(caps) == {"external": False, "oss": False}
+    assert routing_sources(caps) == {"external": False, "oss": False, "nexus_auto": False}
 
 
 @pytest.mark.parametrize(
@@ -295,7 +311,7 @@ def test_routing_sources_stops_advertising_a_tripped_router() -> None:
         routing_client=None,
         policy_llm_connection_factory=None,
     )
-    assert routing_sources(caps) == {"external": False, "oss": True}
+    assert routing_sources(caps) == {"external": False, "oss": True, "nexus_auto": False}
     assert routing_available(caps) is True
 
 

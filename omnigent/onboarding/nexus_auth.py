@@ -14,6 +14,7 @@ from pathlib import Path
 NEXUS_PROVIDER = "nexus"
 NEXUS_KIND = "nexus"
 NEXUS_INSTALL_HINT = "curl -fsSL https://nexus.fireworks.ai/install.sh | bash"
+AUTH_COMMAND = "nexus key export --stored-only"
 
 _STATUS_CACHE: dict[tuple[str, str], float] = {}
 _STATUS_CACHE_TTL_S = 60.0
@@ -29,7 +30,13 @@ def nexus_executable() -> str | None:
 
 
 def nexus_auth_command(*, executable: str | None = None, home: str | None = None) -> str:
-    """Return a shell command that prints the stored Nexus credential."""
+    """Return a shell command that prints the stored Nexus credential.
+
+    With no explicit path, use PATH and the host's own Nexus home so the same
+    portable command can run wherever the harness executes.
+    """
+    if executable is None and home is None:
+        return AUTH_COMMAND
     binary = executable or nexus_executable() or "nexus"
     return shlex.join([binary, "--home", _home(home), "key", "export", "--stored-only"])
 

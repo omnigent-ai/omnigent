@@ -17,6 +17,10 @@ implements them separately, so a fix for one harness does not reach the others.
   host has not configured can be hidden from the picker.
 - `model-and-effort`: the harness's own model catalog, and reasoning effort where
   the harness declares it. The web picker should offer what the CLI offers.
+- `nexus-auto-routing`: with Fireworks Nexus as the harness default, Omnigent
+  picks a ready Codex or Pi terminal and passes Nexus model `auto`. The chip
+  distinguishes Omnigent's harness pick (`nexus-auto`) from Nexus's downstream
+  model choice. Pinned harnesses and models bypass this behavior.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
