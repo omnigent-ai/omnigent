@@ -872,7 +872,13 @@ async def _write_read_state(
             except Exception:  # noqa: BLE001 - the write is kept in memory
                 _logger.warning("Could not store session read state", exc_info=True)
                 return revision
-            return revision if stored is None else stored
+            if stored is None:
+                return revision
+            revisions = _read_state_revision.get(session_id, {})
+            if key[0] in revisions:
+                # The next write here must outrank the revision storage acknowledged.
+                revisions[key[0]] = max(revisions[key[0]], stored)
+            return stored
     finally:
         write_lock.writers -= 1
         if not write_lock.writers:

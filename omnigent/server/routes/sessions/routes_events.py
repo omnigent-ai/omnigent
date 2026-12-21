@@ -5532,12 +5532,10 @@ def register_events_routes(
         # while the session exists (the extension only pushes on start), so a
         # deleted session would otherwise leak its entry for the process life.
         _pushed_model_options_cache.pop(session_id, None)
-        # Drop the deleted sessions' per-user read-state from every user's
+        # Drop the deleted session's per-user read-state from every user's
         # caches so they don't accumulate orphan entries for the process
         # lifetime.
-        for deleted_id in (session_id, *descendant_ids):
-            _prune_session_read_state(deleted_id)
-        await _delete_stored_read_state(conversation_store, [session_id, *descendant_ids])
+        _prune_session_read_state(session_id)
         # Same for the tracker's entry — a deleted session's launch can
         # never be rendezvoused again (access checks 404 first), so a
         # retained failure is dead weight. ``finish`` also settles a
@@ -5583,4 +5581,5 @@ def register_events_routes(
             )
         except Exception:
             pass
+        await _delete_stored_read_state(conversation_store, [session_id, *descendant_ids])
         return ConversationDeleted(id=session_id)

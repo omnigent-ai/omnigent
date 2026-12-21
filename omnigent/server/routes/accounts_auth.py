@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from omnigent.db.account_authority import bind_account_authority, target_account_scope
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, to_thread_joined
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.admin_list import AdminList, promote_if_listed
 from omnigent.server.auth import (
@@ -842,7 +842,10 @@ def create_accounts_auth_router(
                 for t in await asyncio.to_thread(scheduled_task_store.list, owner_user_id=user_id)
             ]
 
-        result = account_store.delete_user(user_id)
+        deleting = asyncio.ensure_future(asyncio.to_thread(account_store.delete_user, user_id))
+        # Finished despite cancellation, so the revocations below still run.
+        await await_cleanup_task(deleting)
+        result = deleting.result()
         if result is None:
             return JSONResponse(status_code=404, content={"error": "not found"})
         if result is False:

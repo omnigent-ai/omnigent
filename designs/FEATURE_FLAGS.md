@@ -213,7 +213,12 @@ enable while older replicas still serve:
 - Account deletion and re-registration remove the account's rows in batches of
   100, with the flag on or off. Reads skip rows written before the reader's
   registration, so an account deleted or registered on an older replica, or
-  whose cleanup failed, never inherits them.
+  whose cleanup failed, does not inherit them.
+- Registration times have one-second resolution. When that cleanup did not run,
+  a row the deleted account wrote in the second of the name's re-registration
+  (or later, by a replica whose clock runs ahead) is still served to the new
+  account, and other replicas can skip the new account's writes from that second.
+  Closing this needs a registration identity column on `session_read_states`.
 
 To roll back, turn the flag off; read state returns to each replica's memory and
 the rows stay. Turned on again, a replica serves the stored value for each session

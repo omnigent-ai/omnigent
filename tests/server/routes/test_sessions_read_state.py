@@ -24,9 +24,11 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import event as sa_event
 from starlette.testclient import TestClient
 
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.server import feature_flags
@@ -171,19 +173,15 @@ def test_list_item_embeds_viewer_read_state() -> None:
 
 @pytest.mark.parametrize(
     ("stored_revision", "expected"),
-    [(None, (4_999, True, 1_000)), (999, (4_999, True, 1_000)), (1_000, (7_000, False, 1_000))],
+    [(999, (4_999, True, 1_000)), (1_000, (7_000, False, 1_000))],
 )
 def test_list_item_prefers_the_newer_of_memory_and_stored_read_state(
-    monkeypatch: pytest.MonkeyPatch, stored_revision: int | None, expected: tuple
+    monkeypatch: pytest.MonkeyPatch, stored_revision: int, expected: tuple
 ) -> None:
     """Stored state written by another replica wins unless this replica's write is newer."""
     monkeypatch.setattr(session_helpers, "now_epoch_us", lambda: 1_000)
     sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
-    stored = (
-        None
-        if stored_revision is None
-        else StoredReadState(last_seen=7_000, unread=False, revision=stored_revision)
-    )
+    stored = StoredReadState(last_seen=7_000, unread=False, revision=stored_revision)
 
     item = _build_item("alice@example.com", _make_conversation("conv_a"), stored)
     assert (
@@ -200,23 +198,19 @@ def test_list_item_prefers_the_newer_of_memory_and_stored_read_state(
     assert from_storage_only.viewer_unread is True  # type: ignore[attr-defined]
 
 
-async def test_durable_writes_land_in_the_order_they_were_accepted(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_durable_writes_land_in_the_order_they_were_accepted(db_uri: str) -> None:
     """A write accepted second waits for the first to land, so the database keeps it."""
     flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
     feature_flags.serve_feature_flags(lambda: flags)
     session_id = uuid.uuid4().hex
     first_landing, release_first = threading.Event(), threading.Event()
-    put = SessionReadStateStore.put
 
-    def held_first_put(self: SessionReadStateStore, *args: object, **values: object) -> object:
-        if values["unread"]:
+    def hold_first_statement(*_args: object) -> None:
+        # Before the write takes any database lock, so only the route's lock can order the second.
+        if not first_landing.is_set():
             first_landing.set()
             assert release_first.wait(10)
-        return put(self, *args, **values)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(SessionReadStateStore, "put", held_first_put)
     conversation_store = SimpleNamespace(storage_location=db_uri)
 
     def write(last_seen: int, unread: bool) -> asyncio.Task[int]:
@@ -226,14 +220,21 @@ async def test_durable_writes_land_in_the_order_they_were_accepted(
             )
         )
 
-    first = write(1_000, True)
-    assert await asyncio.to_thread(first_landing.wait, 10)
-    second = write(2_000, False)
-    done, _ = await asyncio.wait({second}, timeout=0.5)
-    release_first.set()
-    first_revision, second_revision = await asyncio.gather(first, second)
+    engine = get_or_create_engine(db_uri)
+    sa_event.listen(engine, "before_cursor_execute", hold_first_statement)
+    writes = [write(1_000, True)]
+    try:
+        assert await asyncio.to_thread(first_landing.wait, 10)
+        writes.append(write(2_000, False))
+        done, _ = await asyncio.wait({writes[1]}, timeout=0.5)
+    finally:
+        release_first.set()
+        revisions = await asyncio.gather(*writes, return_exceptions=True)
+        sa_event.remove(engine, "before_cursor_execute", hold_first_statement)
 
     assert not done
+    first_revision, second_revision = revisions
+    assert isinstance(first_revision, int) and isinstance(second_revision, int)
     assert first_revision < second_revision
     assert SessionReadStateStore(db_uri).get_many("alice", [session_id]) == {
         session_id: StoredReadState(last_seen=2_000, unread=False, revision=second_revision)

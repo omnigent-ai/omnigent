@@ -34,8 +34,10 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event as sa_event
 
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.server.accounts_bootstrap import (
     bootstrap_admin,
     resolve_admin_username,
@@ -1979,13 +1981,13 @@ def test_admin_reset_returns_new_plaintext_once(
     assert good.status_code == 200
 
 
-def test_admin_can_delete_normal_member(accounts_app: TestClient) -> None:
+def test_admin_can_delete_normal_member(accounts_app: TestClient, db_uri: str) -> None:
     """Admin DELETE /auth/users/{id} succeeds and removes the user.
 
     The refusal paths (self-delete, bootstrap-admin) are tested
     above; this is the positive path — confirms the route + the
     store's ``delete_user`` actually drop the row and the user
-    no longer appears in the listing.
+    no longer appears in the listing, with its SQL kept off the event loop.
     """
     admin = _login(accounts_app, "admin", "admin-pw-12345")
     invite = admin.post("/auth/invite", json={}).json()["token"]
@@ -2000,9 +2002,26 @@ def test_admin_can_delete_normal_member(accounts_app: TestClient) -> None:
     # Pre-condition: alice in the list.
     pre = admin.get("/auth/users").json()
     assert "alice" in {u["id"] for u in pre["users"]}
+    on_event_loop: list[bool] = []
 
-    resp = admin.delete("/auth/users/alice")
+    def record(_conn, _cursor, statement: str, *_args: object) -> None:
+        if "session_read_states" in statement:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                on_event_loop.append(False)
+            else:
+                on_event_loop.append(True)
+
+    engine = get_or_create_engine(db_uri)
+    sa_event.listen(engine, "before_cursor_execute", record)
+    try:
+        resp = admin.delete("/auth/users/alice")
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", record)
     assert resp.status_code == 204, resp.text
+    assert on_event_loop
+    assert not any(on_event_loop)
 
     post = admin.get("/auth/users").json()
     assert "alice" not in {u["id"] for u in post["users"]}

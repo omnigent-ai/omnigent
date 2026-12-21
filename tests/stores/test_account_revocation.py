@@ -2918,31 +2918,40 @@ def test_deletion_removes_read_state_only_for_user_in_workspace(
 
 
 def test_a_reregistered_name_never_reads_read_state_its_deleted_account_left(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str,
 ) -> None:
     """Rows an older replica's deletion left behind stay hidden from the next account."""
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlSessionReadState, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
     from omnigent.stores.session_read_state_store import SessionReadStateStore, StoredReadState
 
     accounts = SqlAlchemyAccountStore(db_uri)
     read_states = SessionReadStateStore(db_uri)
     left_over, rewritten = uuid.uuid4().hex, uuid.uuid4().hex
-    first = accounts.create_user_with_password("alice", "test-password-hash")
-    assert first.created_at is not None
-    for session_id in (left_over, rewritten):
-        read_states.put(
-            "alice",
-            session_id,
-            last_seen=1,
-            unread=True,
-            revision=first.created_at * 1_000_000 + 999_999,
-        )
-    monkeypatch.setattr(accounts, "_delete_deleted_read_states", lambda user_id: None)
+    accounts.create_user_with_password("alice", "test-password-hash")
     assert accounts.delete_user("alice") is True
-
     second = accounts.create_user_with_password("alice", "test-password-hash")
     assert second.created_at is not None
-    assert read_states.get_many("alice", [left_over, rewritten]) == {}
     registered_at_us = second.created_at * 1_000_000
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            insert(SqlSessionReadState),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "user_id": "alice",
+                    "session_id": session_id,
+                    "last_seen": 1,
+                    "unread": True,
+                    "revision": registered_at_us - 1,
+                }
+                for session_id in (left_over, rewritten)
+            ],
+        )
+
+    assert read_states.get_many("alice", [left_over, rewritten]) == {}
     assert (
         read_states.put("alice", rewritten, last_seen=2, unread=False, revision=registered_at_us)
         == registered_at_us

@@ -4951,7 +4951,6 @@ def register_core_routes(
 
             forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
-            await _delete_stored_read_state(conversation_store, [session_id])
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
             # A session that archives itself is still mid-turn, so its teardown also
@@ -4970,6 +4969,7 @@ def register_core_routes(
                 after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
             )
+            await _delete_stored_read_state(conversation_store, [session_id])
         elif archived is False:
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
