@@ -10,8 +10,11 @@ DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_project
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.factory.seen:SqlAlchemyFactorySeenStore.delete_project.write | preferences
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.factory.share_provider:delete_project_shares_batch | preferences
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.factory.share_provider:delete_project_shares_batch | project_shares
-DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.comment_store.sqlalchemy_store:SqlAlchemyCommentStore.delete.write | comments
+DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore._detach_project_agents_batch | agents
+DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.comment_store.sqlalchemy_store:SqlAlchemyCommentStore.delete_conversation_batch.write | comments
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore.delete_session_files_batch.write | files
+DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | preferences
+DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | project_ticket_counters
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | projects
 DELETE /v1/projects/{project_id}/files/folders [omnigent.factory.file_routes:create_file_router.delete_folder] | omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore.delete.write | files
 DELETE /v1/projects/{project_id}/files/{file_id} [omnigent.factory.file_routes:create_file_router.delete_file] | omnigent.factory.file_lifecycle:FactoryFileLifecycle.finish_delete | files
@@ -36,6 +39,7 @@ DELETE /v1/sessions/{session_id}/timers [omnigent.server.routes.scheduled_tasks:
 DELETE /v1/sessions/{session_id}/timers [omnigent.server.routes.scheduled_tasks:create_scheduled_tasks_router.cancel_session_loop] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 DELETE /v1/sessions/{session_id}/timers/{timer_id} [omnigent.server.routes.scheduled_tasks:create_scheduled_tasks_router.cancel_session_timer] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 DELETE /v1/sessions/{session_id}/timers/{timer_id} [omnigent.server.routes.scheduled_tasks:create_scheduled_tasks_router.cancel_session_timer] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
+GET /v1/agents [omnigent.server.routes.builtin_agents:create_builtin_agents_router.list_builtin_agents] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore._detach_project_agents_batch | agents
 GET /v1/projects/{project_id}/board-reads/stages [omnigent.factory.board_read_routes:create_board_read_router.stages] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 GET /v1/projects/{project_id}/board-reads/stages [omnigent.factory.board_read_routes:create_board_read_router.stages] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 GET /v1/projects/{project_id}/board-reads/stages [omnigent.factory.board_read_routes:create_board_read_router.stages] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.record_board_read.write | beta_factory_events
@@ -374,7 +378,7 @@ POST /v1/sessions/{source_id}/fork [omnigent.server.routes.sessions.routes_core:
 POST /v1/sessions/{source_id}/fork [omnigent.server.routes.sessions.routes_core:register_core_routes.fork_session] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore._fork_conversation_with_id.insert_metadata | omnigent_conversation_metadata[project_id]
 POST /v1/sessions/{source_id}/fork [omnigent.server.routes.sessions.routes_core:register_core_routes.fork_session] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 PUT /v1/projects/order [omnigent.server.routes.projects:create_projects_router.save_project_order] | omnigent.db.preference_rows:upsert_preference_row | preferences
-PUT /v1/projects/order [omnigent.server.routes.projects:create_projects_router.save_project_order] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.update.write | projects
+PUT /v1/projects/order [omnigent.server.routes.projects:create_projects_router.save_project_order] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.save_order.write | preferences
 PUT /v1/projects/{project_id}/factory [omnigent.factory.module:create_factory_router.set_factory] | omnigent.factory.identity_store:insert_lead_if_missing | project_identities
 PUT /v1/projects/{project_id}/factory [omnigent.factory.module:create_factory_router.set_factory] | omnigent.factory.project_settings:SqlAlchemyFactorySettingsStore.update.write | projects
 PUT /v1/projects/{project_id}/factory [omnigent.factory.module:create_factory_router.set_factory] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.create_user_agent.write | agents
@@ -431,23 +435,21 @@ worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omn
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._record_due_occurrence.write | scheduled_tasks
-worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.complete_schedule.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.initialize_next_run_at.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.pause_invalid_schedule.write | scheduled_tasks
+worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.reset_dispatch_cursors.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.skip_scheduled_occurrence.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.transition_starting_run.write | scheduled_tasks
-worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.update.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.retry_scheduler_start] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._record_due_occurrence.write | scheduled_tasks
-worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.complete_schedule.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.initialize_next_run_at.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.pause_invalid_schedule.write | scheduled_tasks
+worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.reset_dispatch_cursors.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.skip_scheduled_occurrence.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.transition_starting_run.write | scheduled_tasks
-worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.update.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan.start_scheduled_tasks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 worker/hook [omnigent.server.app:create_app.start_factory_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 worker/hook [omnigent.server.app:create_app.start_factory_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_documents.write | beta_factory_docs
@@ -473,6 +475,7 @@ worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.
 worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
 worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.adopt_session.write | scheduled_tasks
+worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.clear_project_id.write | scheduled_tasks
 worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.hand_back_timer_firing.write | scheduled_tasks
 worker/hook [omnigent.server.scheduled.fire:ClaimedRunExecutor.fire] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.release_session.write | scheduled_tasks

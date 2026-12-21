@@ -229,6 +229,10 @@ class WriteInventory:
                         return set(_words(self.policy["implementations"].get(parent, parent)))
             current = scope
             while current:
+                # Function closures skip enclosing class namespaces.
+                if current != scope and current in self.classes:
+                    current = self.parents.get(current)
+                    continue
                 result = self.values(self.bindings[current].get(expression.id, []), current)
                 if result:
                     result = {
@@ -561,8 +565,9 @@ def test_model_ownership_rejects_unknown_tables():
         ("removed", "pass", "Stale allowlist"),
         ("protocol", "...", "Unresolved writes/calls"),
         ("alias", "database.execute(pg_insert(SqlProject))", "New session-plane"),
+        ("class_scope", "database.execute(delete(SqlProject))", "New session-plane"),
     ],
-    ids=["added", "removed", "protocol", "alias"],
+    ids=["added", "removed", "protocol", "alias", "class_scope"],
 )
 def test_implementation_effects(mutation, body, message):
     module = "omnigent.ownership_fixture"
@@ -573,12 +578,14 @@ def test_implementation_effects(mutation, body, message):
         policy["implementations"][module + ":ProjectRepository"] = module + ":ConcreteStore"
     source = f"""
 from typing import Protocol
+from sqlalchemy import delete
 from sqlalchemy.orm import Session as Database
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from omnigent.db.db_models import SqlProject, SqlProjectIdentity
 class ProjectRepository(Protocol):
     def write(self): ...
 class ConcreteStore(ProjectRepository):
+    def delete(self): pass
     def write(self):
         def transaction(database: Database):
             {body}
