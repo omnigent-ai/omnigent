@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from starlette import status
 from starlette.websockets import WebSocketDisconnect
@@ -78,15 +83,39 @@ def _key(app: Any, project: str) -> tuple[int, str]:
     return (current_workspace_id(), project)
 
 
-def _fail_project_reads(app: Any, project: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail the project reader's database session, below its own project lookup."""
-    app.state.factory.project(project, refresh_gate=False)
-    reader = app.state.factory._stores["projects"]
+class _DatabaseFaults:
+    """Faults for the project reads a worker thread runs, injected at the engine's cursor.
 
-    def unavailable(name: str) -> None:
-        raise RuntimeError("injected database failure")
+    The reader, its session and the store code run unchanged. The test thread's own writes are
+    never faulted, so the test controls only the server's reads.
+    """
 
-    monkeypatch.setattr(reader, "_session", unavailable)
+    def __init__(self) -> None:
+        self.test_thread = threading.get_ident()
+        self.fail = False
+        self.delay_next_s = 0.0
+
+    def before_cursor_execute(
+        self, conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
+    ) -> None:
+        if threading.get_ident() == self.test_thread or "FROM projects" not in statement:
+            return
+        if self.fail:
+            raise OperationalError(statement, parameters, Exception("injected database failure"))
+        if self.delay_next_s:
+            delay, self.delay_next_s = self.delay_next_s, 0.0
+            time.sleep(delay)
+
+
+@contextlib.contextmanager
+def _database_faults(db_uri: str) -> Iterator[_DatabaseFaults]:
+    engine = get_or_create_engine(db_uri)
+    faults = _DatabaseFaults()
+    event.listen(engine, "before_cursor_execute", faults.before_cursor_execute)
+    try:
+        yield faults
+    finally:
+        event.remove(engine, "before_cursor_execute", faults.before_cursor_execute)
 
 
 def _closed_code(socket: Any) -> int:
@@ -132,37 +161,36 @@ def test_a_local_settings_write_reaches_only_its_owner_and_project(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_stage_edit_sends_settings_changed_locally(board: Any) -> None:
+@pytest.mark.parametrize("writer", ["stage_edit", "retirement"])
+def test_a_writer_outside_update_sends_settings_changed_locally(
+    board: Any, db_uri: str, writer: str
+) -> None:
     app, client, project, _ticket = board
     with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
         _watch(owner, ["settings"])
-        stages = client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE).json()["stages"]
-        renamed = [dict(stage) for stage in stages["stages"]]
-        renamed[0]["name"] = "Renamed by a stage edit"
-        app.state.factory.settings.update_stages(
-            project,
-            actor=EventActor(user_id=ALICE),
-            actor_level=None,
-            moves={},
-            document={"stages": renamed},
-        )
-        assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
-
-
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_retirement_sends_settings_changed_locally(board: Any, db_uri: str) -> None:
-    app, client, project, _ticket = board
-    identity = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
-        project, actor_user_id=ALICE, name="Docs"
-    )
-    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
-        _watch(owner, ["settings"])
-        app.state.factory.settings.set_retired(
-            project,
-            identity.id,
-            actor_user_id=ALICE,
-            retirement={"retired_at": 1, "reason": "Done"},
-        )
+        if writer == "stage_edit":
+            stages = client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE).json()[
+                "stages"
+            ]
+            renamed = [dict(stage) for stage in stages["stages"]]
+            renamed[0]["name"] = "Renamed by a stage edit"
+            app.state.factory.settings.update_stages(
+                project,
+                actor=EventActor(user_id=ALICE),
+                actor_level=None,
+                moves={},
+                document={"stages": renamed},
+            )
+        else:
+            identity = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+                project, actor_user_id=ALICE, name="Docs"
+            )
+            app.state.factory.settings.set_retired(
+                project,
+                identity.id,
+                actor_user_id=ALICE,
+                retirement={"retired_at": 1, "reason": "Done"},
+            )
         assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
 
 
@@ -242,15 +270,15 @@ def test_a_transferred_owner_loses_the_subscription_and_the_new_owner_gains_it(
 
 @pytest.mark.usefixtures("factory_fast_rescan")
 def test_a_failed_send_closes_and_a_later_write_is_delivered_after_reconnect(
-    board: Any, monkeypatch: pytest.MonkeyPatch
+    board: Any, db_uri: str
 ) -> None:
     app, client, project, _ticket = board
     with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
         _watch(owner, ["settings"])
-        _fail_project_reads(app, project, monkeypatch)
-        _local_mandate(app, project, "Changed during the failure")
-        assert _closed_code(owner) == status.WS_1011_INTERNAL_ERROR
-        monkeypatch.undo()
+        with _database_faults(db_uri) as faults:
+            faults.fail = True
+            _local_mandate(app, project, "Changed during the failure")
+            assert _closed_code(owner) == status.WS_1011_INTERNAL_ERROR
     with client.websocket_connect(_path(project), headers=AS_ALICE) as again:
         _watch(again, ["settings"])
         _local_mandate(app, project, "Written after reconnect")
@@ -258,14 +286,13 @@ def test_a_failed_send_closes_and_a_later_write_is_delivered_after_reconnect(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_an_operational_admission_failure_closes_with_1011(
-    board: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, client, project, _ticket = board
-    _fail_project_reads(app, project, monkeypatch)
-    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
-        owner.send_json({"type": "watch", "session_ids": [], "changes": ["settings"]})
-        assert _closed_code(owner) == status.WS_1011_INTERNAL_ERROR
+def test_an_operational_admission_failure_closes_with_1011(board: Any, db_uri: str) -> None:
+    _app, client, project, _ticket = board
+    with _database_faults(db_uri) as faults:
+        faults.fail = True
+        with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+            owner.send_json({"type": "watch", "session_ids": [], "changes": ["settings"]})
+            assert _closed_code(owner) == status.WS_1011_INTERNAL_ERROR
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -303,17 +330,15 @@ def test_a_burst_of_hints_yields_one_frame_per_gap() -> None:
         hint = SettingsHint(current_workspace_id(), project)
         for _ in range(5):
             tickets.settings_written(hint)
-        ready, _wait = tickets.take_project_changes(now=100.0)
-        assert ready == ["settings"]
+        assert tickets.ready_project_changes(100.0) == [("settings", 5)]
+        tickets.sent_project_change("settings", 5, 100.0)
         for _ in range(3):
             tickets.settings_written(hint)
-        ready, wait = tickets.take_project_changes(now=100.5)
-        assert ready == []
-        assert wait == pytest.approx(ticket_updates.PROJECT_CHANGE_GAP_S - 0.5)
-        ready, _wait = tickets.take_project_changes(now=101.0)
-        assert ready == ["settings"]
-        ready, _wait = tickets.take_project_changes(now=105.0)
-        assert ready == []
+        assert tickets.ready_project_changes(100.5) == []
+        assert tickets._gap_deadline == pytest.approx(101.0)
+        assert tickets.ready_project_changes(101.0) == [("settings", 3)]
+        tickets.sent_project_change("settings", 3, 101.0)
+        assert tickets.ready_project_changes(105.0) == []
         tickets.close()
 
     asyncio.run(run())
@@ -344,17 +369,29 @@ def test_a_watch_with_ticket_interests_leaves_an_existing_settings_subscription_
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_two_writes_inside_one_gap_send_a_second_frame_after_the_gap(board: Any) -> None:
+def test_two_writes_inside_one_gap_send_a_second_frame_after_the_gap(
+    board: Any, db_uri: str
+) -> None:
     app, client, project, _ticket = board
-    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+    with (
+        _database_faults(db_uri) as faults,
+        client.websocket_connect(_path(project), headers=AS_ALICE) as owner,
+    ):
         _watch(owner, ["settings"])
+        # The first frame's ownership read is slow; the second write commits during it.
+        faults.delay_next_s = 1.5
+        written_at = time.monotonic()
         _local_mandate(app, project, "First")
-        _settings_frame(owner)
+        _local_mandate(app, project, "Second, during the first ownership check")
+        first = _settings_frame(owner)
         first_at = time.monotonic()
-        # Inside the gap, so the second frame waits for the wake scheduled after it.
-        _local_mandate(app, project, "Second, inside the gap")
+        # The first frame waited for the delayed database read, so the delay is real.
+        assert first_at - written_at >= 1.0
+        assert first == {"type": SETTINGS_FRAME, "project_id": project}
         assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
-        assert time.monotonic() - first_at >= ticket_updates.PROJECT_CHANGE_GAP_S - 0.2
+        second_at = time.monotonic()
+        # The gap runs from the first frame's transmission, so the second frame waits for it.
+        assert second_at - first_at >= ticket_updates.PROJECT_CHANGE_GAP_S - 0.2
         # No third write, and no third frame.
         assert SETTINGS_FRAME not in _types(_quiet(owner, 1.5))
 
@@ -410,3 +447,24 @@ def test_a_rolled_back_settings_write_sends_nothing(board: Any) -> None:
                 expected_config={"stale": True},
             )
         assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_write_visits_every_admitted_socket_once_in_bounded_batches(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ticket = board
+    monkeypatch.setattr(ticket_updates, "SETTINGS_DISPATCH_BATCH", 1)
+    with (
+        client.websocket_connect(_path(project), headers=AS_ALICE) as first,
+        client.websocket_connect(_path(project), headers=AS_ALICE) as second,
+        client.websocket_connect(_path(project), headers=AS_ALICE) as third,
+    ):
+        sockets = (first, second, third)
+        for socket in sockets:
+            _watch(socket, ["settings"])
+        _local_mandate(app, project, "One write, three sockets")
+        for socket in sockets:
+            assert _settings_frame(socket) == {"type": SETTINGS_FRAME, "project_id": project}
+            # Exactly once: no second frame from the same write.
+            assert SETTINGS_FRAME not in _types(_quiet(socket, 0.5))

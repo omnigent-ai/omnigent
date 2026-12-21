@@ -61,6 +61,8 @@ SWEEP_USERS_PER_PASS = 500
 PROJECT_CHANGE_GAP_S = 1.0
 CHANGE_SETTINGS = "settings"
 CHANGE_KINDS = frozenset((CHANGE_SETTINGS,))
+# Sockets visited per callback when one settings hint is dispatched to its project's sockets.
+SETTINGS_DISPATCH_BATCH = 64
 CHANGE_FRAME_TYPES = {CHANGE_SETTINGS: "settings_changed"}
 # An application close: the project's settings subscription ended, and the client must not
 # reconnect for it. Operational failures close with 1011 and reconnect instead.
@@ -101,12 +103,20 @@ class SettingsDispatch:
     only an immutable tuple of the event loops that have admitted sockets, and schedules
     :meth:`_dispatch` on each. The socket map is mutated only on the loop that admits or
     removes a socket, so admission and removal take no lock.
+
+    A hint walks its project's sockets in batches of ``SETTINGS_DISPATCH_BATCH``, one batch per
+    callback, rotating the front of the map so each socket is visited once per walk. A hint that
+    arrives during a walk is kept, and the walk restarts once with it when the walk finishes.
     """
 
     def __init__(self) -> None:
-        self._subscribers: dict[tuple[int, str], dict[SocketTickets, None]] = {}
+        self._subscribers: dict[tuple[int, str], OrderedDict[SocketTickets, None]] = {}
         self._loop_counts: dict[asyncio.AbstractEventLoop, int] = {}
         self._loops: tuple[asyncio.AbstractEventLoop, ...] = ()
+        # (loop, project) -> visits still owed by the walk in progress.
+        self._walks: dict[tuple[asyncio.AbstractEventLoop, tuple[int, str]], int] = {}
+        # The latest hint that arrived while a walk was in progress.
+        self._again: dict[tuple[asyncio.AbstractEventLoop, tuple[int, str]], SettingsHint] = {}
 
     def on_hint(self, hint: SettingsHint) -> None:
         """Runs on the writer's thread; it touches no loop-owned state."""
@@ -115,15 +125,44 @@ class SettingsDispatch:
                 loop.call_soon_threadsafe(self._dispatch, hint)
 
     def _dispatch(self, hint: SettingsHint) -> None:
-        """Runs on one event loop: delivers to the hint's project's sockets that it owns."""
+        """Runs on one event loop: starts a walk for the hint's project, or keeps the hint."""
         here = asyncio.get_running_loop()
-        for socket in list(self._subscribers.get((hint.workspace_id, hint.project_id), ())):
-            if socket._loop is here:
-                socket.settings_written(hint)
+        walk = (here, (hint.workspace_id, hint.project_id))
+        if walk in self._walks:
+            self._again[walk] = hint
+            return
+        members = self._subscribers.get(walk[1])
+        if not members:
+            return
+        self._walks[walk] = len(members)
+        self._step(walk, hint)
+
+    def _step(
+        self, walk: tuple[asyncio.AbstractEventLoop, tuple[int, str]], hint: SettingsHint
+    ) -> None:
+        """Runs on the walk's loop: visits one batch, then schedules the next."""
+        here, key = walk
+        members = self._subscribers.get(key)
+        owed = min(self._walks.get(walk, 0), len(members) if members else 0)
+        if members and owed > 0:
+            batch = min(SETTINGS_DISPATCH_BATCH, owed)
+            for socket in list(islice(members, batch)):
+                members.move_to_end(socket)
+                if socket._loop is here:
+                    socket.settings_written(hint)
+            owed -= batch
+            if owed > 0:
+                self._walks[walk] = owed
+                here.call_soon(self._step, walk, hint)
+                return
+        self._walks.pop(walk, None)
+        again = self._again.pop(walk, None)
+        if again is not None:
+            self._dispatch(again)
 
     def add(self, socket: SocketTickets, key: tuple[int, str]) -> None:
         """On the event loop that admitted *socket* only."""
-        self._subscribers.setdefault(key, {})[socket] = None
+        self._subscribers.setdefault(key, OrderedDict())[socket] = None
         loop = socket._loop
         self._loop_counts[loop] = self._loop_counts.get(loop, 0) + 1
         self._loops = tuple(self._loop_counts)
@@ -194,8 +233,12 @@ class SocketTickets:
         self._settings_key: tuple[int, str] | None = None
         # Opted-in project changes, and those pending or last sent per kind.
         self._changes: frozenset[str] = frozenset()
-        self._pending_changes: set[str] = set()
+        # Each pending kind maps to the generation of its latest mark.
+        self._pending_changes: dict[str, int] = {}
         self._last_change_sent: dict[str, float] = {}
+        # The one deferred wake for the next gap, and the time it is due.
+        self._gap_timer: asyncio.TimerHandle | None = None
+        self._gap_deadline: float | None = None
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -222,7 +265,7 @@ class SocketTickets:
                 self.mark_change(CHANGE_SETTINGS)
 
     def mark_change(self, kind: str) -> None:
-        self._pending_changes.add(kind)
+        self._pending_changes[kind] = self._pending_changes.get(kind, 0) + 1
         self._wake.set()
 
     @property
@@ -235,7 +278,11 @@ class SocketTickets:
             self._changes = frozenset()
         else:
             self._changes = frozenset(kind for kind in kinds if kind in CHANGE_KINDS)
-        self._pending_changes &= self._changes
+        self._pending_changes = {
+            kind: generation
+            for kind, generation in self._pending_changes.items()
+            if kind in self._changes
+        }
         self.sync_settings_registration()
 
     def settings_subscribed(self) -> bool:
@@ -244,27 +291,50 @@ class SocketTickets:
             self._project_id is not None and CHANGE_SETTINGS in self._changes and not self._closed
         )
 
-    def take_project_changes(self, now: float) -> tuple[list[str], float | None]:
-        """The change kinds to send now, and the wait before a pending one may go.
+    def ready_project_changes(self, now: float) -> list[tuple[str, int]]:
+        """The pending kinds whose gap has passed, each with the generation it was marked at.
 
-        A kind sent less than ``PROJECT_CHANGE_GAP_S`` ago waits, so a burst of writes
-        yields at most one frame per gap.
+        Nothing is recorded as sent here: :meth:`sent_project_change` does that once a frame is
+        out, so the gap runs from transmission. A kind still in its gap arms the socket's one
+        deferred wake.
         """
-        ready: list[str] = []
-        wait: float | None = None
-        for kind in sorted(self._pending_changes):
+        ready: list[tuple[str, int]] = []
+        due: float | None = None
+        for kind, generation in sorted(self._pending_changes.items()):
             last = self._last_change_sent.get(kind)
             if last is None or now - last >= PROJECT_CHANGE_GAP_S:
-                ready.append(kind)
+                ready.append((kind, generation))
             else:
-                remaining = PROJECT_CHANGE_GAP_S - (now - last)
-                wait = remaining if wait is None else min(wait, remaining)
-        for kind in ready:
-            self._pending_changes.discard(kind)
-            self._last_change_sent[kind] = now
-        if wait is not None:
-            self._loop.call_later(wait, self._wake.set)
-        return ready, wait
+                waiting = last + PROJECT_CHANGE_GAP_S
+                due = waiting if due is None else min(due, waiting)
+        if due is not None:
+            self._arm_gap_timer(due)
+        return ready
+
+    def sent_project_change(self, kind: str, generation: int, now: float) -> None:
+        """Record a frame's transmission. A mark made during its ownership check stays pending."""
+        if self._pending_changes.get(kind) == generation:
+            del self._pending_changes[kind]
+        self._last_change_sent[kind] = now
+
+    def _arm_gap_timer(self, due: float) -> None:
+        if self._gap_timer is not None and self._gap_deadline is not None:
+            if self._gap_deadline <= due:
+                return
+        self._cancel_gap_timer()
+        self._gap_deadline = due
+        self._gap_timer = self._loop.call_at(due, self._gap_elapsed)
+
+    def _gap_elapsed(self) -> None:
+        self._gap_timer = None
+        self._gap_deadline = None
+        self._wake.set()
+
+    def _cancel_gap_timer(self) -> None:
+        if self._gap_timer is not None:
+            self._gap_timer.cancel()
+        self._gap_timer = None
+        self._gap_deadline = None
 
     def offer(
         self,
@@ -506,7 +576,8 @@ class SocketTickets:
             self._settings_key = key
 
     def unregister_settings(self) -> None:
-        """Remove this socket's settings registration, if any. On the loop."""
+        """Remove the settings registration and the deferred wake, if any. On the loop."""
+        self._cancel_gap_timer()
         key, self._settings_key = self._settings_key, None
         if key is not None and self._settings_dispatch is not None:
             self._settings_dispatch.remove(self, key)
@@ -963,8 +1034,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             return [CHANGE_SETTINGS]
 
         async def send_project_changes() -> None:
-            kinds, _wait = tickets.take_project_changes(time.monotonic())
-            for kind in kinds:
+            for kind, generation in tickets.ready_project_changes(time.monotonic()):
                 project_id_ = tickets.project_id
                 if project_id_ is None:
                     continue
@@ -983,6 +1053,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     # The viewer no longer owns the project: the subscription ends for good.
                     raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
                 await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id_})
+                tickets.sent_project_change(kind, generation, time.monotonic())
 
         async def rejoin() -> None:
             # A read may have just observed an owner: with the rescan off, join now rather
