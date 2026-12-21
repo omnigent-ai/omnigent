@@ -89,10 +89,8 @@ def create_user_settings_router(
         if permission_store is not None and user_id is not None:
             existing = bool(permission_store.list_for_user(user_id, limit=1))
         else:
-            existing = conversation_store is not None and bool(
-                conversation_store.list_conversations(limit=1, include_archived=True).data
-            )
-        return store.save_coding_agent_mode("terminal" if existing else "sdk", user_id=user_id)
+            existing = conversation_store is not None and conversation_store.has_conversations()
+        return store.settle_coding_agent_mode("terminal" if existing else "sdk", user_id=user_id)
 
     @router.get("/settings/coding-agent-mode", response_model=CodingAgentModeSettings)
     async def get_coding_agent_mode(request: Request) -> CodingAgentModeSettings:
