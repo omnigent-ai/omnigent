@@ -144,9 +144,10 @@ def host_ping_interval_s(app_state: object) -> float:
     that raises, or returns a value that is not a positive finite number, falls back
     to ``PING_INTERVAL_S``: a zero or negative interval would close healthy tunnels,
     and an infinite or NaN one would stop the ping timeout. A host is declared dead
-    after ``PING_MISS_THRESHOLD`` silent intervals, so a deployment that raises the
-    interval must also widen whatever host-liveness window it applies, or hosts that
-    are still connected can look offline.
+    after ``PING_MISS_THRESHOLD`` silent intervals; the ping timeout and the
+    duplicate-host check use this cadence. A deployment that raises the interval must
+    also widen whatever other host-liveness window it applies, or hosts that are
+    still connected can look offline.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The interval in seconds, e.g. ``30.0``.
@@ -495,6 +496,8 @@ def create_host_tunnel_router(
 
             stage = "duplicate_host"
             # Server-provisioned sandboxes are replaced by the server itself.
+            # An idle host only sends frames in reply to pings, so its freshness
+            # window must follow the cadence the ping loop actually uses.
             newer = (
                 None
                 if managed_token is not None
@@ -502,7 +505,7 @@ def create_host_tunnel_router(
                     host_id,
                     frame,
                     tunnel_owner,
-                    max_silence_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                    max_silence_s=host_ping_interval_s(ws.app.state) * PING_MISS_THRESHOLD,
                 )
             )
             if newer is not None:

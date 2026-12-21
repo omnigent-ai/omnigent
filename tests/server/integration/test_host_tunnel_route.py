@@ -833,11 +833,25 @@ async def test_host_replacement_names_retirement_without_inventing_close_code(
         await asyncio.gather(old.future, return_exceptions=True)
 
 
+@pytest.mark.parametrize(
+    ("ping_interval_s", "incumbent_silent_s"),
+    [
+        (None, 0.0),
+        # An idle host only answers pings, so with a 120 s cadence it can be
+        # silent past the default 90 s window while still healthy.
+        (120.0, 91.0),
+    ],
+    ids=["default-cadence", "hooked-120s-cadence"],
+)
 async def test_older_duplicate_host_cannot_replace_live_newer_host(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
+    ping_interval_s: float | None,
+    incumbent_silent_s: float,
 ) -> None:
     """A forgotten older daemon sharing the host id must not take over launches."""
     app, registry, store = host_app
+    if ping_interval_s is not None:
+        app.state.host_ping_interval_s = lambda: ping_interval_s
     current = await _connect_route(app, _TUNNEL_PATH)
     stale = await _connect_route(app, _TUNNEL_PATH)
     try:
@@ -848,6 +862,9 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
             connection_id="current-host-socket",
             version="0.24.0",
         )
+        incumbent = registry.get(_HOST_ID)
+        assert incumbent is not None
+        incumbent.last_frame_monotonic -= incumbent_silent_s
         await stale.send_input(
             {
                 "type": "websocket.receive",
