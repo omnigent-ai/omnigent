@@ -1005,12 +1005,11 @@ def _detect_providers_now() -> list[DetectedProvider]:
         )
 
     # 4. A custom model provider in ~/.codex/config.toml (e.g. the
-    #    Databricks Unity Gateway written by ``isaac configure codex``, which
-    #    writes config.toml only — never auth.json — so the login check
-    #    below cannot see it). Ordered BEFORE the codex login check so that
-    #    on a machine with both, the auto-default matches what a plain
-    #    ``codex`` invocation does: config.toml's default model_provider
-    #    wins over auth.json.
+    #    Databricks Unity Gateway, whose setup writes config.toml only —
+    #    never auth.json — so the login check below cannot see it). Ordered
+    #    BEFORE the codex login check so that on a machine with both, the
+    #    auto-default matches what a plain ``codex`` invocation does:
+    #    config.toml's default model_provider wins over auth.json.
     codex_config_det = codex_config_detection()
     if codex_config_det is not None:
         detected.append(codex_config_det)

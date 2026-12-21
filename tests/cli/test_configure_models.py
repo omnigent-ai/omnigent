@@ -1449,7 +1449,7 @@ def test_configure_models_add_fireworks_key_writes_current_nexus(
     other = _other_key_add_menu_index("openai")
     stdin = "\n".join(["2", "1", str(other), "1", "nexus-key", "fw-test", "", "q", "q"]) + "\n"
 
-    result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
 
     assert result.exit_code == 0, result.output
     entry = _config_yaml(isolated_config)["providers"]["nexus-key"]["openai"]
@@ -1493,7 +1493,7 @@ def test_configure_models_add_nexus_login_writes_dynamic_auth(
     _save_global_config({"dismissed_detections": ["nexus"]})
     stdin = "\n".join(["2", "1", str(_nexus_add_menu_index()), "q", "q"]) + "\n"
 
-    result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
 
     assert result.exit_code == 0, result.output
     config = _config_yaml(isolated_config)
@@ -4062,7 +4062,7 @@ def test_adding_nexus_preserves_an_existing_provider_and_model_pin(
     }
     _save_global_config({"providers": {"nexus": original}})
     stdin = "\n".join(["2", "2", str(_nexus_add_menu_index()), "q", "q"]) + "\n"
-    result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
     assert result.exit_code == 0, result.output
     config = _config_yaml(isolated_config)
     assert config["providers"]["nexus"] == original
