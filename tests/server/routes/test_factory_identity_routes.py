@@ -228,7 +228,9 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
     restricted = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
     assert restricted.status_code == 200, restricted.text
-    assert {row["id"]: row for row in restricted.json()["data"]}[role.id]["active_session"] is None
+    restricted_rows = {row["id"]: row for row in restricted.json()["data"]}
+    assert restricted_rows[role.id]["active_session"] is None
+    assert restricted_rows[LEAD]["active_session"] is None
     app.state.factory_sharing_mode = lambda: SharingMode.OFF
     denied = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
     assert denied.status_code == 404, denied.text
