@@ -60,10 +60,13 @@ const ONE_REPOSITORY_MESSAGE =
 /** The chosen starter card's project: its name and folder, then its creation. */
 export function useHomeProject({
   projects,
+  factoryOn,
   onCreated,
 }: {
   /** The projects listed so far; one without an id isn't saved yet. */
   projects: readonly { id: string | null; name: string }[];
+  /** Whether Factory is on for this viewer; a saved project's setup waits while it's off. */
+  factoryOn: boolean;
   /** The project is set up and its brief queued; the composer opens it. */
   onCreated: (project: Project) => void;
 }) {
@@ -97,7 +100,10 @@ export function useHomeProject({
 
   const enter = (idea: { title: string }) => {
     if (phase !== null) return;
+    // Another card keeps the composer's mode, so a mode it replaced stays explained.
+    const keptModeReset = draft !== null ? modeReset : null;
     reset();
+    setModeReset(keptModeReset);
     setDraft({ ideaTitle: idea.title, name: idea.title, folder: "new" });
   };
 
@@ -146,8 +152,11 @@ export function useHomeProject({
     onCreated(project);
   };
 
+  // A saved project can't set up Factory while it's off, so its retry waits.
+  const setupWaits = savedProject !== null && !factoryOn;
+
   const submit = async (request: HomeProjectRequest) => {
-    if (draft === null || phase !== null || factoryProject.factoryInFlight()) return;
+    if (draft === null || phase !== null || setupWaits || factoryProject.factoryInFlight()) return;
     const run = ++generation.current;
     const isCurrent = () => run === generation.current;
     const onProgress = (step: "creating-project" | "starting-lead") =>
@@ -234,7 +243,7 @@ export function useHomeProject({
     draft,
     phase,
     busy: phase !== null,
-    error,
+    error: setupWaits ? { message: FACTORY_OFF_MESSAGE, retryable: false } : error,
     /** The project already exists, so its name and folder can't change. */
     saved: savedProject !== null,
     modeReset,

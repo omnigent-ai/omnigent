@@ -198,6 +198,7 @@ import { CHUNK_RETRY_MS } from "@/components/BrowserPane/designTools/retryingChu
 import type * as FactoryHomeIdeasModule from "./newSessionHome/FactoryHomeIdeas";
 import type * as CreateFactoryProjectModule from "@/hooks/useCreateFactoryProject";
 import { FactorySetupError } from "@/hooks/useCreateFactoryProject";
+import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import type * as FactorySetupProjectModule from "@/projectHome/FactorySetupProject";
 
 // Project mode's create and Lead handoff; each test sets the outcome.
@@ -15271,6 +15272,12 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
+    // Another card keeps the swap, and its explanation.
+    fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Ticket-to-PR delivery line");
+    expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
+    );
     openPermissions();
     const bypass = screen.getByTestId("new-chat-landing-permission-option-bypassPermissions");
     expect(bypass).toHaveAttribute("data-disabled");
@@ -15534,37 +15541,62 @@ describe("starter card project mode", () => {
     expect(factoryProject.create).toHaveBeenCalledTimes(1);
   });
 
-  it.each([true, false])(
-    "offers no cards to a viewer whose Factory is off (project modes saved: %s)",
-    async (modesSaved) => {
-      const info = { ...FACTORY_IDEAS_INFO, factory_project_permission_modes: modesSaved };
-      const { rerenderWith } = renderLanding(info);
-      await screen.findByRole("button", { name: CARD });
-      // The server offers Factory, but this viewer's flag is off.
-      rerenderWith({ ...info, features: { ...info.features, factory: false } });
-      await waitFor(() => expect(screen.queryByRole("button", { name: CARD })).toBeNull());
-    },
-  );
+  it("offers no cards to a viewer whose Factory is off", async () => {
+    const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+    await screen.findByRole("button", { name: CARD });
+    // The server offers Factory, but this viewer's flag is off.
+    rerenderWith({
+      ...FACTORY_IDEAS_INFO,
+      features: { ...FACTORY_IDEAS_INFO.features, factory: false },
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: CARD })).toBeNull());
+  });
 
-  it("keeps the prompt for Try again when the project is created without Factory", async () => {
-    factoryProject.create.mockResolvedValueOnce({ project: CREATED, factory: false });
+  it("keeps a project created as Factory turns off, and sets it up once Factory is back", async () => {
+    let finish: (created: unknown) => void = () => {};
+    factoryProject.create.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
     factoryProject.enableFactory.mockResolvedValueOnce({
       project: CREATED,
       factory: true,
       leadSessionId: "lead_1",
     });
-    const prompt = await chooseCard();
+    const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    const prompt = (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
 
-    expect(await screen.findByTestId("home-project-error")).toHaveTextContent(
+    // Factory turns off for this viewer mid-create, so the helper saves a plain project.
+    rerenderWith({
+      ...FACTORY_IDEAS_INFO,
+      features: { ...FACTORY_IDEAS_INFO.features, factory: false },
+    });
+    expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Creating project…");
+    await act(async () => finish({ project: CREATED, factory: false }));
+    expect(screen.getByTestId("home-project-error")).toHaveTextContent(
       "The project was created, but Factory is off, so no Lead was started. Your prompt is kept.",
     );
+    // No Factory work while it's off: no retry, and the saved settings stay locked.
+    expect(screen.queryByTestId("home-project-retry")).toBeNull();
+    expect(screen.getByTestId("home-project-close")).toBeDisabled();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: CARD })).toBeNull();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await act(async () => {});
+    expect(factoryProject.enableFactory).not.toHaveBeenCalled();
     expect(factoryProject.queueSetup).not.toHaveBeenCalled();
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
     const leadPath = projectLeadHomePath("Codebase migration", "proj_1");
     expect(screen.getByTestId("landing-location")).not.toHaveTextContent(leadPath);
-    // Try again only sets up Factory for the saved project, then briefs its Lead.
-    fireEvent.click(screen.getByTestId("home-project-retry"));
+
+    // Back on, Try again only sets up Factory for the saved project, then briefs its Lead.
+    rerenderWith(FACTORY_IDEAS_INFO);
+    fireEvent.click(await screen.findByTestId("home-project-retry"));
     await waitFor(() =>
       expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
         leadSessionId: "lead_1",
@@ -15574,5 +15606,83 @@ describe("starter card project mode", () => {
     expect(factoryProject.enableFactory).toHaveBeenCalledWith(CREATED, expect.anything());
     expect(factoryProject.create).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.getByTestId("landing-location")).toHaveTextContent(leadPath));
+  });
+
+  describe("in a sandbox", () => {
+    const STANDARD = {
+      id: "standard",
+      name: "Standard",
+      description: "",
+      provider: "agent_sandbox",
+      revision: "revision-1",
+    };
+    const LARGE = { ...STANDARD, id: "large", name: "Large workspace" };
+    const SANDBOX_INFO: Partial<ServerInfo> = {
+      ...FACTORY_IDEAS_INFO,
+      features: { ...FACTORY_IDEAS_INFO.features, sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    };
+
+    function chooseSandbox() {
+      renderLanding(SANDBOX_INFO);
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+    }
+
+    it("creates the project on the provider's default profile, not the composer's pick", async () => {
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [STANDARD, LARGE],
+        managed_providers: ["agent_sandbox"],
+        default_profile_ids: { agent_sandbox: "standard" },
+        next_cursor: null,
+      });
+      factoryProject.create.mockResolvedValueOnce({
+        project: CREATED,
+        factory: true,
+        leadSessionId: "lead_1",
+      });
+      chooseSandbox();
+      fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Standard" }));
+      fireEvent.click(screen.getByText("Large workspace"));
+      await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
+      fireEvent.click(await screen.findByRole("button", { name: CARD }));
+
+      // The project's sandboxes use the default, which the picker shows and can't change.
+      const picker = await screen.findByRole("button", { name: "Sandbox profile: Standard" });
+      expect(picker).toBeDisabled();
+      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+        "Projects use the sandbox provider’s default profile.",
+      );
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+      expect(factoryProject.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: { host_id: SANDBOX_HOST_CHOICE, sandbox_provider: "agent_sandbox" },
+        }),
+        expect.anything(),
+      );
+    });
+
+    it("refuses a provider without a default profile before creating anything", async () => {
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [STANDARD, LARGE],
+        managed_providers: ["agent_sandbox"],
+        next_cursor: null,
+      });
+      chooseSandbox();
+      fireEvent.click(await screen.findByRole("button", { name: CARD }));
+      const prompt = (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
+
+      expect(await screen.findByTestId("home-project-lead-issue")).toHaveTextContent(
+        "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host.",
+      );
+      expect(screen.queryByTestId("home-project-note")).toBeNull();
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await act(async () => {});
+      expect(factoryProject.create).not.toHaveBeenCalled();
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
+    });
   });
 });

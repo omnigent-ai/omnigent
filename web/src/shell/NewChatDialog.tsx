@@ -3539,16 +3539,15 @@ function NewChatLandingContent({
 
   const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
   const showNewSessionHome = isPlainNewSession && !isMobileViewport;
-  // The starter cards lead into Factory setup: a card names a project Send creates.
   // Factory must be on for this viewer, not only somewhere on the server.
+  const factoryOnForViewer =
+    info !== "loading" && info.factory_available === true && isFeatureEnabled(info, "factory");
+  // The starter cards lead into Factory setup: a card names a project Send creates.
   const showFactoryIdeas =
-    showNewSessionHome &&
-    info !== "loading" &&
-    info.factory_available === true &&
-    isFeatureEnabled(info, "factory") &&
-    isFeatureEnabled(info, "factory_home_ideas");
+    showNewSessionHome && factoryOnForViewer && isFeatureEnabled(info, "factory_home_ideas");
   const homeProject = useHomeProject({
     projects: projectList ?? [],
+    factoryOn: factoryOnForViewer,
     onCreated: (project) => {
       // The prompt went to the Lead, so spend the draft as a started session does.
       if (draftState.draft !== null) writeLandingDraft(draftState, null);
@@ -3559,10 +3558,30 @@ function NewChatLandingContent({
       if (onScreenRef.current) navigate(projectLeadHomePath(project.name, project.id));
     },
   });
-  // The chosen card's project, while the cards are on offer.
-  const homeProjectDraft = showFactoryIdeas ? homeProject.draft : null;
+  // The chosen card's project, while the cards are on offer or once its create has started,
+  // so a create the flags turn off under keeps its progress, notice and locks.
+  const homeProjectDraft =
+    showFactoryIdeas || (showNewSessionHome && (homeProject.busy || homeProject.saved))
+      ? homeProject.draft
+      : null;
   // A saved project whose setup failed keeps the settings it was saved with until its retry.
   const homeProjectSaved = homeProjectDraft !== null && homeProject.saved;
+  // A project's sandboxes use the provider's default profile, not the composer's pick.
+  const projectSandboxProvider =
+    homeProjectDraft !== null && sandboxSelected ? effectiveSandboxProvider : null;
+  const projectSandboxProfiles = useSandboxProfileCatalog(projectSandboxProvider, null);
+  const projectProfileIssue =
+    projectSandboxProvider !== null &&
+    projectSandboxProfiles.required &&
+    projectSandboxProfiles.query.isSuccess &&
+    projectSandboxProfiles.query.data.default_profile_ids?.[projectSandboxProvider] == null
+      ? "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host."
+      : null;
+  // The profile issue that blocks this composer's launch, and the notice that explains it.
+  const launchProfileError =
+    homeProjectDraft === null
+      ? sandboxProfileError
+      : (projectProfileIssue ?? projectSandboxProfiles.launchError);
   // A card click rings the composer briefly, so the eye follows the prompt up.
   const [homeProjectFlash, setHomeProjectFlash] = useState<number | null>(null);
   useEffect(() => {
@@ -6407,11 +6426,11 @@ function NewChatLandingContent({
     if (
       pickerSelectionError !== null ||
       sandboxCatalogError !== null ||
-      sandboxProfileError !== null
+      launchProfileError !== null
     ) {
       return {
         field: "other",
-        message: pickerSelectionError ?? sandboxCatalogError ?? sandboxProfileError,
+        message: pickerSelectionError ?? sandboxCatalogError ?? launchProfileError,
       };
     }
     if (floating && panel.pending)
@@ -6476,6 +6495,10 @@ function NewChatLandingContent({
         };
       }
       if (projectLeadIssue !== null) return { field: "other", message: projectLeadIssue };
+      // A saved project whose setup can't run now, such as while Factory is off.
+      if (homeProjectSaved && homeProject.error?.retryable === false) {
+        return { field: "other", message: homeProject.error.message };
+      }
       // Tagged files are paths in the composer's folder, which only that placement keeps.
       const keepsFolder =
         !sandboxSelected && homeProjectDraft.folder === "current" && workspaceValid;
@@ -7877,7 +7900,7 @@ function NewChatLandingContent({
                 aria-label={`Sandbox repositories: ${
                   sandboxRepoSelections.length > 0 ? sandboxRepoLabel : "None selected"
                 }`}
-                className="relative inline-flex h-6 min-w-10 mobile-touch-target mobile-app:h-auto max-w-[calc(50%-0.25rem)] cursor-pointer items-center gap-1 rounded-md border border-transparent bg-transparent px-1 text-xs leading-4 font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:min-w-11"
+                className="relative inline-flex h-6 min-w-10 mobile-touch-target mobile-app:h-auto max-w-[calc(50%-0.25rem)] cursor-pointer items-center gap-1 rounded-md border border-transparent bg-transparent px-1 text-xs leading-4 font-normal text-muted-foreground transition-colors enabled:hover:bg-muted enabled:hover:text-foreground disabled:cursor-default disabled:opacity-50 md:min-w-11"
                 disabled={homeProjectSaved}
                 data-testid="new-chat-landing-repo-chip"
               >
@@ -7950,7 +7973,8 @@ function NewChatLandingContent({
           </Popover>
           <SandboxProfilePicker
             provider={effectiveSandboxProvider}
-            value={sandboxProfile}
+            // A project shows the default its sandboxes use; ✕ brings back the composer's pick.
+            value={homeProjectDraft !== null ? null : sandboxProfile}
             onChange={(profile) => {
               setSandboxProfile(profile);
               // Saved on pick, like the agent, harness and sandbox provider.
@@ -7959,8 +7983,8 @@ function NewChatLandingContent({
                 setSandboxProfilePicks((picks) => picks + 1);
               }
             }}
-            rememberedProfileId={rememberedSandboxProfileId}
-            disabled={homeProjectSaved}
+            rememberedProfileId={homeProjectDraft !== null ? null : rememberedSandboxProfileId}
+            disabled={homeProjectDraft !== null}
           />
         </ComposerWorkspaceBar>
       )}
@@ -9234,7 +9258,8 @@ function NewChatLandingContent({
                 "the default mode"
               }
               error={homeProject.error}
-              leadIssue={projectLeadIssue}
+              leadIssue={projectProfileIssue ?? projectLeadIssue}
+              defaultProfile={projectSandboxProfiles.required}
               retryDisabled={creating}
               onRetry={() => void handleCreate()}
             />
@@ -9330,9 +9355,9 @@ function NewChatLandingContent({
               )}
             </p>
           )}
-          {sandboxProfileError && (
+          {launchProfileError && launchProfileError !== projectProfileIssue && (
             <p className="text-sm text-muted-foreground" role="status">
-              {sandboxProfileError}
+              {launchProfileError}
             </p>
           )}
           {pickerSelectionError && (

@@ -256,6 +256,7 @@ export function HomeProjectNote({
   modeLabel,
   error,
   leadIssue,
+  defaultProfile = false,
   retryDisabled,
   onRetry,
 }: {
@@ -269,6 +270,8 @@ export function HomeProjectNote({
   error: HomeProjectError | null;
   /** Why the project's Lead couldn't start with the composer's settings. */
   leadIssue: string | null;
+  /** The sandbox provider has profiles, and the project's sandboxes use its default. */
+  defaultProfile?: boolean;
   retryDisabled: boolean;
   onRetry: () => void;
 }) {
@@ -312,6 +315,7 @@ export function HomeProjectNote({
         Creates the Factory project <b>“{name}”</b>
         {hostLabel === null ? "" : ` on ${hostLabel.replace(/^This\b/, "this")}`} and sends this to
         its Lead. Nothing runs until you agree to the Lead’s plan.
+        {defaultProfile && " Projects use the sandbox provider’s default profile."}
         {modeReset !== null &&
           ` Projects don’t skip approvals, so it uses ${modeLabel} instead of ${modeReset}.`}
       </span>
