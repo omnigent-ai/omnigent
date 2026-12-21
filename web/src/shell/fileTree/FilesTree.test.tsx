@@ -273,24 +273,35 @@ describe("FilesTree", () => {
     );
   });
 
-  it("says a folder is loading until its listing arrives", async () => {
-    let release: (response: Response) => void = () => {};
+  it("says each folder is loading until its listing arrives, on a chain's row too", async () => {
+    serveListings({
+      slowpoke: [file("slowpoke/a.txt")],
+      "lagging/inner": [file("lagging/inner/b.txt")],
+    });
+    const serve = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const held: (() => void)[] = [];
     vi.mocked(authenticatedFetch).mockImplementation(
-      () =>
+      (...args) =>
         new Promise<Response>((resolve) => {
-          release = resolve;
+          held.push(() => resolve(serve(...args)));
         }),
     );
-    // A folder no other case opens: the tree remembers open folders per session.
-    renderTree([folder("slowpoke"), file("README.md")]);
+    // Folders no other case opens: the tree remembers open folders per session.
+    renderTree([
+      folder("slowpoke"),
+      { ...folder("lagging"), leaf_directory_path: "lagging/inner" },
+    ]);
 
     fireEvent.click(await screen.findByRole("treeitem", { name: "slowpoke" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Loading slowpoke…");
-    expect(screen.getByRole("treeitem", { name: /slowpoke/ })).toHaveTextContent("Loading…");
+    fireEvent.click(await screen.findByRole("treeitem", { name: /lagging/ }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Loading .+…$/);
+    for (const name of [/slowpoke/, /lagging/]) {
+      expect(screen.getByRole("treeitem", { name })).toHaveTextContent("Loading…");
+    }
 
-    const entry = { id: "slowpoke/a.txt", ...file("slowpoke/a.txt") };
-    release(Response.json({ object: "list", data: [entry], has_more: false, last_id: entry.id }));
+    act(() => held.forEach((release) => release()));
     expect(await screen.findByRole("treeitem", { name: "a.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("treeitem", { name: "b.txt" })).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
   });
