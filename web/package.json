@@ -37,7 +37,7 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@emoji-mart/data": "^1.2.1",
     "@emoji-mart/react": "^1.1.1",
-    "@fontsource-variable/geist-mono": "^5.2.7",
+    "@fontsource-variable/geist-mono": "^5.3.1",
     "@lobehub/fluent-emoji": "^4.1.0",
     "@lobehub/icons": "^5.23.0",
     "@monaco-editor/react": "^4.7.0",
