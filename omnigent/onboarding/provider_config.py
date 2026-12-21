@@ -108,8 +108,9 @@ _VALID_WIRE_API = (RESPONSES_WIRE_API, CHAT_WIRE_API)
 
 # Provider kinds (the top-level ``kind:`` discriminator on a provider entry).
 # - ``key``: a vendor API key reached via families (Anthropic / OpenAI).
-# - ``subscription``: a logged-in CLI (``claude`` / ``codex``) — no families,
-#   no base_url; the CLI carries its own auth.
+# - ``subscription``: a logged-in CLI (``claude`` / ``codex`` /
+#   ``antigravity`` / ``copilot`` / ``pi``) — no families, no base_url; the
+#   CLI carries its own auth.
 # - ``gateway``: an OpenAI/Anthropic-compatible proxy (OpenRouter, LiteLLM).
 # - ``local``: a self-hosted endpoint (Ollama, vLLM) reached via families.
 # - ``databricks``: a Databricks profile from ``~/.databrickscfg``.
@@ -152,6 +153,109 @@ _VALID_KINDS = (
 ProviderKind = Literal[
     "key", "subscription", "gateway", "local", "databricks", "cli-config", "bedrock"
 ]
+
+# Model families a subscription CLI serves (its default scope). ``copilot``
+# serves none — it is never a family default. ``pi`` serves no model family
+# either; it may claim only the pi scope (see :data:`PI_SURFACE`). An
+# unrecognized CLI serves nothing, as before.
+_SUBSCRIPTION_CLI_FAMILIES: dict[str, frozenset[str]] = {
+    "claude": frozenset({ANTHROPIC_FAMILY}),
+    "codex": frozenset({OPENAI_FAMILY}),
+    "antigravity": frozenset({GEMINI_FAMILY}),
+    "copilot": frozenset(),
+    "pi": frozenset(),
+}
+
+# Enterprise tenant allowlist fields a subscription provider may carry,
+# keyed by CLI. Each names the tenant(s) a per-user login must belong to
+# (workspace / organization / domain / GCP project); server code rejects a
+# login outside the list. A field on the wrong CLI — or on a
+# non-subscription provider — is a config error, never silently ignored:
+# an allowlist that does not apply must not look like it protects anything.
+SUBSCRIPTION_TENANT_ALLOWLIST_FIELDS: dict[str, tuple[str, ...]] = {
+    "codex": ("allowed_workspace_ids",),
+    "claude": ("allowed_organization_ids",),
+    "antigravity": ("allowed_domains", "allowed_gcp_projects"),
+    "copilot": ("allowed_organizations",),
+}
+_ALL_TENANT_ALLOWLIST_FIELDS = frozenset(
+    field_name
+    for field_names in SUBSCRIPTION_TENANT_ALLOWLIST_FIELDS.values()
+    for field_name in field_names
+)
+
+
+def _validated_tenant_allowlist(
+    provider_name: str, kind: str, cli: str | None, raw_allowlist: dict[str, object]
+) -> dict[str, tuple[str, ...]]:
+    """Validate raw tenant-allowlist fields for one provider entry.
+
+    Shared by config parsing and :class:`ProviderEntry` construction so a
+    programmatically built entry is held to the same rules. Values are
+    stripped and de-duplicated (order preserved); case is preserved.
+
+    :param provider_name: Provider name, for error messages.
+    :param kind: The provider kind; only ``subscription`` may carry fields.
+    :param cli: The subscription CLI, or ``None`` for other kinds.
+    :param raw_allowlist: Allowlist fields present on the entry, raw-valued.
+    :returns: ``{field: (value, ...)}`` for each field set; ``{}`` when none.
+    :raises OmnigentError: If a field does not apply to this kind/CLI, or a
+        value is not a non-empty list of non-empty strings. An empty list
+        is an error rather than "unset": it would otherwise ambiguously
+        mean lock-everyone-out or no restriction.
+    """
+    if not raw_allowlist:
+        return {}
+    if kind != SUBSCRIPTION_KIND:
+        raise OmnigentError(
+            f"provider {provider_name!r}: {sorted(raw_allowlist)} may only be set on a "
+            f"'subscription' provider, not kind {kind!r}.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    allowed_fields = SUBSCRIPTION_TENANT_ALLOWLIST_FIELDS.get(cli or "", ())
+    unexpected_fields = sorted(set(raw_allowlist) - set(allowed_fields))
+    if unexpected_fields:
+        allowed_description = (
+            f"allowed fields for cli {cli!r}: {list(allowed_fields)}"
+            if allowed_fields
+            else f"cli {cli!r} accepts no allowlist fields"
+        )
+        raise OmnigentError(
+            f"provider {provider_name!r}: {unexpected_fields} not valid here "
+            f"({allowed_description}).",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    validated: dict[str, tuple[str, ...]] = {}
+    for field_name in allowed_fields:
+        if field_name not in raw_allowlist:
+            continue
+        values_raw = raw_allowlist[field_name]
+        if not isinstance(values_raw, (list, tuple)):
+            raise OmnigentError(
+                f"provider {provider_name!r}: '{field_name}' must be a list of "
+                f"non-empty strings, got {values_raw!r}.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if not values_raw:
+            raise OmnigentError(
+                f"provider {provider_name!r}: '{field_name}' must not be empty; "
+                "omit the field for no restriction.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        values: list[str] = []
+        for value in values_raw:
+            if not isinstance(value, str) or not value.strip():
+                raise OmnigentError(
+                    f"provider {provider_name!r}: '{field_name}' entries must be "
+                    f"non-empty strings, got {value!r}.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            stripped_value = value.strip()
+            if stripped_value not in values:
+                values.append(stripped_value)
+        validated[field_name] = tuple(values)
+    return validated
+
 
 # Maps a canonical harness name to the provider family it consumes. The
 # ``pi`` harness consumes both families and so is absent here — callers
@@ -379,8 +483,9 @@ class ProviderEntry:
 
     - ``key`` / ``gateway`` / ``local`` carry :attr:`families` (and no
       :attr:`cli` / :attr:`profile`).
-    - ``subscription`` carries :attr:`cli` (``"claude"`` / ``"codex"``)
-      and no families/base_url — the CLI's own login supplies auth.
+    - ``subscription`` carries :attr:`cli` (``"claude"`` / ``"codex"`` /
+      ``"antigravity"`` / ``"copilot"`` / ``"pi"``) and no
+      families/base_url — the CLI's own login supplies auth.
     - ``databricks`` carries :attr:`profile` and no families — auth is
       resolved from ``~/.databrickscfg`` + ucode state by the runtime.
     - ``cli-config`` carries :attr:`cli` (``"codex"`` only today) and
@@ -400,9 +505,16 @@ class ProviderEntry:
         lazily by :meth:`family`, so consumers should go through
         :meth:`family` rather than indexing :attr:`families` directly.
     :param cli: For ``kind="subscription"`` and ``kind="cli-config"``: the
-        CLI whose login / config file carries auth, ``"claude"`` or
-        ``"codex"`` (``cli-config`` supports only ``"codex"`` today).
+        CLI whose login / config file carries auth — ``"claude"``,
+        ``"codex"``, ``"antigravity"``, ``"copilot"``, or ``"pi"`` for a
+        subscription (``cli-config`` supports only ``"codex"`` today).
         ``None`` otherwise.
+    :param tenant_allowlist: For ``kind="subscription"`` only: enterprise
+        tenant restrictions keyed by config field name (see
+        :data:`SUBSCRIPTION_TENANT_ALLOWLIST_FIELDS`), e.g.
+        ``{"allowed_workspace_ids": ("workspace-example",)}``. Empty when
+        unrestricted. A field set here means a per-user login must belong
+        to one of the listed tenants.
     :param profile: For ``kind="databricks"`` only: the Databricks profile
         name from ``~/.databrickscfg``, e.g. ``"oss"``. ``None`` otherwise.
     :param connection: For managed ``kind="databricks"`` providers, ``"databricks"``
@@ -438,6 +550,41 @@ class ProviderEntry:
     default_families: frozenset[str] = frozenset()
     # Databricks Gemini routing is opt-in and has a separate default scope.
     native_gemini: bool = False
+    tenant_allowlist: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Hold direct construction to the same rules as config parsing."""
+        if self.tenant_allowlist:
+            validated = _validated_tenant_allowlist(
+                self.name, self.kind, self.cli, dict(self.tenant_allowlist)
+            )
+            object.__setattr__(self, "tenant_allowlist", validated)
+        if self.kind == SUBSCRIPTION_KIND and self.cli == "copilot" and self.default_families:
+            raise OmnigentError(
+                f"provider {self.name!r}: a 'copilot' subscription cannot be a "
+                "family default (it serves no model family).",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+    def allowlist_for(self, field_name: str) -> tuple[str, ...] | None:
+        """Return the tenant allowlist for *field_name*, or ``None`` if unset.
+
+        :param field_name: Config field name, e.g. ``"allowed_domains"``.
+        :returns: The allowed tenant values, or ``None`` when the field is
+            not set (no restriction from that field).
+        """
+        return self.tenant_allowlist.get(field_name)
+
+    def tenant_allowlist_config(self) -> dict[str, list[str]]:
+        """Return the allowlist in config shape, for writing back to YAML.
+
+        Fields are included only when set, so merging this into a provider
+        entry leaves an unrestricted entry unchanged.
+
+        :returns: ``{field: [value, ...]}``, e.g.
+            ``{"allowed_organizations": ["example-org"]}``; ``{}`` when unset.
+        """
+        return {field_name: list(values) for field_name, values in self.tenant_allowlist.items()}
 
     @property
     def default(self) -> bool:
@@ -947,6 +1094,34 @@ def _default_raw_value(default_families: frozenset[str], served: set[str]) -> ob
     return sorted(default_families)
 
 
+def _default_is_set(default_raw: object) -> bool:
+    """Whether a raw ``default:`` value claims any default scope.
+
+    Mirrors the unset forms :func:`_parse_default_families` accepts
+    (absent / ``false`` / ``""`` / empty list); anything else — including
+    an invalid type — counts as set.
+    """
+    if default_raw is None or default_raw is False:
+        return False
+    if isinstance(default_raw, str):
+        return default_raw.strip().lower() not in ("", "false")
+    if isinstance(default_raw, (list, tuple)):
+        return len(default_raw) > 0
+    return True
+
+
+def _parse_tenant_allowlist(
+    name: str, kind: str, cli: str | None, raw: dict[str, object]
+) -> dict[str, tuple[str, ...]]:
+    """Extract and validate any tenant-allowlist fields present on *raw*."""
+    present_fields = {
+        field_name: raw[field_name]
+        for field_name in _ALL_TENANT_ALLOWLIST_FIELDS
+        if field_name in raw
+    }
+    return _validated_tenant_allowlist(name, kind, cli, present_fields)
+
+
 def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
     """Parse one entry under ``providers:`` into a :class:`ProviderEntry`.
 
@@ -981,6 +1156,11 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
     # invariant is enforced in :func:`get_default_provider`.
     default_raw = raw.get("default")
 
+    if kind != SUBSCRIPTION_KIND:
+        # Tenant allowlists restrict per-user CLI logins; on any other kind
+        # they would be silently inert, so reject rather than ignore them.
+        _parse_tenant_allowlist(name, kind, None, raw)
+
     if kind == SUBSCRIPTION_KIND:
         cli_raw = raw.get("cli")
         if not isinstance(cli_raw, str) or not cli_raw:
@@ -990,21 +1170,25 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
                 code=ErrorCode.INVALID_INPUT,
             )
         # A subscription serves the family its CLI implies (claude→anthropic,
-        # codex→openai); a pi subscription serves no model family directly —
-        # it is pi-capable so it can claim the pi scope explicitly, signalling
-        # "use Pi's own native auth"; an unknown CLI serves nothing.
-        served = (
-            {ANTHROPIC_FAMILY}
-            if cli_raw == "claude"
-            else ({OPENAI_FAMILY} if cli_raw == "codex" else set())
-        )
-        # claude/codex subscriptions are locked to their own CLIs and cannot
-        # drive pi. A pi subscription explicitly opts into Pi's own native auth
+        # codex→openai, antigravity→gemini); copilot and pi serve no model
+        # family directly — pi is pi-capable so it can claim the pi scope
+        # explicitly, signalling "use Pi's own native auth"; an unknown CLI
+        # serves nothing.
+        served = set(_SUBSCRIPTION_CLI_FAMILIES.get(cli_raw, frozenset()))
+        if cli_raw == "copilot" and _default_is_set(default_raw):
+            raise OmnigentError(
+                f"provider {name!r}: a 'copilot' subscription cannot be a family "
+                "default (it serves no model family); remove 'default'.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # Non-pi subscriptions are locked to their own CLIs and cannot drive
+        # pi. A pi subscription explicitly opts into Pi's own native auth
         # and may default the pi surface (pi_capable=True, served={}).
         return ProviderEntry(
             name=name,
             kind=kind,
             cli=cli_raw,
+            tenant_allowlist=_parse_tenant_allowlist(name, kind, cli_raw, raw),
             default_families=_parse_default_families(
                 name, default_raw, served, pi_capable=(cli_raw == "pi")
             ),
@@ -1292,8 +1476,9 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
       plus the :data:`PI_SURFACE` scope (pi consumes either family).
     - ``subscription`` / ``cli-config``: derived from the CLI — ``claude``
       serves the ``anthropic`` surface, ``codex`` serves the ``openai``
-      surface, ``pi`` serves only the :data:`PI_SURFACE` scope (signals
-      "use Pi's own native auth"). Other CLIs serve nothing.
+      surface, ``antigravity`` serves the ``gemini`` surface, ``pi``
+      serves only the :data:`PI_SURFACE` scope (signals "use Pi's own
+      native auth"). ``copilot`` and other CLIs serve nothing.
     - ``databricks``: Gemini only when ``native_gemini`` is enabled;
       otherwise both families plus pi — ucode routes the Claude,
       Codex, and pi surfaces.
@@ -1322,8 +1507,6 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
             return served | {PI_SURFACE}
         return served
     if entry.kind in (SUBSCRIPTION_KIND, CLI_CONFIG_KIND):
-        if entry.cli == "claude":
-            return frozenset({ANTHROPIC_FAMILY})
         if entry.cli == "pi":
             # A pi subscription signals "use Pi's own native auth" — it serves
             # only the pi scope (no model family directly).
@@ -1345,7 +1528,8 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
             if entry.kind == CLI_CONFIG_KIND:
                 return frozenset({OPENAI_FAMILY, PI_SURFACE})
             return frozenset({OPENAI_FAMILY})
-        return frozenset()
+        # claude→anthropic, antigravity→gemini; copilot/unknown serve nothing.
+        return _SUBSCRIPTION_CLI_FAMILIES.get(entry.cli or "", frozenset())
     if entry.kind == DATABRICKS_KIND:
         served = frozenset(_PI_FALLBACK_FAMILIES) | {PI_SURFACE}
         return frozenset({GEMINI_FAMILY}) if entry.native_gemini else served
@@ -1720,7 +1904,14 @@ def set_default_provider(
     target_raw = providers[name]
     if not isinstance(target_raw, dict):
         raise OmnigentError(f"provider {name!r} must be a mapping.", code=ErrorCode.INVALID_INPUT)
-    target_served = provider_families(_parse_provider(name, target_raw))
+    target_entry = _parse_provider(name, target_raw)
+    if target_entry.kind == SUBSCRIPTION_KIND and target_entry.cli == "copilot":
+        raise OmnigentError(
+            f"cannot set default: provider {name!r} is a 'copilot' subscription, "
+            "which serves no model family and cannot be a family default.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    target_served = provider_families(target_entry)
     # The families to (re)assign to *name*: a single scoped family, or all
     # it serves when unscoped.
     if family is None:
@@ -1826,5 +2017,11 @@ def provider_entry_settings(
     """
     body = {k: v for k, v in entry.items() if k != "default"}
     if make_default:
+        if body.get("kind") == SUBSCRIPTION_KIND and body.get("cli") == "copilot":
+            raise OmnigentError(
+                f"cannot set default: provider {name!r} is a 'copilot' subscription, "
+                "which serves no model family and cannot be a family default.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         body["default"] = True
     return {"providers": {name: body}}
