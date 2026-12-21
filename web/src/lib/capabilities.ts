@@ -17,7 +17,11 @@
 
 import { ApiError, parseRetryAfterMs } from "./apiError";
 import { hostFetch } from "./host";
-import { isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import {
+  isRetryableRequestError,
+  queryRetryDelay,
+  readTransientReadRetriesFrom,
+} from "./queryRetry";
 import { isNetworkFailure, observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
@@ -103,7 +107,8 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
-  | "inbox_subagent_read_only";
+  | "inbox_subagent_read_only"
+  | "transient_read_retries";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -750,6 +755,12 @@ export function reducedUiPollingEnabled(): boolean {
 export function comparisonPatchDiffsEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");
 }
+
+/** Whether reads ride out gateway errors through the read budget, and load again after it. */
+export function transientReadRetriesEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "transient_read_retries");
+}
+readTransientReadRetriesFrom(transientReadRetriesEnabled);
 
 /** Whether pull request reads spend the host's GitHub budget sparingly, as the server says. */
 export function githubReadBudgetEnabled(): boolean {
