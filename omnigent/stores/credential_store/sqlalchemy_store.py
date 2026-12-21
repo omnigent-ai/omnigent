@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import Row, delete, select
+from sqlalchemy import Row, delete, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -33,6 +34,22 @@ from omnigent.entities import ProviderConnection
 from omnigent.stores.credential_store.secret_cipher import SecretCipher, SecretTooLargeError
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RefreshLease:
+    """One replica's exclusive right to refresh a connection's credential.
+
+    ``generation`` is the fencing token: it increases on every acquisition
+    and reconnect, and write-backs must present the (generation, owner)
+    pair they acquired under, so a refresher that lost its lease (expiry
+    takeover, reconnect, disconnect) cannot overwrite newer state.
+    """
+
+    owner: str
+    generation: int
+    expires_at: int
+
 
 _SELECT_CONNECTION_METADATA = select(
     SqlConnection.user_id,
@@ -178,6 +195,10 @@ class CredentialStore:
                 row.secret_enc = secret_enc
                 row.metadata_json = metadata_json
                 row.updated_at = now
+                # A reconnect fences any in-flight refresh of the old secret.
+                row.refresh_generation = (row.refresh_generation or 0) + 1
+                row.refresh_lease_owner = None
+                row.refresh_lease_expires_at = None
             return row
 
         def initial_write(session: Session) -> ProviderConnection:
@@ -244,6 +265,171 @@ class CredentialStore:
                 provider,
             )
         return updated
+
+    def acquire_refresh_lease(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        owner: str,
+        ttl_seconds: int,
+        now: int | None = None,
+        account_id: str = "",
+    ) -> RefreshLease | None:
+        """Atomically take the connection's refresh lease, or return ``None``.
+
+        One conditional ``UPDATE`` claims the lease only when it is unheld
+        or expired and bumps the generation in the same statement, so two
+        replicas racing rotating refresh tokens cannot both win on any
+        supported dialect. ``owner`` must be unique per attempt (a random
+        token), never a stable replica name: fencing compares it exactly.
+        """
+        acquired_at = now_epoch() if now is None else now
+        expires_at = acquired_at + ttl_seconds
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> RefreshLease | None:
+            require_active_account(session, user_id)
+            result = cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    update(SqlConnection)
+                    .where(
+                        SqlConnection.workspace_id == workspace_id,
+                        SqlConnection.user_id == user_id,
+                        SqlConnection.provider == provider,
+                        SqlConnection.account_id == account_id,
+                        or_(
+                            SqlConnection.refresh_lease_expires_at.is_(None),
+                            SqlConnection.refresh_lease_expires_at <= acquired_at,
+                        ),
+                    )
+                    .values(
+                        refresh_lease_owner=owner,
+                        refresh_lease_expires_at=expires_at,
+                        refresh_generation=SqlConnection.refresh_generation + 1,
+                    )
+                ),
+            )
+            if result.rowcount != 1:
+                return None
+            generation = session.execute(
+                select(SqlConnection.refresh_generation).where(
+                    SqlConnection.workspace_id == workspace_id,
+                    SqlConnection.user_id == user_id,
+                    SqlConnection.provider == provider,
+                    SqlConnection.account_id == account_id,
+                    SqlConnection.refresh_lease_owner == owner,
+                )
+            ).scalar_one()
+            return RefreshLease(owner=owner, generation=generation, expires_at=expires_at)
+
+        return run_write_transaction(self._session_immediate, "acquire_refresh_lease", write)
+
+    def _fenced_update(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        lease: RefreshLease,
+        account_id: str,
+        values: dict[str, Any],
+        operation: str,
+    ) -> bool:
+        """Apply *values* and clear the lease iff *lease* is still current."""
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            result = cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    update(SqlConnection)
+                    .where(
+                        SqlConnection.workspace_id == workspace_id,
+                        SqlConnection.user_id == user_id,
+                        SqlConnection.provider == provider,
+                        SqlConnection.account_id == account_id,
+                        SqlConnection.refresh_generation == lease.generation,
+                        SqlConnection.refresh_lease_owner == lease.owner,
+                    )
+                    .values(
+                        **values,
+                        refresh_lease_owner=None,
+                        refresh_lease_expires_at=None,
+                        updated_at=now_epoch(),
+                    )
+                ),
+            )
+            return result.rowcount == 1
+
+        return run_write_transaction(self._session_immediate, operation, write)
+
+    def write_refreshed_secret(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        lease: RefreshLease,
+        secret: dict[str, Any],
+        metadata: dict[str, Any],
+        account_id: str = "",
+    ) -> bool:
+        """Persist a refreshed secret under *lease*; ``False`` when fenced out.
+
+        A ``False`` means the lease was lost (expiry takeover, reconnect or
+        disconnect) while refreshing: the refreshed secret is discarded and
+        must not be vended as if it were stored.
+        """
+        workspace_id = current_workspace_id()
+        context = _enc_context(workspace_id, user_id, provider, account_id)
+        secret_enc = self._cipher.encrypt(json.dumps(secret), context=context)
+        _check_encrypted_size(secret_enc, self._engine.dialect.name)
+        return self._fenced_update(
+            user_id,
+            provider,
+            lease=lease,
+            account_id=account_id,
+            values={"secret_enc": secret_enc, "metadata_json": json.dumps(metadata)},
+            operation="write_refreshed_secret",
+        )
+
+    def write_refresh_metadata(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        lease: RefreshLease,
+        metadata: dict[str, Any],
+        account_id: str = "",
+    ) -> bool:
+        """Persist metadata (e.g. a failure status) under *lease*, fenced."""
+        return self._fenced_update(
+            user_id,
+            provider,
+            lease=lease,
+            account_id=account_id,
+            values={"metadata_json": json.dumps(metadata)},
+            operation="write_refresh_metadata",
+        )
+
+    def release_refresh_lease(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        lease: RefreshLease,
+        account_id: str = "",
+    ) -> bool:
+        """Give up *lease* without writing; ``False`` when already fenced out."""
+        return self._fenced_update(
+            user_id,
+            provider,
+            lease=lease,
+            account_id=account_id,
+            values={},
+            operation="release_refresh_lease",
+        )
 
     def get(
         self,

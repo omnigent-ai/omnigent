@@ -1056,6 +1056,9 @@ _BASE_HARNESS_CREDENTIAL_ENV_VARS: frozenset[str] = frozenset(
         "AWS_BEARER_TOKEN_BEDROCK",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CODEX_ACCESS_TOKEN",
+        # Per-user Copilot login materialized by the host broker wiring;
+        # COPILOT_GITHUB_TOKEN only, never GH_TOKEN/GITHUB_TOKEN.
+        "COPILOT_GITHUB_TOKEN",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "GEMINI_API_KEY",
@@ -7986,9 +7989,15 @@ def _serve_host_until_exit(
 
     # Executor-agnostic owner credentials: the host runs in every executor and
     # holds the launch token, so no launcher injects anything provider-specific.
-    # All of it is best-effort and a no-op outside a managed sandbox.
+    # All of it is best-effort; the GitHub/Databricks wiring is a no-op
+    # outside a managed sandbox, harness logins on any host without a
+    # server launch token.
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
+    from omnigent.host.harness_login_credential import (
+        configure_host_harness_logins,
+        start_host_harness_login_refresh,
+    )
 
     # Overlaps the zygote's runner-graph import with the broker round trips below.
     zygote = _prestart_runner_zygote()
@@ -8004,6 +8013,15 @@ def _serve_host_until_exit(
     # gh reads a static hosts.yml, so a thread re-writes it before the token
     # expires (~8h). It runs even when the startup write failed.
     start_host_gh_refresh(server_url, identity.host_id)
+    # Per-user harness logins (Codex/Claude/Antigravity/Copilot): materialize
+    # the owner's connected logins from the credential broker. Generic
+    # server-launched-host plumbing — gated on the launch token, so a
+    # person's own host (no token) keeps its local logins untouched. The
+    # rendered host config decides family routing/locks. Best-effort.
+    _harness_logins = configure_host_harness_logins(server_url, identity.host_id, config_path=path)
+    start_host_harness_login_refresh(
+        server_url, identity.host_id, config_path=path, initial=_harness_logins
+    )
 
     _generate_ucode_configs()
 
