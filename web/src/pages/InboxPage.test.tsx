@@ -35,8 +35,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
-import type { Suggestion, SuggestionUpdate } from "@/lib/proactiveInbox";
-import * as proactiveInboxApi from "@/lib/proactiveInbox";
+import type { Suggestion } from "@/lib/proactiveInbox";
+import type { OmnigentAnalyticsEvent } from "@/lib/host";
+import { setOmnigentHostConfig } from "@/lib/host";
+import * as identityModule from "@/lib/identity";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
@@ -148,10 +150,11 @@ vi.mock("@/hooks/useProactiveAgentSettings", () => ({
   }),
 }));
 vi.mock("@/hooks/useCommentInbox", () => ({ useCommentInbox: vi.fn() }));
-vi.mock("@/lib/proactiveInbox", async (importActual) => ({
-  ...(await importActual<typeof proactiveInboxApi>()),
-  listSuggestions: vi.fn(),
-  updateSuggestion: vi.fn(),
+vi.mock("@/lib/identity", async (importActual) => ({
+  ...(await importActual<typeof identityModule>()),
+  // The suggestion fake serves at this boundary, so the real adapter's
+  // request building and response parsing stay in the journey.
+  authenticatedFetch: vi.fn(),
 }));
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
@@ -298,125 +301,171 @@ function useRealProactiveInbox() {
 
 type FakeSuggestionRecord = Suggestion & { resolutionAction?: number };
 
+interface FakeSuggestionRequest {
+  method: string;
+  url: string;
+  body?: Record<string, unknown>;
+}
+
 /**
- * A fake suggestion server behind the lib's network functions, so a test can
- * run the page on the real hook: `state` holds each item's current record,
- * `patches` records accepted PATCH bodies in commit order, and the failure
- * counters reject that many next calls of each kind with a network error.
- * With `holdPatches`, PATCHes wait for `releaseHeldPatches`, so a test can
- * resolve responses in its own order.
+ * A fake suggestion server at the `authenticatedFetch` boundary, so a test can
+ * run the page on the real hook and the real request adapter: `state` holds
+ * each item's current record, `patches` records the wire bodies production
+ * actually sent (in commit order), `requests` records every request line, and
+ * the failure counters reject that many next calls of each kind with a network
+ * error. `holdNextList`/`holdNextPatch` hold exactly one call until released,
+ * so a test can resolve responses in its own order.
  */
-function fakeSuggestionServer(
-  records: Suggestion[],
-  options: { pageSize?: number; more?: boolean } = {},
-) {
+function fakeSuggestionServer(records: Suggestion[], options: { pageSize?: number } = {}) {
   const state = new Map<string, FakeSuggestionRecord>(
     records.map((record) => [record.id, { ...record }]),
   );
   const patches: { id: string; body: Record<string, unknown> }[] = [];
+  const requests: FakeSuggestionRequest[] = [];
   const failures = { list: 0, patch: 0 };
-  let holding = false;
-  let holdsLeft = 0;
-  const held: (() => void)[] = [];
+  let holdingList = false;
+  let listHoldsLeft = 0;
+  let holdingPatch = false;
+  let patchHoldsLeft = 0;
+  const heldLists: (() => void)[] = [];
+  const heldPatches: (() => void)[] = [];
+  const pageSize = options.pageSize ?? 50;
   const unreadTotal = () =>
     [...state.values()].filter((record) => record.status === "unread").length;
 
-  const commit = (id: string, update: SuggestionUpdate) => {
-    const record = state.get(id);
-    if (!record) throw new Error(`no such suggestion ${id}`);
-    if ("status" in update) {
-      record.status = update.status;
-    } else {
-      record.status =
-        update.resolution === "none"
-          ? "read"
-          : update.resolution === "action_taken" || update.resolution === "already_done"
-            ? "done"
-            : "dismissed";
-      record.resolution = update.resolution;
-      if (update.resolution === "action_taken") record.resolutionAction = update.resolutionAction;
-    }
-    const body =
-      "status" in update
-        ? { status: update.status }
-        : update.resolution === "action_taken"
-          ? { resolution: update.resolution, resolution_action: update.resolutionAction }
-          : { resolution: update.resolution };
-    patches.push({ id, body });
-    return {
-      item: { ...state.get(id)! } as Suggestion,
-      unreadCount: Math.min(unreadTotal(), 100),
-      unreadCountCapped: false,
-    };
-  };
+  const wireItem = (record: FakeSuggestionRecord) => ({
+    id: record.id,
+    kind: record.kind,
+    title: record.title,
+    body_md: record.bodyMd,
+    links: record.links,
+    actions: record.actions,
+    media: record.media,
+    source_session_id: record.sourceSessionId,
+    agent_id: record.agentId,
+    status: record.status,
+    resolution: record.resolution,
+    created_at: record.createdAt,
+  });
 
-  vi.mocked(proactiveInboxApi.listSuggestions).mockImplementation(async (after, statuses) => {
-    if (failures.list > 0) {
-      failures.list -= 1;
-      throw new Error("listing failed");
-    }
-    const wanted = statuses ?? ["unread", "read"];
+  const respond = (body: unknown): FakeSuggestionResponse =>
+    ({ ok: true, status: 200, json: async () => body }) as FakeSuggestionResponse;
+
+  const listPage = (url: URL): FakeSuggestionResponse => {
+    const wanted = url.searchParams.getAll("status");
+    const statuses = wanted.length > 0 ? wanted : ["unread", "read"];
+    const after = url.searchParams.get("after");
     const open = [...state.values()]
-      .filter((record) => wanted.includes(record.status))
+      .filter((record) => statuses.includes(record.status))
       .sort((a, b) => b.createdAt - a.createdAt);
     const start = after === null ? 0 : open.findIndex((record) => record.id === after) + 1;
-    const data = open.slice(start, start + (options.pageSize ?? 50));
-    const pageSize = options.pageSize ?? 50;
-    const nextCursor =
-      options.more === true
-        ? data.length > 0
-          ? data[data.length - 1].id
-          : after
-        : start + pageSize < open.length
-          ? data[data.length - 1].id
-          : null;
-    return {
-      data,
-      nextCursor,
-      unreadCount: Math.min(unreadTotal(), 100),
-      unreadCountCapped: false,
-    };
-  });
-  vi.mocked(proactiveInboxApi.updateSuggestion).mockImplementation(async (id, update) => {
+    const data = open.slice(start, start + pageSize);
+    const nextCursor = start + pageSize < open.length ? data[data.length - 1].id : null;
+    return respond({
+      data: data.map(wireItem),
+      next_cursor: nextCursor,
+      unread_count: Math.min(unreadTotal(), 100),
+      unread_count_capped: false,
+    });
+  };
+
+  const patchItem = (id: string, body: Record<string, unknown>): FakeSuggestionResponse => {
+    const record = state.get(id);
+    if (!record) throw new Error(`no such suggestion ${id}`);
+    if (typeof body.status === "string") {
+      record.status = body.status as Suggestion["status"];
+    } else {
+      const resolution = String(body.resolution);
+      record.status =
+        resolution === "none"
+          ? "read"
+          : resolution === "action_taken" || resolution === "already_done"
+            ? "done"
+            : "dismissed";
+      record.resolution = resolution as Suggestion["resolution"];
+      if (resolution === "action_taken") {
+        record.resolutionAction = Number(body.resolution_action);
+      }
+    }
+    patches.push({ id, body });
+    return respond({
+      ...wireItem(record),
+      unread_count: Math.min(unreadTotal(), 100),
+      unread_count_capped: false,
+    });
+  };
+
+  vi.mocked(identityModule.authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "GET") {
+      const line = `${url.pathname}${url.search}`;
+      requests.push({ method, url: line });
+      if (failures.list > 0) {
+        failures.list -= 1;
+        throw new Error("listing failed");
+      }
+      if (holdingList) {
+        listHoldsLeft -= 1;
+        if (listHoldsLeft <= 0) holdingList = false;
+        return new Promise((resolve) => {
+          heldLists.push(() => resolve(listPage(url)));
+        });
+      }
+      return listPage(url);
+    }
+    const id = url.pathname.split("/").pop() ?? "";
+    const body =
+      init?.body === undefined ? {} : (JSON.parse(String(init.body)) as Record<string, unknown>);
+    requests.push({ method, url: url.pathname, body });
     if (failures.patch > 0) {
       failures.patch -= 1;
       throw new Error("patch failed");
     }
-    if (!holding) return commit(id, update);
-    holdsLeft -= 1;
-    if (holdsLeft <= 0) holding = false;
-    return new Promise((resolve) => {
-      held.push(() => resolve(commit(id, update)));
-    });
+    if (holdingPatch) {
+      patchHoldsLeft -= 1;
+      if (patchHoldsLeft <= 0) holdingPatch = false;
+      return new Promise((resolve) => {
+        heldPatches.push(() => resolve(patchItem(id, body)));
+      });
+    }
+    return patchItem(id, body);
   });
 
   return {
     state,
     patches,
+    requests,
     failures,
-    get heldCount() {
-      return held.length;
+    get heldListCount() {
+      return heldLists.length;
+    },
+    get heldPatchCount() {
+      return heldPatches.length;
+    },
+    /** Hold exactly the next list call; later ones answer right away. */
+    holdNextList() {
+      holdingList = true;
+      listHoldsLeft = 1;
+    },
+    /** Answer every held list call from the state at release time. */
+    releaseHeldLists() {
+      while (heldLists.length > 0) heldLists.shift()!();
     },
     /** Hold exactly the next PATCH call; later ones commit right away. */
     holdNextPatch() {
-      holding = true;
-      holdsLeft = 1;
+      holdingPatch = true;
+      patchHoldsLeft = 1;
     },
     /** Commit every held PATCH. */
     releaseHeldPatches() {
-      while (held.length > 0) held.shift()!();
+      while (heldPatches.length > 0) heldPatches.shift()!();
     },
   };
 }
 
-/** A controllable promise, for holding one page response or PATCH. */
-function deferredPage<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
+/** A JSON response as the request adapter sees it. */
+type FakeSuggestionResponse = Response;
 
 beforeEach(() => {
   advisor.available = true;
@@ -466,6 +515,7 @@ it("refreshes suggestions when the Inbox page opens", async () => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  setOmnigentHostConfig({});
   resetReadStateForTests();
   resetLocalElicitationResolutionsForTests();
   localStorage.clear();
@@ -1003,6 +1053,10 @@ describe("InboxPage approval items", () => {
           new Response("{}", { status: 404 }),
       );
       vi.stubGlobal("fetch", fetchMock);
+      // The page's requests ride the stubbed global through the real adapter.
+      vi.mocked(identityModule.authenticatedFetch).mockImplementation(async (input, init) =>
+        fetch(input, init),
+      );
       onTestFinished(() => {
         vi.unstubAllGlobals();
       });
@@ -1827,6 +1881,8 @@ describe("agent suggestions", () => {
   });
 
   it("dismisses at once from the plain Dismiss half of the split button", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
     useRealProactiveInbox();
     const fake = fakeSuggestionServer([suggestion({ status: "read" })]);
     renderPage(undefined, false, {}, { inbox_items_available: true });
@@ -1835,34 +1891,30 @@ describe("agent suggestions", () => {
       screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
 
+    // The card leaves at once, before its PATCH answers.
+    fake.holdNextPatch();
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-
     await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-    expect(fake.patches).toEqual([{ id: "sug_1", body: { resolution: "not_now" } }]);
-    expect(fake.state.get("sug_1")).toMatchObject({ status: "dismissed" });
-  });
+    expect(fake.patches).toEqual([]);
 
-  it("hides a dismissed suggestion at once", async () => {
-    window.localStorage.setItem("omnigent:inbox-filter", "all");
-    const update = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
-    stub({ items: [suggestion()], unreadCount: 1, update });
-    const page = renderPage();
-    fireEvent.click(
-      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    fake.releaseHeldPatches();
+    await waitFor(() =>
+      expect(fake.patches).toEqual([{ id: "sug_1", body: { resolution: "not_now" } }]),
     );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "More dismiss options" }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Not now" }));
-
-    // The hook drops the card from its list while the PATCH is in flight.
-    stub({ items: [], unreadCount: 0, update });
-    page.rerenderPage();
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+    expect(fake.state.get("sug_1")).toMatchObject({ status: "dismissed" });
+    // The plain click reports no dismissal reason.
+    const dismissClicks = events.filter(
+      (event) => event.type === "click" && event.componentId.startsWith("inbox.suggestion.dismiss"),
+    );
+    expect(dismissClicks).toEqual([
+      { type: "click", componentId: "inbox.suggestion.dismiss", componentKind: "button" },
+    ]);
   });
 
   it("dismisses with a reason from the menu", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
     useRealProactiveInbox();
     const fake = fakeSuggestionServer([suggestion({ status: "read" })]);
     renderPage(undefined, false, {}, { inbox_items_available: true });
@@ -1879,6 +1931,12 @@ describe("agent suggestions", () => {
     await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
     expect(fake.patches).toEqual([{ id: "sug_1", body: { resolution: "useful" } }]);
     expect(fake.state.get("sug_1")).toMatchObject({ status: "dismissed" });
+    // A menu choice reports its reason.
+    expect(events).toContainEqual({
+      type: "click",
+      componentId: "inbox.suggestion.dismiss.useful",
+      componentKind: "button",
+    });
   });
 
   it("offers the next page of suggestions", () => {
@@ -2077,15 +2135,13 @@ describe("InboxPage mark all as read", () => {
     renderPage(undefined, false, {}, { inbox_items_available: true });
     await screen.findByTestId("inbox-suggestion");
 
-    // Fail the walk's own listing, not the hook's first pages: let any pending
-    // recovery fetch settle before arming the failure.
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
-    fake.failures.list = 1;
+    // Fail the walk's own listing, not the hook's first pages: hold the next
+    // list request — the walk's — and arm the failure while it is held.
+    fake.holdNextList();
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(fake.heldListCount).toBe(1));
+    fake.failures.list = 1;
+    fake.releaseHeldLists();
 
     await waitFor(() =>
       expect(toasts).toEqual([
@@ -2100,13 +2156,20 @@ describe("InboxPage mark all as read", () => {
   });
 
   it("says when listing stops at the page cap", async () => {
-    // WHY: the run leaves the rest open on purpose, and the user needs to know to click again.
+    // WHY: the run leaves the rest open on purpose, and the user needs to know
+    // to click again; 25 one-item pages against the 20-page cap fix the exact
+    // boundary, and the items past it must stay open.
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
     window.addEventListener("omnigent:toast", onToast);
     onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
     useRealProactiveInbox();
-    const fake = fakeSuggestionServer([suggestionItem({})], { pageSize: 1, more: true });
+    const fake = fakeSuggestionServer(
+      Array.from({ length: 25 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      { pageSize: 1 },
+    );
     renderPage(undefined, false, {}, { inbox_items_available: true });
     await screen.findByTestId("inbox-suggestion");
 
@@ -2117,63 +2180,82 @@ describe("InboxPage mark all as read", () => {
         "Stopped partway through your suggestions. Click Mark all as read again to continue.",
       ]),
     );
-    expect(fake.patches).toEqual([{ id: "sug_unread", body: { resolution: "not_now" } }]);
+    expect(fake.patches).toHaveLength(20);
+    expect(fake.patches.every((patch) => patch.body.resolution === "not_now")).toBe(true);
+    for (let index = 21; index <= 25; index += 1) {
+      expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
+    }
   });
 
   it("resumes a capped advisor walk where it stopped, then starts over before it reports done", async () => {
     // WHY: the walk filters agents locally, so without the resume cursor a
     // capped run rescans other agents' newer items on every click and older
-    // items of this agent are never reached.
+    // items of this agent are never reached. A resumed run also owes one more
+    // pass from the newest; if the resumed tail takes exactly the page budget,
+    // that pass is owed to the next click, and items above the cursor whose
+    // dismissal failed stay open until it happens.
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
     window.addEventListener("omnigent:toast", onToast);
     onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
     useRealProactiveInbox();
+    // Newest first: 19 other-agent items, this agent's adv_top, 19 more other
+    // items, and this agent's adv_low last — a 20-page tail after adv_top.
     const records = [
-      ...Array.from({ length: 22 }, (_, index) =>
+      ...Array.from({ length: 19 }, (_, index) =>
         suggestionItem({
-          id: `oth_${index + 1}`,
+          id: `oth_top_${index + 1}`,
           agentId: "agent_other",
           title: `Other agent ${index + 1}`,
-          createdAt: 1000 + index,
+          createdAt: 1100 - index,
         }),
       ),
-      suggestionItem({ id: "adv_1", createdAt: 500 }),
-      suggestionItem({ id: "adv_2", createdAt: 499 }),
-      suggestionItem({ id: "adv_3", createdAt: 498 }),
+      suggestionItem({ id: "adv_top", createdAt: 1080 }),
+      ...Array.from({ length: 19 }, (_, index) =>
+        suggestionItem({
+          id: `oth_tail_${index + 1}`,
+          agentId: "agent_other",
+          title: `Other agent ${index + 20}`,
+          createdAt: 1079 - index,
+        }),
+      ),
+      suggestionItem({ id: "adv_low", createdAt: 1059 }),
     ];
-    const options = { pageSize: 1 };
-    const fake = fakeSuggestionServer(records, options);
+    const fake = fakeSuggestionServer(records, { pageSize: 1 });
     renderPage(undefined, false, {}, { inbox_items_available: true });
     await screen.findByTestId("inbox-suggestion");
     selectTab("Omni Advisor");
 
-    // The first click spends its 20 pages on other agents' newer items.
+    // First click: the 20 pages end at adv_top, whose dismissal fails, so it
+    // stays open above the saved cursor; the failure is reported on its own.
+    fake.failures.patch = 1;
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(toasts).toEqual(["Couldn’t dismiss 1 suggestion. Try again."]));
+    expect(fake.state.get("adv_top")).toMatchObject({ status: "unread" });
+
+    // Second click: resumes after adv_top, and the tail to the oldest item is
+    // exactly the 20-page budget, so the owed newest-first pass is left to the
+    // next click — reported as partial, with the exhausted cursor cleared.
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
     await waitFor(() =>
-      expect(toasts).toEqual([
-        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      expect(fake.patches).toEqual([{ id: "adv_low", body: { resolution: "not_now" } }]),
+    );
+    expect(fake.requests.some((request) => request.url.includes("after=adv_top"))).toBe(true);
+    expect(fake.state.get("adv_low")).toMatchObject({ status: "dismissed" });
+    // The outstanding item above the cursor waits for the restart pass.
+    expect(fake.state.get("adv_top")).toMatchObject({ status: "unread" });
+    await waitFor(() => expect(toasts).toHaveLength(2));
+
+    // Third click: from the newest again, it reaches adv_top at last.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() =>
+      expect(fake.patches).toEqual([
+        { id: "adv_low", body: { resolution: "not_now" } },
+        { id: "adv_top", body: { resolution: "not_now" } },
       ]),
     );
-    expect(fake.patches).toEqual([]);
-
-    // The next click resumes after other_20, reaches this agent's items, and
-    // makes one more pass from the newest before reporting the walk done.
-    options.pageSize = 50;
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    await waitFor(() => expect(fake.patches).toHaveLength(3));
-    expect(fake.patches.map((patch) => patch.id).sort()).toEqual(["adv_1", "adv_2", "adv_3"]);
-    expect(fake.patches.every((patch) => patch.body.resolution === "not_now")).toBe(true);
-    expect(
-      vi.mocked(proactiveInboxApi.listSuggestions).mock.calls.some((call) => call[0] === "oth_20"),
-    ).toBe(true);
-    for (const id of ["adv_1", "adv_2", "adv_3"]) {
-      expect(fake.state.get(id)).toMatchObject({ status: "dismissed" });
-    }
-    expect(fake.state.get("oth_1")).toMatchObject({ status: "unread" });
-    await waitFor(() => expect(toasts).toHaveLength(1));
-    selectTab("All");
-    expect(await screen.findByText("Other agent 1")).toBeInTheDocument();
+    expect(fake.state.get("adv_top")).toMatchObject({ status: "dismissed" });
+    expect(fake.state.get("oth_top_1")).toMatchObject({ status: "unread" });
   });
 
   it("never supersedes an explicit response made while the bulk listing is pending", async () => {
@@ -2194,46 +2276,36 @@ describe("InboxPage mark all as read", () => {
       ],
       { pageSize: 1 },
     );
-    const fakeList = vi.mocked(proactiveInboxApi.listSuggestions).getMockImplementation()!;
-    const deferredListing = deferredPage<Awaited<ReturnType<typeof fakeList>>>();
     renderPage(undefined, false, {}, { inbox_items_available: true });
     await screen.findByTestId("inbox-suggestion");
 
     // Hold the walk's first listing response.
-    vi.mocked(proactiveInboxApi.listSuggestions).mockImplementationOnce(
-      () => deferredListing.promise,
-    );
+    fake.holdNextList();
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(fake.heldListCount).toBe(1));
+
     // The viewer opens item A and takes its second action while the listing is
     // pending; expanding marks it read, and the action's response is held, so
     // it is still in flight when the listing lands.
     fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Ramp up the flag/ }));
     await waitFor(() =>
-      expect(proactiveInboxApi.updateSuggestion).toHaveBeenCalledWith("sug_a", { status: "read" }),
+      expect(fake.patches).toContainEqual({ id: "sug_a", body: { status: "read" } }),
     );
     fake.holdNextPatch();
     fireEvent.click(screen.getByRole("button", { name: "Check metrics" }));
-    await waitFor(() =>
-      expect(proactiveInboxApi.updateSuggestion).toHaveBeenCalledWith("sug_a", {
-        resolution: "action_taken",
-        resolutionAction: 1,
-      }),
-    );
+    await waitFor(() => expect(fake.heldPatchCount).toBe(1));
 
     // The listing lands with A's stale, still-open server state; the walk
     // enqueues its dismissals behind the held explicit response.
-    deferredListing.resolve(await fakeList(null, ["unread", "read"]));
+    fake.releaseHeldLists();
+    // The explicit response settles; the queued dismissals take their turns
+    // after it.
     fake.releaseHeldPatches();
     await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-
-    // A's explicit response stands: no bulk dismissal followed it, and B,
-    // untouched by the viewer, was dismissed by the walk.
-    expect(
-      vi.mocked(proactiveInboxApi.updateSuggestion).mock.calls.map((call) => call.slice(0, 2)),
-    ).toEqual([
-      ["sug_a", { status: "read" }],
-      ["sug_a", { resolution: "action_taken", resolutionAction: 1 }],
-      ["sug_b", { resolution: "not_now" }],
+    expect(fake.patches).toEqual([
+      { id: "sug_a", body: { status: "read" } },
+      { id: "sug_a", body: { resolution: "action_taken", resolution_action: 1 } },
+      { id: "sug_b", body: { resolution: "not_now" } },
     ]);
     expect(fake.state.get("sug_a")).toMatchObject({
       status: "done",

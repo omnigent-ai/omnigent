@@ -322,6 +322,36 @@ it("skips a bulk dismissal for an item the viewer already resolved here", async 
   expect(vi.mocked(updateSuggestion).mock.calls[0][1]).toEqual({ resolution: "useful" });
 });
 
+it("lets a bulk dismissal retry an item whose explicit response failed", async () => {
+  // A failed response must not pin the item: the optimistic change rolls
+  // back, the item returns, and a later bulk dismissal goes through.
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toEqual([item]));
+  vi.mocked(updateSuggestion).mockRejectedValueOnce(new Error("offline"));
+
+  let accepted: boolean | undefined;
+  await act(async () => {
+    accepted = await result.current.update("sug", { resolution: "useful" });
+  });
+  expect(accepted).toBe(false);
+  expect(showToast).toHaveBeenCalledOnce();
+  await waitFor(() => expect(result.current.items).toEqual([item]));
+  expect(result.current.unreadCount).toBe(1);
+
+  // The recovery fetch after the bulk dismissal sees the item dismissed.
+  vi.mocked(listSuggestions).mockResolvedValue(page([], 0));
+  vi.mocked(updateSuggestion).mockResolvedValueOnce(
+    saved({ ...item, status: "dismissed", resolution: "not_now" }, 0),
+  );
+  await act(async () => {
+    accepted = await result.current.update("sug", { resolution: "not_now" }, { onlyIfOpen: true });
+  });
+  expect(accepted).toBe(true);
+  expect(updateSuggestion).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(result.current.items).toEqual([]));
+  expect(result.current.unreadCount).toBe(0);
+});
+
 it("skips a queued bulk dismissal once an explicit response is enqueued for the item", async () => {
   // The bulk PATCH for "other" waits in the chain behind "sug"'s; the viewer's
   // explicit response lands meanwhile and must win when the turn comes.

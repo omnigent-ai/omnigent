@@ -368,7 +368,9 @@ export function InboxPage() {
     // older items of this agent never reached.
     const agentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
     let cursor = agentId !== null ? (advisorWalkCursors.current.get(agentId) ?? null) : null;
-    let resumed = cursor !== null;
+    // A resumed run owes one more pass from the newest before it may report
+    // done: items above where it stopped may have changed since.
+    let restartOwed = cursor !== null;
     const targets = new Set(visibleSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
@@ -382,10 +384,15 @@ export function InboxPage() {
           }
           cursor = page.nextCursor;
           if (cursor === null) {
-            if (resumed) {
-              // Items above where the last run stopped may have changed since;
-              // make one more pass from the newest before calling it done.
-              resumed = false;
+            if (restartOwed) {
+              restartOwed = false;
+              if (pages === MARK_ALL_SUGGESTION_PAGES - 1) {
+                // The budget ran out before the owed newest-first pass; report
+                // partial and let the next click start from the newest.
+                if (agentId !== null) advisorWalkCursors.current.delete(agentId);
+                listingCapped = true;
+                break;
+              }
               continue;
             }
             if (agentId !== null) advisorWalkCursors.current.delete(agentId);
@@ -393,7 +400,7 @@ export function InboxPage() {
           }
           if (agentId !== null) advisorWalkCursors.current.set(agentId, cursor);
         }
-        listingCapped = cursor !== null;
+        listingCapped = listingCapped || cursor !== null;
       } catch {
         listingFailed = true;
       }

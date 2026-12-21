@@ -52,9 +52,9 @@ interface ScopeState {
    */
   resolved: Set<string>;
   /**
-   * Items the viewer resolved here, kept after the PATCH settles, so a bulk
-   * dismissal queued behind it cannot supersede it. A `"none"` resolution
-   * (reopen) clears the entry.
+   * Items whose resolution the server accepted here, so a later bulk dismissal
+   * cannot supersede it. A failed response records nothing, leaving the still
+   * open item open to a retry; a `"none"` resolution (reopen) clears the entry.
    */
   locallyResolved: Set<string>;
   /**
@@ -242,9 +242,9 @@ export function useProactiveInbox(
           scope.resolved.delete(id);
           scope.locallyResolved.delete(id);
         } else if (!onlyIfOpen) {
-          // Only an explicit response pins the item against later bulk runs.
+          // An explicit response holds the item against read/unread marks and
+          // later bulk runs while its PATCH is pending.
           scope.resolved.add(id);
-          scope.locallyResolved.add(id);
         }
       }
       // The first unconfirmed change on an item records what the server last
@@ -295,6 +295,12 @@ export function useProactiveInbox(
               data ? { ...data, pages: reconcileSuggestion(data.pages, reply) } : data,
             );
             scope.confirmed.set(id, reply.item.status);
+            // Only a response the server accepted pins the item against later
+            // bulk runs; a failed one rolls back, leaving the item open to
+            // retry.
+            if ("resolution" in change && change.resolution !== "none" && !onlyIfOpen) {
+              scope.locallyResolved.add(id);
+            }
             carryStartedVersions(scope, before, dataVersions(queryClient, key), id);
           }
           return saved !== null;
