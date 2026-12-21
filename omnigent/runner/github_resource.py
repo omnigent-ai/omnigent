@@ -2156,10 +2156,7 @@ def _pr_json_outcome(
     )
 
 
-# RFC 9110's entity-tag: an optional weak prefix, then visible ASCII but '"' between quotes.
-_ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]*"')
 _HTTP_STATUS = re.compile(r"HTTP/[0-9.]+ (\d{3})")
-_MAX_ETAG_LENGTH = 512
 # All of a read's probes run at once within this budget, which comes out of the read's own
 # deadline; none run when less than twice it is left, so slow REST answers can delay the read
 # by up to this and leave it at least this much of its deadline.
@@ -2167,34 +2164,55 @@ _PROBE_TIMEOUT_SECONDS = 3.0
 _PROBE_MIN_DEADLINE_SECONDS = 2 * _PROBE_TIMEOUT_SECONDS
 
 
+@dataclass(frozen=True)
+class HttpAnswer:
+    """What ``gh api --include`` printed: the status code, the headers and the body.
+
+    :ivar headers: By lowercase name; a repeated header keeps its last value.
+    :ivar etag: The ``ETag`` header when it is a well-formed entity tag, else ``None``,
+        since it goes back to GitHub in a header.
+    """
+
+    code: int
+    headers: dict[str, str]
+    body: str
+    etag: str | None
+
+
+def _http_answer(result: tuple[int | None, str, str]) -> HttpAnswer | None:
+    """Read ``gh api --include``'s output, or ``None`` when it has no HTTP status line."""
+    _, out, _ = result
+    head, _, body = out.replace("\r\n", "\n").partition("\n\n")
+    lines = head.splitlines()
+    status = _HTTP_STATUS.match(lines[0]) if lines else None
+    if status is None:
+        return None
+    headers = {
+        name.strip().lower(): value.strip()
+        for name, _, value in (line.partition(":") for line in lines[1:])
+    }
+    etag = headers.get("etag")
+    if etag is not None and not github_etag_reads.valid_entity_tag(etag):
+        etag = None
+    return HttpAnswer(int(status.group(1)), headers, body, etag)
+
+
 def _probe_answer(result: tuple[int | None, str, str]) -> github_etag_reads.ProbeAnswer:
     """Read ``gh api --include``'s answer: a 304 (gh exits 1 on it) is unchanged, a 200 changed.
 
     Only a well-formed entity tag is kept, since it goes back to GitHub in a header.
     """
-    rc, out, _ = result
-    head, _, body = out.replace("\r\n", "\n").partition("\n\n")
-    lines = head.splitlines()
-    status = _HTTP_STATUS.match(lines[0]) if lines else None
-    if status is None:
+    answer = _http_answer(result)
+    if answer is None:
         return github_etag_reads.ProbeAnswer("failed")
-    etag = next(
-        (
-            value.strip()
-            for name, _, value in (line.partition(":") for line in lines[1:])
-            if name.strip().lower() == "etag"
-        ),
-        None,
+    if answer.code == 304:
+        return github_etag_reads.ProbeAnswer("unchanged", answer.etag)
+    if answer.code != 200 or result[0] != 0 or answer.etag is None:
+        return github_etag_reads.ProbeAnswer("failed")
+    total = answer.body.strip()
+    return github_etag_reads.ProbeAnswer(
+        "changed", answer.etag, int(total) if total.isdigit() else None
     )
-    if etag is not None and (len(etag) > _MAX_ETAG_LENGTH or not _ENTITY_TAG.fullmatch(etag)):
-        etag = None
-    code = status.group(1)
-    if code == "304":
-        return github_etag_reads.ProbeAnswer("unchanged", etag)
-    if code != "200" or rc != 0 or etag is None:
-        return github_etag_reads.ProbeAnswer("failed")
-    total = body.strip()
-    return github_etag_reads.ProbeAnswer("changed", etag, int(total) if total.isdigit() else None)
 
 
 def _run_probes(

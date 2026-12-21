@@ -1899,7 +1899,7 @@ def clear_pending_shell_command(bridge_dir: Path, request_id: str) -> None:
 def reconcile_shell_command_state(
     bridge_dir: Path, observed: CodexNativeBridgeState, active_turn_id: str | None
 ) -> None:
-    """Clear captured shell markers only after Codex's submission queue has drained."""
+    """Reconcile captured shell markers against Codex's current active turn."""
     with _bridge_state_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
         if (
@@ -1907,6 +1907,7 @@ def reconcile_shell_command_state(
             or state.session_id != observed.session_id
             or state.thread_id != observed.thread_id
             or state.socket_path != observed.socket_path
+            or state.active_turn_revision != observed.active_turn_revision
         ):
             return
         updated = state

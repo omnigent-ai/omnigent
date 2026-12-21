@@ -54,7 +54,11 @@ import { useStartFactoryLead } from "@/projectHome/useFactoryLead";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
-import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
+import {
+  deriveRepoName,
+  isSandboxRepoInCatalog,
+  sandboxRepoProblem,
+} from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
@@ -304,11 +308,28 @@ export const NewProjectButton = memo(function NewProjectButton({
   const workingDirectoryRequired =
     factoryAvailable && factoryEnabled && folderMode && hostTarget !== null;
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
+  const effectiveProvider =
+    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
+  const repositoryCatalog =
+    serverInfo !== "loading" && effectiveProvider
+      ? (serverInfo.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
+      : [];
+  const catalogMode =
+    factoryAvailable && factoryEnabled && runsOnSandbox && repositoryCatalog.length > 0;
   const selectedRepository = repositories[0];
-  const repoUrl = repositoryMode ? (selectedRepository?.url ?? pendingRepoUrl).trim() : "";
-  const repoBranch = repositoryMode
-    ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
+  const catalogRepository = repositoryCatalog.find((repo) =>
+    isSandboxRepoInCatalog(selectedRepository?.url ?? "", [repo]),
+  );
+  const repoUrl = repositoryMode
+    ? (catalogMode
+        ? (catalogRepository?.url ?? "")
+        : (selectedRepository?.url ?? pendingRepoUrl)
+      ).trim()
     : "";
+  const repoBranch =
+    repositoryMode && !catalogMode
+      ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
+      : "";
   const repoName = repoUrl === "" ? null : deriveRepoName(repoUrl);
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
@@ -419,6 +440,13 @@ export const NewProjectButton = memo(function NewProjectButton({
     const destination = (destinationOverride ?? destinationDefault).trim();
     const locking = repositoryMode && url !== "";
     if (repositoryMode) {
+      if (!catalogMode && selectedRepository && pendingRepoUrl.trim() !== "") {
+        setSubmitError(
+          sandboxRepoProblem(pendingRepoUrl, "")?.message ??
+            "Finish or clear the repository URL before creating the project.",
+        );
+        return;
+      }
       // Also catches a branch typed without a URL.
       const problem = sandboxRepoProblem(url, branch);
       if (problem) {
@@ -823,34 +851,60 @@ export const NewProjectButton = memo(function NewProjectButton({
           )}
           {repositoryMode && (
             <div className="flex flex-col gap-2" data-testid="new-project-repository">
-              <SandboxRepositoryPicker
-                selections={repositories}
-                onChange={(next) => {
-                  // The picker adds a URL with a blank branch; keep the branch typed for it.
-                  const typedBranch = pendingRepoBranch.trim();
-                  if (repositories.length === 0) {
-                    setRepositories(
-                      next.map((repo) =>
-                        repo.branch === "" && typedBranch !== ""
-                          ? { ...repo, branch: typedBranch }
-                          : repo,
-                      ),
-                    );
-                    setPendingRepoBranch("");
-                  } else {
-                    setRepositories(next);
-                  }
-                  setSubmitError(null);
-                }}
-                maxRepos={1}
-                pendingUrl={pendingRepoUrl}
-                onPendingUrlChange={(url) => {
-                  setPendingRepoUrl(url);
-                  setSubmitError(null);
-                }}
-                testIdPrefix="new-project-repo"
-              />
-              {repositories.length === 0 && (
+              {catalogMode ? (
+                <Select
+                  value={repoUrl || NO_RUN_ON_TARGET}
+                  disabled={configurationDisabled}
+                  onValueChange={(value) => {
+                    setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
+                    setSubmitError(null);
+                  }}
+                >
+                  <SelectTrigger
+                    aria-label="Repository"
+                    className="w-full data-[size=default]:h-10"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NO_RUN_ON_TARGET}>Provider default</SelectItem>
+                    {repositoryCatalog.map((repo) => (
+                      <SelectItem key={repo.url} value={repo.url}>
+                        {repo.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <SandboxRepositoryPicker
+                  selections={repositories}
+                  onChange={(next) => {
+                    // The picker adds a URL with a blank branch; keep the branch typed for it.
+                    const typedBranch = pendingRepoBranch.trim();
+                    if (repositories.length === 0) {
+                      setRepositories(
+                        next.map((repo) =>
+                          repo.branch === "" && typedBranch !== ""
+                            ? { ...repo, branch: typedBranch }
+                            : repo,
+                        ),
+                      );
+                      setPendingRepoBranch("");
+                    } else {
+                      setRepositories(next);
+                    }
+                    setSubmitError(null);
+                  }}
+                  maxRepos={1}
+                  pendingUrl={pendingRepoUrl}
+                  onPendingUrlChange={(url) => {
+                    setPendingRepoUrl(url);
+                    setSubmitError(null);
+                  }}
+                  testIdPrefix="new-project-repo"
+                />
+              )}
+              {!catalogMode && repositories.length === 0 && (
                 <input
                   aria-label="Branch"
                   placeholder="Default branch"
