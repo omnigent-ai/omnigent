@@ -46,6 +46,7 @@ from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.chrome_browser_desktop_binding import (
     FOREIGN_INPUT_LABEL_KEY,
     PROVENANCE_TRACKED_LABEL_KEY,
+    RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
 )
 from omnigent.db.account_authority import AccountAuthority, require_active_account
 from omnigent.db.compression import encode as compress_text
@@ -3010,6 +3011,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -3031,7 +3034,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not updates:
             return
-        self._write_labels(conversation_id, updates, updated_at, settle_failure=False)
+        self._write_labels(
+            conversation_id,
+            updates,
+            updated_at,
+            settle_failure=False,
+            require_conversation=require_conversation,
+        )
 
     def settle_launch_failure(self, conversation_id: str, labels: dict[str, str]) -> bool:
         if labels.get(STARTUP_LABEL) != "failed":
@@ -3045,11 +3054,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         updated_at: int | None,
         *,
         settle_failure: bool,
+        require_conversation: bool = False,
     ) -> bool:
         stamp = updated_at if updated_at is not None else now_epoch()
         stable_updates = dict(updates)
 
         def write(session: Session) -> bool:
+            # Labels have no foreign key, so a write racing a delete would leave them
+            # behind; the key share excludes the delete until this commits.
+            if require_conversation and (
+                session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update={"key_share": self._supports_no_key_update},
+                )
+                is None
+            ):
+                raise ConversationNotFoundError(conversation_id)
             closing = stable_updates.get("omnigent.closed") == "true"
             recording_failure = stable_updates.get(STARTUP_LABEL) == "failed" or not (
                 stable_updates.keys().isdisjoint(STARTUP_FAILURE_DETAIL_LABEL_KEYS)
@@ -9896,6 +9917,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # tracked stamp: it is tracked only when that root is, and marked when the root
             # is or when someone other than its owner forks it.
             source_is_root = source.root_conversation_id == source_conversation_id
+            # The retired key proves nothing; a fork doesn't carry it on.
+            fork_labels.pop(RETIRED_PROVENANCE_TRACKED_LABEL_KEY, None)
             if not source_is_root:
                 fork_labels.pop(PROVENANCE_TRACKED_LABEL_KEY, None)
             if forked_by_owner is not None:
