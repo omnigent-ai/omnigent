@@ -6610,9 +6610,8 @@ def _api_retry_from_pane(pane: str) -> ApiRetry | None:
 
 
 # ── /rewind confirmation ───────────────────────────────────────────
-# Claude Code's own ``/rewind`` rewinds in memory and writes nothing to the
-# transcript until the next prompt, so the confirmation dialog and the
-# restored draft are the only immediate signals that the conversation moved.
+# ``/rewind`` writes nothing until the next prompt; the dialog and restored draft are the
+# only immediate signals.
 _REWIND_CONFIRM_HEADLINE = "Confirm you want to restore to the point before you sent this message"
 _REWIND_QUOTE_GLYPH = "│"
 _REWIND_AGE_RE = re.compile(r"^\((?P<amount>\d+)(?P<unit>[smhdw]) ago\)$")

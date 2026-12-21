@@ -3470,7 +3470,11 @@ def register_events_routes(
                 )
             # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
-            _publish_session_superseded(session_id, target_conversation_id.strip(), reason=reason)
+            target = target_conversation_id.strip()
+            if reason == "clear":
+                _publish_session_superseded(session_id, target)
+            else:
+                _publish_session_superseded(session_id, target, reason=reason)
             return {"queued": False}
         if body.type == _EXTERNAL_BTW_SIDECHAT_TYPE:
             question = body.data.get("question")

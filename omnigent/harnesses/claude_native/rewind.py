@@ -6,13 +6,16 @@ the abandoned turns and grows a second branch: a record's ``parentUuid`` names
 the record it follows. The forwarder mirrors records in file order, so without
 this it would keep showing the abandoned turns and add the new branch after them.
 
-Two signals reach the same question: which prompt is the last one the rewound
-conversation keeps?
+Two signals reach the same question: where does the rewound conversation end?
 
 * the confirmation dialog in the pane names the prompt that was rewound away,
   which is available before anything is written;
 * a new prompt whose parent is older than the prompt before it, which is exact
   but only appears with the next prompt.
+
+Every read here is bounded by a snapshot end offset the caller picks once per
+poll, so detection, forwarding and the new session's cursor agree on which
+records have been seen.
 """
 
 from __future__ import annotations
@@ -33,10 +36,25 @@ from omnigent.harnesses.claude_native.bridge import (
 # Records read before the cursor to find the prompt that precedes a new one.
 # A longer turn is not compared, so a rewind inside it waits for the dialog signal.
 _LOOKBACK_BYTES = 4 * 1024 * 1024
-# Unforwarded records read looking for the next prompt.
+# Unforwarded records read looking for prompts.
 _TAIL_SCAN_BYTES = 8 * 1024 * 1024
 # Slack on the dialog's own rounding of "32s ago" plus the lag before it is read.
 _AGE_SLACK_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class AbandonedPrompt:
+    """
+    The first prompt of the branch a rewind left behind.
+
+    :param uuid: The prompt record's uuid.
+    :param source_ids: Source ids of the items the forwarder posted for it.
+    :param claude_session_id: The Claude session the record belongs to.
+    """
+
+    uuid: str
+    source_ids: tuple[str, ...]
+    claude_session_id: str | None
 
 
 @dataclass(frozen=True)
@@ -46,13 +64,42 @@ class RewindPoint:
 
     :param kept_response_id: Response id of the last item the rewound
         conversation keeps, e.g. ``"resp_claude_ab12"``, or ``None`` when the
-        rewind went back before the first item.
+        rewind went back before the first item. Derived from the transcript, so
+        it can differ from what the server stored; prefer ``abandoned``.
     :param parent_uuid: Record the next prompt continues from, or ``None``
         when it opens the conversation.
+    :param abandoned: The first prompt rewound away, when it is known.
     """
 
     kept_response_id: str | None
     parent_uuid: str | None
+    abandoned: AbandonedPrompt | None = None
+
+
+@dataclass(frozen=True)
+class RewindMark:
+    """
+    A rewind already acted on, so the prompt that continues it is not another one.
+
+    :param parent_uuid: The record the conversation was rewound to.
+    :param resume_offset: Where the new session's transcript cursor started.
+    """
+
+    parent_uuid: str | None
+    resume_offset: int
+
+
+@dataclass(frozen=True)
+class BranchedPrompt:
+    """
+    A new prompt that continues from an earlier record than the last prompt did.
+
+    :param offset: Byte offset of the prompt record.
+    :param point: Where the conversation stood before it.
+    """
+
+    offset: int
+    point: RewindPoint
 
 
 @dataclass(frozen=True)
@@ -94,6 +141,16 @@ def _parent_uuid(entry: dict[str, object]) -> str | None:
     return parent if isinstance(parent, str) else None
 
 
+def _is_human_prompt(items: list[ClaudeTranscriptItem]) -> bool:
+    return any(
+        item.item_type == "message"
+        and item.data.get("role") == "user"
+        and not item.data.get("is_meta")
+        and not item.is_compact_summary
+        for item in items
+    )
+
+
 def human_prompt_item(
     entry: dict[str, object], *, offset: int, agent_name: str
 ) -> ClaudeTranscriptItem | None:
@@ -128,24 +185,41 @@ def human_prompt_item(
     )
 
 
-def _kept_response_id(
-    path: Path, parent_uuid: str, *, end: int | None, agent_name: str
+def _abandoned_prompt(
+    record: _Record, items: list[ClaudeTranscriptItem]
+) -> AbandonedPrompt | None:
+    uuid = _chained_uuid(record.entry)
+    if uuid is None or not _is_human_prompt(items):
+        return None
+    session = record.entry.get("sessionId")
+    return AbandonedPrompt(
+        uuid=uuid,
+        source_ids=tuple(item.source_id for item in items),
+        claude_session_id=session if isinstance(session, str) else None,
+    )
+
+
+def _point_before(
+    path: Path, parent_uuid: str, *, end: int, agent_name: str
 ) -> RewindPoint | None:
     """
-    Find the last item the conversation keeps when it continues from *parent_uuid*.
+    Find where the conversation stands when it continues from *parent_uuid*.
 
     Items are parsed in file order, as the forwarder parsed them, so each carries
     the response id it was posted with. The kept conversation is the chain of
-    records leading to *parent_uuid*; its newest item decides the cut.
+    records leading to *parent_uuid*; its newest item decides the cut. The first
+    prompt after *parent_uuid* in the file, written before *end*, is the one the
+    rewind abandoned.
 
     :param path: Claude transcript path.
     :param parent_uuid: Record the conversation continues from.
-    :param end: Byte offset where reading stops, or ``None`` for the whole file.
+    :param end: Byte offset where reading stops.
     :param agent_name: Agent name the parser stamps on items.
-    :returns: The cut, or ``None`` when *parent_uuid* is not in the file.
+    :returns: The point, or ``None`` when *parent_uuid* is not in the file.
     """
     parents: dict[str, str | None] = {}
     last_item_response: dict[str, str] = {}
+    abandoned: AbandonedPrompt | None = None
     active_response_id: str | None = None
     for line_number, record in enumerate(_read_records(path, 0, end), start=1):
         active_response_id, items = _transcript_items_from_entry(
@@ -161,6 +235,8 @@ def _kept_response_id(
         parents[uuid] = _parent_uuid(record.entry)
         if items:
             last_item_response[uuid] = items[-1].response_id
+        if abandoned is None and _parent_uuid(record.entry) == parent_uuid:
+            abandoned = _abandoned_prompt(record, items)
     if parent_uuid not in parents:
         return None
     seen: set[str] = set()
@@ -168,60 +244,50 @@ def _kept_response_id(
     while cursor is not None and cursor not in seen:
         seen.add(cursor)
         if cursor in last_item_response:
-            return RewindPoint(last_item_response[cursor], parent_uuid)
+            return RewindPoint(last_item_response[cursor], parent_uuid, abandoned)
         cursor = parents.get(cursor)
-    return RewindPoint(None, parent_uuid)
-
-
-@dataclass(frozen=True)
-class BranchedPrompt:
-    """
-    A new prompt that continues from an earlier record than the last prompt did.
-
-    :param offset: Byte offset of the prompt record.
-    :param point: Where the conversation stood before it.
-    """
-
-    offset: int
-    point: RewindPoint
+    return RewindPoint(None, parent_uuid, abandoned)
 
 
 def find_branched_prompt(
-    path: Path, *, cursor: int, agent_name: str, known_parent_uuid: str | None = None
+    path: Path,
+    *,
+    cursor: int,
+    end: int,
+    agent_name: str,
+    mark: RewindMark | None = None,
 ) -> BranchedPrompt | None:
     """
-    Find the first unforwarded prompt that rewound the conversation.
+    Find the first unforwarded prompt in ``[cursor, end)`` that rewound the conversation.
 
     A prompt normally follows a record written after the prompt before it. One
-    that follows an older record continues from a rewind. The check reads the
-    unforwarded tail, then a bounded stretch before it only when the tail holds
-    a prompt; the whole file is read only once a rewind is found.
+    that follows an older record continues from a rewind. Successive prompts in
+    the snapshot are compared in turn, so an ordinary prompt ahead of a
+    rewinding one does not hide it. The check reads the unforwarded tail, then a
+    bounded stretch before it only when the tail holds a prompt; the whole file
+    is read only once a rewind is found.
 
     :param path: Claude transcript path.
     :param cursor: Byte offset up to which records are already forwarded.
+    :param end: Snapshot end; records from here on are not looked at.
     :param agent_name: Agent name the parser stamps on items.
-    :param known_parent_uuid: Parent of a rewind already acted on, which is
-        not found again when its prompt arrives.
-    :returns: The branched prompt, or ``None`` when the next prompt does not
-        rewind, none has arrived, or the conversation cannot be compared.
+    :param mark: A rewind already acted on. Only the first prompt after its
+        resume offset is exempt, so a later rewind to the same record is found.
+    :returns: The branched prompt, or ``None`` when no prompt in the snapshot
+        rewinds, none has arrived, or the conversation cannot be compared.
     """
     try:
-        if path.stat().st_size <= cursor:
+        end = min(end, path.stat().st_size, cursor + _TAIL_SCAN_BYTES)
+        if end <= cursor:
             return None
-        tail_uuids: set[str] = set()
-        prompt: _Record | None = None
-        for record in _read_records(path, cursor, cursor + _TAIL_SCAN_BYTES):
-            if human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name):
-                prompt = record
-                break
-            if (uuid := _chained_uuid(record.entry)) is not None:
-                tail_uuids.add(uuid)
-        if prompt is None:
-            return None
-        parent = _parent_uuid(prompt.entry)
-        if parent is None or parent == known_parent_uuid or parent in tail_uuids:
+        tail = [
+            (record, human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name))
+            for record in _read_records(path, cursor, end)
+        ]
+        if not any(prompt for _, prompt in tail):
             return None
         since_previous_prompt: set[str] | None = None
+        resume_prompt_seen = False
         window_start = max(0, cursor - _LOOKBACK_BYTES)
         if window_start:
             # A window starting mid-record would yield one undecodable line; start on the next.
@@ -229,14 +295,67 @@ def find_branched_prompt(
         for record in _read_records(path, window_start, cursor):
             if human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name):
                 since_previous_prompt = set()
+                if mark is not None and record.offset >= mark.resume_offset:
+                    resume_prompt_seen = True
             if since_previous_prompt is not None and (uuid := _chained_uuid(record.entry)):
                 since_previous_prompt.add(uuid)
-        if since_previous_prompt is None or parent in since_previous_prompt:
-            return None
-        point = _kept_response_id(path, parent, end=prompt.offset, agent_name=agent_name)
+        # A window that starts after the resume offset cannot say whether the
+        # continuation has passed, so it is taken as passed.
+        if mark is not None and window_start > mark.resume_offset:
+            resume_prompt_seen = True
+        for record, prompt in tail:
+            uuid = _chained_uuid(record.entry)
+            if prompt is None:
+                if since_previous_prompt is not None and uuid:
+                    since_previous_prompt.add(uuid)
+                continue
+            parent = _parent_uuid(record.entry)
+            exempt = (
+                mark is not None
+                and not resume_prompt_seen
+                and record.offset >= mark.resume_offset
+                and parent == mark.parent_uuid
+            )
+            if mark is not None and record.offset >= mark.resume_offset:
+                resume_prompt_seen = True
+            if (
+                since_previous_prompt is not None
+                and parent is not None
+                and parent not in since_previous_prompt
+                and not exempt
+            ):
+                point = _point_before(path, parent, end=record.offset, agent_name=agent_name)
+                return None if point is None else BranchedPrompt(record.offset, point)
+            since_previous_prompt = {uuid} if uuid else set()
     except OSError:
         return None
-    return None if point is None else BranchedPrompt(prompt.offset, point)
+    return None
+
+
+def first_continuation_offset(
+    path: Path, *, cursor: int, end: int, parent_uuid: str | None, agent_name: str
+) -> int | None:
+    """
+    Find the first prompt in ``[cursor, end)`` that continues from *parent_uuid*.
+
+    :param path: Claude transcript path.
+    :param cursor: Byte offset up to which records are already forwarded.
+    :param end: Snapshot end.
+    :param parent_uuid: The record the rewound conversation continues from, or
+        ``None`` for one that opens the conversation.
+    :param agent_name: Agent name the parser stamps on items.
+    :returns: Byte offset of that prompt, or ``None`` when it has not been written.
+    """
+    try:
+        for record in _read_records(path, cursor, min(end, cursor + _TAIL_SCAN_BYTES)):
+            if (
+                human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name)
+                and _parent_uuid(record.entry) == parent_uuid
+            ):
+                return record.offset
+    except OSError:
+        return None
+    return None
 
 
 def _next_line_start(path: Path, offset: int) -> int:
@@ -251,6 +370,7 @@ def find_confirmed_rewind(
     confirmation: RewindConfirmation,
     *,
     observed_at: float,
+    end: int,
     agent_name: str,
 ) -> RewindPoint | None:
     """
@@ -264,13 +384,14 @@ def find_confirmed_rewind(
     :param path: Claude transcript path.
     :param confirmation: The dialog the pane showed.
     :param observed_at: Unix time the dialog was read.
+    :param end: Snapshot end; records from here on are not looked at.
     :param agent_name: Agent name the parser stamps on items.
     :returns: The point before that prompt, or ``None`` when no single prompt matches.
     """
     parents: dict[str, str | None] = {}
-    prompts: list[tuple[str, int, float | None, str]] = []
+    prompts: list[tuple[str, int, float | None, str, AbandonedPrompt]] = []
     leaf: str | None = None
-    for record in _read_records(path, 0, None):
+    for record in _read_records(path, 0, end):
         uuid = _chained_uuid(record.entry)
         if uuid is None:
             continue
@@ -279,26 +400,40 @@ def find_confirmed_rewind(
         item = human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name)
         if item is None:
             continue
-        prompts.append((uuid, record.offset, _record_time(record.entry), _prompt_text(item)))
+        _, items = _transcript_items_from_entry(
+            record.entry,
+            line_number=0,
+            record_offset=record.offset,
+            agent_name=agent_name,
+            current_response_id=None,
+        )
+        abandoned = _abandoned_prompt(record, items)
+        if abandoned is not None:
+            prompts.append(
+                (uuid, record.offset, _record_time(record.entry), _prompt_text(item), abandoned)
+            )
     live: set[str] = set()
     cursor = leaf
     while cursor is not None and cursor not in live:
         live.add(cursor)
         cursor = parents.get(cursor)
     matches = [
-        (uuid, offset)
-        for uuid, offset, sent_at, text in prompts
+        (uuid, offset, abandoned)
+        for uuid, offset, sent_at, text, abandoned in prompts
         if uuid in live
         and prompt_matches_quote(text, confirmation.prompt)
         and _age_agrees(confirmation, sent_at, observed_at)
     ]
     if len(matches) != 1:
         return None
-    uuid, offset = matches[0]
+    uuid, offset, abandoned = matches[0]
     parent = parents.get(uuid)
     if parent is None:
-        return RewindPoint(None, None)
-    return _kept_response_id(path, parent, end=offset, agent_name=agent_name)
+        return RewindPoint(None, None, abandoned)
+    point = _point_before(path, parent, end=offset, agent_name=agent_name)
+    if point is None:
+        return None
+    return RewindPoint(point.kept_response_id, point.parent_uuid, abandoned)
 
 
 def _prompt_text(item: ClaudeTranscriptItem) -> str:

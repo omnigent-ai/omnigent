@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -80,9 +81,19 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: list[dict[str
 class _Server:
     """Records the requests a rewind rotation makes and answers like Omnigent."""
 
-    def __init__(self, *, refuse_transfer: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        refuse_transfer: bool = False,
+        items_before: list[dict[str, Any]] | None = None,
+        items: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.calls: list[tuple[str, str, Any]] = []
         self.refuse_transfer = refuse_transfer
+        # Answer to "the items just before the first rewound-away prompt"; ``None`` is unknown.
+        self.items_before = items_before
+        # Every item of the session, for a cut inside history a cold resume rebuilt.
+        self.items = items
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else None
@@ -99,6 +110,14 @@ class _Server:
                     "labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"},
                 },
             )
+        if request.method == "GET" and path == "/v1/sessions/conv_old/items":
+            if "after" in request.url.params:
+                if self.items_before is None:
+                    return httpx.Response(404, json={})
+                return httpx.Response(200, json={"data": self.items_before})
+            return httpx.Response(
+                200, json={"data": self.items or [], "has_more": False, "last_id": None}
+            )
         if request.method == "POST" and path == "/v1/sessions/conv_old/fork":
             return httpx.Response(201, json={"id": "conv_fork"})
         if request.method == "POST" and path.endswith("/transfer"):
@@ -109,15 +128,30 @@ class _Server:
         return [(method, path) for method, path, _ in self.calls]
 
 
+async def _plan(state, dedupe):
+    return await forwarder._plan_session_rewind(
+        state=state,
+        dedupe=dedupe,
+        agent_name=_AGENT,
+        snapshot_end=forwarder._transcript_end_offset(state.transcript_path),
+    )
+
+
 async def _rotate(server: _Server, bridge_dir: Path, state, dedupe) -> str | None:
+    """Do what one poll does when it finds a rewind: plan it, then move the session."""
+    if state is None:
+        return None
+    plan = await _plan(state, dedupe)
+    if plan is None:
+        return None
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(server), base_url="http://ap"
     ) as client:
-        return await forwarder._maybe_rotate_session_on_rewind(
+        return await forwarder._rotate_session_for_rewind(
             client=client,
             session_id="conv_old",
             bridge_dir=bridge_dir,
-            state=state,
+            plan=plan,
             dedupe=dedupe,
             agent_name=_AGENT,
         )
@@ -147,7 +181,16 @@ async def test_confirmed_rewind_forks_just_before_the_prompt_and_moves_the_termi
     assert rotated == "conv_fork"
     fork = next(body for method, path, body in server.calls if path.endswith("/fork"))
     assert fork["title"] == "Fix login"
-    assert fork["up_to_response_id"].startswith("resp_claude_")
+    from omnigent.harnesses.claude_native.bridge import read_transcript_items_from_offset
+
+    first_reply = next(
+        item
+        for item in read_transcript_items_from_offset(
+            transcript, 0, start_line=0, agent_name=_AGENT
+        ).items
+        if item.source_id.startswith("a1:")
+    )
+    assert fork["up_to_response_id"] == first_reply.response_id
     patches = [(path, body) for method, path, body in server.calls if method == "PATCH"]
     assert patches[0] == (
         "/v1/sessions/conv_fork",
@@ -169,6 +212,7 @@ async def test_confirmed_rewind_forks_just_before_the_prompt_and_moves_the_termi
     assert saved is not None
     assert saved.byte_offset == transcript.stat().st_size
     assert saved.rewound_parent_uuid == "t1"
+    assert saved.rewound_resume_offset == saved.byte_offset
 
 
 @pytest.mark.asyncio
@@ -193,6 +237,7 @@ async def test_prompt_after_a_rewind_forks_once_even_when_the_dialog_was_missed(
     assert saved is not None
     assert saved.byte_offset == cursor
     assert saved.rewound_parent_uuid == "t1"
+    assert saved.rewound_resume_offset == saved.byte_offset
     # The new session's own cursor already knows this rewind, so its prompt is ordinary.
     assert await _rotate(server, bridge_dir, saved, forwarder._ForwardDedupeState()) is None
 
@@ -209,27 +254,36 @@ async def test_rewind_before_the_first_prompt_continues_in_a_fresh_session(
         time.time(),
     )
 
+    requests: list[tuple[str, str]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
+        requests.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_old":
             return httpx.Response(
                 200, json={"id": "conv_old", "agent_id": "ag_claude", "runner_id": "runner_one"}
             )
+        if request.method == "GET":
+            return httpx.Response(404, json={})
         if request.method == "POST" and request.url.path == "/v1/sessions":
             return httpx.Response(201, json={"id": "conv_empty"})
         return httpx.Response(200, json={})
 
+    plan = await _plan(state, dedupe)
+    assert plan is not None
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://ap"
     ) as client:
-        rotated = await forwarder._maybe_rotate_session_on_rewind(
+        rotated = await forwarder._rotate_session_for_rewind(
             client=client,
             session_id="conv_old",
             bridge_dir=bridge_dir,
-            state=state,
+            plan=plan,
             dedupe=dedupe,
             agent_name=_AGENT,
         )
 
+    assert ("POST", "/v1/sessions") in requests
+    assert ("POST", "/v1/sessions/conv_old/fork") not in requests
     assert rotated == "conv_empty"
 
 
@@ -340,3 +394,280 @@ def test_a_dialog_for_another_prompt_replaces_the_pending_one() -> None:
 
     assert dedupe.rewind_pending is not None
     assert dedupe.rewind_pending[0].prompt == "second question"
+
+
+@pytest.mark.asyncio
+async def test_cut_is_the_response_the_server_stored_before_the_rewound_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fork keeps through the id the server holds, not the one the transcript implies."""
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [])
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+    server = _Server(items_before=[{"id": "item_a", "response_id": "resp_stored_by_server"}])
+
+    assert await _rotate(server, bridge_dir, state, dedupe) == "conv_fork"
+
+    fork = next(body for _, path, body in server.calls if path.endswith("/fork"))
+    assert fork["up_to_response_id"] == "resp_stored_by_server"
+
+
+@pytest.mark.asyncio
+async def test_cut_inside_history_a_cold_resume_rebuilt_is_found_from_the_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A rewound prompt that is itself rebuilt history is not an item the server can place.
+
+    A cold resume rebuilds earlier turns under uuids derived from the stored item
+    ids, so the rewound prompt is matched to its item that way and the cut is
+    the response before it.
+    """
+    from omnigent.harnesses.claude_native.main import _synthetic_claude_transcript_uuid
+
+    rebuilt_uuid = _synthetic_claude_transcript_uuid(
+        session_id="conv_old",
+        external_session_id="claude_session",
+        item={"id": "item_second"},
+        index=0,
+    )
+    records = _records()
+    for record in records:
+        record["sessionId"] = "claude_session"
+    records[3]["uuid"] = rebuilt_uuid
+    records[4]["parentUuid"] = rebuilt_uuid
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = prepare_bridge_dir("conv_old", bridge_id="bridge_shared", workspace=tmp_path)
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    end = transcript.stat().st_size
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=end,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, end),
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+    server = _Server(
+        items=[
+            {"id": "item_first", "response_id": "resp_first"},
+            {"id": "item_second", "response_id": "resp_second"},
+        ]
+    )
+
+    assert await _rotate(server, bridge_dir, state, dedupe) == "conv_fork"
+
+    fork = next(body for _, path, body in server.calls if path.endswith("/fork"))
+    assert fork["up_to_response_id"] == "resp_first"
+
+
+@pytest.mark.asyncio
+async def test_prompt_written_after_the_snapshot_is_not_skipped_by_the_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The new session's cursor is the snapshot the rewind was decided on.
+
+    The restored prompt is submitted right after the dialog is confirmed. The
+    cursor must stay before it, however far the file has grown since.
+    """
+    bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, [])
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+    plan = await _plan(state, dedupe)
+    assert plan is not None
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "p3",
+                    "parentUuid": "t1",
+                    "message": {"role": "user", "content": "second question, reworded"},
+                }
+            )
+            + "\n"
+        )
+    server = _Server()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(server), base_url="http://ap"
+    ) as client:
+        await forwarder._rotate_session_for_rewind(
+            client=client,
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            plan=plan,
+            dedupe=dedupe,
+            agent_name=_AGENT,
+        )
+
+    saved = forwarder._read_forward_state(bridge_dir)
+    assert saved is not None
+    assert saved.byte_offset == cursor < transcript.stat().st_size
+
+
+@pytest.mark.asyncio
+async def test_confirmed_rewind_resumes_at_a_prompt_already_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the restored prompt is already in the snapshot, the new session starts at it."""
+    new_prompt = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, reworded"},
+    }
+    _, _, cursor, state = _setup(tmp_path, monkeypatch, [new_prompt])
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+
+    plan = await _plan(state, dedupe)
+
+    assert plan is not None
+    assert plan.resume_offset == cursor
+    assert plan.from_dialog
+
+
+@pytest.mark.asyncio
+async def test_second_rewind_to_the_same_point_is_found_after_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the prompt right after a rewind is exempt; a later one to the same record is not."""
+    first = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, reworded"},
+    }
+    reply = {
+        "type": "assistant",
+        "uuid": "a3",
+        "parentUuid": "p3",
+        "requestId": "req_a3",
+        "message": {
+            "role": "assistant",
+            "id": "msg_a3",
+            "content": [{"type": "text", "text": "x"}],
+        },
+    }
+    second = {
+        "type": "user",
+        "uuid": "p4",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, third try"},
+    }
+    _, transcript, cursor, state = _setup(tmp_path, monkeypatch, [first, reply])
+    marked = replace(state, rewound_parent_uuid="t1", rewound_resume_offset=cursor)
+    after_reply = transcript.stat().st_size
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(second) + "\n")
+    caught_up = replace(
+        marked,
+        byte_offset=after_reply,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, after_reply),
+    )
+
+    # The first continuation, still unread, is the exempt one.
+    assert (
+        await forwarder._plan_session_rewind(
+            state=replace(marked, byte_offset=cursor),
+            dedupe=forwarder._ForwardDedupeState(),
+            agent_name=_AGENT,
+            snapshot_end=after_reply,
+        )
+        is None
+    )
+    plan = await _plan(caught_up, forwarder._ForwardDedupeState())
+
+    assert plan is not None
+    assert plan.point.parent_uuid == "t1"
+
+
+@pytest.mark.asyncio
+async def test_backlog_with_an_ordinary_prompt_before_the_rewinding_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old session keeps what came before the rewinding prompt; the new one starts at it."""
+    ordinary = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t2",
+        "message": {"role": "user", "content": "third question"},
+    }
+    reply = {
+        "type": "assistant",
+        "uuid": "a3",
+        "parentUuid": "p3",
+        "requestId": "req_a3",
+        "message": {
+            "role": "assistant",
+            "id": "msg_a3",
+            "content": [{"type": "text", "text": "x"}],
+        },
+    }
+    end = {"type": "system", "subtype": "turn_duration", "uuid": "t3", "parentUuid": "a3"}
+    rewinding = {
+        "type": "user",
+        "uuid": "p4",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, reworded"},
+    }
+    _, _, cursor, state = _setup(tmp_path, monkeypatch, [ordinary, reply, end, rewinding])
+
+    plan = await _plan(state, forwarder._ForwardDedupeState())
+
+    assert plan is not None
+    assert plan.resume_offset > cursor
+    assert plan.point.parent_uuid == "t1"
+
+
+@pytest.mark.asyncio
+async def test_items_are_forwarded_only_up_to_the_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt written after the snapshot is neither posted nor passed by the cursor."""
+    later = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t2",
+        "message": {"role": "user", "content": "third question"},
+    }
+    bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, [])
+    snapshot_end = cursor
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(later) + "\n")
+    posted: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        return httpx.Response(202, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        result = await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name=_AGENT,
+            state=state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=forwarder._ForwardDedupeState(),
+            end_offset=snapshot_end,
+        )
+
+    assert posted == []
+    assert result.byte_offset == snapshot_end

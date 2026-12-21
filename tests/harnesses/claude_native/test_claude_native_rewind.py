@@ -14,6 +14,7 @@ from omnigent.harnesses.claude_native.bridge import (
     prompt_matches_quote,
 )
 from omnigent.harnesses.claude_native.rewind import (
+    RewindMark,
     find_branched_prompt,
     find_confirmed_rewind,
 )
@@ -69,6 +70,10 @@ def _write(path: Path, records: list[dict]) -> list[int]:
     return offsets
 
 
+def _end(path: Path) -> int:
+    return path.stat().st_size
+
+
 def _three_turns() -> list[dict]:
     return [
         _prompt("p1", None, "first question", seconds_ago=300),
@@ -97,7 +102,9 @@ def test_ordinary_next_prompt_is_not_a_rewind(tmp_path: Path) -> None:
     records = [*_three_turns(), _prompt("p4", "t3", "fourth question")]
     offsets = _write(path, records)
 
-    assert find_branched_prompt(path, cursor=offsets[-1], agent_name=_AGENT) is None
+    assert (
+        find_branched_prompt(path, cursor=offsets[-1], end=_end(path), agent_name=_AGENT) is None
+    )
 
 
 def test_prompt_continuing_from_an_older_record_is_a_rewind(tmp_path: Path) -> None:
@@ -106,7 +113,7 @@ def test_prompt_continuing_from_an_older_record_is_a_rewind(tmp_path: Path) -> N
     records = [*_three_turns(), _prompt("p4", "t1", "second question again")]
     offsets = _write(path, records)
 
-    branched = find_branched_prompt(path, cursor=offsets[-1], agent_name=_AGENT)
+    branched = find_branched_prompt(path, cursor=offsets[-1], end=_end(path), agent_name=_AGENT)
 
     assert branched is not None
     assert branched.offset == offsets[-1]
@@ -118,10 +125,65 @@ def test_a_rewind_already_acted_on_is_not_found_again(tmp_path: Path) -> None:
     """The prompt that continues a rewound conversation is not another rewind."""
     path = tmp_path / "t.jsonl"
     offsets = _write(path, [*_three_turns(), _prompt("p4", "t1", "second question again")])
+    mark = RewindMark(parent_uuid="t1", resume_offset=offsets[-1])
 
     assert (
-        find_branched_prompt(path, cursor=offsets[-1], agent_name=_AGENT, known_parent_uuid="t1")
+        find_branched_prompt(
+            path, cursor=offsets[-1], end=_end(path), agent_name=_AGENT, mark=mark
+        )
         is None
+    )
+
+
+def test_later_rewind_to_the_same_record_is_found_again(tmp_path: Path) -> None:
+    """Only the first prompt after a rewind is exempt; rewinding to the same point again is not."""
+    path = tmp_path / "t.jsonl"
+    records = [
+        *_three_turns(),
+        _prompt("p4", "t1", "second question again"),
+        _reply("a4", "p4", "other answer"),
+        _turn_end("t4", "a4"),
+        _prompt("p5", "t1", "second question, third try"),
+    ]
+    offsets = _write(path, records)
+    mark = RewindMark(parent_uuid="t1", resume_offset=offsets[9])
+
+    branched = find_branched_prompt(
+        path, cursor=offsets[-1], end=_end(path), agent_name=_AGENT, mark=mark
+    )
+
+    assert branched is not None
+    assert branched.offset == offsets[-1]
+    assert branched.point.parent_uuid == "t1"
+
+
+def test_a_rewind_after_an_ordinary_prompt_in_the_same_backlog_is_found(tmp_path: Path) -> None:
+    """An ordinary prompt ahead of a rewinding one in the unread batch does not hide it."""
+    path = tmp_path / "t.jsonl"
+    records = [
+        *_three_turns(),
+        _prompt("p4", "t3", "fourth question"),
+        _reply("a4", "p4", "fourth answer"),
+        _turn_end("t4", "a4"),
+        _prompt("p5", "t1", "second question again"),
+    ]
+    offsets = _write(path, records)
+
+    branched = find_branched_prompt(path, cursor=offsets[9], end=_end(path), agent_name=_AGENT)
+
+    assert branched is not None
+    assert branched.offset == offsets[-1]
+    assert branched.point.parent_uuid == "t1"
+
+
+def test_a_prompt_past_the_snapshot_end_is_not_looked_at(tmp_path: Path) -> None:
+    """A prompt written after the snapshot is left for the next poll, not half-handled."""
+    path = tmp_path / "t.jsonl"
+    records = [*_three_turns(), _prompt("p4", "t1", "second question again")]
+    offsets = _write(path, records)
+
+    assert (
+        find_branched_prompt(path, cursor=offsets[-1], end=offsets[-1], agent_name=_AGENT) is None
     )
 
 
@@ -129,13 +191,13 @@ def test_unforwarded_reply_between_prompts_keeps_the_prompt_ordinary(tmp_path: P
     """Records written after the last prompt but not yet forwarded are the current turn."""
     path = tmp_path / "t.jsonl"
     records = [
-        *_three_turns()[:-2],
+        *_three_turns()[:4],
         _reply("a2", "p2", "second answer"),
         _prompt("p3", "a2", "queued follow-up"),
     ]
     offsets = _write(path, records)
 
-    assert find_branched_prompt(path, cursor=offsets[-2], agent_name=_AGENT) is None
+    assert find_branched_prompt(path, cursor=offsets[4], end=_end(path), agent_name=_AGENT) is None
 
 
 def test_first_prompt_has_nothing_to_compare_with(tmp_path: Path) -> None:
@@ -143,7 +205,7 @@ def test_first_prompt_has_nothing_to_compare_with(tmp_path: Path) -> None:
     path = tmp_path / "t.jsonl"
     _write(path, [_prompt("p1", None, "first question")])
 
-    assert find_branched_prompt(path, cursor=0, agent_name=_AGENT) is None
+    assert find_branched_prompt(path, cursor=0, end=_end(path), agent_name=_AGENT) is None
 
 
 def test_rewind_before_the_first_prompt_keeps_nothing(tmp_path: Path) -> None:
@@ -155,6 +217,7 @@ def test_rewind_before_the_first_prompt_keeps_nothing(tmp_path: Path) -> None:
         path,
         RewindConfirmation(prompt="first question", age_seconds=300),
         observed_at=_NOW,
+        end=_end(path),
         agent_name=_AGENT,
     )
 
@@ -171,6 +234,7 @@ def test_confirmed_rewind_keeps_everything_before_the_quoted_prompt(tmp_path: Pa
         path,
         RewindConfirmation(prompt="third question", age_seconds=100),
         observed_at=_NOW,
+        end=_end(path),
         agent_name=_AGENT,
     )
 
@@ -194,6 +258,7 @@ def test_confirmed_rewind_ignores_a_branch_that_was_already_abandoned(tmp_path: 
         path,
         RewindConfirmation(prompt="third question", age_seconds=50),
         observed_at=_NOW,
+        end=_end(path),
         agent_name=_AGENT,
     )
 
@@ -211,6 +276,7 @@ def test_confirmed_rewind_with_the_wrong_age_matches_nothing(tmp_path: Path) -> 
             path,
             RewindConfirmation(prompt="third question", age_seconds=3600, age_unit_seconds=3600),
             observed_at=_NOW,
+            end=_end(path),
             agent_name=_AGENT,
         )
         is None
@@ -236,6 +302,7 @@ def test_confirmed_rewind_with_identical_prompts_is_left_for_the_next_prompt(
             path,
             RewindConfirmation(prompt="continue", age_seconds=15),
             observed_at=_NOW,
+            end=_end(path),
             agent_name=_AGENT,
         )
         is None
