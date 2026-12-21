@@ -70,10 +70,27 @@ for _name in _PROVIDER_METHODS:
 
 
 def _app(
-    db_uri: str, tmp_path: Path, features: str | FeatureFlags, *, plane: str | None = None
+    db_uri: str,
+    tmp_path: Path,
+    features: str | FeatureFlags,
+    *,
+    plane: str | None = None,
+    scheduled_task_store: Any = None,
+    scheduled_task_dispatch: Any = None,
+    without_project_store: bool = False,
 ) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
-    return _build_app(db_uri, tmp_path, provider, features, plane=plane), provider
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        provider,
+        features,
+        plane=plane,
+        scheduled_task_store=scheduled_task_store,
+        scheduled_task_dispatch=scheduled_task_dispatch,
+        without_project_store=without_project_store,
+    )
+    return app, provider
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
@@ -379,14 +396,14 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     assert [response.status_code for response in writes] == [404, 404]
     assert renamed.status_code == 200, renamed.text
     assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
-        (project_id, False, {"factory": {"enabled": True}})
+        (project_id, False, {"factory": {"enabled": True, "reviewer_choice_open": True}})
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("granted", "refused"), [(LEVEL_READ, False), (LEVEL_EDIT, True)])
-async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent_writes(
-    runtime_init: None, db_uri: str, tmp_path: Path, granted: int, refused: bool
+@pytest.mark.parametrize("granted", [LEVEL_READ, LEVEL_EDIT])
+async def test_a_session_a_project_shares_for_editing_stays_owned_for_agent_writes(
+    runtime_init: None, db_uri: str, tmp_path: Path, granted: int
 ) -> None:
     app, _ = _app(db_uri, tmp_path, "factory")
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -395,13 +412,19 @@ async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent
         session_id, _ = await _seed(db_uri, client, opted_in=True, level=granted)
     # Outside a request no project is consulted, as on main.
     assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
-    refusal = (
-        pytest.raises(OmnigentError, match="shared with edit access")
-        if refused
-        else contextlib.nullcontext()
-    )
-    with project_session_access_scope(app.state.factory), refusal:
-        require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+    with project_session_access_scope(app.state.factory):
+        assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+        # Owner-private consumers still refuse a session the project shares for editing.
+        if granted == LEVEL_EDIT:
+            with pytest.raises(OmnigentError, match="shared with edit access"):
+                require_owned_session(
+                    session_id,
+                    ALICE,
+                    conversations,
+                    permissions,
+                    private=True,
+                    owner_private=True,
+                )
 
 
 @pytest.mark.asyncio

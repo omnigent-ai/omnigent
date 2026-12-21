@@ -23,6 +23,7 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from tests.budgets import budget
 
 _ORCHESTRATION = (
     Path(__file__).resolve().parents[2] / "omnigent/server/routes/_sessions/orchestration.py"
@@ -69,7 +70,7 @@ class _BlockingArtifactStore(ArtifactStore):
         self.read_threads.append(threading.get_ident())
         self.read_started.set()
         # Bounded so a regression that blocks the loop fails the test rather than hanging it.
-        self.release_read.wait(5)
+        self.release_read.wait(budget(5))
         return self._blobs[key]
 
     def delete(self, key: str) -> None:
@@ -150,12 +151,13 @@ async def _assert_forward_keeps_loop_responsive(
     ) as client:
         forward_task = asyncio.create_task(forward(client, store, conv.id, body, files, artifacts))
         try:
-            assert await asyncio.to_thread(artifacts.read_started.wait, 5), (
-                "the artifact read never started"
-            )
+            started = await asyncio.to_thread(artifacts.read_started.wait, budget(5))
+            if not started and forward_task.done():
+                forward_task.result()
+            assert started, "the artifact read never started"
             await asyncio.sleep(0.2)
             artifacts.release_read.set()
-            await asyncio.wait_for(forward_task, 5)
+            await asyncio.wait_for(forward_task, budget(5))
         finally:
             artifacts.release_read.set()
             beat.cancel()

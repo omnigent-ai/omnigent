@@ -1,0 +1,57 @@
+"""Which session a project's Home space sends its actions to.
+
+The Home tab shows one Space for a Factory project. When the project's owner links that
+Space as the Home space, the Space's actions go to the project's router session (the Lead
+unless the owner picked another role), instead of the owner's own space session.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from omnigent.entities import Conversation
+from omnigent.factory.project_settings import (
+    HOME_SPACE_SETTING,
+    factory_enabled,
+    factory_settings,
+    home_space_id_or_none,
+)
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_store import parse_id
+
+
+@dataclass(frozen=True)
+class HomeRouter:
+    """A project's live router session, and the project's input check this lookup made.
+
+    ``project_input_checked`` is True: the project's other editors were checked, and none
+    can add input, so the session's own sharing check need not read the project again.
+    """
+
+    conversation: Conversation
+    project_input_checked: bool = True
+
+
+def home_space_router_session(
+    factory: FactoryRuntime, project_id: str, space_id: str, viewer_id: str
+) -> HomeRouter | None:
+    """Return the eligible Home project's live router, or ``None`` when refused.
+
+    Reads run in the order they're needed, each once: the flag (no query), the project row
+    (without the implicit gate refresh), its settings, its grants, then the router, whose
+    lookup also reads the Lead. The caller still checks the session may take the Space's
+    actions before it registers it.
+    """
+    if not factory.enabled_for(viewer_id) or parse_id(project_id) is None:
+        return None
+    project = factory.project(project_id, refresh_gate=False)
+    if project is None or project.user_id != viewer_id or not factory_enabled(project.config):
+        return None
+    settings = factory_settings(project.config)
+    if home_space_id_or_none(settings.get(HOME_SPACE_SETTING)) != space_id:
+        return None
+    if factory.project_has_other_editors(project):
+        return None
+    # A missing Lead makes the router lookup return None, so no separate Lead check is needed.
+    router = factory.live_router_session(project)
+    return HomeRouter(router) if router is not None else None
