@@ -24,6 +24,21 @@ function run(
 }
 
 describe("describeWorkflowRun", () => {
+  it("labels an explicit no-work run as finished with skipped steps", () => {
+    const example = run({ total: 3, done: 1, noWork: 1, skipped: 1 });
+    example.steps = planSteps(
+      journalPlan(0, ["intake"], ["build", ["intake"]], ["review", ["build"]]),
+    );
+    example.statuses = [
+      journalEntry(1, { kind: "status", step: "intake", content: { status: "done" } }),
+      journalEntry(2, {
+        kind: "status",
+        step: "build",
+        content: { status: "no_work", text: "No eligible records", graph_revision: "graph-0" },
+      }),
+    ];
+    expect(describeWorkflowRun(example)).toEqual({ kind: "done", label: "No eligible work" });
+  });
   it("puts a question for the user first", () => {
     expect(describeWorkflowRun(run({ done: 2, needsInput: 1 }, "running"))).toEqual({
       kind: "waiting",

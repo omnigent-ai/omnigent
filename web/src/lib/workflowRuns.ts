@@ -32,6 +32,8 @@ export interface WorkflowRun {
     done: number;
     needsInput: number;
     failed: number;
+    noWork?: number;
+    skipped?: number;
   };
   /** The latest plan's steps within this invocation. */
   steps: JournalPlanStep[];
@@ -86,7 +88,13 @@ export function runStepProgress(
   run: WorkflowRun,
   sessionWorking = isWorkflowRunWorking(run),
 ): StepProgress[] {
-  return stepProgress(run.steps, run.statuses, run.isCurrent && sessionWorking);
+  return stepProgress(
+    run.steps,
+    run.statuses,
+    run.isCurrent && sessionWorking,
+    false,
+    run.planGraphRevision,
+  );
 }
 
 /** How a run's row looks: its icon and its one-line state. */
@@ -107,6 +115,13 @@ export function describeWorkflowRun(
   sessionWorking = isWorkflowRunWorking(run),
 ): WorkflowRunState {
   const { total, done, needsInput, failed } = run.progress;
+  const projected = runStepProgress(run, sessionWorking);
+  if (
+    isPlanComplete(projected, run.planGraphRevision) &&
+    projected.some((item) => item.state === "no_work")
+  ) {
+    return { kind: "done", label: "No eligible work" };
+  }
   const count = `${done} of ${total} done`;
   const unknownActivePlan = run.planGraphRevision === undefined && run.isCurrent && sessionWorking;
   if (

@@ -231,6 +231,8 @@ interface RawRun {
     done: number;
     needs_input: number;
     failed: number;
+    no_work?: number;
+    skipped?: number;
   };
   steps?: JournalPlanStep[];
   statuses?: JournalEntry[];
@@ -263,6 +265,8 @@ function toWorkflowRun(run: RawRun): WorkflowRun {
       done: run.progress.done,
       needsInput: run.progress.needs_input,
       failed: run.progress.failed,
+      noWork: run.progress.no_work ?? 0,
+      skipped: run.progress.skipped ?? 0,
     },
     steps: run.steps ?? [],
     statuses: run.statuses ?? [],

@@ -1086,6 +1086,7 @@ const STATUS_TEXT_LABELS: Record<StepStatus, string> = {
   done: "Done: ",
   failed: "Failed: ",
   needs_input: `${WAITING_FOR_YOU}: `,
+  no_work: "No work: ",
 };
 
 function RunRow({

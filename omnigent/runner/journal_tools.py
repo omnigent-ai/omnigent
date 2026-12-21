@@ -399,7 +399,13 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_note":
         return {"kind": "note", "content": normalize_note(args.get("body")), "step": step}
     if tool_name == "sys_journal_write_status":
-        content = normalize_status(args.get("status"), text=args.get("text"))
+        content = normalize_status(
+            args.get("status"),
+            text=args.get("text"),
+            parts_done=args.get("parts_done"),
+            parts_total=args.get("parts_total"),
+            waiting_on=args.get("waiting_on"),
+        )
         return {"kind": "status", "content": content, "step": step}
     plan = normalize_plan(
         args.get("steps"), name=args.get("name"), description=args.get("description")

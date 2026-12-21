@@ -1412,6 +1412,47 @@ describe("TasksPanel", () => {
     ]);
   });
 
+  it("shows a no-work run with untouched dependent tasks skipped", () => {
+    showJournal([
+      journalPlan(0, ["intake"], ["build", ["intake"]], ["review", ["build"]]),
+      status(1, "intake", "no_work", "No eligible records"),
+    ]);
+    renderPanel();
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.state)).toEqual([
+      "no_work",
+      "skipped",
+      "skipped",
+    ]);
+    expect(screen.getByText("No work · 2 skipped")).toBeInTheDocument();
+    expect(screen.queryByText("3 of 3 done")).toBeNull();
+  });
+
+  it("shows multipart progress and external waiting without a restart", () => {
+    showJournal([
+      journalPlan(0, ["build"]),
+      status(1, "build", "started", "Implementing"),
+      {
+        ...status(2, "build", "started", "Parts landed"),
+        content: {
+          status: "started",
+          text: "Parts landed",
+          parts_done: 2,
+          parts_total: 4,
+          waiting_on: "CI",
+        },
+      },
+    ]);
+    setSession({ sessionStatus: "running" });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row.textContent).toContain("2 of 4 parts · Waiting on CI");
+    fireEvent.click(within(row).getByTestId("tasks-row-history"));
+    expect(screen.queryByTestId("tasks-history-restart")).toBeNull();
+    expect(screen.getByRole("list", { name: "build history" }).textContent).toContain(
+      "2 of 4 parts · Waiting on CI · Parts landed",
+    );
+  });
+
   it("opens a task's history: what it waits on, then its entries, oldest first", () => {
     showJournal([
       journalPlan(0, ["profile"], ["batch"], ["pool", ["profile", "batch"]]),

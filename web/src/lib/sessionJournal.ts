@@ -9,9 +9,9 @@ import { relativeTime } from "@/lib/relativeTime";
 export type JournalEntryKind =
   "status" | "note" | "dispatch" | "dispatch_result" | "plan" | "plan_status";
 
-export type StepStatus = "started" | "done" | "needs_input" | "failed";
+export type StepStatus = "started" | "done" | "needs_input" | "failed" | "no_work";
 
-const STEP_STATUSES: readonly string[] = ["started", "done", "needs_input", "failed"];
+const STEP_STATUSES: readonly string[] = ["started", "done", "needs_input", "failed", "no_work"];
 
 /** What a task waiting for the user says, in pink. */
 export const WAITING_FOR_YOU = "Waiting for you";
@@ -170,7 +170,9 @@ export function stepStatusLabel(
     const ago = relativeTime(createdAtSeconds * 1000, nowMs);
     return ago === "now" ? "Started just now" : `Started ${ago} ago`;
   }
-  return { done: "Done", needs_input: WAITING_FOR_YOU, failed: "Failed" }[status];
+  return { done: "Done", needs_input: WAITING_FOR_YOU, failed: "Failed", no_work: "No work" }[
+    status
+  ];
 }
 
 /** Whether *entry* is the session's first plan, which the agent writes when it starts a workflow. */
@@ -233,7 +235,15 @@ export function planWorkflowId(entries: readonly JournalEntry[]): string | null 
  * with a question or permission prompt waiting for an answer.
  */
 export type StepState =
-  "waiting" | "ready" | "running" | "stopped" | "needs_input" | "done" | "failed";
+  | "waiting"
+  | "ready"
+  | "running"
+  | "stopped"
+  | "needs_input"
+  | "done"
+  | "failed"
+  | "no_work"
+  | "skipped";
 
 /** One task, a plan step or an item of the agent's own task list, and where it stands. */
 export interface StepProgress {
@@ -259,7 +269,11 @@ function attemptStart(statuses: readonly JournalEntry[]): JournalEntry | null {
   for (let index = statuses.length - 1; index >= 0; index -= 1) {
     const status = statusOf(statuses[index]);
     // An earlier attempt finished here, so the newest one began after it.
-    if (index < statuses.length - 1 && (status === "done" || status === "failed")) break;
+    if (
+      index < statuses.length - 1 &&
+      (status === "done" || status === "failed" || status === "no_work")
+    )
+      break;
     if (status === "started") first = statuses[index];
   }
   return first;
@@ -273,7 +287,7 @@ export function isRestart(entry: JournalEntry, earlier: readonly JournalEntry[])
   if (statusOf(entry) !== "started") return false;
   const previous = earlier.findLast((other) => other.step === entry.step && statusOf(other));
   const status = previous ? statusOf(previous) : null;
-  return status === "done" || status === "failed";
+  return status === "done" || status === "failed" || status === "no_work";
 }
 
 /**
@@ -288,6 +302,7 @@ export function stepProgress(
   entries: readonly JournalEntry[],
   sessionWorking: boolean,
   awaitingUser = false,
+  planRevision?: string | number,
 ): StepProgress[] {
   const statuses = new Map<string, JournalEntry[]>();
   for (const entry of entries) {
@@ -317,6 +332,24 @@ export function stepProgress(
       activeForm: null,
     };
   });
+  // An explicit no-work result settles untouched steps without satisfying dependencies.
+  const newest = progress.reduce<JournalEntry | null>(
+    (latest, item) =>
+      item.status && (!latest || item.status.position > latest.position) ? item.status : latest,
+    null,
+  );
+  const noWorkCurrent =
+    newest &&
+    statusOf(newest) === "no_work" &&
+    (planRevision === undefined ||
+      (typeof planRevision === "number"
+        ? planRevision <= newest.position
+        : planRevision === newest.content.graph_revision));
+  if (noWorkCurrent) {
+    for (const item of progress) {
+      if (item.status === null) item.state = "skipped";
+    }
+  }
   const done = new Set(
     progress.filter((item) => item.state === "done").map((item) => item.step.id),
   );
@@ -373,6 +406,8 @@ export function planTally(progress: readonly StepProgress[]): Record<StepState, 
     needs_input: 0,
     done: 0,
     failed: 0,
+    no_work: 0,
+    skipped: 0,
   };
   for (const item of progress) tally[item.state] += 1;
   return tally;
@@ -383,6 +418,19 @@ export function isPlanComplete(
   progress: readonly StepProgress[],
   planRevision?: string | number,
 ): boolean {
+  const latest = progress.reduce<JournalEntry | null>(
+    (newest, item) =>
+      item.status && (!newest || item.status.position > newest.position) ? item.status : newest,
+    null,
+  );
+  if (latest && statusOf(latest) === "no_work") {
+    if (typeof planRevision === "number" && planRevision > latest.position) return false;
+    if (typeof planRevision === "string" && planRevision !== latest.content.graph_revision)
+      return false;
+    return progress.every(
+      (item) => item.state === "done" || item.state === "no_work" || item.state === "skipped",
+    );
+  }
   const dependencies = new Set(progress.flatMap((item) => item.step.depends_on));
   const finalSteps = progress.filter((item) => !dependencies.has(item.step.id));
   const byId = new Map(progress.map((item) => [item.step.id, item]));
@@ -418,7 +466,8 @@ export function isPlanComplete(
 
 /** How many tasks are finished: done or failed, since a failed task's work is over too. */
 export function finishedTaskCount(progress: readonly StepProgress[]): number {
-  return progress.filter((item) => item.state === "done" || item.state === "failed").length;
+  return progress.filter((item) => ["done", "failed", "no_work", "skipped"].includes(item.state))
+    .length;
 }
 
 /** One item of the agent's own task list, as its harness reports it (e.g. Claude's tasks). */
@@ -484,7 +533,13 @@ export function sessionTaskList(
   const plan = currentPlan(entries);
   const steps = plan ? planSteps(plan) : stepsWithoutPlan(entries);
   if (steps.length > 0) {
-    const progress = stepProgress(steps, entries, sessionWorking, awaitingUser);
+    const progress = stepProgress(
+      steps,
+      entries,
+      sessionWorking,
+      awaitingUser,
+      planGraphRevision(entries),
+    );
     return { plan, progress, native: false };
   }
   const progress = nativeTaskProgress(nativeTasks, sessionWorking, awaitingUser);

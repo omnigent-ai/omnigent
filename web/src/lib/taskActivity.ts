@@ -32,7 +32,7 @@ export type TaskActivity =
       removed: string[];
     };
 
-const STATUSES: readonly string[] = ["started", "done", "needs_input", "failed"];
+const STATUSES: readonly string[] = ["started", "done", "needs_input", "failed", "no_work"];
 const CHANGES: readonly string[] = ["made", "replaced", "renamed", "updated"];
 // Past this many names, a plan line counts them instead.
 const NAMES_IN_A_LINE = 3;
@@ -93,6 +93,7 @@ export function taskMarkerLabel(status: StepStatus): string {
     done: "Completed",
     failed: "Failed",
     needs_input: `${WAITING_FOR_YOU} on`,
+    no_work: "No work on",
   }[status];
 }
 

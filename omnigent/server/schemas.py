@@ -3796,6 +3796,8 @@ class WorkflowRunProgress(BaseModel):
     done: int = 0
     needs_input: int = 0
     failed: int = 0
+    no_work: int = 0
+    skipped: int = 0
 
 
 class WorkflowRunStarter(BaseModel):

@@ -209,12 +209,22 @@ def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> Workflow
         statuses[step["id"]].content.get("status") if step["id"] in statuses else None
         for step in steps
     )
+    newest = max(statuses.values(), key=lambda entry: entry.position, default=None)
+    skipped = (
+        counts[None]
+        if newest
+        and newest.content.get("status") == "no_work"
+        and newest.content.get("graph_revision") == plan.content.get("graph_revision")
+        else 0
+    )
     return WorkflowRunProgress(
         total=len(steps),
         started=counts["started"],
         done=counts["done"],
         needs_input=counts["needs_input"],
         failed=counts["failed"],
+        no_work=counts["no_work"],
+        skipped=skipped,
     )
 
 
