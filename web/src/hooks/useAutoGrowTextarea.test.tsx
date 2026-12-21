@@ -204,7 +204,9 @@ describe("useAutoGrowTextarea", () => {
     roCallback?.([], {} as ResizeObserver);
     expect(growth).toEqual([0, 20]);
 
-    // The measure's own height write comes back: a measure would resize to 52px.
+    // The scale-in moves on before the measure's own height write comes back, so the
+    // client rect no longer matches the one at measure time. A measure would resize to 52px.
+    ta.getBoundingClientRect = () => ({ width: 294, height: 39.2 }) as DOMRect;
     stubScrollHeight(ta, 52);
     roCallback?.(
       [{ borderBoxSize: [{ inlineSize: 300, blockSize: 40 }] } as unknown as ResizeObserverEntry],
