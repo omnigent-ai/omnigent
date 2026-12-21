@@ -746,80 +746,61 @@ _session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceS
 _session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
     WorkspaceScopedCache()
 )
-# Native response identity and optional proof; idle suspends proof until that exact ID resumes.
-_session_native_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
-    WorkspaceScopedCache()
-)
+
+_NATIVE_PENDING_ACTOR_TTL_S = 60.0
+
+
+@dataclass(frozen=True)
+class _PendingNativeActor:
+    input_id: str
+    author: str
+    created_at: float
 
 
 @dataclass
-class _NativeOpenerReceipts:
-    """Bounded proof candidates plus the owning Factory runtime's live, query-free gate."""
-
-    enabled_for: Callable[[str | None], bool]
+class _NativeTurnActor:
     owner_id: str | None
-    receipts: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=16))
-    acknowledged: tuple[str, str] | None = None
+    enabled_for: Callable[[str | None], bool]
+    pending: _PendingNativeActor | None = None
+    response_id: str | None = None
+    author: str | None = None
+    input_id: str | None = None
 
-    def enabled(self) -> bool:
-        return self.enabled_for(self.owner_id)
+    def bind(self, response_id: str, opened_by_input_id: str | None) -> None:
+        if self.response_id == response_id:
+            return
+        self.response_id = response_id
+        self.author = self.input_id = None
+        pending, self.pending = self.pending, None
+        if (
+            pending is not None
+            and time.monotonic() - pending.created_at <= _NATIVE_PENDING_ACTOR_TTL_S
+            and opened_by_input_id == pending.input_id
+        ):
+            self.author, self.input_id = pending.author, pending.input_id
 
 
-# Eligible receipt IDs survive status/receipt reordering, bounded to 16 per 1024 sessions.
-_session_native_opener_receipts: WorkspaceScopedCache[str, _NativeOpenerReceipts] = (
-    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=1024))
+_session_native_turn_actors: WorkspaceScopedCache[str, _NativeTurnActor] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=1024)
 )
 
 
-def _reconcile_native_response_opener(
-    session_id: str, response_id: str | None = None, item_id: str | None = None
-) -> tuple[str, str | None] | None:
-    """Join an eligible persisted receipt to the authoritative live native identity."""
-    native = _session_native_response_opener_cache.get(session_id)
-    if native is None:
+def _native_turn_actor(session_id: str) -> _NativeTurnActor | None:
+    state = _session_native_turn_actors.get(session_id)
+    if state is not None and not state.enabled_for(state.owner_id):
+        _session_native_turn_actors.pop(session_id, None)
         return None
-    state = _session_native_opener_receipts.get(session_id)
-    if state is None or not state.enabled():
-        return None
-    receipts = state.receipts
-    if response_id and item_id and len(response_id) <= 256 and len(item_id) <= 256:
-        if (response_id, item_id) not in receipts:
-            receipts.append((response_id, item_id))
-    if (
-        not native[0]
-        or _session_active_response_cache.get(session_id) != native[0]
-        or _session_status_cache.get(session_id) not in {"running", "waiting"}
-    ):
-        return None
-    if native[1] is not None:
-        return native
-    candidates = [item for turn, item in receipts or () if turn == native[0]]
-    if not candidates:
-        return None
-    item = candidates[0]
-    _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16)).append(item)
-    if _session_response_opener_cache.get(session_id) == (native[0], None):
-        _session_response_opener_cache.pop(session_id, None)
-    _record_response_opener(session_id, native[0], item)
-    if _session_response_opener_cache.get(session_id) == (native[0], item):
-        native = _session_native_response_opener_cache[session_id] = (native[0], item)
-        return native
-    return None
+    return state
 
 
-def _record_response_opener(session_id: str, response_id: str, item_id: str | None) -> None:
-    """Accept only an input ID this server registered after saving it for this session."""
-    opener = _session_response_opener_cache.get(session_id)
-    if opener is not None and opener[0] == response_id:
+def _clear_native_actor_input(session_id: str, input_id: str | None) -> None:
+    state = _native_turn_actor(session_id)
+    if state is None or input_id is None:
         return
-    forwarded_ids = _session_forwarded_input_ids.get(session_id)
-    if item_id is not None and forwarded_ids is not None and item_id in forwarded_ids:
-        forwarded_ids.remove(item_id)
-        if not forwarded_ids:
-            _session_forwarded_input_ids.pop(session_id, None)
-    else:
-        item_id = None
-    _session_response_opener_cache[session_id] = (response_id, item_id)
+    if state.pending is not None and state.pending.input_id == input_id:
+        state.pending = None
+    if state.input_id == input_id:
+        state.author = state.input_id = None
 
 
 _session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()

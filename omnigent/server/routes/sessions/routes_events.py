@@ -21,7 +21,6 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
-    Response,
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
@@ -218,8 +217,6 @@ from omnigent.server.routes._sessions.common import (
     _session_active_response_cache,
     _session_last_applied_intake,
     _session_mcp_startup_cache,
-    _session_native_opener_receipts,
-    _session_native_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     get_server_runner_router,
@@ -1529,7 +1526,6 @@ def register_events_routes(
         request: Request,
         session_id: str,
         body: SessionEventInput | list[SessionEventInput],
-        response: Response,
     ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
         """
         Route entry for :func:`_post_event_impl`.
@@ -1616,7 +1612,7 @@ def register_events_routes(
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
-            result = await _post_event_impl(
+            return await _post_event_impl(
                 request,
                 session_id,
                 body,
@@ -1624,36 +1620,6 @@ def register_events_routes(
                 scope_checked=True,
                 manager_alias=manager_alias,
             )
-            native_opener = _session_native_response_opener_cache.get(session_id)
-            if (
-                native_opener is not None
-                and native_opener[1] is not None
-                and _session_active_response_cache.get(session_id) == native_opener[0]
-                and _session_status_cache.get(session_id) in {"running", "waiting"}
-                and (
-                    (
-                        body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
-                        and request.headers.get("X-Omnigent-Turn-Id") == native_opener[0]
-                        and result.get("item_id") == native_opener[1]
-                    )
-                    or (
-                        body.type == _EXTERNAL_SESSION_STATUS_TYPE
-                        and body.data.get("response_id") == native_opener[0]
-                    )
-                )
-            ):
-                response.headers["X-Omnigent-Turn-Id"] = native_opener[0]
-                response.headers["X-Omnigent-Turn-Item-Id"] = native_opener[1]
-            elif (
-                body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
-                and (receipt_state := _session_native_opener_receipts.get(session_id)) is not None
-                and receipt_state.enabled()
-                and (request.headers.get("X-Omnigent-Turn-Id"), result.get("item_id"))
-                in receipt_state.receipts
-            ):
-                response.headers["X-Omnigent-Turn-Id"] = request.headers["X-Omnigent-Turn-Id"]
-                response.headers["X-Omnigent-Turn-Pending-Item-Id"] = str(result["item_id"])
-            return result
 
     router.include_router(event_router)
 
@@ -3464,7 +3430,6 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
-                opening_response_id=request.headers.get("X-Omnigent-Turn-Id"),
                 saved_echo_waits=(
                     (flags := getattr(request.app.state, "feature_flags", None)) is not None
                     and flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
@@ -3778,6 +3743,11 @@ def register_events_routes(
                 status_intake=status_intake,
                 status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
+                opened_by_input_id=(
+                    body.data.get("opened_by_input_id")
+                    if _has_bound_runner_authority(request, conv)
+                    else None
+                ),
                 failure_intake=failure_intake,
                 failure_context=data.get("failure_context"),
                 response_id=response_id,
@@ -5178,7 +5148,7 @@ def register_events_routes(
             if route_only:
                 return {}
             return await post_event(
-                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={}), Response()
+                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )
 
         register_session_interrupt(interrupt_session)

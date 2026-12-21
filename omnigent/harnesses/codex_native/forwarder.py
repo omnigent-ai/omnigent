@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iter
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import httpx
 
@@ -9742,35 +9742,12 @@ async def _post_external_item(
     if source_id is not None:
         data["source_id"] = _bounded_source_id(source_id)
 
-    from omnigent.native.input_completion import armed, observe
-
-    receipt_headers = (
-        observe(
-            session_id,
-            "native_receipt_headers",
-            {
-                "content": item_data.get("content"),
-                "response_id": response_id,
-            },
-        )
-        if armed(session_id)
-        and item_type == "message"
-        and item_data.get("role") == "user"
-        and not item_data.get("is_meta")
-        else None
-    )
-
     async def _post() -> httpx.Response | None:
         return await _post_session_event(
             client,
             session_id,
             event_type="external_conversation_item",
             data=data,
-            **(
-                {"headers": receipt_headers}
-                if isinstance(receipt_headers, dict) and receipt_headers
-                else {}
-            ),
             max_attempts=None if source_id is not None else _POST_MAX_ATTEMPTS,
             timeout=_DURABLE_ITEM_POST_TIMEOUT_SECONDS if source_id is not None else None,
         )
@@ -9799,29 +9776,6 @@ async def _post_external_item(
             response.text[:1000],
         )
         return False
-    if item_type == "message" and item_data.get("role") == "user" and not item_data.get("is_meta"):
-        if armed(session_id):
-            with contextlib.suppress(ValueError):
-                reply = response.json()
-                if isinstance(reply, dict):
-                    verified_receipt = reply.get("item_id") == response.headers.get(
-                        "X-Omnigent-Turn-Item-Id"
-                    ) and bool(response.headers.get("X-Omnigent-Turn-Id"))
-                    observe(
-                        session_id,
-                        "native_receipt"
-                        if verified_receipt
-                        else "native_receipt_pending"
-                        if response.headers.get("X-Omnigent-Turn-Pending-Item-Id")
-                        and response.headers.get("X-Omnigent-Turn-Pending-Item-Id")
-                        == reply.get("item_id")
-                        else "native_receipt_unverified",
-                        {
-                            "persisted_item_id": reply.get("item_id"),
-                            "response_id": response.headers.get("X-Omnigent-Turn-Id"),
-                            "content": item_data.get("content"),
-                        },
-                    )
     return True
 
 
@@ -9855,12 +9809,12 @@ async def _post_status(
     :param selected_model: The thread's selected model for that failure.
     :returns: ``True`` when the server accepted the edge.
     """
+    from omnigent.native.turn_status import status_fields
+
     data: _JsonObject = {"status": status}
     if response_id is not None:
         data["response_id"] = response_id
-    from omnigent.native.input_completion import observe
-
-    observe(session_id, "native_status_pending", data)
+    data.update(status_fields(session_id, status, response_id))
     if output is not None:
         data["output"] = output
     if reauth_required:
@@ -9876,20 +9830,6 @@ async def _post_status(
             data=data,
         )
     _log_failed_session_event_post("external_session_status", response)
-    if response is not None and response.status_code < 400:
-        observe(
-            session_id,
-            "native_status",
-            {
-                **data,
-                **(
-                    {"persisted_item_id": response.headers["X-Omnigent-Turn-Item-Id"]}
-                    if response.headers.get("X-Omnigent-Turn-Id") == response_id
-                    and response.headers.get("X-Omnigent-Turn-Item-Id")
-                    else {}
-                ),
-            },
-        )
     return response is not None and response.status_code < 400
 
 
@@ -10843,7 +10783,6 @@ async def _post_session_event(
     data: _JsonObject,
     max_attempts: int | None = _POST_MAX_ATTEMPTS,
     timeout: float | None = None,
-    headers: dict[str, str] | None = None,
 ) -> httpx.Response | None:
     """
     Post one Omnigent session event, tracking forward-sync health (#1120).
@@ -10874,7 +10813,6 @@ async def _post_session_event(
             data=data,
             max_attempts=max_attempts,
             timeout=timeout,
-            **({"headers": headers} if headers else {}),
         )
     except DatabricksAuthError as exc:
         # An earlier retry may have reached the server before credentials failed.
@@ -10942,7 +10880,6 @@ async def _post_session_event_inner(
     data: _JsonObject,
     max_attempts: int | None = _POST_MAX_ATTEMPTS,
     timeout: float | None = None,
-    headers: dict[str, str] | None = None,
 ) -> _PostResult:
     """
     Post one Omnigent session event with bounded transient retries.
@@ -11010,12 +10947,11 @@ async def _post_session_event_inner(
                 return _PostResult(response=None)
             await _wait_at_gate(client, rate_limit_wait)
         attempt += 1
-        header_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
         try:
             if timeout is None:
-                response = await client.post(url, json=payload, **header_kwargs)
+                response = await client.post(url, json=payload)
             else:
-                response = await client.post(url, json=payload, timeout=timeout, **header_kwargs)
+                response = await client.post(url, json=payload, timeout=timeout)
         except DatabricksAuthError as exc:
             if max_attempts is not None:
                 raise

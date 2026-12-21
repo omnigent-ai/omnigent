@@ -11,7 +11,7 @@ from fastapi import HTTPException, Request, Response
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import OmnigentError
-from omnigent.mcp_selection import FACTORY_MCP_SERVICE, FACTORY_OPENER_TOOLS
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
@@ -21,6 +21,7 @@ from omnigent.server.permissions import check_session_access, session_owner_id
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.common import (
+    _native_turn_actor,
     _session_active_response_cache,
     _session_response_opener_cache,
 )
@@ -241,15 +242,6 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
     ) -> Response:
-        actor = context.policy_actor
-        uses_opening_actor = (
-            context.service is None
-            and params["name"] in FACTORY_OPENER_TOOLS
-            and not (
-                params["name"] == "file_comments"
-                and params.get("arguments", {}).get("action") == "list"
-            )
-        )
         tool_error = context.tool_error
         if (
             tool_error is None
@@ -259,7 +251,7 @@ class McpPolicyAdapter:
             from omnigent.factory.tools import FactoryTools
 
             tool_error = await FactoryTools(request.app.state.factory).preflight_interrupt(
-                context.conversation, params.get("arguments", {}), actor, request
+                context.conversation, params.get("arguments", {}), context.policy_actor, request
             )
         if tool_error is not None:
             return _mcp_ok_response(
@@ -270,13 +262,56 @@ class McpPolicyAdapter:
                 },
             )
         name = f"{context.config.name}__{params['name']}"
+        actor = context.policy_actor
+        uses_opening_actor = (
+            context.service is None
+            and params["name"]
+            in {
+                "ticket_create",
+                "ticket_update",
+                "ticket_comment",
+                "ticket_link_session",
+                "ticket_unlink_session",
+                "project_ticket_file",
+                "identity_create",
+                "identity_update",
+                "identity_session",
+                "artifact_save",
+                "link_save",
+                "link_update",
+                "file_comments",
+                "session_interrupt",
+                "reviewer_set",
+                "home_space_set",
+                "stages_set",
+                "slack_thread_reply_slot",
+                "slack_thread_reply_record",
+                "line_stats_record",
+                "kpis_set",
+                "mandate_propose",
+                "memory_write",
+                "memory_delete",
+            }
+            and not (
+                params["name"] == "file_comments"
+                and params.get("arguments", {}).get("action") == "list"
+            )
+        )
+        native_actor = _native_turn_actor(context.conversation.id) if uses_opening_actor else None
         turn_id = request.headers.get("X-Omnigent-Turn-Id")
         item_id = request.headers.get("X-Omnigent-Turn-Item-Id")
+        opening_author: str | None = None
         if (
-            uses_opening_actor
+            native_actor is not None
+            and native_actor.response_id
+            == _session_active_response_cache.get(context.conversation.id)
+        ):
+            opening_author = native_actor.author
+        elif (
+            native_actor is None
+            and uses_opening_actor
             and turn_id
             and item_id
-            # Only the running turn's opener counts, and that's known without a query.
             and _session_active_response_cache.get(context.conversation.id) == turn_id
             and _session_response_opener_cache.get(context.conversation.id) == (turn_id, item_id)
         ):
@@ -294,40 +329,45 @@ class McpPolicyAdapter:
                 and _session_active_response_cache.get(context.conversation.id) == turn_id
                 and _session_response_opener_cache.get(context.conversation.id)
                 == (turn_id, item_id)
-                and item.created_by
             ):
-                author_allowed = (
-                    item.created_by == context.authorized_caller
-                    or self.permission_store is None
-                    or await asyncio.to_thread(
-                        check_session_access,
-                        item.created_by,
-                        context.conversation.id,
-                        LEVEL_EDIT,
-                        self.permission_store,
-                        self.conversation_store,
-                        conversation=context.conversation,
-                        ancestry=context.ancestry,
-                    )
+                opening_author = item.created_by
+        if opening_author:
+            author_allowed = (
+                opening_author == context.authorized_caller
+                or self.permission_store is None
+                or await asyncio.to_thread(
+                    check_session_access,
+                    opening_author,
+                    context.conversation.id,
+                    LEVEL_EDIT,
+                    self.permission_store,
+                    self.conversation_store,
+                    conversation=context.conversation,
+                    ancestry=context.ancestry,
                 )
-                if (
-                    author_allowed
-                    and _session_active_response_cache.get(context.conversation.id) == turn_id
-                    and _session_response_opener_cache.get(context.conversation.id)
-                    == (turn_id, item_id)
-                ):
-                    actor = {**(actor or {}), "run_as": item.created_by}
-                    if params["name"] in {
-                        "home_space_set",
-                        "ticket_create",
-                        "ticket_update",
-                        "ticket_comment",
-                        "project_ticket_file",
-                    }:
-                        # Preserve verified opener attribution across a changed turn label.
-                        from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY
+            )
+            current = (
+                _native_turn_actor(context.conversation.id) is native_actor
+                and native_actor.author == opening_author
+                and native_actor.response_id
+                == _session_active_response_cache.get(context.conversation.id)
+                if native_actor is not None
+                else _session_active_response_cache.get(context.conversation.id) == turn_id
+                and _session_response_opener_cache.get(context.conversation.id)
+                == (turn_id, item_id)
+            )
+            if author_allowed and current:
+                actor = {**(actor or {}), "run_as": opening_author}
+                if params["name"] in {
+                    "home_space_set",
+                    "ticket_create",
+                    "ticket_update",
+                    "ticket_comment",
+                    "project_ticket_file",
+                }:
+                    from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY
 
-                        actor[OPENER_PROOF_ACTOR_KEY] = item.created_by
+                    actor[OPENER_PROOF_ACTOR_KEY] = opening_author
 
         async def execute(
             arguments: dict[str, Any], execution_actor: dict[str, str] | None

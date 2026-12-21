@@ -1,13 +1,11 @@
-"""Factory attribution accepts only the active turn's persisted user input."""
+"""Factory writes retain the verified turn opener or use the sender label."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import uuid
-from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,23 +20,17 @@ from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledTask
 from omnigent.factory.project_settings import factory_settings
 from omnigent.harnesses.claude_native import bridge as claude_bridge
-from omnigent.harnesses.claude_native import forwarder as claude_forwarder
-from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native import forwarder as codex_forwarder
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
-from omnigent.native._native_post_delivery import post_external_session_status
-from omnigent.runtime import pending_inputs
 from omnigent.server.auth import LEVEL_EDIT
-from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import (
+    _NATIVE_PENDING_ACTOR_TTL_S,
     _runner_relay_tasks,
     _session_active_response_cache,
-    _session_forwarded_input_ids,
-    _session_native_response_opener_cache,
-    _session_response_opener_cache,
+    _session_native_turn_actors,
 )
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes._sessions.orchestration import (
@@ -52,7 +44,6 @@ from omnigent.server.scheduled.fire import FireDeps, _send_prompt
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
     ManagedStartupInputs,
-    StartupInputContext,
     deliver_turn_result,
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig
@@ -61,9 +52,6 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from tests._helpers.polling import poll_until_async
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
-from tests.harnesses.claude_native.forwarder.test_input_completion import (
-    append as append_transcript,
-)
 from tests.runner.conftest import (
     _drain_session_event_queue,
     _FakeProcessManager,
@@ -120,26 +108,19 @@ async def _deliver_runner_events(
     store: SqlAlchemyConversationStore,
     session_id: str,
     events: list[dict[str, Any]],
-    *,
-    runner: httpx.AsyncClient | None = None,
-    post_interceptor: Callable[[httpx.Request], httpx.Response | None] | None = None,
 ) -> None:
     payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and runner is not None:
-            if post_interceptor is not None:
-                intercepted = post_interceptor(request)
-                if intercepted is not None:
-                    return intercepted
-            return await runner.post(request.url.path, json=json.loads(request.content))
-        return httpx.Response(200, text=payload, headers={"content-type": "text/event-stream"})
-
     async with httpx.AsyncClient(
         base_url="http://runner",
-        transport=httpx.MockTransport(respond),
-    ) as relay_runner:
-        await _relay_runner_stream_once(session_id, relay_runner, store)
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                text=payload,
+                headers={"content-type": "text/event-stream"},
+            )
+        ),
+    ) as runner:
+        await _relay_runner_stream_once(session_id, runner, store)
 
 
 @pytest.mark.asyncio
@@ -840,6 +821,34 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
     assert not failed, ticket
     failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed and events["data"][0]["user_id"] == BOB, events
+    failed, comment = await _call(
+        case.client, case.agent, "ticket_comment", ticket_id=ticket["id"], text="SDK comment"
+    )
+    assert not failed, comment
+    failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed and [event["user_id"] for event in events["data"]] == [BOB, BOB], events
+    if kind == "notification":
+        for author, person in ((ALICE, False), (BOB, True)):
+            await _deliver_runner_events(
+                store, session_id, [{"type": "session.status", "status": "idle"}]
+            )
+            await case.forward(
+                SessionEventInput(**_message("Start the next turn")), author, person=person
+            )
+            await _deliver_runner_events(
+                store, session_id, [{"type": "session.status", "status": "running"}]
+            )
+            await case.forward(
+                SessionEventInput(**_message("Same user's notification")), author, person=False
+            )
+            failed, next_ticket = await _call(
+                case.client, case.agent, "ticket_create", title="Next SDK turn"
+            )
+            assert not failed, next_ticket
+            failed, events = await _call(
+                case.client, case.agent, "ticket_events", ticket_id=next_ticket["id"]
+            )
+            assert not failed and events["data"][0]["user_id"] == author, events
 
 
 @pytest.mark.asyncio
@@ -868,98 +877,72 @@ async def test_legacy_native_status_keeps_the_snapshot_response(turn_session) ->
     snapshot = await case.client.get(f"/v1/sessions/{session_id}")
     assert snapshot.status_code == 200, snapshot.text
     assert snapshot.json()["active_response_id"] == "legacy_delivery"
+    await case.forward(SessionEventInput(**_message("Change the label")), ALICE)
+    assert _session_native_turn_actors[session_id].author is None
+    failed, ticket = await _call(
+        case.client, case.agent, "ticket_create", title="Legacy label write"
+    )
+    assert not failed, ticket
+    failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed and events["data"][0]["user_id"] == ALICE, events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_session", ["claude-native"], indirect=True)
+@pytest.mark.parametrize("hole", ["stale-pending", "untied-turn"])
+async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> None:
+    case = turn_session
+    session_id = case.conversation.id
+    await case.forward(SessionEventInput(**_message("Person dispatch")), BOB)
+    state = _session_native_turn_actors[session_id]
+    pending = state.pending
+    assert pending is not None
+    if hole == "stale-pending":
+        state.pending = replace(
+            pending, created_at=pending.created_at - _NATIVE_PENDING_ACTOR_TTL_S - 1
+        )
+    await case.forward(
+        SessionEventInput(**_message("Notification starts a turn")), ALICE, person=False
+    )
+    # A matching but expired input and a fresh but untied input both prove nothing.
+    await _deliver_runner_events(
+        case.store,
+        session_id,
+        [
+            {
+                "type": "session.status",
+                "status": "running",
+                "response_id": "unbound_turn",
+                **({"opened_by_input_id": pending.input_id} if hole == "stale-pending" else {}),
+            }
+        ],
+    )
+    failed, ticket = await _call(
+        case.client, case.agent, "ticket_create", title="Unbound turn write"
+    )
+    assert not failed, ticket
+    failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed, events
+    assert events["data"][0]["user_id"] == ALICE
+    assert state.pending is None and state.author is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_session", ["claude-native", "codex-native"], indirect=True)
-async def test_native_factory_writes_keep_the_opening_sender(
-    turn_session, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_path: Path) -> None:
     case = turn_session
-    client, agent, store, conversation = case.client, case.agent, case.store, case.conversation
-    session_id, harness = conversation.id, conversation.harness_override
-    inputs, delivery_app = case.inputs, case.app
-    enabled_owners = {ALICE, BOB}
-
-    class OwnerFlags(FeatureFlags):
-        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return (
-                user_id in enabled_owners
-                if feature is Feature.FACTORY
-                else super().enabled_for(feature, user_id)
-            )
-
-    delivery_app.state.feature_flags = OwnerFlags(
-        delivery_app.state.feature_flags.enabled_features
-    )
+    session_id = case.conversation.id
+    harness = case.conversation.harness_override
     spec = AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
         mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
     )
-
-    class EarlyRunningHarness(_ScriptedHarnessClient):
-        reject = False
-
-        def stream(self, *args, **kwargs):
-            if self.reject:
-                self._sse_frames[:] = [
-                    self._sse_frames[0],
-                    _sse(
-                        {
-                            "type": "response.failed",
-                            "response": {
-                                "id": "delivery_rejected",
-                                "status": "failed",
-                                "error": {
-                                    "message": "Terminal dialog blocks input",
-                                    "undelivered": True,
-                                },
-                            },
-                        }
-                    ),
-                ]
-            elif len(self.posted_bodies) == 1:
-                runner_app.state.session_resource_registry._session_status_publisher(
-                    session_id, "running"
-                )
-            return super().stream(*args, **kwargs)
-
-    fake_harness = EarlyRunningHarness([])
-    transcript = tmp_path / "transcript.jsonl"
-    boundaries = ClaudeInputBoundaries()
+    native = _ScriptedHarnessClient([])
     tool_headers: list[dict[str, str]] = []
-    acknowledgements: list[dict[str, Any]] = []
-    fail_next_acknowledgement = False
-    reject_acknowledgements = False
 
-    def intercept_acknowledgement(request: httpx.Request) -> httpx.Response | None:
-        nonlocal fail_next_acknowledgement
-        payload = json.loads(request.content)
-        assert payload["type"] == "native_turn_opener_receipt", payload
-        assert request.extensions["timeout"] == dict.fromkeys(
-            ("connect", "read", "write", "pool"), 5.0
-        )
-        acknowledgements.append(payload)
-        if reject_acknowledgements:
-            return httpx.Response(422)
-        if fail_next_acknowledgement:
-            fail_next_acknowledgement = False
-            if harness == "claude-native":
-                raise httpx.ReadTimeout("Acknowledgement timed out", request=request)
-            return httpx.Response(503)
-        return None
-
-    async def capture_tool_headers(request: httpx.Request) -> None:
-        if request.method != "POST":
-            return
-        payload = json.loads(request.content)
-        if payload.get("type") == "external_conversation_item":
-            case.receipt_payload = payload
-            case.receipt_headers = {
-                "X-Omnigent-Turn-Id": request.headers.get("X-Omnigent-Turn-Id", "")
-            }
-        if payload.get("method") == "tools/call":
+    async def capture_headers(request: httpx.Request) -> None:
+        if request.method == "POST" and json.loads(request.content).get("method") == "tools/call":
             tool_headers.append(
                 {
                     key: value
@@ -969,16 +952,16 @@ async def test_native_factory_writes_keep_the_opening_sender(
             )
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=client._transport.app),
+        transport=httpx.ASGITransport(app=case.client._transport.app),
         base_url="http://server.example.com",
-        headers=agent,
-        event_hooks={"request": [capture_tool_headers]},
+        headers=case.agent,
+        event_hooks={"request": [capture_headers]},
     ) as server:
         runner_app = _switch_app(
             tmp_path,
             server,
-            {conversation.agent_id: spec},
-            process_manager=_FakeProcessManager(fake_harness),
+            {case.conversation.agent_id: spec},
+            process_manager=_FakeProcessManager(native),
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=runner_app), base_url="http://runner.example.com"
@@ -991,56 +974,17 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 else codex_bridge.bridge_dir_for_bridge_id(session_id)
             )
 
-            async def relay_events() -> None:
+            async def relay() -> None:
                 await _deliver_runner_events(
-                    store,
+                    case.store,
                     session_id,
                     _drain_session_event_queue(
                         runner_app.state.session_event_queues.get(session_id)
                     ),
-                    runner=runner,
-                    post_interceptor=intercept_acknowledgement,
                 )
 
-            async def status(value: str, turn: str, *, pane: bool = False) -> None:
-                if pane or (harness == "claude-native" and value == "running"):
-                    runner_app.state.session_resource_registry._session_status_publisher(
-                        session_id, value
-                    )
-                    await relay_events()
-                elif harness == "claude-native":
-                    await post_external_session_status(
-                        server,
-                        session_id=session_id,
-                        status=value,
-                        response_id=f"native_{turn}",
-                        turn_completed=True if value == "idle" else None,
-                    )
-                else:
-                    assert await codex_forwarder._post_turn_status_edge(
-                        server,
-                        session_id,
-                        codex_forwarder._CodexTurnStatusEdge(
-                            status=value,
-                            turn_id=turn,
-                            source={
-                                "running": "turn/started",
-                                "idle": "turn/completed",
-                                "failed": "turn/failed",
-                            }[value],
-                        ),
-                    )
-
-            async def send(
-                text: str,
-                author: str,
-                turn: str,
-                *,
-                person: bool = True,
-                context: StartupInputContext | None = None,
-            ) -> dict[str, Any]:
-                native_response = f"codex_{turn}"
-                fake_harness._sse_frames[:] = [
+            async def send(text: str, author: str, turn: str, *, person: bool = True) -> None:
+                native._sse_frames[:] = [
                     _sse({"type": "response.created", "response": {"id": f"delivery_{turn}"}}),
                     _sse({"type": "response.in_progress", "response": {"id": f"delivery_{turn}"}}),
                     _sse(
@@ -1050,7 +994,7 @@ async def test_native_factory_writes_keep_the_opening_sender(
                             **(
                                 {
                                     "native_acceptance": asdict(
-                                        NativeTurnAcceptance(session_id, "thread", native_response)
+                                        NativeTurnAcceptance(session_id, "thread", f"codex_{turn}")
                                     )
                                 }
                                 if harness == "codex-native"
@@ -1059,41 +1003,28 @@ async def test_native_factory_writes_keep_the_opening_sender(
                         }
                     ),
                 ]
-                event = SessionEventInput(**_message(text))
-                if context:
-                    event.data["stable_id"] = context.input_id
-                result = await case.forward(event, author, person=person, context=context)
+                await case.forward(SessionEventInput(**_message(text)), author, person=person)
                 await poll_until_async(
-                    lambda: session_id not in runner_app.state.active_turns,
-                    timeout_s=10,
+                    lambda: session_id not in runner_app.state.active_turns, timeout_s=10
                 )
-                await relay_events()
-                return result
+                await relay()
 
-            async def mirror(text: str, turn: str) -> None:
-                if harness == "claude-native":
-                    offset = append_transcript(transcript, "user", text)
-                    [item] = claude_bridge.read_transcript_items_from_offset(
-                        transcript, offset, start_line=0, agent_name="Claude"
-                    ).items
-                    await claude_forwarder._post_external_conversation_item(
-                        server,
-                        session_id=session_id,
-                        item=item,
-                        input_boundaries=boundaries,
-                    )
-                else:
-                    assert await codex_forwarder._post_user_message(
+            async def status(value: str, turn: str) -> None:
+                if harness == "codex-native":
+                    assert await codex_forwarder._post_turn_status_edge(
                         server,
                         session_id,
-                        {"turnId": turn},
-                        {
-                            "id": f"input-{text}",
-                            "type": "userMessage",
-                            "content": [{"type": "text", "text": text}],
-                        },
+                        codex_forwarder._CodexTurnStatusEdge(
+                            status=value,
+                            turn_id=turn,
+                            source={"running": "turn/started", "idle": "turn/completed"}[value],
+                        ),
                     )
-                await relay_events()
+                else:
+                    runner_app.state.session_resource_registry._session_status_publisher(
+                        session_id, value
+                    )
+                    await relay()
 
             async def tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 result = await asyncio.to_thread(
@@ -1105,195 +1036,51 @@ async def test_native_factory_writes_keep_the_opening_sender(
                 assert not result.get("isError"), result
                 return json.loads(result["content"][0]["text"])
 
-            case.send = lambda event, author, **options: send(
-                event.data["content"][0]["text"], author, case.queued_turn, **options
-            )
-            try:
-                fake_harness.reject = True
-                await send("Rejected person input", ALICE, "rejected")
-                fake_harness.reject = False
-                case.queued_turn = "first"
-                await inputs.enqueue(
-                    session_id,
-                    SessionEventInput(**_message("Open the native turn")),
-                    user_id=BOB,
-                    headers=Headers(),
-                    user_authored=True,
-                )
-                assert await inputs.deliver_pending(delivery_app, session_id)
-                await asyncio.wait_for(case.delivered.wait(), 10)
-                case.delivered.clear()
-                await status("running", "first")
-                await mirror("Open the native turn", "first")
-                await send("Mid-turn editor input", ALICE, "first")
-                saved_ids = list(_session_forwarded_input_ids.get(session_id, ()))
-                await mirror("Mid-turn editor input", "first")
-                # A mirror without an opener header must not evict saved-input proof.
-                assert list(_session_forwarded_input_ids.get(session_id, ())) == saved_ids
-                ticket = await tool("ticket_create", {"title": "Attributed native write"})
-                await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Native comment"})
+            async def authors(ticket_id: str) -> list[str]:
                 failed, events = await _call(
-                    client, agent, "ticket_events", ticket_id=ticket["id"]
+                    case.client, case.agent, "ticket_events", ticket_id=ticket_id
                 )
                 assert not failed, events
-                assert [event["user_id"] for event in events["data"]] == [BOB, BOB], tool_headers
-                assert tool_headers[-1].get("x-omnigent-turn-item-id"), tool_headers
-                previous_response = _session_active_response_cache[session_id]
-                await status("idle", "first", pane=harness == "claude-native")
-                assert session_id not in _session_active_response_cache
-                assert session_id not in _session_response_opener_cache
-                await status("running", "unsubmitted", pane=True)
-                await tool(
-                    "ticket_comment", {"ticket_id": ticket["id"], "text": "Unsubmitted wake"}
-                )
-                failed, events = await _call(
-                    client, agent, "ticket_events", ticket_id=ticket["id"]
-                )
-                assert not failed and events["data"][-1]["user_id"] == ALICE, events
-                assert _session_active_response_cache[session_id] != previous_response
-                await status("idle", "unsubmitted", pane=True)
-                await send("Peer agent message", ALICE, "second", person=False)
-                await mirror("Peer agent message", "second")
-                notification = await tool("ticket_create", {"title": "Early notification write"})
-                failed, events = await _call(
-                    client, agent, "ticket_events", ticket_id=notification["id"]
-                )
-                assert not failed and events["data"][0]["user_id"] == ALICE, events
+                return [event["user_id"] for event in events["data"]]
+
+            try:
+                await send("Open the native turn", BOB, "first")
+                await status("running", "first")
+                old_response = _session_active_response_cache[session_id]
+                await send("Another person's notification", ALICE, "first", person=False)
+                await send("Mid-turn steering", ALICE, "first")
+                ticket = await tool("ticket_create", {"title": "Attributed native write"})
+                await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Native comment"})
+                assert await authors(ticket["id"]) == [BOB, BOB]
+                await status("idle", "first")
+
+                await send("Notification starts a turn", ALICE, "second", person=False)
                 await status("running", "second")
-                assert _session_response_opener_cache.get(session_id) is None
-                active_response = _session_active_response_cache[session_id]
-                assert _session_native_response_opener_cache[session_id] == (active_response, None)
-                await send("Delayed earlier receipt", BOB, "second")
+                notification = await tool("ticket_create", {"title": "Notification write"})
+                assert await authors(notification["id"]) == [ALICE]
                 await status("idle", "second")
-                await send("Start a follow-up", BOB, "third")
-                async with asyncio.TaskGroup() as writes:
-                    before_status = writes.create_task(
-                        tool("ticket_create", {"title": "Before running"})
-                    )
-                    with pytest.raises(TimeoutError):
-                        await asyncio.wait_for(asyncio.shield(before_status), 0.1)
-                    await mirror("Start a follow-up", "third")
-                    retry = await server.post(
+
+                await send("Single-user turn", BOB, "third")
+                await status("running", "third")
+                current_response = _session_active_response_cache[session_id]
+                for late_status in ("idle", "failed"):
+                    late = await server.post(
                         f"/v1/sessions/{session_id}/events",
-                        json=case.receipt_payload,
-                        headers=case.receipt_headers,
-                    )
-                    assert retry.status_code == 202, retry.text
-                    assert retry.headers.get("X-Omnigent-Turn-Pending-Item-Id")
-                    # Two eligible people can be mirrored before the running edge arrives.
-                    third_headers = dict(case.receipt_headers)
-                    await send("Another person's steering", ALICE, "third")
-                    steering = await server.post(
-                        f"/v1/sessions/{session_id}/events",
-                        headers=third_headers,
                         json={
-                            "type": "external_conversation_item",
-                            "data": {
-                                "item_type": "message",
-                                "item_data": _message("Another person's steering")["data"],
-                                "response_id": third_headers["X-Omnigent-Turn-Id"],
-                                "source_id": "followup-steering-input",
-                            },
+                            "type": "external_session_status",
+                            "data": {"status": late_status, "response_id": old_response},
                         },
                     )
-                    assert steering.status_code == 202, steering.text
-                    assert steering.headers.get("X-Omnigent-Turn-Pending-Item-Id")
-                    assert steering.json()["item_id"] != retry.json()["item_id"]
-                    after_status = writes.create_task(
-                        tool("ticket_create", {"title": "Before status acknowledgement"})
-                    )
-                    with pytest.raises(TimeoutError):
-                        await asyncio.wait_for(asyncio.shield(after_status), 0.1)
-                    acknowledged_before = len(acknowledgements)
-                    fail_next_acknowledgement = True
-                    await status("running", "third", pane=True)
-                    assert len(acknowledgements) == acknowledged_before + 1
-                    assert not before_status.done() and not after_status.done()
-                    enabled_owners.remove(ALICE)
-                    assert delivery_app.state.factory.enabled_for(BOB)
-                    assert not delivery_app.state.factory.enabled_for(ALICE)
-                    assert delivery_app.state.factory.may_be_enabled()
-                    await status("running", "third", pane=True)
-                    assert len(acknowledgements) == acknowledged_before + 1
-                    enabled_owners.add(ALICE)
-                    await status("running", "third", pane=True)
-                    assert len(acknowledgements) == acknowledged_before + 2
-                    assert acknowledgements[-1] == acknowledgements[-2]
-                    assert acknowledgements[-1]["persisted_item_id"] == retry.json()["item_id"]
-                    await status("running", "third", pane=True)
-                    assert len(acknowledgements) == acknowledged_before + 2
-                    third_response = _session_active_response_cache[session_id]
-                    replayed = await server.post(
-                        f"/v1/sessions/{session_id}/events",
-                        headers={"X-Omnigent-Turn-Id": active_response},
-                        json={
-                            "type": "external_conversation_item",
-                            "data": {
-                                "item_type": "message",
-                                "item_data": _message("Delayed earlier receipt")["data"],
-                                "response_id": active_response,
-                                "source_id": "delayed-earlier-input",
-                            },
-                        },
-                    )
-                    assert replayed.status_code == 202, replayed.text
-                    assert _session_active_response_cache[session_id] == third_response
-                after_receipt = await tool("ticket_create", {"title": "After late receipt"})
-                for followup in (before_status.result(), after_status.result(), after_receipt):
-                    failed, events = await _call(
-                        client, agent, "ticket_events", ticket_id=followup["id"]
-                    )
-                    assert not failed and events["data"][0]["user_id"] == BOB, events
-                await status("failed", "third")
-                terminal_events = _drain_session_event_queue(
-                    runner_app.state.session_event_queues.get(session_id)
+                    assert late.status_code == 202, late.text
+                    assert _session_active_response_cache[session_id] == current_response
+                await send("The same user's notification", BOB, "third", person=False)
+                single = await tool("ticket_create", {"title": "Single-user write"})
+                await tool("ticket_comment", {"ticket_id": single["id"], "text": "Same author"})
+                assert await authors(single["id"]) == [BOB, BOB]
+                assert tool_headers and all(headers == {} for headers in tool_headers), (
+                    tool_headers
                 )
-                assert not any(
-                    event.get("type") == "response.completed" for event in terminal_events
-                ), terminal_events
-                await send("Input for an older runner", BOB, "unsupported")
-                await mirror("Input for an older runner", "unsupported")
-                acknowledged_before = len(acknowledgements)
-                reject_acknowledgements = True
-                caplog.clear()
-                with caplog.at_level(logging.DEBUG, logger="omnigent.server.routes.sessions"):
-                    await status("running", "unsupported", pane=True)
-                    assert len(acknowledgements) == acknowledged_before + 1
-                    await status("running", "unsupported", pane=True)
-                    assert len(acknowledgements) == acknowledged_before + 1
-                acknowledgement_logs = [
-                    record for record in caplog.records if "native opener" in record.getMessage()
-                ]
-                assert [record.levelno for record in acknowledgement_logs] == [logging.DEBUG]
-                assert "422" in acknowledgement_logs[0].getMessage()
-                reject_acknowledgements = False
-                await status("failed", "unsupported")
-                await send("Unverified person input", BOB, "fourth")
-                await status("running", "fourth")
-                pending_inputs.mark_uncertain(session_id)
-                await mirror("Unverified person input", "fourth")
-                case.queued_turn = "fourth"
-                assert (
-                    await deliver_turn_result(
-                        delivery_app,
-                        inputs,
-                        conversation,
-                        "Another person's notification",
-                        user_id=ALICE,
-                        stable_id=uuid.uuid4().hex,
-                        factory_delivery=True,
-                    )
-                    == "delivering"
-                )
-                await asyncio.wait_for(case.delivered.wait(), 10)
-                await tool(
-                    "ticket_comment", {"ticket_id": ticket["id"], "text": "Unverified receipt"}
-                )
-                failed, events = await _call(
-                    client, agent, "ticket_events", ticket_id=ticket["id"]
-                )
-                assert not failed and events["data"][-1]["user_id"] == BOB, events
-                assert tool_headers[-1] == {}, tool_headers
+                await status("idle", "third")
             finally:
                 await runner.delete(f"/v1/sessions/{session_id}")
 

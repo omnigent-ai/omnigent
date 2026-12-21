@@ -289,13 +289,13 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_inflight,
     _model_options_stale,
     _native_ask_gate_locks,
+    _native_turn_actor,
     _next_status_intake,
     _pending_policy_ask_writes,
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
     _read_state_revision,
-    _reconcile_native_response_opener,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -307,8 +307,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_last_applied_intake,
     _session_last_running_intake,
     _session_mcp_startup_cache,
-    _session_native_opener_receipts,
-    _session_native_response_opener_cache,
     _session_response_opener_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -5774,6 +5772,7 @@ def _publish_status(
     reports_turn_end: bool = False,
     status_intake: int | None = None,
     status_at_intake: str | None = None,
+    opened_by_input_id: object = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -5879,6 +5878,15 @@ def _publish_status(
         elif persist_live_status and status == "failed":
             session_triggers.notify("turn.failed", session_id, occurrence=response_id)
         return
+    native_actor = _native_turn_actor(session_id)
+    if (
+        native_actor is not None
+        and native_actor.response_id is not None
+        and response_id
+        and response_id != native_actor.response_id
+        and (status in {"idle", "failed"} or native_actor.author is not None)
+    ):
+        return
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
     # follow-on quiescence signal. This matters for claude-native: the
@@ -5907,6 +5915,22 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
+    if native_actor is not None:
+        if status in {"running", "waiting"}:
+            if (
+                failure_origin in {"external_session_status", "relayed_runner_status"}
+                and response_id
+                and len(response_id) <= 256
+            ):
+                native_actor.bind(
+                    response_id,
+                    opened_by_input_id
+                    if isinstance(opened_by_input_id, str) and len(opened_by_input_id) <= 256
+                    else None,
+                )
+        else:
+            native_actor.pending = None
+            native_actor.response_id = native_actor.author = native_actor.input_id = None
     if status in ("running", "waiting"):
         from omnigent.server.startup_inputs import forget_factory_idle
 
@@ -6039,30 +6063,10 @@ def _publish_status(
     # Track the in-flight response id for snapshot-based reconnect (see
     # _session_active_response_cache). A running/waiting edge that names a
     # turn opens it; any idle/failed edge closes it.
-    native_opener = _session_native_response_opener_cache.get(session_id)
     if status in ("running", "waiting"):
-        native_status = failure_origin in {"external_session_status", "relayed_runner_status"}
-        if native_status and response_id and native_opener is not None:
-            if native_opener[0] != response_id:
-                native_opener = (response_id, None)
-            _session_native_response_opener_cache[session_id] = native_opener
-        if native_opener is not None and (
-            _session_active_response_cache.get(session_id) == native_opener[0]
-            or (native_status and response_id == native_opener[0])
-        ):
-            _session_active_response_cache[session_id] = native_opener[0]
-            if native_opener[1] is not None:
-                _session_response_opener_cache[session_id] = native_opener
-            else:
-                _session_response_opener_cache.pop(session_id, None)
-        elif response_id is not None:
+        if response_id is not None:
             _session_active_response_cache[session_id] = response_id
-        _reconcile_native_response_opener(session_id)
     else:
-        # Retain only dormant same-response proof for a blocked Stop's continuation.
-        if status == "failed":
-            _session_native_response_opener_cache.pop(session_id, None)
-            _session_native_opener_receipts.pop(session_id, None)
         _session_active_response_cache.pop(session_id, None)
         _session_response_opener_cache.pop(session_id, None)
         _session_forwarded_input_ids.pop(session_id, None)

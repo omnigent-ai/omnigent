@@ -17,35 +17,6 @@ MCP_SELECTION_HEADER = "X-Omnigent-MCP-Selection"
 FACTORY_MCP_SERVICE = "_omnigent_factory"
 FACTORY_MCP_SELECTION = MCP_SELECTION_PREFIX + FACTORY_MCP_SERVICE
 FACTORY_MCP_PATH = "/v1/factory/mcp"
-# Factory calls whose audit identity may come from the verified opening input.
-FACTORY_OPENER_TOOLS = frozenset(
-    {
-        "ticket_create",
-        "ticket_update",
-        "ticket_comment",
-        "ticket_link_session",
-        "ticket_unlink_session",
-        "project_ticket_file",
-        "identity_create",
-        "identity_update",
-        "identity_session",
-        "artifact_save",
-        "link_save",
-        "link_update",
-        "file_comments",
-        "session_interrupt",
-        "reviewer_set",
-        "home_space_set",
-        "stages_set",
-        "slack_thread_reply_slot",
-        "slack_thread_reply_record",
-        "line_stats_record",
-        "kpis_set",
-        "mandate_propose",
-        "memory_write",
-        "memory_delete",
-    }
-)
 
 
 def mcp_service_path(service: str) -> str:
