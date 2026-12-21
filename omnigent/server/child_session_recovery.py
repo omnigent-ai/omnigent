@@ -12,10 +12,15 @@ import httpx
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
-from omnigent.harness_plugins import native_agents
+from omnigent.errors import OmnigentError
+from omnigent.harness_plugins import is_parent_owned_subagent_labels
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
-from omnigent.server.runner_session_init import RunnerSessionInitializer, is_session_agent_removed
+from omnigent.server.runner_session_init import (
+    RunnerSessionInitializer,
+    is_session_agent_removed,
+    runner_sub_agent_unresolved,
+)
 from omnigent.stores.conversation_store import ConversationNotFoundError, ConversationStore
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -63,21 +68,7 @@ def schedule_child_restoration(
 
 def is_parent_owned_subagent(conv: Conversation) -> bool:
     """Native mirrors belong to their parent's runtime, not a separate terminal."""
-    from omnigent.server.routes._sessions.common import (
-        _ACP_SUBAGENT_ID_LABEL_KEY,
-        _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
-        _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
-    )
-
-    wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-    return conv.kind == "sub_agent" and (
-        bool(conv.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY))
-        or wrapper == _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE
-        or (
-            wrapper is not None
-            and any(wrapper == agent.subagent_wrapper_label for agent in native_agents())
-        )
-    )
+    return conv.kind == "sub_agent" and is_parent_owned_subagent_labels(conv.labels)
 
 
 def _restorable(conv: Conversation) -> bool:
@@ -99,6 +90,68 @@ def _running(conv: Conversation) -> bool:
     from omnigent.server.routes._sessions.common import _session_status_cache
 
     return _session_status_cache.get(conv.id, conv.live_status) in {"running", "waiting"}
+
+
+async def _fail_unresolved_child(
+    child: Conversation,
+    client: httpx.AsyncClient,
+    store: ConversationStore,
+    runner_id: str | None,
+    error: OmnigentError,
+) -> None:
+    """
+    End an interrupted child's outstanding turn as ``sub_agent_unresolved``.
+
+    The runner refuses to resume a child whose sub-agent is no longer
+    declared. Without a terminal result its parent's work for the child
+    would stay open. The runner is told first; the failure is recorded only
+    once it acknowledges, so a lost notification leaves the child
+    interrupted and the next recovery delivers it again.
+
+    :param child: The interrupted child the runner refused to initialize.
+    :param client: The runner the child was just bound to; it holds the
+        parent's work entry for the child.
+    :param store: Conversation store for the child's failure labels.
+    :param runner_id: That runner's id.
+    :param error: The runner's typed refusal.
+    """
+    from omnigent.server.routes._sessions.common import (
+        _EXTERNAL_SESSION_STATUS_TYPE,
+        _session_active_response_cache,
+    )
+    from omnigent.server.routes.sessions import (
+        _persist_session_status_error_labels,
+        _publish_status,
+    )
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.server.subagent_activity import record_subagent_activity
+
+    # The same edge a failed child boot sends: the runner marks the parent's
+    # work terminal with this message and wakes the parent. A delivered
+    # terminal status is final there, so a repeat after a lost reply is harmless.
+    try:
+        response = await client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={
+                "type": _EXTERNAL_SESSION_STATUS_TYPE,
+                "data": {"status": "failed", "turn_outcome": "failed", "output": error.message},
+            },
+            timeout=10.0,
+        )
+        response.raise_for_status()
+    except (httpx.HTTPError, ConnectionError):
+        _logger.warning(
+            "Refused child %s stays interrupted: its parent's runner wasn't told",
+            child.id,
+            exc_info=True,
+            extra={"session_id": child.id},
+        )
+        return
+    detail = ErrorDetail(code=error.code, message=error.message)
+    turn_id = _session_active_response_cache.get(child.id)
+    _publish_status(child.id, "failed", detail, failure_origin="sub_agent_unresolved")
+    await record_subagent_activity(child.id, "returned", store, turn_id=turn_id, status="failed")
+    await _persist_session_status_error_labels(child.id, detail, store, owner_runner_id=runner_id)
 
 
 def _interrupted(conv: Conversation) -> bool:
@@ -312,6 +365,14 @@ async def restore_active_children(
                     )
                     if is_session_agent_removed(response):
                         return False  # nothing to restore; already logged as expected
+                    if (
+                        unresolved := runner_sub_agent_unresolved(response, child.sub_agent_name)
+                    ) is not None:
+                        if _interrupted(child):
+                            await _fail_unresolved_child(
+                                child, client, store, parent.runner_id, unresolved
+                            )
+                        return False
                     response.raise_for_status()
                 initializer.require_generation(runner_id, client, generation)
                 _ensure_runner_relay(child.id, parent.runner_id, client, store, conversation=child)

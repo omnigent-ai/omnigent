@@ -19,7 +19,7 @@ import {
 import { useSession } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
-import { factoryKeys, listSharedFactoryProjects, type FactorySettings } from "@/lib/factoryApi";
+import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { ApiError, fetchSessionItemsPage } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
@@ -34,6 +34,7 @@ import { askAudience } from "@/projectHome/factoryTicketDecision";
 import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { factoryTicketQuery } from "@/projectHome/factoryTicketQuery";
+import { sharedProjectName } from "@/components/blocks/useFenceCardProject";
 
 // A missing timestamp is preferable to scanning an entire conversation for an old card.
 const MAX_RECEIPT_PAGES = 5;
@@ -53,20 +54,6 @@ async function receiptTimestamp(
   if (!page.hasMore || !oldestId || cursors.has(oldestId) || pagesLeft <= 1) return null;
   cursors.add(oldestId);
   return receiptTimestamp(sessionId, messageId, signal, oldestId, pagesLeft - 1, cursors);
-}
-
-async function sharedProjectName(
-  projectId: string,
-  after: string | null = null,
-  cursors = new Set<string>(),
-): Promise<string | null> {
-  const page = await listSharedFactoryProjects(after);
-  const project = page.data.find((entry) => entry.id === projectId);
-  if (project) return project.name;
-  if (page.next_cursor === null) return null;
-  if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
-  cursors.add(page.next_cursor);
-  return sharedProjectName(projectId, page.next_cursor, cursors);
 }
 
 function useTicketUpdateProject(sessionId: string | null) {

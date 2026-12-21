@@ -112,6 +112,7 @@ import {
   formatRunDuration,
   formatRunTimestamp,
 } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AUTOMATION_SHARE_PARAM } from "@/lib/automationFromSession";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
@@ -425,7 +426,9 @@ function TaskDetailContent({
     !task.permissionMode || (permissionOption?.value === "default" && harness !== "claude-native")
       ? "Agent default"
       : (permissionOption?.label ?? task.permissionMode);
-  const scheduleSummary = describeSchedule(task.rrule, task.timezone);
+  const scheduleSummary = task.triggerConfig
+    ? describeOmnigentEventTrigger(task.triggerConfig)
+    : describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
   const canShare = !watcher.restricted && canShareAutomation(info, viewerId, task.ownerUserId);
   // As for sessions, a reason such as sharing off disables Share rather than hiding it.
@@ -619,7 +622,12 @@ function TaskDetailContent({
               </Button>
             ))
           )}
-          <OwnerOnly readOnly={readOnly} label="Edit automation" reason={OWNER_ONLY_REASONS.edit}>
+          <OwnerOnly
+            readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
+            label="Edit automation"
+            reason={OWNER_ONLY_REASONS.edit}
+          >
             <Button
               variant="ghost"
               size="icon-sm"
@@ -633,6 +641,7 @@ function TaskDetailContent({
           </OwnerOnly>
           <OwnerOnly
             readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
             label="Delete automation"
             reason={OWNER_ONLY_REASONS.delete}
           >
@@ -682,6 +691,7 @@ function TaskDetailContent({
         {/* ON = active. handlePauseToggle derives the next state from `paused`. */}
         <OwnerOnly
           readOnly={readOnly}
+          watcherRestricted={watcher.restricted}
           label={paused ? "Resume automation" : "Pause automation"}
           reason={paused ? OWNER_ONLY_REASONS.resume : OWNER_ONLY_REASONS.pause}
         >
@@ -705,8 +715,8 @@ function TaskDetailContent({
           {paused ? "Paused" : "Active"}
         </span>
         <span className="text-muted-foreground" data-testid="task-detail-schedule">
-          {triggerMode ? "Runs when new items match" : scheduleSummary}
-          {!triggerMode && nextRun && ` · Next run ${nextRun}`}
+          {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+          {!triggerMode && !task.triggerConfig && nextRun && ` · Next run ${nextRun}`}
         </span>
       </div>
 
@@ -911,21 +921,26 @@ function TaskDetailContent({
   );
 }
 
-/** Shows an owner-only control disabled, with a tooltip saying why, to a viewer. */
+/** Explains owner-only and Slack link restrictions beside a disabled control. */
 function OwnerOnly({
   readOnly,
+  watcherRestricted = false,
   label,
   reason,
   children,
 }: {
   readOnly: boolean;
+  watcherRestricted?: boolean;
   label: string;
   reason: string;
   children: ReactNode;
 }) {
-  if (!readOnly) return children;
   return (
-    <DisabledActionTooltip reason={reason} label={label}>
+    <DisabledActionTooltip
+      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : readOnly ? reason : undefined}
+      label={label}
+      openOnClick={watcherRestricted}
+    >
       {children}
     </DisabledActionTooltip>
   );

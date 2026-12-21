@@ -168,6 +168,8 @@ export interface SettingsRowOverlay {
  * Settings page already reads for its own rows, so search and the page agree.
  */
 export interface SettingsAvailability {
+  /** The desktop shell returned notification settings. */
+  notificationSettings: boolean;
   /** The desktop shell offers ⇧⌘Space for New Agent from anywhere. */
   globalShortcut: boolean;
   /** `floating_composer` is on and the shell can change the New Agent panel's shortcut. */
@@ -194,12 +196,14 @@ export interface SettingsAvailability {
   projectKanban: boolean;
   /** The server lets people write their own session title instructions. */
   sessionTitleInstructions: boolean;
-  /** Floating panes can show here: sidebar v2 or `floating_panes` on, and no touch. */
-  floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** The server offers the current user managed memory. */
+  memory: boolean;
   /** Pull Requests v2 shows here: the tabs sidebar with `pull_requests_v2` on. */
   pullRequestsV2: boolean;
+  /** The server's `github_read_budget` is on, so the open PR's refresh choice applies. */
+  githubReadBudget: boolean;
 }
 
 export interface SettingsEntry {

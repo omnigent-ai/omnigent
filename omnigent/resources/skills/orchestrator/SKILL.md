@@ -63,7 +63,7 @@ Before creating anything, check whether this session already has an active
      if the user asked to watch only specific projects or sessions. Leave
      `include_own_sessions` off (`false`) so this session never wakes itself.
    - `prompt`: a short instruction to triage the incoming
-     `<omnigent-trigger-events>` event using the `orchestrator` skill rules.
+     `<omnigent-trigger-events>` events using the `orchestrator` skill rules.
 
    Creating the trigger asks the user to approve it once. Record its `id` in your
    journal with `sys_journal_write_note`: muting and filter changes need it. Do not
@@ -97,11 +97,11 @@ Before creating anything, check whether this session already has an active
 
 ### Report only what is new or needs the user
 
-- Each wake delivers one event inside `<omnigent-trigger-events>` with
-  metadata read when it was sent (session title, live status, error text,
-  pending question summary, ticket title and stage). Several wakes can arrive
-  while you are busy; handle them together and report once. Use that payload
-  first; call
+- Each wake delivers one or more events inside `<omnigent-trigger-events>`, one
+  line each, oldest first, with metadata read when it was sent (session title,
+  live status, error text, pending question summary, ticket title and stage).
+  Events that happen while you are busy usually arrive together once you are
+  free; handle them together and report once. Use that payload first; call
   `sys_session_get_history` or `sys_session_get_info` only when you need more
   detail to explain a failure, a question, or completed work.
 - Lead with what needs the user now:
