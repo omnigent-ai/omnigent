@@ -727,9 +727,11 @@ async def resolve_subagent_route(
         from omnigent.server.routing_backend import backends_from_caps
         from omnigent.server.smart_routing import NexusAutoRoutingClient
 
-        eligible = tuple(h for h in nexus_harnesses if cross_harness or h == req.harness)
+        eligible = tuple(
+            candidate for candidate in nexus_harnesses if cross_harness or candidate == req.harness
+        )
         result = await NexusAutoRoutingClient(delegate=backends_from_caps(caps).local).route(
-            _routing_task(req), {h: ["auto"] for h in eligible}
+            _routing_task(req), {candidate: ["auto"] for candidate in eligible}
         )
         if result is None:
             decision = _unavailable_decision("No ready Nexus Auto harness on the execution host")

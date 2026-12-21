@@ -285,7 +285,9 @@ class NexusAutoRoutingClient:
     ) -> RoutingResult | None:
         self.last_error = None
         eligible = tuple(
-            h for h in ("codex-native", "pi-native") if "auto" in available_models.get(h, ())
+            candidate
+            for candidate in ("codex-native", "pi-native")
+            if "auto" in available_models.get(candidate, ())
         )
         if not eligible:
             return None
@@ -297,7 +299,8 @@ class NexusAutoRoutingClient:
         if delegate is not None and message:
             try:
                 judged = await asyncio.wait_for(
-                    delegate.route(message, {h: ["auto"] for h in eligible}), timeout=5.0
+                    delegate.route(message, {candidate: ["auto"] for candidate in eligible}),
+                    timeout=5.0,
                 )
             except Exception:  # noqa: BLE001
                 fallback = "Local harness judge unavailable; deterministic fallback."
@@ -2152,9 +2155,13 @@ async def route_session_harness(
     if nexus_harnesses is not None:
         aliases = {"codex": "codex-native", "pi": "pi-native"}
         offered = tuple(harness_candidates or ("codex", "pi"))
-        eligible = {aliases.get(h, h): h for h in offered if aliases.get(h, h) in nexus_harnesses}
+        eligible = {
+            aliases.get(candidate, candidate): candidate
+            for candidate in offered
+            if aliases.get(candidate, candidate) in nexus_harnesses
+        }
         result = await NexusAutoRoutingClient(delegate=backends.local).route(
-            user_message, {h: ["auto"] for h in eligible}
+            user_message, {candidate: ["auto"] for candidate in eligible}
         )
         if result is None or result.harness not in eligible:
             return None, None, None, "No eligible Nexus Auto harness on the execution host."

@@ -14,9 +14,9 @@ def nexus_auto_harnesses(
     if config is None:
         return ()
     return tuple(
-        h
-        for h in NEXUS_NATIVE_HARNESSES
-        if h in installed and nexus_auto_family(dict(config), h) is not None
+        harness
+        for harness in NEXUS_NATIVE_HARNESSES
+        if harness in installed and nexus_auto_family(dict(config), harness) is not None
     )
 
 
@@ -31,7 +31,9 @@ def host_nexus_candidates(host: object) -> tuple[str, ...]:
     reported = registry.nexus_auto(host_id) or {}
     readiness = getattr(host, "configured_harnesses", None) or {}
     return tuple(
-        h for h in NEXUS_NATIVE_HARNESSES if reported.get(h) is True and readiness.get(h) is True
+        harness
+        for harness in NEXUS_NATIVE_HARNESSES
+        if reported.get(harness) is True and readiness.get(harness) is True
     )
 
 
