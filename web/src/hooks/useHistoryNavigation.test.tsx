@@ -58,6 +58,13 @@ function setHistoryIndex(idx: number): void {
   window.history.replaceState({ idx }, "");
 }
 
+/** The browser's Navigation API lists `count` entries, the current one at `index`. */
+function listEntries(count: number, index: number): void {
+  Object.assign(window, {
+    navigation: { entries: () => Array.from({ length: count }), currentEntry: { index } },
+  });
+}
+
 /** A requested step lands on entry `idx`, before React renders it. */
 function landStep(idx: number): void {
   setHistoryIndex(idx);
@@ -76,6 +83,7 @@ afterEach(() => {
   resetHistoryNavigationForTests();
   resetDesktopCommandsForTests();
   Reflect.deleteProperty(window, "omnigentDesktop");
+  Reflect.deleteProperty(window, "navigation");
   document.body.innerHTML = "";
 });
 
@@ -191,6 +199,21 @@ describe("useHistoryNavigation", () => {
     for (let press = 0; press < 3; press++)
       sendCommand({ command: "go-back", browserViewId: null });
     expect(navigate.mock.calls).toEqual([[1], [-1], [-1]]);
+  });
+
+  it("counts Forward to the entries the browser lists, not ones a skipped render recorded", () => {
+    setHistoryIndex(3);
+    const view = renderHook(() => useHistoryNavigation(true));
+    setHistoryIndex(0);
+    view.rerender();
+    // A push from entry 0 that Back undid before React rendered it dropped entries 2 and 3.
+    // The browser also lists a sign-in page before the app's entries 0 and 1.
+    listEntries(3, 1);
+    sendCommand({ command: "go-forward", browserViewId: null });
+    sendCommand({ command: "go-forward", browserViewId: null });
+    for (let press = 0; press < 3; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [1], [-1]]);
   });
 
   it("does not take a popstate that lands on no requested step for one", () => {

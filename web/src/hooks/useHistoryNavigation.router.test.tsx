@@ -42,6 +42,16 @@ beforeEach(() => {
   // A sign-in page comes before the app's first entry.
   window.history.replaceState(null, "", "/login");
   window.history.pushState(null, "", "/");
+  // jsdom has no Navigation API; list the entries its session history holds, as Chromium does.
+  const firstAppPosition = window.history.length - 1;
+  Object.assign(window, {
+    navigation: {
+      entries: () => Array.from({ length: window.history.length }),
+      get currentEntry() {
+        return { index: firstAppPosition + (window.history.state as { idx: number }).idx };
+      },
+    },
+  });
   render(
     <BrowserRouter>
       <Shell />
@@ -51,6 +61,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  Reflect.deleteProperty(window, "navigation");
   resetHistoryNavigationForTests();
   traversals = Promise.resolve();
 });
@@ -59,6 +70,16 @@ it("stops a burst of Back presses on the app's first page", async () => {
   act(() => void navigateTo("/c/a"));
   act(() => void navigateTo("/c/b"));
   for (let press = 0; press < 5; press++) requestHistoryNavigation(-1);
+  await act(() => traversals);
+  expect(pathname).toBe("/");
+});
+
+it("ends a burst of Forward then Back on the first page from a page with one ahead", async () => {
+  act(() => void navigateTo("/c/a"));
+  act(() => void navigateTo("/c/b"));
+  requestHistoryNavigation(-1);
+  await act(() => traversals);
+  for (const direction of [1, -1, -1] as const) requestHistoryNavigation(direction);
   await act(() => traversals);
   expect(pathname).toBe("/");
 });

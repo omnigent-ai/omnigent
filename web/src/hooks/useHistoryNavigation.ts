@@ -59,6 +59,16 @@ function unlandedSteps(): PendingSteps | null {
   return pendingSteps;
 }
 
+/**
+ * The last entry Forward from `current` can reach, or `current` where the browser lists none.
+ * Not `lastReachableIndex`: a render can skip a push that Back undoes, keeping dropped entries.
+ */
+function lastEntryIndex(current: number): number {
+  const entry = "navigation" in window ? window.navigation.currentEntry : null;
+  if (!entry || entry.index < 0) return current;
+  return current + window.navigation.entries().length - 1 - entry.index;
+}
+
 /** The entry the requested steps reach at the least: Forward past the known entries may find none. */
 function lowestReach({ landedIndex, lastKnownIndex, steps }: PendingSteps): number {
   let index = landedIndex;
@@ -144,7 +154,7 @@ export function useHistoryNavigation(isMac = isMacPlatform()): void {
       if (delta === -1 && from <= firstAppEntry) return;
       pendingSteps = pending ?? {
         landedIndex: from,
-        lastKnownIndex: from,
+        lastKnownIndex: lastEntryIndex(from),
         steps: [],
         requestedAt: 0,
       };
