@@ -45,7 +45,8 @@ _LEVEL_COMMENT = 5
 
 _COMMENT_SHARING_FEATURE = {"OMNIGENT_FEATURES": "comment_sharing"}
 
-pytestmark = pytest.mark.min_server_version("0.26.0")
+# The comment level first ships in 0.27.0; an older server can't honor a level-5 grant.
+pytestmark = pytest.mark.min_server_version("0.27.0")
 
 
 # ---------------------------------------------------------------------------
