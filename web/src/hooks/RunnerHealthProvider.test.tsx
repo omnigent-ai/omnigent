@@ -5,6 +5,7 @@ import {
 } from "@/hooks/useConversations";
 
 vi.mock("@/hooks/useSidebarData", () => ({ useLoadedConversations: () => useTestConversations() }));
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -293,7 +294,13 @@ describe("RunnerHealthProvider host map and sandbox resumes", () => {
           </RunnerHealthProvider>
         </MemoryRouter>
       );
-      const view = render(tree(true));
+      // The provider reads the query client, so the wrapper keeps one across rerenders.
+      const client = new QueryClient();
+      const view = render(tree(true), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
       const resume = resumeSandbox("conv_left");
       // The user opens another session, so the row's value is the stream's, which can be stale.
       view.rerender(tree(false));
