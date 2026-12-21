@@ -1245,7 +1245,11 @@ also settles the web messages still queued at that moment: they leave
 drains it without persisting a `native_prompt_not_recorded` error (an
 exact mirror of it still drains it normally, since the agent did record
 it). A message sent after the Stop, or an interrupt the runner did not
-accept, leaves the queue as it was. The internal terminal-observed
+accept, leaves the queue as it was. An interrupt the runner answers with
+an error status returns 503 `runner_unavailable` and emits no
+`session.interrupted`, since the turn is still running. When the runner
+cannot be reached at all, the route still emits `session.interrupted` so
+a client stuck on a gone runner can clear. The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient
