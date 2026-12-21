@@ -793,6 +793,28 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
+  it("clears a stored default agent from the agent dropdown's No default option", async () => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude", model: "opus" },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Claude Code"),
+    );
+
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(within(screen.getByRole("menu")).getByText("No default"));
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("No default");
+    expect(screen.queryByTestId("project-settings-model")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    // The agent's model default goes with it.
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+  });
+
   it("shows the default agent's harness icon in the closed picker", async () => {
     availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
     projectGet.mockResolvedValue({
@@ -991,7 +1013,8 @@ describe("ProjectSettingsDialog", () => {
       ...options,
     ]);
     fireEvent.click(screen.getByRole("option", { name: options[1] }));
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "No default" }));
     expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
@@ -1012,9 +1035,11 @@ describe("ProjectSettingsDialog", () => {
     const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
     projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
     renderDialog();
-    const clear = await screen.findByRole("button", { name: "Clear" });
+    const trigger = await screen.findByTestId("new-chat-landing-agent-select");
+    await waitFor(() => expect(trigger).toHaveTextContent("Claude Code"));
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
-    fireEvent.click(clear);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "No default" }));
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
@@ -1135,17 +1160,20 @@ describe("ProjectSettingsDialog", () => {
 
   it.each([
     {
-      label: "is cleared",
-      change: () => fireEvent.click(screen.getByRole("button", { name: "Clear" })),
-      saved: {},
-    },
-    {
       label: "changes",
       change: () => {
         fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
         fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
       },
       saved: { agent_id: "ag_codex" },
+    },
+    {
+      label: "is reset to No default from its dropdown",
+      change: () => {
+        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+        fireEvent.click(screen.getByRole("menuitem", { name: "No default" }));
+      },
+      saved: {},
     },
   ])("drops the effort default when the default agent $label", async ({ change, saved }) => {
     availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
@@ -1933,5 +1961,29 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(projectPatch).not.toHaveBeenCalled();
     expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
+  });
+
+  it("clears a stored default agent that hasn't resolved from discovery", async () => {
+    availableAgentsMock.mockReturnValue({ data: [] });
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude", model: "opus" },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("No agents");
+
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(within(screen.getByRole("menu")).getByText("No default"));
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("No default");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
   });
 });

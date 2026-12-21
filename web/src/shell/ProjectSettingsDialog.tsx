@@ -866,22 +866,15 @@ export function ProjectSettingsDialog({
                     </span>
                   ) : undefined
                 }
-              />
-              {agentId && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
-                  onClick={() => {
+                noneOption={{
+                  label: "No default",
+                  onSelect: () => {
                     setAgentId(null);
                     setModel(NONE);
                     setEffort(NONE);
-                  }}
-                >
-                  Clear
-                </Button>
-              )}
+                  },
+                }}
+              />
             </div>
           </Field>
 
