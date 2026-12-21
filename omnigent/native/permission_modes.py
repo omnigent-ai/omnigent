@@ -1,6 +1,14 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+
+CLAUDE_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+
+
+def claude_sdk_permission_mode(env: Mapping[str, str]) -> str:
+    """The mode the SDK worker reads at startup, including an inherited host setting."""
+    return env.get("HARNESS_CLAUDE_SDK_PERMISSION_MODE", "auto")
+
 
 # Any explicit agent choice, including yolo: false, suppresses automatic defaults.
 SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
