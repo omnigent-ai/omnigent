@@ -321,15 +321,91 @@ export function deriveHtmlSpaceName(html: string, path: string, manifestName?: s
   return (stem || "Untitled space").slice(0, MAX_SPACE_NAME_LENGTH);
 }
 
-// Strips JS comments and string/template literal text so `"window.omnigent"` or commented-out
-// examples in ordinary HTML pages do not switch the file viewer into Space preview mode.
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "delete",
+  "void",
+  "typeof",
+  "yield",
+  "await",
+  "in",
+  "of",
+  "instanceof",
+  "new",
+  "else",
+  "do",
+]);
+
+const REGEX_PRECEDING_PUNCT = new Set([
+  "(",
+  "[",
+  "{",
+  ",",
+  ";",
+  ":",
+  "=",
+  "!",
+  "&",
+  "|",
+  "?",
+  "+",
+  "-",
+  "*",
+  "%",
+  "^",
+  "~",
+  "<",
+  ">",
+]);
+
+function skipJsRegexLiteral(source: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") return start + 1;
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      i += 1;
+      while (i < len && /[a-z]/i.test(source[i])) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return len;
+}
+
+// Strips JS comments, string/template literal text, and regex literals so inert text like
+// `"window.omnigent"` or `/window.omnigent/` (and quotes inside `/"/`) never misclassify HTML.
 function stripJsCommentsAndStrings(source: string): string {
   let out = "";
   let i = 0;
+  let canStartRegex = true;
   const len = source.length;
   while (i < len) {
     const ch = source[i];
     const next = source[i + 1];
+    if (/\s/.test(ch)) {
+      out += ch;
+      i += 1;
+      continue;
+    }
     if (ch === "/" && next === "/") {
       i += 2;
       while (i < len && source[i] !== "\n") i += 1;
@@ -343,6 +419,12 @@ function stripJsCommentsAndStrings(source: string): string {
       out += " ";
       continue;
     }
+    if (ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(source, i);
+      out += " ";
+      canStartRegex = false;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       i += 1;
       while (i < len && source[i] !== ch) {
@@ -350,6 +432,7 @@ function stripJsCommentsAndStrings(source: string): string {
       }
       i = Math.min(len, i + 1);
       out += " ";
+      canStartRegex = false;
       continue;
     }
     if (ch === "`") {
@@ -380,9 +463,34 @@ function stripJsCommentsAndStrings(source: string): string {
           i += 1;
         }
       }
+      canStartRegex = false;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) i += 1;
+      const ident = source.slice(start, i);
+      out += ident;
+      canStartRegex = REGEX_PRECEDING_KEYWORDS.has(ident);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[0-9a-fA-FxXoObB._eE]/.test(source[i])) i += 1;
+      out += source.slice(start, i);
+      canStartRegex = false;
+      continue;
+    }
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      out += ch + next;
+      i += 2;
+      canStartRegex = false;
       continue;
     }
     out += ch;
+    canStartRegex = REGEX_PRECEDING_PUNCT.has(ch) || ch === "/";
     i += 1;
   }
   return out;

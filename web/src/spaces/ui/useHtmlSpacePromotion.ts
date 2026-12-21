@@ -39,6 +39,7 @@ export type HtmlSpaceLinkStatus = "none" | "loading" | "resolved" | "unavailable
 
 interface ActionSnapshot {
   enabled: boolean;
+  sourceUnsaved: boolean;
   html: string;
   metaSpaceId: string | null;
   path: string;
@@ -53,6 +54,8 @@ interface ActionSnapshot {
 export interface UseHtmlSpacePromotionOptions {
   /** Active only when Spaces are enabled and a non-truncated HTML file is loaded. */
   enabled: boolean;
+  /** True while the Source editor has unsaved edits or a save in flight (blocks stale publishes). */
+  sourceUnsaved?: boolean;
   html: string | null;
   path: string;
   /** Identifies this file location for read-only fallback links across tab switches. */
@@ -70,6 +73,8 @@ export interface HtmlSpacePromotionState {
   enabled: boolean;
   locatorKey: string;
   busy: boolean;
+  /** True while the Source editor has unsaved or saving edits. */
+  sourceUnsaved: boolean;
   /** The linked Space resolved from the server, or null if unlinked / unavailable / unresolved. */
   linkedSpace: Space | null;
   /** Distinguishes unlinked or 404/403 Spaces from pending or transiently failed lookups. */
@@ -97,6 +102,7 @@ export interface HtmlSpacePromotionState {
 
 export function useHtmlSpacePromotion({
   enabled,
+  sourceUnsaved = false,
   html,
   path,
   locatorKey,
@@ -112,12 +118,15 @@ export function useHtmlSpacePromotion({
     () => (enabled && html !== null ? readHtmlSpaceId(html) : null),
     [enabled, html],
   );
-  const [rememberedLink, setRememberedLink] = useState<RememberedHtmlSpaceLink | null>(() =>
-    getRememberedHtmlSpaceLinkEntry(locatorKey),
-  );
-  useEffect(() => {
-    setRememberedLink(getRememberedHtmlSpaceLinkEntry(locatorKey));
-  }, [locatorKey]);
+  // Scoped to `locatorKey` synchronously so switching files never reads the previous file's link.
+  const [rememberedState, setRememberedState] = useState<{
+    locatorKey: string;
+    link: RememberedHtmlSpaceLink | null;
+  } | null>(null);
+  const rememberedLink =
+    rememberedState?.locatorKey === locatorKey
+      ? rememberedState.link
+      : getRememberedHtmlSpaceLinkEntry(locatorKey);
 
   // An explicit local override applies only while the file still carries the inline ID it replaced.
   const activeRememberedSpaceId =
@@ -129,7 +138,7 @@ export function useHtmlSpacePromotion({
   useEffect(() => {
     if (activeRememberedSpaceId && spaceQuery.isError && isSpaceUnavailable(spaceQuery.error)) {
       clearRememberedHtmlSpaceLink(locatorKey);
-      setRememberedLink(null);
+      setRememberedState({ locatorKey, link: null });
     }
   }, [activeRememberedSpaceId, locatorKey, spaceQuery.error, spaceQuery.isError]);
 
@@ -198,6 +207,7 @@ export function useHtmlSpacePromotion({
 
   const latestRef = useRef({
     enabled,
+    sourceUnsaved,
     html,
     metaSpaceId,
     path,
@@ -209,6 +219,7 @@ export function useHtmlSpacePromotion({
   });
   latestRef.current = {
     enabled,
+    sourceUnsaved,
     html,
     metaSpaceId,
     path,
@@ -221,13 +232,14 @@ export function useHtmlSpacePromotion({
 
   const captureSnapshot = useCallback((): ActionSnapshot | null => {
     const current = latestRef.current;
-    if (!current.enabled || current.html === null) return null;
+    if (!current.enabled || current.sourceUnsaved || current.html === null) return null;
     const observedCollections: ObservedDataCollection[] = [];
     for (const [name, write] of observedCollectionsRef.current) {
       observedCollections.push({ name, write });
     }
     return {
       enabled: current.enabled,
+      sourceUnsaved: current.sourceUnsaved,
       html: current.html,
       metaSpaceId: current.metaSpaceId,
       path: current.path,
@@ -261,6 +273,7 @@ export function useHtmlSpacePromotion({
           verifySourceUnchanged: async () => {
             if (
               !isSameFileContext(snapshot) ||
+              latestRef.current.sourceUnsaved ||
               latestRef.current.html !== snapshot.html ||
               !latestRef.current.writeBack
             ) {
@@ -277,12 +290,15 @@ export function useHtmlSpacePromotion({
         const stillSameContext = isSameFileContext(snapshot);
         if (stillSameContext) {
           if (!result.wroteMeta) {
-            setRememberedLink({
-              spaceId: result.space.id,
-              replacedMetaId: snapshot.metaSpaceId,
+            setRememberedState({
+              locatorKey: snapshot.locatorKey,
+              link: {
+                spaceId: result.space.id,
+                replacedMetaId: snapshot.metaSpaceId,
+              },
             });
           } else {
-            setRememberedLink(null);
+            setRememberedState({ locatorKey: snapshot.locatorKey, link: null });
           }
         }
         if (options?.openShare && stillSameContext) {
@@ -371,7 +387,7 @@ export function useHtmlSpacePromotion({
               return;
             }
           }
-          if (!isSameFileContext(snapshot)) {
+          if (!isSameFileContext(snapshot) || latestRef.current.sourceUnsaved) {
             return;
           }
           if (needsUpdate && target.permissions.publish) {
@@ -396,6 +412,7 @@ export function useHtmlSpacePromotion({
     enabled,
     locatorKey,
     busy,
+    sourceUnsaved,
     linkedSpace,
     linkStatus,
     linkUnresolved,

@@ -22,6 +22,7 @@ function makePromotion(overrides: Partial<HtmlSpacePromotionState> = {}): HtmlSp
     enabled: true,
     locatorKey: "session:s1:board.html",
     busy: false,
+    sourceUnsaved: false,
     linkedSpace: null,
     linkStatus: "none",
     linkUnresolved: false,

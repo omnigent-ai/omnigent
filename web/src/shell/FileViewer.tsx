@@ -1763,6 +1763,7 @@ function FileViewerBody({
       Boolean(fileQuery.data && !fileQuery.data.truncated) &&
       !diffViewActive &&
       !isDeletedFile,
+    sourceUnsaved: isEditorDirty || saveStatus === "saving",
     html: fileQuery.data?.content ?? null,
     path,
     locatorKey: project
@@ -2215,6 +2216,8 @@ function FileViewerBody({
   // as the in-app preview (isolated from the host app) — just full-screen.
   if (lang === "html" && fileQuery.data && viewMode !== "diff") {
     if (htmlSpace.enabled) {
+      const unsavedHint = "Wait for edits to finish saving";
+      const actionDisabled = htmlSpace.busy || htmlSpace.sourceUnsaved;
       if (htmlSpace.linkUnresolved) {
         const loading = htmlSpace.linkStatus === "loading";
         toolbarActions.push({
@@ -2232,10 +2235,12 @@ function FileViewerBody({
           toolbarActions.push({
             key: "space-update",
             label: "Update Space",
-            tooltip: `Update “${htmlSpace.linkedSpace.name}”`,
+            tooltip: htmlSpace.sourceUnsaved
+              ? unsavedHint
+              : `Update “${htmlSpace.linkedSpace.name}”`,
             textLabel: labelledActions ? "Update Space" : undefined,
             icon: <UploadIcon className="size-4" />,
-            disabled: htmlSpace.busy,
+            disabled: actionDisabled,
             onSelect: () => void htmlSpace.updateLinked(),
           });
         }
@@ -2252,12 +2257,14 @@ function FileViewerBody({
           toolbarActions.push({
             key: "space-share",
             label: updateFirst ? "Update and share" : "Share Space",
-            tooltip: updateFirst
-              ? `Update “${htmlSpace.linkedSpace.name}” and share`
-              : `Share “${htmlSpace.linkedSpace.name}”`,
+            tooltip: htmlSpace.sourceUnsaved
+              ? unsavedHint
+              : updateFirst
+                ? `Update “${htmlSpace.linkedSpace.name}” and share`
+                : `Share “${htmlSpace.linkedSpace.name}”`,
             textLabel: labelledActions ? (updateFirst ? "Update and share" : "Share") : undefined,
             icon: <UserPlusIcon className="size-4" />,
-            disabled: htmlSpace.busy,
+            disabled: actionDisabled,
             onSelect: () => void htmlSpace.share(),
           });
         }
@@ -2276,19 +2283,20 @@ function FileViewerBody({
         toolbarActions.push({
           key: "space-publish",
           label: publishLabel,
+          tooltip: htmlSpace.sourceUnsaved ? unsavedHint : publishLabel,
           textLabel: labelledActions ? publishLabel : undefined,
           icon: <UploadIcon className="size-4" />,
-          disabled: htmlSpace.busy,
+          disabled: actionDisabled,
           onSelect: () => void htmlSpace.publishNew(),
         });
         if (htmlSpace.canShare) {
           toolbarActions.push({
             key: "space-share",
             label: "Share as Space",
-            tooltip: "Publish and share as Space",
+            tooltip: htmlSpace.sourceUnsaved ? unsavedHint : "Publish and share as Space",
             textLabel: labelledActions ? "Share" : undefined,
             icon: <UserPlusIcon className="size-4" />,
-            disabled: htmlSpace.busy,
+            disabled: actionDisabled,
             onSelect: () => void htmlSpace.share(),
           });
         }
@@ -2389,6 +2397,7 @@ function FileViewerBody({
       label: "Publish as new Space",
       icon: <UploadIcon className="size-4" />,
       active: false,
+      disabledReason: htmlSpace.sourceUnsaved ? "Wait for edits to finish saving" : undefined,
       onSelect: () => void htmlSpace.publishNew(),
     });
   }

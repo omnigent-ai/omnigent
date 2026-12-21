@@ -86,6 +86,7 @@ vi.mock("./CodeViewer", () => ({
         data-wrap-lines={String(!!wrapLines)}
       >
         <button type="button" aria-label="make dirty" onClick={() => onDirtyChange?.(true)} />
+        <button type="button" aria-label="mark clean" onClick={() => onDirtyChange?.(false)} />
         {viewMode === "editor" && (
           <textarea aria-label="Draft text" onChange={() => onDirtyChange?.(true)} />
         )}
@@ -4307,6 +4308,16 @@ describe("HTML Space promotion", () => {
     );
 
     expect(screen.getByRole("button", { name: "Share as Space" })).toBeInTheDocument();
+
+    // Unsaved Source edits disable Publish and Share so stale cached bytes cannot be published.
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    expect(screen.getByRole("button", { name: "Publish as Space" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Share as Space" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Publish as Space" }));
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+
+    // Once saved, promotion proceeds normally.
+    fireEvent.click(screen.getByRole("button", { name: "mark clean" }));
     fireEvent.click(screen.getByRole("button", { name: "Publish as Space" }));
 
     // Fallback link activates immediately without issuing an unconditional filesystem PUT.

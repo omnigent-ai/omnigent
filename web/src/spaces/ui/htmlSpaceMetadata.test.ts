@@ -150,6 +150,14 @@ describe("htmlSpaceMetadata", () => {
       ),
     ).toBe(false);
     expect(
+      htmlUsesSpaceSdk("<script>const re = /window.omnigent/g; const s = a / b;</script>"),
+    ).toBe(false);
+    expect(
+      htmlUsesSpaceSdk(
+        '<script type="module">const quote = /"/; const space = await window.omnigent.connect();</script>',
+      ),
+    ).toBe(true);
+    expect(
       htmlUsesSpaceSdk(
         "<script>async function init(){ await window.omnigent.connect(); }</script>",
       ),
