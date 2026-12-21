@@ -2839,6 +2839,7 @@ def register_events_routes(
             codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
             response_id = None
             queued_pending_ids: list[str] = []
+            stopped_turn_id: str | None = None
             if codex_child:
                 # Native child boundaries come from the Codex forwarder.
                 child_thread_id = (conv.labels or {}).get(
@@ -2886,6 +2887,8 @@ def register_events_routes(
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
                 queued_pending_ids = pending_inputs.pending_ids(session_id)
+                # The turn this stop targets, to tell a newer one apart after the forward.
+                stopped_turn_id = _session_active_response_cache.get(session_id)
             runner_client = await _get_runner_client(
                 target_session_id,
                 runner_router,
@@ -2928,8 +2931,20 @@ def register_events_routes(
                 # good; still publish so a stuck UI can clear.
                 _publish_interrupted(session_id)
             elif not codex_child:
-                _publish_interrupted(session_id)
-                pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                active_turn_id = _session_active_response_cache.get(session_id)
+                if (
+                    stopped_turn_id is not None
+                    and active_turn_id is not None
+                    and active_turn_id != stopped_turn_id
+                ):
+                    # A newer turn began while the runner replied, and the runner
+                    # left it running. ``session.interrupted`` is session-wide, so
+                    # publishing it would finalize that turn's display. The newer
+                    # turn's running edge already lifted the fence; drop it anyway.
+                    _interrupt_fenced_sessions.discard(session_id)
+                else:
+                    _publish_interrupted(session_id)
+                    pending_inputs.mark_interrupted(session_id, queued_pending_ids)
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,

@@ -12260,11 +12260,63 @@ async def test_interrupt_refused_by_runner_reports_error_without_interrupted(
     session_id, resp = await _post_interrupt_with_runner(client, monkeypatch, _handler)
     try:
         assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["code"] == "runner_unavailable"
         assert "Couldn't stop this turn" in resp.text
         assert interrupted == []
         assert session_id not in _interrupt_fenced_sessions
     finally:
         _interrupt_fenced_sessions.discard(session_id)
+
+
+async def test_late_interrupt_ack_does_not_interrupt_a_newer_turn(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A runner ack for turn A's stop must not finalize turn B, which began meanwhile.
+
+    ``session.interrupted`` is session-wide, so publishing it after B's start
+    reached subscribers would cancel B's display. B's running edge also lifts
+    the stop fence, so B's output keeps flowing.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import (
+        _interrupt_fenced_sessions,
+        _session_active_response_cache,
+    )
+
+    interrupted = _record_interrupted_events(monkeypatch)
+    pending_inputs.reset_for_tests()
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    _session_active_response_cache[session_id] = "resp_turn_a"
+    queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "queued"}])
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        """Turn B starts before the runner acks A's stop, and the runner leaves B running."""
+        del request
+        _session_active_response_cache[session_id] = "resp_turn_b"
+        _interrupt_fenced_sessions.discard(session_id)
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://runner"
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        try:
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
+            )
+            assert resp.status_code == 202, resp.text
+            assert interrupted == []
+            assert session_id not in _interrupt_fenced_sessions
+            # The stale stop settles nothing: the newer turn may take that input.
+            assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
+        finally:
+            pending_inputs.reset_for_tests()
+            _session_active_response_cache.pop(session_id, None)
+            _interrupt_fenced_sessions.discard(session_id)
 
 
 @pytest.mark.parametrize(
