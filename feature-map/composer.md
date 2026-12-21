@@ -361,6 +361,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   auto-discovery and list only bundled skills. When Pi discovery is unavailable
   or a Pi settings/skill source cannot be read, the menu reports a warning with
   Retry rather than showing a complete empty catalog.
+  On `pi-native`, a sent message that starts with `/skill:<name>` runs that
+  skill with the rest of the message, every line of it, as its arguments. Other
+  text, slash commands included, reaches Pi as typed.
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can

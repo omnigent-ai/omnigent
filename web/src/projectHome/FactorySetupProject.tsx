@@ -6,7 +6,8 @@ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSkills } from "@/hooks/useSkills";
 import type { ProjectIdentity } from "@/lib/factoryApi";
-import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
+import { nativeSkillCommand } from "@/lib/harnessSetup";
+import { isNativeTerminalSession, nativeCodingAgentForSession } from "@/lib/nativeCodingAgents";
 import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
@@ -268,8 +269,8 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
 /**
  * Sends `/setup-project`, followed by *brief* when there is one, to *sessionId* the way its
  * chat's composer sends typed text: a skill invocation when the session offers the skill,
- * otherwise the text itself, which a native terminal reads as its own command. A session or
- * catalog that can't be read fails.
+ * otherwise the text itself, in the skill syntax of the session's native terminal, which runs
+ * it as its own command. A session or catalog that can't be read fails.
  */
 function SetupCommand({
   sessionId,
@@ -306,6 +307,10 @@ function SetupCommand({
   const dispatched = useRef(false);
   const agentId = session?.agentId || null;
   const offered = skills.some((skill) => skill.name === SETUP_PROJECT_SKILL);
+  const skillCommand = nativeSkillCommand(
+    nativeCodingAgentForSession(session)?.harness,
+    SETUP_PROJECT_SKILL,
+  );
   const unreadable =
     error !== null || (session !== null && agentId === null) || skillsStatus === "error";
   useEffect(() => {
@@ -327,12 +332,22 @@ function SetupCommand({
     dispatched.current = true;
     const chat = useChatStore.getState();
     const options = { pinnedConversationId: sessionId };
-    const command = brief ? `/${SETUP_PROJECT_SKILL} ${brief}` : `/${SETUP_PROJECT_SKILL}`;
+    const command = brief ? `${skillCommand} ${brief}` : skillCommand;
     void (offered
       ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agentId, options)
       : // Not the composer's own message, so its retry state and restored draft stay as they are.
         chat.send(command, agentId, undefined, { ...options, external: true }));
     onSent();
-  }, [agentId, brief, offered, onFailed, onSent, sessionId, skillsStatus, unreadable]);
+  }, [
+    agentId,
+    brief,
+    offered,
+    onFailed,
+    onSent,
+    sessionId,
+    skillCommand,
+    skillsStatus,
+    unreadable,
+  ]);
   return null;
 }

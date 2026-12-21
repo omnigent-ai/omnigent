@@ -1499,6 +1499,14 @@ function markInputReady(config) {
   }
 }
 
+// Pi runs typed `/skill:<name> <args>` as that skill, but keeps extension-sent text literal
+// unless asked; expand only skill commands so other web text reaches Pi as it is.
+function userMessageOptions(content, deliverAs) {
+  return content.startsWith("/skill:")
+    ? { deliverAs, expandPromptTemplates: true }
+    : { deliverAs };
+}
+
 function startInboxPoller(
   pi,
   config,
@@ -1575,7 +1583,7 @@ function startInboxPoller(
             ? "steer"
             : "followUp";
         try {
-          pi.sendUserMessage(payload.content, { deliverAs });
+          pi.sendUserMessage(payload.content, userMessageOptions(payload.content, deliverAs));
         } catch (_err) {
           // Leave the file to retry next tick, capped by attempt count.
           const key = id ?? fullPath;

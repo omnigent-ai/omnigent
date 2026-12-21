@@ -518,7 +518,12 @@ the header menu), and each place is a separate entry point.
   other projects (`web/src/shell/Sidebar.newProject.test.tsx`). Turning on Factory
   in settings opens the chat only if the project still needs setup and there are
   no unsaved edits. The empty Lead chat offers **Explain how Factories work**
-  and, with beta on, **Help me set up my team**.
+  and, with beta on, **Help me set up my team**. It and the board's **Set up my
+  project** send the `setup-project` skill, with any queued brief, every line of
+  it, as its arguments. A terminal Lead gets it in its own syntax:
+  `$setup-project` in Codex, `/skill:setup-project` in Pi, `/setup-project`
+  elsewhere. Pi Leads can't start yet: Factory roles keep approvals, and Pi has
+  no approval prompts.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
