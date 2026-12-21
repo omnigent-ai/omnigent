@@ -159,6 +159,14 @@ export async function createProject(
   return (await res.json()) as Project;
 }
 
+/** Reuse a project found after a create conflict; other failures still reject. */
+export async function projectAfterCreateConflict(name: string, error: unknown): Promise<Project> {
+  if (!(error instanceof ApiError) || error.status !== 409) throw error;
+  const existing = (await listProjects()).find((project) => project.name === name);
+  if (!existing) throw error;
+  return existing;
+}
+
 /** Rename a project (O(1) — members reference the id, not the name string). */
 export async function renameProject(id: string, name: string): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {

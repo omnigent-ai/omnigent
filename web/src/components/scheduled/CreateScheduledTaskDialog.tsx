@@ -1,6 +1,5 @@
-import { ApiError } from "@/lib/apiError";
 import { useQueryClient } from "@tanstack/react-query";
-import { createProject as apiCreateProject } from "@/lib/projectsApi";
+import { createProject as apiCreateProject, projectAfterCreateConflict } from "@/lib/projectsApi";
 import { ScheduleSelect as Select } from "./ScheduleSelect";
 import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
@@ -140,7 +139,7 @@ import {
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
 import { AgentHarnessPicker } from "@/shell/NewChatDialog";
 import { ProjectPicker, ProjectRowIcon } from "@/shell/ProjectPicker";
-import { resolveProjectId, useProjects, useSetConversationMuted } from "@/hooks/useConversations";
+import { useProjects, useSetConversationMuted } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
 import { usePolicyRegistry } from "@/hooks/usePolicies";
@@ -2114,12 +2113,8 @@ function ScheduledTaskDialogContent({
         async (requestedName) => {
           const existing = projects.find((project) => project.name === requestedName);
           if (existing) return existing.id;
-          const created = await apiCreateProject(requestedName).catch(
-            async (creationError: unknown) => {
-              if (!(creationError instanceof ApiError) || creationError.status !== 409)
-                throw creationError;
-              return { id: await resolveProjectId(requestedName) };
-            },
+          const created = await apiCreateProject(requestedName).catch((creationError: unknown) =>
+            projectAfterCreateConflict(requestedName, creationError),
           );
           setPickedProjectId(created.id);
           void queryClient.invalidateQueries({ queryKey: ["projects"] });

@@ -1,3 +1,4 @@
+import { ApiError } from "./apiError";
 // Unit tests for `projectsApi.ts` — the `/v1/projects` first-class CRUD
 // client. Happy-path requests with a mocked `fetch`, plus error-path coverage
 // that surfaces the server's structured `{error: {message}}` shape.
@@ -5,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProject,
+  projectAfterCreateConflict,
   deleteProjectTickets,
   clearProjectTickets,
   deleteProject,
@@ -42,6 +44,30 @@ describe("listProjects", () => {
     const result = await listProjects();
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
     expect(result).toEqual([{ id: "p_1", name: "A" }]);
+  });
+});
+
+describe("projectAfterCreateConflict", () => {
+  it("refetches projects and reuses the matching row after a conflict", async () => {
+    const project = { id: "existing", name: "Roadmap" };
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [project] }));
+    await expect(
+      projectAfterCreateConflict("Roadmap", new ApiError("exists", 409, null)),
+    ).resolves.toEqual(project);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
+  });
+
+  it.each([403, 500])("does not refetch after a %s create failure", async (status) => {
+    const error = new ApiError("failed", status, null);
+    await expect(projectAfterCreateConflict("Roadmap", error)).rejects.toBe(error);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict when the refreshed list has no matching project", async () => {
+    const error = new ApiError("exists", 409, null);
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [] }));
+    await expect(projectAfterCreateConflict("Roadmap", error)).rejects.toBe(error);
   });
 });
 

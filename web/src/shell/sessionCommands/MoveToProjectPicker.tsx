@@ -2,12 +2,18 @@
 // pick a project, "Remove from …" when it's filed, or "Create …" for a new name.
 
 import { FolderMinusIcon, PlusIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
-import { QuickPickDialog, type QuickPickItem } from "@/components/ui/quick-pick";
+import {
+  QuickPickDialog,
+  type QuickPickItem,
+  type QuickPickAcceptResult,
+} from "@/components/ui/quick-pick";
 import { useCreateProject, useProjects } from "@/hooks/useConversations";
 
 import { showToast } from "@/components/ui/toast";
+import { projectAfterCreateConflict } from "@/lib/projectsApi";
 
 import { canCreateProject } from "../projectChoices";
 import { ProjectRowIcon } from "../ProjectPicker";
@@ -30,6 +36,10 @@ export function MoveToProjectPicker({
 }) {
   const { data: projects = [] } = useProjects();
   const createProject = useCreateProject({ retryRateLimited: false });
+  const queryClient = useQueryClient();
+  const pendingCreate = useRef<{ name: string; promise: Promise<QuickPickAcceptResult> } | null>(
+    null,
+  );
   const [query, setQuery] = useState("");
   const items: QuickPickItem<ProjectChoice>[] = [
     ...(currentProject
@@ -73,15 +83,28 @@ export function MoveToProjectPicker({
           onPick(value.project);
           return undefined;
         }
-        return createProject.mutateAsync({ name: value.project }).then(
-          (project) => ({ afterClose: () => onPick(project.name, project.id) }),
-          (error: unknown) => {
-            showToast(
-              `Couldn't create the project: ${error instanceof Error ? error.message : String(error)}`,
-            );
-            return "keepOpen" as const;
-          },
-        );
+        if (pendingCreate.current?.name === value.project) return pendingCreate.current.promise;
+        const result = createProject
+          .mutateAsync({ name: value.project })
+          .catch(async (error: unknown) => {
+            const project = await projectAfterCreateConflict(value.project, error);
+            void queryClient.invalidateQueries({ queryKey: ["projects"] });
+            return project;
+          })
+          .then(
+            (project) => ({ afterClose: () => onPick(project.name, project.id) }),
+            (error: unknown) => {
+              showToast(
+                `Couldn't create the project: ${error instanceof Error ? error.message : String(error)}`,
+              );
+              return "keepOpen" as const;
+            },
+          );
+        pendingCreate.current = { name: value.project, promise: result };
+        void result.finally(() => {
+          if (pendingCreate.current?.promise === result) pendingCreate.current = null;
+        });
+        return result;
       }}
     />
   );

@@ -436,7 +436,8 @@ import {
 } from "@/lib/devinFusion";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
 import { useProjectConfig, useProjects, useProjectNameResolution } from "@/hooks/useConversations";
-import { createProject as apiCreateProject } from "@/lib/projectsApi";
+import { createProject as apiCreateProject, projectAfterCreateConflict } from "@/lib/projectsApi";
+import { ApiError } from "@/lib/apiError";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import { nextPushedSession } from "@/lib/sessionUpdatesSocket";
 import { CLIENT_CREATE_TOKEN_LABEL, newTempConversation } from "@/lib/tempConversationId";
@@ -2273,7 +2274,7 @@ const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed"
 export interface LandingDraftState {
   draft: LandingDraft | null;
   /** Reuse a successful project create if session creation needs another attempt. */
-  createdProject?: { id: string; name: string };
+  createdProject?: { id: string; name: string; projectsUpdatedAt: number };
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
   /** The composer whose text the stored draft holds; a failed create stores only into its own. */
@@ -2645,7 +2646,20 @@ function NewChatLandingContent({
   // `?project=` carries the project NAME, so resolve it to the first-class id
   // the config endpoint needs. Resolve before the agent catalog below so the
   // configured agent can be pinned into discovery.
-  const { data: projectList, isLoading: projectListLoading } = useProjects();
+  const {
+    data: projectList,
+    isLoading: projectListLoading,
+    dataUpdatedAt: projectsUpdatedAt = 0,
+  } = useProjects();
+  useEffect(() => {
+    const retained = draftState.createdProject;
+    if (!retained) return;
+    const removed =
+      projectsUpdatedAt > retained.projectsUpdatedAt &&
+      Array.isArray(projectList) &&
+      !projectList.some((project) => project.id === retained.id);
+    if (retained.name !== projectParam || removed) draftState.createdProject = undefined;
+  }, [draftState, projectParam, projectList, projectsUpdatedAt]);
   const resolvedProject = useProjectNameResolution(projectParam, projectList);
   const configProjectId = projectParam !== "" ? (resolvedProject?.id ?? null) : null;
   const { data: storedProjectConfig, isLoading: projectConfigLoading } =
@@ -7133,8 +7147,10 @@ function NewChatLandingContent({
         const project =
           draftState.createdProject?.name === selectedProject
             ? draftState.createdProject
-            : await apiCreateProject(selectedProject);
-        draftState.createdProject = { id: project.id, name: project.name };
+            : await apiCreateProject(selectedProject).catch((error: unknown) =>
+                projectAfterCreateConflict(selectedProject, error),
+              );
+        draftState.createdProject = { id: project.id, name: selectedProject, projectsUpdatedAt };
         createProjectId = project.id;
         createdCanvasId = project.id;
         void queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -7246,6 +7262,8 @@ function NewChatLandingContent({
         );
         data = { id: bundled.id };
         createdSessionId = data.id;
+        if (draftState.createdProject?.id === createProjectId)
+          draftState.createdProject = undefined;
         launchedAgentId = bundled.agentId ?? null;
         // Route the new session's first requests by the host id it was created with.
         if (managedBundleHostId) setSessionHost(data.id, managedBundleHostId);
@@ -7494,6 +7512,8 @@ function NewChatLandingContent({
         }
         data = { id: created.id };
         createdSessionId = data.id;
+        if (draftState.createdProject?.id === createProjectId)
+          draftState.createdProject = undefined;
         // Register create_session (created → first AI activity), split by host.
         // New Chat is the only create path that can produce a managed sandbox;
         // interactionTelemetry completes/settles the span once the session runs.
@@ -7645,7 +7665,7 @@ function NewChatLandingContent({
         }
       }
       if (onProjectHome && onScreenRef.current) onSessionStarted?.();
-    } catch {
+    } catch (error) {
       if (siblingSource && createdSessionId) {
         const stillViewing = localConv
           ? stillViewingLocalSession(localConv.tempConvId)
@@ -7665,7 +7685,10 @@ function NewChatLandingContent({
         }
         return;
       }
-      const msg = "Couldn't reach the server. Check your connection and try again.";
+      const msg =
+        error instanceof ApiError
+          ? error.message
+          : "Couldn't reach the server. Check your connection and try again.";
       returnDraftToUser(localConv?.tempConvId);
       tearDownLocalConversation();
       // Toast when the landing screen is gone (navigate-first); inline otherwise.

@@ -1,3 +1,4 @@
+import { landingDrafts } from "./landingDrafts";
 import type * as WorkspacePickerModule from "./WorkspacePicker";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 
@@ -238,11 +239,16 @@ function setProjectConfig(config: ProjectConfig | undefined, isLoading = false):
   >);
 }
 
+let projectListRevision = 0;
 function setProjects(
   data: { id: string | null; name: string }[] | undefined,
   isLoading = false,
 ): void {
-  vi.mocked(useProjects).mockReturnValue({ data, isLoading } as ReturnType<typeof useProjects>);
+  vi.mocked(useProjects).mockReturnValue({
+    data,
+    isLoading,
+    dataUpdatedAt: ++projectListRevision,
+  } as ReturnType<typeof useProjects>);
 }
 
 /** Serve a git repo (has an is_main worktree) at REPO; [] elsewhere. */
@@ -386,51 +392,140 @@ afterEach(() => {
 });
 
 describe("NewChatLandingScreen project-aware create (first-class project_id)", () => {
-  it("creates a new project once and reuses its id when session creation is retried", async () => {
+  it.each([false, true])(
+    "reuses a retained project unless a refreshed list removes it (deleted=%s)",
+    async (deleted) => {
+      setProjects([]);
+      setProjectConfig(undefined);
+      const requests: { path: string; body: Record<string, unknown> }[] = [];
+      let sessionAttempts = 0;
+      let projectAttempts = 0;
+      vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
+        const path = String(url);
+        if (options?.method !== "POST") throw new Error(`Unexpected request: ${path}`);
+        const body = JSON.parse(String(options.body)) as Record<string, unknown>;
+        requests.push({ path, body });
+        if (path === "/v1/projects") {
+          projectAttempts += 1;
+          return Response.json({
+            id: projectAttempts === 1 ? "proj_new" : "proj_recreated",
+            name: "Roadmap",
+          });
+        }
+        if (path === "/v1/sessions") {
+          sessionAttempts += 1;
+          return sessionAttempts === 1
+            ? Response.json({ error: { message: "Session unavailable" } }, { status: 500 })
+            : Response.json({ id: "conv_new" });
+        }
+        throw new Error(`Unexpected request: ${path}`);
+      });
+      const { unmount } = renderLanding(
+        { features: { factory: false } },
+        { projectName: "Roadmap" },
+      );
+      fireEvent.change(await screen.findByTestId("new-chat-landing-input"), {
+        target: { value: "Plan the release" },
+      });
+      await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() =>
+        expect(requests.map(({ path }) => path)).toEqual(["/v1/projects", "/v1/sessions"]),
+      );
+      await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+      unmount();
+      if (deleted) setProjects([]);
+      renderLanding({ features: { factory: false } }, { projectName: "Roadmap" });
+      await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(sessionAttempts).toBe(2));
+      await waitFor(() => expect(navigateMock).toHaveBeenCalled());
+      expect(requests.map(({ path }) => path)).toEqual([
+        "/v1/projects",
+        "/v1/sessions",
+        ...(deleted ? ["/v1/projects"] : []),
+        "/v1/sessions",
+      ]);
+      expect(projectAttempts).toBe(deleted ? 2 : 1);
+      expect(requests[0].body).toEqual({ name: "Roadmap" });
+      const sessions = requests.filter(({ path }) => path === "/v1/sessions");
+      for (const [index, { body }] of sessions.entries()) {
+        expect(body.project_id).toBe(deleted && index === 1 ? "proj_recreated" : "proj_new");
+        expect(body.labels ?? {}).not.toHaveProperty("omni_project");
+      }
+      expect(landingDrafts.get(null)?.createdProject).toBeUndefined();
+    },
+  );
+
+  it("clears a retained project when the composer switches to another name", async () => {
+    landingDrafts.set(null, {
+      draft: null,
+      revision: 0,
+      createdProject: { id: "old", name: "Other", projectsUpdatedAt: 0 },
+    });
+    renderLanding();
+    await waitFor(() => expect(landingDrafts.get(null)?.createdProject).toBeUndefined());
+  });
+
+  it("shows the project's create error when a conflict has no matching project", async () => {
     setProjects([]);
     setProjectConfig(undefined);
-    const requests: { path: string; body: Record<string, unknown> }[] = [];
-    let sessionAttempts = 0;
     vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
-      const path = String(url);
-      if (options?.method !== "POST") throw new Error(`Unexpected request: ${path}`);
-      const body = JSON.parse(String(options.body)) as Record<string, unknown>;
-      requests.push({ path, body });
-      if (path === "/v1/projects") return Response.json({ id: "proj_new", name: "Roadmap" });
-      if (path === "/v1/sessions") {
-        sessionAttempts += 1;
-        return sessionAttempts === 1
-          ? Response.json({ error: { message: "Session unavailable" } }, { status: 500 })
-          : Response.json({ id: "conv_new" });
-      }
-      throw new Error(`Unexpected request: ${path}`);
+      if (url === "/v1/projects" && options?.method === "POST")
+        return Response.json(
+          { error: { message: "A project with that name already exists" } },
+          { status: 409 },
+        );
+      if (url === "/v1/projects") return Response.json({ data: [] });
+      throw new Error(`Unexpected request: ${url}`);
     });
-    const { unmount } = renderLanding({ features: { factory: false } }, { projectName: "Roadmap" });
+    renderLanding({}, { projectName: "Roadmap" });
     fireEvent.change(await screen.findByTestId("new-chat-landing-input"), {
       target: { value: "Plan the release" },
     });
-    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
-    await waitFor(() =>
-      expect(requests.map(({ path }) => path)).toEqual(["/v1/projects", "/v1/sessions"]),
+    expect(await screen.findByTestId("new-chat-landing-error")).toHaveTextContent(
+      "A project with that name already exists",
     );
-    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
-    unmount();
-    renderLanding({ features: { factory: false } }, { projectName: "Roadmap" });
-    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
-    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
-    await waitFor(() => expect(sessionAttempts).toBe(2));
-    await waitFor(() => expect(navigateMock).toHaveBeenCalled());
-    expect(requests.map(({ path }) => path)).toEqual([
-      "/v1/projects",
-      "/v1/sessions",
-      "/v1/sessions",
+    expect(screen.getByTestId("new-chat-landing-error")).not.toHaveTextContent(
+      "Couldn't reach the server",
+    );
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([url]) => url === "/v1/projects")
+        .map(([, options]) => options?.method ?? "GET"),
+    ).toEqual(["POST", "GET"]);
+    expect(vi.mocked(authenticatedFetch).mock.calls.some(([url]) => url === "/v1/sessions")).toBe(
+      false,
+    );
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("creates the session in an existing project after a create conflict", async () => {
+    setProjects([]);
+    setProjectConfig(undefined);
+    vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
+      if (url === "/v1/projects" && options?.method === "POST")
+        return Response.json({ error: { message: "Project already exists" } }, { status: 409 });
+      if (url === "/v1/projects")
+        return Response.json({ data: [{ id: "proj_existing", name: "Roadmap" }] });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    renderLanding({}, { projectName: "Roadmap" });
+    const body = await submitAndReadBody();
+    expect(body.project_id).toBe("proj_existing");
+    expect(body.labels ?? {}).not.toHaveProperty("omni_project");
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([url]) => url === "/v1/projects" || url === "/v1/sessions")
+        .map(([url, options]) => [url, options?.method ?? "GET"]),
+    ).toEqual([
+      ["/v1/projects", "POST"],
+      ["/v1/projects", "GET"],
+      ["/v1/sessions", "POST"],
     ]);
-    expect(requests[0].body).toEqual({ name: "Roadmap" });
-    for (const { body } of requests.slice(1)) {
-      expect(body.project_id).toBe("proj_new");
-      expect(body.labels ?? {}).not.toHaveProperty("omni_project");
-    }
   });
 
   it("sends project_id and omits config-seeded agent_id + workspace when nothing was overridden", async () => {
