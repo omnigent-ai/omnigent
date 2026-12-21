@@ -47,7 +47,6 @@ import re
 import secrets
 import shlex
 import shutil
-import signal
 import tempfile
 import time
 from asyncio import Queue, Task
@@ -57,12 +56,19 @@ from importlib.resources import files
 from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
     _databricks_workspace_url_for_gateway,
     _is_databricks_ai_gateway_url,
     global_pi_agent_dir,
+)
+from omnigent.inner._proc import (
+    kill_tree,
+    pipe_supervised_command,
+    remember_process_group,
+    spawn_kwargs,
 )
 from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.native_attachments import parse_data_uri
@@ -119,7 +125,7 @@ from .executor import (
     TurnComplete,
     pending_interruption_marker,
 )
-from .model_credential import _authoritative_expiry
+from .model_credential import _authoritative_expiry, static_printf_secret
 from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
 
 logger = logging.getLogger(__name__)
@@ -177,25 +183,66 @@ CodexEvent: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
 
 async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = None) -> str:
-    """Resolve a token with a deadline, without exposing helper output on failure."""
+    """Resolve a token with a deadline, without exposing helper output on failure.
+
+    Framework-generated static-key commands (``printf %s <shlex.quote(key)>``)
+    are decoded directly without spawning a shell so they work identically on
+    Windows and POSIX. Dynamic commands run through ``sh -c`` whenever ``sh``
+    is available (preserving the POSIX shell contract for generated commands
+    such as ``databricks_bearer_token_command``), falling back to the Windows
+    default shell (``cmd.exe`` / ``%COMSPEC%``) only on Windows hosts without
+    ``sh`` on ``PATH``.
+    """
+    static_secret = static_printf_secret(command)
+    if static_secret is not None:
+        token = static_secret.strip()
+        if not token:
+            raise _GatewayAuthError("Pi gateway auth command returned an empty token")
+        return token
     if timeout_s is None:
         timeout_s = _GATEWAY_AUTH_TIMEOUT_S
-    process = await asyncio.create_subprocess_exec(
-        "sh",
-        "-c",
-        command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    sh_path = shutil.which("sh") if IS_WINDOWS else "sh"
+    if sh_path is not None:
+        process = await asyncio.create_subprocess_exec(
+            *pipe_supervised_command(sh_path, "-c", command, discard_stderr=True),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **spawn_kwargs(),
+        )
+    else:
+        process = await asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **spawn_kwargs(),
+        )
+    job_handle = None
+    if IS_WINDOWS and process.pid is not None:
+        from .windows_jobobject_sandbox import assign_pid_to_kill_on_close_job
+
+        job_handle = assign_pid_to_kill_on_close_job(process.pid)
+    remember_process_group(process)
     try:
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout_s)
         except (TimeoutError, asyncio.CancelledError):
             # Children may still hold stdout open after the helper shell exits.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            await process.communicate()
+            if job_handle is not None:
+                job_handle.close()
+                job_handle = None
+            kill_tree(process)
+            with contextlib.suppress(TimeoutError, OSError):
+                await asyncio.wait_for(process.communicate(), timeout=1.0)
+            killpg = None if IS_WINDOWS else getattr(os, "killpg", None)
+            if killpg is not None and process.pid is not None:
+                # Wait briefly for PID 1 to reap supervised children after SIGKILL.
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    try:
+                        killpg(process.pid, 0)
+                    except OSError:
+                        break
+                    await asyncio.sleep(0.01)
             raise
         if process.returncode != 0:
             raise _GatewayAuthError("Pi gateway auth command failed")
@@ -205,6 +252,10 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
         return token
     except TimeoutError:
         raise _GatewayAuthTimeout("Pi gateway auth command timed out") from None
+    finally:
+        if job_handle is not None:
+            job_handle.close()
+        close_subprocess_transport(process)
 
 
 def _write_gateway_auth_client(tmp_dir: str, port: int, token: str) -> pathlib.Path:
@@ -2228,7 +2279,9 @@ class PiExecutor(Executor):
             e.g.
             ``"databricks auth token --host https://example.databricks.com ..."``
             or ``"printf %s sk-..."``. Set from
-            ``HARNESS_PI_GATEWAY_AUTH_COMMAND``.
+            ``HARNESS_PI_GATEWAY_AUTH_COMMAND``. Executed via ``sh -c``
+            whenever ``sh`` is available, falling back to the Windows default
+            shell only on Windows hosts without ``sh`` on ``PATH``.
         :param gateway_auth_refresh_interval_ms: Token cache lifetime in milliseconds;
             defaults to 15 minutes. Zero resolves credentials on every request.
         :param retry_policy: The spec's ``llm.retry`` budget. Threads

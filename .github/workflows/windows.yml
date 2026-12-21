@@ -94,8 +94,9 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        # tests/inner includes tracing tests that import the OpenTelemetry SDK.
-        run: uv sync --locked --group test --extra tracing
+        # Match the Linux unit job: tests/inner imports the Databricks and
+        # OpenTelemetry SDKs (from `all`) at collection time.
+        run: uv sync --locked --extra all --group test --extra tracing
 
       - name: Import + CLI smoke
         run: |
@@ -108,6 +109,7 @@ jobs:
           tests/inner/test_proc_and_platform.py
           tests/inner/test_claude_sdk_windows_api_key_helper.py
           tests/runtime/test_process_manager.py
+          tests/test_mcp_disabled_servers.py
           -p no:cacheprovider -q
 
       - name: Native Windows Claude SDK static-key session (mock gateway)
@@ -212,4 +214,5 @@ jobs:
         run: >-
           uv run pytest tests/inner tests/runtime/harnesses
           -m "not posix_only"
+          -n 4 --timeout=120
           -p no:cacheprovider -q

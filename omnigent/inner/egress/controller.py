@@ -48,7 +48,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.inner.credential_proxy import CredentialRewriteRule
+from omnigent.inner.credential_proxy import CredentialRewriteRule, MtlsIdentityRule
+from omnigent.inner.datamodel import EgressRuleEntry
 from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
 from omnigent.inner.egress.rules import parse_rules
@@ -67,6 +68,8 @@ _CA_ENV_KEYS = (
     # builds; set the git-specific CA var too so ``git`` over HTTPS
     # consistently trusts the egress proxy's MITM CA.
     "GIT_SSL_CAINFO",
+    # gRPC C-core / Python grpcio / Go gRPC honor this CA root override.
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
 )
 
 
@@ -133,11 +136,12 @@ class EgressProxyHandle:
 
 def start_egress_proxy(
     *,
-    rules: Sequence[str],
+    rules: Sequence[EgressRuleEntry],
     tmpdir: Path,
     allow_private_destinations: bool,
     require_auth: bool,
     credential_rewrites: Sequence[CredentialRewriteRule] | None = None,
+    mtls_identities: Sequence[MtlsIdentityRule] | None = None,
     request_body_transform: RequestBodyTransform | None = None,
     model_access: ClaudeModelAccess | None = None,
 ) -> EgressProxyHandle:
@@ -167,6 +171,8 @@ def start_egress_proxy(
         injection by default, plus synthetic-placeholder swap for entries
         that opted into ``inject_env`` (secretless ``credential_proxy``
         support). Requires ``require_auth=True`` when non-empty.
+    :param mtls_identities: Optional per-``(host, port)`` parent-held mTLS
+        client-certificate rules. Requires ``require_auth=True`` when non-empty.
     :param request_body_transform: Trusted compatibility patch applied only
         after the request passes egress policy checks.
     :returns: A live :class:`EgressProxyHandle`. Caller must invoke
@@ -184,6 +190,8 @@ def start_egress_proxy(
         )
     if credential_rewrites and not require_auth:
         raise ValueError("credential rewrites require proxy authentication")
+    if mtls_identities and not require_auth:
+        raise ValueError("mTLS identities require proxy authentication")
     parsed_rules = parse_rules(list(rules))
     ca_cert_path, ca_key_path = ensure_ca()
     bundle_path = ensure_ca_bundle(ca_cert_path)
@@ -231,6 +239,7 @@ def start_egress_proxy(
         # it (no out-of-band channel through tmux).
         auth_token=auth_token,
         credential_rewrites=list(credential_rewrites or []),
+        mtls_identities=list(mtls_identities or []),
         request_body_transform=request_body_transform,
     )
 

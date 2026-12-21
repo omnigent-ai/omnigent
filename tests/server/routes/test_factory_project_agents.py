@@ -104,7 +104,7 @@ async def test_an_agent_that_skips_approval_is_refused_when_set_and_when_a_sessi
     SqlAlchemyAgentStore(db_uri).create(unreadable, "unreadable", f"{unreadable}/missing")
     overrides = {"agent_id": unreadable}
     patched = await client.patch(f"{identities}/{identity_id}", json=overrides, headers=HEADERS)
-    assert patched.status_code == 400 and "Couldn't read" in patched.text
+    assert patched.status_code == 400 and "agent can't be read" in patched.text
 
     # One set before its spec changed is refused when its session starts, by either path.
     store = SqlAlchemyProjectIdentityStore(db_uri)
