@@ -59,6 +59,8 @@ export interface PromotedNavItem {
   to: string;
   /** What the row's own click does besides navigating, such as closing the mobile drawer. */
   onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  /** The row's count badge, such as Inbox's; More shows it on the item and a dot on itself. */
+  badge?: ReactNode;
 }
 
 /** Opens the Edit sidebar dialog; focus goes back to `source` when it closes, if still shown. */
@@ -211,24 +213,35 @@ function MoreNavRow({
   onEditSidebar: OpenEditSidebar;
 }) {
   const openedDialogRef = useRef(false);
+  const hasBadge = hiddenItems.some((item) => item.badge);
   return (
     <DropdownMenu onOpenChange={(open) => open && (openedDialogRef.current = false)}>
-      <DropdownMenuTrigger asChild>
-        <Button
-          ref={triggerRef}
-          variant="ghost"
-          aria-label="More sidebar items"
-          className={cn(
-            SIDEBAR_ROW,
-            "w-full justify-start border-0 font-normal mobile-touch-target",
-            SIDEBAR_HOVER_HIGHLIGHT,
-          )}
-          data-testid="sidebar-more-nav"
-        >
-          <MoreHorizontalIcon className="ui-icon text-muted-foreground" aria-hidden />
-          More
-        </Button>
-      </DropdownMenuTrigger>
+      {/* Its own right-click menu, like the other rows, instead of the browser's. */}
+      <PromotedNavItemMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            ref={triggerRef}
+            variant="ghost"
+            aria-label={hasBadge ? "More sidebar items, new activity" : "More sidebar items"}
+            className={cn(
+              SIDEBAR_ROW,
+              "w-full justify-start border-0 font-normal mobile-touch-target",
+              SIDEBAR_HOVER_HIGHLIGHT,
+            )}
+            data-testid="sidebar-more-nav"
+          >
+            <MoreHorizontalIcon className="ui-icon text-muted-foreground" aria-hidden />
+            More
+            {hasBadge && (
+              <span
+                aria-hidden
+                data-testid="sidebar-more-nav-dot"
+                className="ml-auto size-1.5 shrink-0 rounded-full bg-[var(--sidebar-active-foreground)]"
+              />
+            )}
+          </Button>
+        </DropdownMenuTrigger>
+      </PromotedNavItemMenu>
       <DropdownMenuContent
         align="start"
         data-testid="sidebar-more-nav-menu"
@@ -236,11 +249,12 @@ function MoreNavRow({
           if (openedDialogRef.current) event.preventDefault();
         }}
       >
-        {hiddenItems.map(({ id, label, icon: Icon, to, onClick }) => (
+        {hiddenItems.map(({ id, label, icon: Icon, to, onClick, badge }) => (
           <DropdownMenuItem key={id} asChild data-testid={`sidebar-more-nav-${id}`}>
             <Link to={to} onClick={onClick} componentId={`sidebar.more.${id}`}>
               <Icon aria-hidden />
               {label}
+              {badge}
             </Link>
           </DropdownMenuItem>
         ))}

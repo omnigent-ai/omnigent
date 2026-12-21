@@ -52,6 +52,10 @@ import {
 // How many pins the list shows at first and adds with each Show more, as a project folder does.
 const PINNED_SPACES_PAGE_SIZE = 5;
 
+/** The Spaces row's route and icon, shared with the sidebar's More menu and Edit sidebar. */
+export const SPACES_PATH = "/space";
+export const SPACES_ICON = PanelsTopLeftIcon;
+
 export const PINNED_SPACES_COLLAPSED_STORAGE_KEY = "omnigent:sidebar-pinned-spaces-collapsed";
 
 // Per device, like the sidebar's other folded sections.
@@ -347,9 +351,9 @@ function SpacesNavRow({
   return (
     <div className="relative">
       <PrimaryNavLink
-        to="/space"
+        to={SPACES_PATH}
         label="Spaces"
-        icon={PanelsTopLeftIcon}
+        icon={SPACES_ICON}
         active={active}
         onClick={onNavigate}
         componentId="sidebar.spaces"

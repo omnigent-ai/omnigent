@@ -124,7 +124,6 @@ import {
   Maximize2Icon,
   Minimize2Icon,
   MoreHorizontalIcon,
-  PanelsTopLeftIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
@@ -395,7 +394,12 @@ import {
 } from "@/extensions/ExtensionPrimaryNavigation";
 import { useHiddenSidebarNavItems } from "@/lib/sidebarHiddenNavItems";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
-import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
+import {
+  SPACES_ICON,
+  SPACES_PATH,
+  SpaceSidebarNav,
+  useFullScreenSpaceId,
+} from "@/spaces/ui/SpaceSidebarNav";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import {
   PromotedNavCustomization,
@@ -970,6 +974,34 @@ export function useMigrateLocalPinsToServer(
   }, [pinnedLoaded, filterHonored, ownedIds]);
 }
 
+/** The Inbox row's count badge. */
+function InboxBadge({
+  count,
+  incomplete,
+  capped,
+  onActiveRow,
+}: {
+  count: number;
+  incomplete: boolean;
+  capped: boolean;
+  /** On the active row, whose --sidebar-active wash would double-composite under the badge. */
+  onActiveRow: boolean;
+}) {
+  return (
+    <span
+      title={incomplete ? "Open Inbox to check older automations." : undefined}
+      aria-label={inboxBadgeLabel(count, incomplete, capped)}
+      className={cn(
+        "ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[0.75em] font-medium text-[var(--sidebar-active-foreground)] tabular-nums",
+        onActiveRow ? "bg-transparent" : "bg-[var(--sidebar-active)]",
+      )}
+    >
+      {count > 0 ? count : ""}
+      {incomplete || capped ? "+" : ""}
+    </span>
+  );
+}
+
 function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): string {
   const items = count === 1 ? "1 inbox item waiting" : `${count} inbox items waiting`;
   // The server stops counting suggestions at its limit, so the total is a floor.
@@ -1354,6 +1386,16 @@ function SidebarImpl({
     else exitSelectionMode();
     onNavClick(event);
   });
+  // Null with nothing waiting, so a hidden Inbox puts a dot on More only when it has news.
+  const inboxBadge = (onActiveRow: boolean) =>
+    inboxCount > 0 || inboxCountIncomplete ? (
+      <InboxBadge
+        count={inboxCount}
+        incomplete={inboxCountIncomplete}
+        capped={inboxCountCapped}
+        onActiveRow={onActiveRow}
+      />
+    ) : null;
   // The promoted rows available to this viewer, in sidebar order, for Edit sidebar and More.
   const promotedNavItems: PromotedNavItem[] = [
     {
@@ -1369,9 +1411,15 @@ function SidebarImpl({
     ...(workflowsPageEnabled
       ? [{ id: "workflows", label: "Workflows", icon: WorkflowIcon, to: "/workflows" }]
       : []),
-    { id: "inbox", label: "Inbox", icon: InboxIcon, to: "/inbox" },
+    {
+      id: "inbox",
+      label: "Inbox",
+      icon: InboxIcon,
+      to: "/inbox",
+      badge: inboxBadge(false),
+    },
     ...(spacesEnabled
-      ? [{ id: "spaces", label: "Spaces", icon: PanelsTopLeftIcon, to: "/space" }]
+      ? [{ id: "spaces", label: "Spaces", icon: SPACES_ICON, to: SPACES_PATH }]
       : []),
     ...(canvasEnabled
       ? [
@@ -1986,11 +2034,7 @@ function SidebarImpl({
                     <Button
                       asChild
                       className={cn(
-                        // px-2 + gap-2 puts the icon on the sidebar's left (red) column
-                        // and the label on the label (blue) column — matching section
-                        // headers and project folders. border-0 drops the Button base's
-                        // transparent 1px border so the icon lands exactly on that
-                        // column, flush with the Inbox row and folder rows.
+                        // px-2, gap-2 and border-0 align the icon and label with folder rows.
                         SIDEBAR_ROW,
                         "group/new-session w-full justify-start border-0 font-normal mobile-touch-target",
                         SIDEBAR_HOVER_HIGHLIGHT,
@@ -2100,29 +2144,7 @@ function SidebarImpl({
                           )}
                         />
                         Inbox
-                        {(inboxCount > 0 || inboxCountIncomplete) && (
-                          <span
-                            title={
-                              inboxCountIncomplete
-                                ? "Open Inbox to check older automations."
-                                : undefined
-                            }
-                            aria-label={inboxBadgeLabel(
-                              inboxCount,
-                              inboxCountIncomplete,
-                              inboxCountCapped,
-                            )}
-                            className={cn(
-                              "ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[0.75em] font-medium text-[var(--sidebar-active-foreground)] tabular-nums",
-                              // The active Inbox row already paints the --sidebar-active wash;
-                              // repainting it on the badge would double-composite to a darker fill.
-                              isInboxPage ? "bg-transparent" : "bg-[var(--sidebar-active)]",
-                            )}
-                          >
-                            {inboxCount > 0 ? inboxCount : ""}
-                            {inboxCountIncomplete || inboxCountCapped ? "+" : ""}
-                          </span>
-                        )}
+                        {inboxBadge(isInboxPage)}
                       </Link>
                     </Button>
                   </PromotedNavItemMenu>

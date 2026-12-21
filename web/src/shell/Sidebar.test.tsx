@@ -29,7 +29,6 @@ import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY } from "@/lib/sidebarHiddenNavItems";
-import * as clipboard from "@/lib/clipboard";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -2339,18 +2338,13 @@ describe("Sidebar Edit sidebar", () => {
     return screen.getByTestId("sidebar-more-nav-menu");
   }
 
-  it("shows every promoted row and no More row when nothing is hidden", () => {
-    mockConversations(THREE_TYPE_CONVERSATIONS);
-    renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
-
-    for (const id of ["new-chat-button", "scheduled-tasks-nav", "workflows-nav", "inbox-button"])
-      expect(within(primaryNav()).getByTestId(id)).toBeInTheDocument();
-    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
-  });
-
   it("hides a row from the dialog, lists it under More, and navigates from there", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
+    // With nothing hidden, every row shows and there's no More row.
+    for (const id of ["new-chat-button", "scheduled-tasks-nav", "workflows-nav", "inbox-button"])
+      expect(within(primaryNav()).getByTestId(id)).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
 
     const dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
     // The dialog lists only the rows this viewer has, each shown.
@@ -2426,10 +2420,11 @@ describe("Sidebar Edit sidebar", () => {
   });
 
   it("keeps Copy link and Open in new tab above Edit sidebar… on a link row", async () => {
-    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     onTestFinished(() => {
-      copy.mockRestore();
+      Reflect.deleteProperty(navigator, "clipboard");
       open.mockRestore();
     });
     mockConversations(THREE_TYPE_CONVERSATIONS);
@@ -2444,7 +2439,7 @@ describe("Sidebar Edit sidebar", () => {
     ).toEqual(["Copy link", "Open in new tab", "Edit sidebar…"]);
     expect(within(menu).getByRole("separator")).toBeInTheDocument();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy link" }));
-    expect(copy).toHaveBeenCalledWith(`${window.location.origin}/inbox`);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/inbox`));
 
     fireEvent.contextMenu(screen.getByTestId("inbox-button"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Open in new tab" }));
@@ -2499,6 +2494,63 @@ describe("Sidebar Edit sidebar", () => {
     expect(screen.getByText("conv_mine")).toBeInTheDocument();
     expect(screen.queryByText("conv_shared")).toBeNull();
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("gives More its own Edit sidebar… menu, from right-click and the keyboard", async () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+
+    fireEvent.contextMenu(more);
+    const menu = screen.getByTestId("sidebar-nav-item-menu");
+    // More isn't a link, so the menu has no Copy link or Open in new tab.
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Edit sidebar…"]);
+    fireEvent.keyDown(menu, { key: "Escape" });
+
+    fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit sidebar…" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Edit sidebar" }), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
+  });
+
+  it("drops More once its last hidden row is shown again, and focuses a surviving row", async () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.click(within(openMoreMenu()).getByRole("menuitem", { name: "Edit sidebar…" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit sidebar" });
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("new-chat-button")).toHaveFocus());
+  });
+
+  it("carries a hidden Inbox's badge into More, with a dot on the More row", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations([conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 1 })]);
+    renderSidebar();
+
+    const more = screen.getByRole("button", { name: "More sidebar items, new activity" });
+    expect(within(more).getByTestId("sidebar-more-nav-dot")).toBeInTheDocument();
+    const inbox = within(openMoreMenu()).getByRole("menuitem", { name: /^Inbox/ });
+    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
+  });
+
+  it("leaves the More row without a dot while no hidden row has a badge", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+    expect(within(more).queryByTestId("sidebar-more-nav-dot")).toBeNull();
   });
 });
 
