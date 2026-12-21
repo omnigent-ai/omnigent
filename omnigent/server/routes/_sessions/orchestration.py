@@ -3191,12 +3191,24 @@ _FORK_NOTICE_MAX_NAMED_CHILDREN = 10
 _FORK_NOTICE_TITLE_MAX_CHARS = 80
 
 
+def _one_printable_line(text: str) -> str:
+    """
+    Fold *text* to one line, turning control characters into spaces.
+
+    :param text: Free text, e.g. ``"fix\\nthe\\x1b[2Jtest"``.
+    :returns: The text with whitespace runs and control characters collapsed
+        to single spaces, e.g. ``"fix the [2Jtest"``; empty when nothing is left.
+    """
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+
+
 def _fork_running_subagent_labels(children: list[Conversation]) -> list[str]:
     """
     Name each in-flight child as ``"<title> (session <id>)"`` for the fork notices.
 
-    Titles are user- or agent-written, so each is folded to one line and
-    capped, and at most :data:`_FORK_NOTICE_MAX_NAMED_CHILDREN` are named.
+    Titles are user- or agent-written, so each is folded to one printable
+    line and capped, and at most :data:`_FORK_NOTICE_MAX_NAMED_CHILDREN` are
+    named. A title with nothing printable falls back to the agent name or id.
 
     :param children: The source's in-flight children.
     :returns: One label per named child, in input order, plus an
@@ -3204,8 +3216,14 @@ def _fork_running_subagent_labels(children: list[Conversation]) -> list[str]:
     """
     labels: list[str] = []
     for child in children[:_FORK_NOTICE_MAX_NAMED_CHILDREN]:
-        title = title_without_closed_marker(child.title) or child.sub_agent_name or child.id
-        title = " ".join(title.split())
+        title = next(
+            (
+                folded
+                for raw in (title_without_closed_marker(child.title), child.sub_agent_name)
+                if raw and (folded := _one_printable_line(raw))
+            ),
+            child.id,
+        )
         if len(title) > _FORK_NOTICE_TITLE_MAX_CHARS:
             title = title[: _FORK_NOTICE_TITLE_MAX_CHARS - 1] + "…"
         labels.append(f"{title} (session {child.id})")

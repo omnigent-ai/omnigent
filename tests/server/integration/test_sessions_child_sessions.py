@@ -3618,3 +3618,34 @@ async def test_native_fork_rebuilds_its_transcript_with_the_running_children_not
         and child.id in json.dumps(record["payload"])
     ]
     assert len(codex_notes) == 1
+
+
+async def test_fork_notice_names_children_on_one_printable_line(db_uri: str) -> None:
+    """
+    Child titles reach the fork's agent note folded, stripped of control characters and capped.
+
+    A title is user- or agent-written text quoted into hidden agent context;
+    one with nothing printable must still name the child, not leave a blank.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    parent = conv_store.create_conversation()
+    titles = ["claude:ok\x1b[2J\nnext", "\t \n", "claude:" + "x" * 200]
+    children = [
+        _seed_child(conv_store=conv_store, parent_id=parent.id, title=title) for title in titles
+    ]
+    children += [
+        _seed_child(conv_store=conv_store, parent_id=parent.id, title=f"claude:extra-{index}")
+        for index in range(orchestration._FORK_NOTICE_MAX_NAMED_CHILDREN)
+    ]
+
+    labels = orchestration._fork_running_subagent_labels(children)
+
+    assert len(labels) == orchestration._FORK_NOTICE_MAX_NAMED_CHILDREN + 1
+    assert labels[-1] == f"{len(children) - orchestration._FORK_NOTICE_MAX_NAMED_CHILDREN} more"
+    assert all(label.isprintable() for label in labels)
+    assert labels[0] == f"claude:ok [2J next (session {children[0].id})"
+    assert labels[1] == f"{children[1].id} (session {children[1].id})"
+    long_title = labels[2].removesuffix(f" (session {children[2].id})")
+    assert len(long_title) == orchestration._FORK_NOTICE_TITLE_MAX_CHARS
