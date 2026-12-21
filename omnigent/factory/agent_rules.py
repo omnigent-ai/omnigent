@@ -206,25 +206,9 @@ def role_spec_launch_args(
     return role_permission_args(_spec_harness(spec), spec.executor.config.get("permission_mode"))
 
 
-def require_identity_agent(
-    factory: AgentSource, project: Project, agent_id: str, whose: str
-) -> None:
-    """Refuse an identity's ``agent_id`` unless its identities may run it and it keeps
-    approval; for an identity's writes.
-
-    :raises OmnigentError: ``INVALID_INPUT`` otherwise.
-    """
-    agent = find_agent(factory, agent_id)
-    if agent is None or not usable_by_identities(agent, project):
-        raise _invalid(
-            "An identity can run one of your agents, one of this project's or a server agent"
-        )
-    require_agent_keeps_approval(factory, agent, whose)
-
-
-def resolved_agent_id(factory: AgentSource, project: Project, agent_id: str | None) -> str | None:
+def resolved_agent(factory: AgentSource, project: Project, agent_id: str | None) -> Agent | None:
     """Resolve the role's agent column, falling back to the project for unavailable agents."""
     if agent_id is None:
         return None
     agent = find_agent(factory, agent_id)
-    return agent_id if agent is not None and usable_by_identities(agent, project) else None
+    return agent if agent is not None and usable_by_identities(agent, project) else None
