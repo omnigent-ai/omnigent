@@ -755,6 +755,7 @@ def test_agent_store_resolves_session_id_across_dbs(
         agent_bundle_location="112c4ebea353b873df12de9d02f539ab/bundle",
         agent_description=None,
         title="split session",
+        inference_snapshot={"runtime_config": {}},
     )
     # Agent row lands in the Omnigent DB; the binding on the AP DB's
     # conversations.agent_id column.
@@ -768,6 +769,10 @@ def test_agent_store_resolves_session_id_across_dbs(
     agent = agent_store.get("112c4ebea353b873df12de9d02f539ab")
     assert agent is not None
     assert agent.session_id == created.conversation.id
+
+    parent, bound_agent = store.get_parent_launch_context(created.conversation)
+    assert parent.inference_snapshot == {"runtime_config": {}}
+    assert bound_agent == agent
 
     updated = agent_store.update(
         "112c4ebea353b873df12de9d02f539ab", "112c4ebea353b873df12de9d02f539ab/bundle2"
@@ -1252,19 +1257,30 @@ def test_session_interruption_time_uses_error_label_timestamp_and_workspace_scop
     assert store.get_session_interruption_time("0" * 32) is None
 
 
-def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
+@pytest.mark.asyncio
+async def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
     store: SqlAlchemyConversationStore, conv_db: Path
 ) -> None:
+    import time
+    import uuid
     from dataclasses import replace
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
 
     from omnigent.errors import OmnigentError
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
     from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX, receipt_bucket
 
-    conv = store.create_conversation(labels={"team": "platform"})
+    conv = store.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id="receipt-runner", labels={"team": "platform"}
+    )
     intent = SessionRecovery(
         "a" * 64, "b" * 64, 100, attempt_id="c" * 64, attempts=3, launch_runner_id="replacement"
     )
-    assert store.replace_session_recovery(conv.id, None, intent)
     with sqlite3.connect(conv_db) as connection:
         connection.execute(
             "INSERT INTO conversation_labels "
@@ -1272,9 +1288,115 @@ def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
             "VALUES (0, ?, ?, 'private', 100)",
             (bytes.fromhex(conv.id), RECOVERY_LABEL_PREFIX + "future"),
         )
+    other = store.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id="receipt-runner", labels={"team": "delivery"}
+    )
+    store.touch_runner_liveness(["receipt-runner"], int(time.time()))
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            host_sharded=True,
+            tunnel_registry={},
+            feature_flags=FeatureFlags(
+                frozenset({Feature.FACTORY, Feature.FACTORY_DIGEST_WRITES})
+            ),
+        )
+    )
+    input_ids = [f"{index:032x}" for index in range(4)]
+    assert len({receipt_bucket(input_id) for input_id in input_ids}) == 4
+    try:
+        for destination in (conv, other):
+            for input_id in input_ids:
+                assert await deliver_turn(
+                    app,
+                    inputs,
+                    destination,
+                    "Saved turn",
+                    user_id=None,
+                    stable_id=input_id,
+                    factory_delivery=True,
+                )
+                assert store.transition_pending_input(
+                    destination.id, input_id, expected="in_progress", status=None
+                )
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+        assert await deliver_turn(
+            app,
+            inputs,
+            other,
+            "Writer off",
+            user_id=None,
+            stable_id="f" * 32,
+            factory_delivery=True,
+        )
+        [ordinary] = store.list_pending_inputs(other.id)
+        assert not ordinary.data.startup_options.factory_delivery
+    finally:
+        await inputs.shutdown()
+    for destination in (conv, other):
+        store.delete_label(destination.id, "omnigent.startup")
+    assert store.replace_session_recovery(conv.id, None, intent)
     assert store.get_session_recovery(conv.id) == intent
-    assert store.get_conversation(conv.id).labels == {"team": "platform"}
-    assert store.list_conversations().data[0].labels == {"team": "platform"}
+    with sqlite3.connect(conv_db) as connection:
+        labels = connection.execute(
+            "SELECT conversation_id, key FROM conversation_labels"
+        ).fetchall()
+    assert sum(key.startswith(RECEIPT_LABEL_PREFIX) for _, key in labels) == 8
+    counts = {
+        "single": sum(
+            owner == bytes.fromhex(conv.id) and not key.startswith(RECEIPT_LABEL_PREFIX)
+            for owner, key in labels
+        ),
+        "list": sum(not key.startswith(RECEIPT_LABEL_PREFIX) for _, key in labels),
+    }
+    reads = []
+    read_kind = "single"
+
+    def record_rows(_connection, cursor, statement, parameters, _context, _many):
+        if (
+            not statement.lstrip().upper().startswith("SELECT")
+            or "conversation_labels" not in statement
+        ):
+            return
+        # A separate DBAPI cursor observes results without consuming the caller's cursor.
+        observer = cursor.connection.cursor()
+        try:
+            rows = observer.execute(statement, parameters).fetchall()
+            plan = observer.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+        finally:
+            observer.close()
+        reads.append((read_kind, statement, parameters, rows, plan))
+
+    event.listen(store._conv_engine, "after_cursor_execute", record_rows)
+    try:
+        assert store.get_conversation(conv.id).labels == {"team": "platform"}
+        read_kind = "list"
+        assert {row.id: row.labels for row in store.list_conversations().data} == {
+            conv.id: {"team": "platform"},
+            other.id: {"team": "delivery"},
+        }
+        read_kind = "explicit"
+        assert (
+            store.get_conversation(conv.id, label_keys=(receipt_bucket(input_ids[0]),)).labels
+            == {}
+        )
+    finally:
+        event.remove(store._conv_engine, "after_cursor_execute", record_rows)
+    assert [kind for kind, *_ in reads] == ["single", "list", "explicit"]
+    for kind, sql, parameters, rows, plan in reads:
+        if kind == "explicit":
+            assert len(rows) == 1 and rows[0][0] == receipt_bucket(input_ids[0])
+            continue
+        assert len(rows) == counts[kind]
+        assert not any(row[-2].startswith(RECEIPT_LABEL_PREFIX) for row in rows)
+        assert RECEIPT_LABEL_PREFIX in parameters
+        assert RECEIPT_LABEL_PREFIX[:-1] + chr(ord(RECEIPT_LABEL_PREFIX[-1]) + 1) in parameters
+        assert "NOT LIKE" not in sql.upper()
+        shape = str(plan)
+        assert "sqlite_autoindex_conversation_labels_1" in shape
+        assert "workspace_id=? AND conversation_id=? AND key<?" in shape, shape
+        assert "workspace_id=? AND conversation_id=? AND key>?" in shape, shape
+    assert all(store.factory_delivery_saved(conv.id, input_id) for input_id in input_ids)
     fork = store.fork_conversation(conv.id)
     assert store.get_session_recovery(fork.id) is None
 
@@ -1497,3 +1619,79 @@ def test_interruption_notice_preserves_stop_fence(
         ],
     )
     assert store.get_session_recovery(conv.id) == (None if user_authored else state)
+
+
+# ── Project text-refresh pages: bounded reads, each on its own database ──
+
+
+def _project_session(
+    store: SqlAlchemyConversationStore,
+    project_id: str,
+    *,
+    runner: bool = True,
+    agent: bool = True,
+    archived: bool = False,
+    persona: str | None = None,
+) -> str:
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    conv = store.create_conversation(
+        title="session",
+        agent_id=generate_agent_id() if agent else None,
+        runner_id="runner-1" if runner else None,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: persona} if persona else None,
+    )
+    if archived:
+        store.update_conversation(conv.id, archived=True)
+    return conv.id
+
+
+def test_project_text_refresh_page_filters_across_both_databases(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from uuid import uuid4
+
+    project = uuid4().hex
+    keep = _project_session(store, project, persona="role-a")
+    _project_session(store, project, persona="role-b")
+    _project_session(store, project, runner=False, persona="role-a")
+    _project_session(store, project, agent=False, persona="role-a")
+    _project_session(store, project, archived=True, persona="role-a")
+
+    page = store.project_text_refresh_page(
+        project, identity_id="role-a", after=None, examined_budget=500
+    )
+
+    assert page.candidates == [keep]
+    assert page.examined == 5
+    assert page.next_after is None
+
+
+def test_project_text_refresh_page_bounds_rows_examined_when_matches_are_sparse(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from uuid import uuid4
+
+    project = uuid4().hex
+    for _ in range(60):
+        _project_session(store, project, archived=True)
+    matches = {_project_session(store, project) for _ in range(3)}
+
+    found: set[str] = set()
+    examined_per_page: list[int] = []
+    after: str | None = None
+    while True:
+        page = store.project_text_refresh_page(
+            project, identity_id=None, after=after, examined_budget=20
+        )
+        examined_per_page.append(page.examined)
+        found.update(page.candidates)
+        if page.next_after is None:
+            break
+        after = page.next_after
+
+    assert found == matches
+    assert max(examined_per_page) <= 20
+    assert sum(examined_per_page) == 63

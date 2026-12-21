@@ -299,6 +299,17 @@ class CompactionComplete(ExecutorEvent):
 
 
 @dataclass
+class ModelOptionsReported(ExecutorEvent):
+    """The models the agent itself offers in this session, for the model picker.
+
+    :param models: One row per model, ``{"id", "displayName", "isDefault"}``;
+        ``isDefault`` marks the model a reset returns to.
+    """
+
+    models: list[dict[str, object]]
+
+
+@dataclass
 class SubAgentStarted(ExecutorEvent):
     """A sub-agent the harness agent spawned has begun.
 

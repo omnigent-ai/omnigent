@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { useOmnigentAnalytics, useOmnigentPageView } from "@/lib/analytics";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
@@ -138,7 +139,6 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   // The guide shows once by itself; each click on the info button reopens it.
   const [introOpens, setIntroOpens] = useState(0);
   const [pointerTabInteraction, setPointerTabInteraction] = useState(false);
-  const { data: tasks, isLoading, isError, refetch } = useScheduledTasks();
   const { trackClick, trackValueChange } = useOmnigentAnalytics();
   // A single shared, slowly-ticking clock for the whole list. Passing it down to
   // each row (rather than each row owning a timer) keeps the relative next-run
@@ -182,6 +182,15 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   useOmnigentPageView(
     view === "templates" ? "tasks.templates" : view === "shared" ? "tasks.shared" : "tasks",
   );
+  const {
+    data: tasks,
+    isLoading,
+    isError,
+    refetch,
+  } = useScheduledTasks({
+    active: view === "yours",
+    loadIfMissing: introOpens > 0,
+  });
   const sharedQuery = useSharedScheduledTasks(sharedListAvailable && view === "shared");
   const requestedView = useRef<string>(view);
   useEffect(() => {
@@ -329,16 +338,24 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handlePauseToggle(task: ScheduledTask) {
+    const resume = task.state === "paused";
     withWatcherCheck(task, () =>
-      updateMutation.mutate({
-        id: task.id,
-        input: { state: task.state === "paused" ? "active" : "paused" },
-      }),
+      updateMutation.mutate(
+        { id: task.id, input: { state: resume ? "active" : "paused" } },
+        {
+          onError: (err) =>
+            showActionFailed(resume ? "resume the automation" : "pause the automation", err),
+        },
+      ),
     );
   }
 
   function handleDelete(task: ScheduledTask) {
-    withWatcherCheck(task, () => deleteMutation.mutate(task.id));
+    withWatcherCheck(task, () =>
+      deleteMutation.mutate(task.id, {
+        onError: (err) => showActionFailed("delete the automation", err),
+      }),
+    );
   }
 
   function handleRunNow(task: ScheduledTask) {

@@ -573,6 +573,11 @@ export interface RetryBlock {
   attempt: number;
   maxAttempts: number;
   delaySeconds: number;
+  /** Tool being retried when `source` is "tool". */
+  toolName?: string;
+  /** Classified failure being retried, e.g. "safety_check_unavailable". */
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 /**

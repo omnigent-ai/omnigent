@@ -37,12 +37,12 @@ import httpx
 import pytest
 
 from omnigent.runner.identity import token_bound_runner_id
+from omnigent.server_listener import spawn_server_process
 from tests._helpers.compat import apply_runner_env, apply_server_env
 from tests.e2e.conftest import (
     _REPO_ROOT,
     configure_mock_llm,
     create_runner_bound_session,
-    find_free_port,
     register_inline_agent,
     release_mock_gate,
     reset_mock_llm,
@@ -338,7 +338,8 @@ class _ReconnectStack:
     ) -> None:
         self._runner_environment = runner_environment or {}
         self._mock_base = f"{mock_llm_server_url}/v1"
-        self._port = find_free_port()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._port = self._listener.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self._port}"
         self._binding_token = uuid.uuid4().hex + uuid.uuid4().hex
         self.runner_id = token_bound_runner_id(self._binding_token)
@@ -387,26 +388,30 @@ class _ReconnectStack:
                 str(self._retire_request),
                 str(self.events_log),
             ]
-        self._server_proc = subprocess.Popen(
-            [
-                sys.executable,
-                *entrypoint,
-                "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self._port),
-                "--database-uri",
-                self._database_uri,
-                "--conversation-database-uri",
-                self._conversation_database_uri,
-                "--artifact-location",
-                str(self._artifact_dir),
-            ],
-            env=self._server_env(),
-            stdout=self._server_handle,
-            stderr=subprocess.STDOUT,
-        )
+        try:
+            self._server_proc = spawn_server_process(
+                [
+                    sys.executable,
+                    *entrypoint,
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self._port),
+                    "--database-uri",
+                    self._database_uri,
+                    "--conversation-database-uri",
+                    self._conversation_database_uri,
+                    "--artifact-location",
+                    str(self._artifact_dir),
+                ],
+                listener=self._listener,
+                env=self._server_env(),
+                stdout=self._server_handle,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            self._listener.close()
         _poll_until(
             self._server_healthy,
             timeout=_HEALTH_TIMEOUT_S,
@@ -486,6 +491,7 @@ class _ReconnectStack:
         if self.proxy is not None:
             self.proxy.close()
         _terminate(self._server_proc)
+        self._listener.close()
         self.client.close()
         self._runner_handle.close()
         self._server_handle.close()
@@ -496,7 +502,8 @@ class _Replica:
 
     def __init__(self, stack: _ReconnectStack, log_dir: Path) -> None:
         self._stack = stack
-        self.port = find_free_port()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.server_log = log_dir / "server-b.log"
         self.process_log = log_dir / "server-b-process.log"
@@ -505,27 +512,31 @@ class _Replica:
         self.client = httpx.Client(base_url=self.base_url, timeout=30.0, trust_env=False)
 
     def start(self) -> None:
-        self._proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "omnigent.cli",
-                "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                "--database-uri",
-                self._stack._database_uri,
-                "--conversation-database-uri",
-                self._stack._conversation_database_uri,
-                "--artifact-location",
-                str(self._stack._artifact_dir),
-            ],
-            env=self._stack._server_env(process_log=self.process_log),
-            stdout=self._handle,
-            stderr=subprocess.STDOUT,
-        )
+        try:
+            self._proc = spawn_server_process(
+                [
+                    sys.executable,
+                    "-m",
+                    "omnigent.cli",
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.port),
+                    "--database-uri",
+                    self._stack._database_uri,
+                    "--conversation-database-uri",
+                    self._stack._conversation_database_uri,
+                    "--artifact-location",
+                    str(self._stack._artifact_dir),
+                ],
+                listener=self._listener,
+                env=self._stack._server_env(process_log=self.process_log),
+                stdout=self._handle,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            self._listener.close()
         _poll_until(
             self._healthy,
             timeout=_HEALTH_TIMEOUT_S,
@@ -547,6 +558,7 @@ class _Replica:
 
     def teardown(self) -> None:
         _terminate(self._proc)
+        self._listener.close()
         self.client.close()
         self._handle.close()
 

@@ -25,6 +25,7 @@ from omnigent.host import chrome_profile_setup
 from omnigent.host.chrome_browser_host import ChromeBrowserHost, ChromeBrowserMode
 from omnigent.host.chrome_profile_setup import (
     FAILURE_MESSAGES,
+    INVALID_START_PAGE,
     REASON_ABANDONED,
     REASON_CANCELLED,
     REASON_CHROME_EXITED,
@@ -66,6 +67,11 @@ _SETTING = ChromeBrowserProfileSetup(
     setup_done_pattern=r"https://done\.example\.com/.*",
 )
 _NO_DONE_PAGE = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+_PREFIX_DONE_PAGE = ChromeBrowserProfileSetup(
+    setup_start_url="https://sso.example.com/start",
+    setup_done_pattern="https://done.example.com",
+    setup_done_match="prefix",
+)
 
 
 class _Clock:
@@ -205,10 +211,14 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
     [
         ("close_window", _NO_DONE_PAGE, REASON_WINDOW_CLOSED, None),
         ("close_window", _SETTING, REASON_WINDOW_CLOSED, None),
+        # A configured setup with a done page doesn't end on a signed-in close.
+        ("sign_in_then_close", _SETTING, REASON_WINDOW_CLOSED, None),
         # The done page in the unmanaged first profile isn't done.
         ("done_in_first_profile", _SETTING, REASON_WINDOW_CLOSED, None),
         ("switch_without_account", _SETTING, REASON_NOT_SIGNED_IN, None),
         ("sign_in_then_close", _NO_DONE_PAGE, None, "Default"),
+        # A plain-address done page ends setup like its regex form.
+        ("switch_profile", _PREFIX_DONE_PAGE, None, "Profile 1"),
         ("die", _SETTING, REASON_CHROME_EXITED, None),
     ],
 )
@@ -353,6 +363,96 @@ async def test_setup_is_unavailable_without_a_setting_or_a_screen(
     assert read_state(host.state_file).setup.state == SETUP_IDLE
     assert not host_can_show_window({}, "linux")
     assert host_can_show_window({"DISPLAY": ":0"}, "linux")
+
+
+def _recording_window(script: str, start_urls: list[str]) -> Any:
+    """A fake window that also notes each start page the setup command opens."""
+    build = _fake_window(script)
+
+    def record(binary: str, **kwargs: Any) -> Sequence[str]:
+        start_urls.append(kwargs["start_url"])
+        return build(binary, **kwargs)
+
+    return record
+
+
+@pytest.mark.parametrize(
+    ("setting", "script", "close_when_done"),
+    [
+        # No setting: the chosen page opens, and closing the signed-in window finishes.
+        (None, "sign_in_then_close", True),
+        # A setting's done page still ends setup; only its start page is replaced.
+        (_SETTING, "switch_profile", True),
+        # The chosen page may be on another site, so a signed-in close ends it too.
+        (_SETTING, "sign_in_then_close", True),
+    ],
+    ids=["no-setting", "setting-done-page", "setting-signed-in-close"],
+)
+async def test_setup_opens_at_a_chosen_start_page(
+    host: ChromeBrowserHost,
+    setting: ChromeBrowserProfileSetup | None,
+    script: str,
+    close_when_done: bool,
+) -> None:
+    outcomes: list[SetupOutcome] = []
+    start_urls: list[str] = []
+    setup = _setup(
+        host,
+        outcomes,
+        setting=setting,
+        command_builder=_recording_window(script, start_urls),
+    )
+
+    started = await setup.start("setup-1", "session-a", start_url="https://login.example.com/")
+
+    assert (started.status, started.close_when_done) == ("started", close_when_done)
+    running = read_state(host.state_file).setup
+    assert (running.state, running.close_when_done) == (SETUP_RUNNING, close_when_done)
+    # A viewer attaching mid-setup, which has no setting of its own, gets the close-window steps.
+    viewer = _FakeViewer()
+    await _bridge(viewer, host, "session-a")
+    await poll_until_async(lambda: viewer.closed is not None)
+    assert viewer.of_type("profile")[0].get("close_when_done") is True
+    assert await _finished(outcomes) == SetupOutcome("setup-1", success=True)
+    assert start_urls == ["https://login.example.com/"]
+    state = read_state(host.state_file)
+    assert state.setup == ChromeBrowserSetup(state=SETUP_IDLE)
+    assert state.setup_completed_at is not None
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+
+
+async def test_a_chosen_start_page_must_be_http_and_shares_the_start_limit(
+    host: ChromeBrowserHost,
+) -> None:
+    clock = _Clock()
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle", setting=_NO_DONE_PAGE, clock=clock)
+
+    for bad in ("--renderer-cmd-prefix=/bin/sh", "file:///etc/passwd", "javascript:alert(1)", ""):
+        refused = await setup.start("s", "a", start_url=bad)
+        assert (refused.status, refused.error) == ("unavailable", INVALID_START_PAGE), bad
+    # Chosen-page and configured starts count against the same limit.
+    for setup_id, start_url in (
+        ("setup-1", "https://login.example.com/"),
+        ("setup-2", None),
+        ("setup-3", "https://login.example.com/"),
+    ):
+        started = await setup.start(setup_id, "a", start_url=start_url)
+        assert (started.status, started.close_when_done) == ("started", start_url is not None)
+        joined = await setup.start("other", "b", start_url="https://other.example.com/")
+        assert (joined.status, joined.close_when_done) == (
+            "already_running",
+            start_url is not None,
+        )
+        assert await setup.cancel(setup_id)
+    limited = await setup.start("setup-4", "a", start_url="https://login.example.com/")
+    assert limited.status == "rate_limited"
+    assert setup.sign_in_available()
+    no_screen = _setup(host, outcomes, setting=None, can_show_window=lambda: False)
+    assert not no_screen.sign_in_available()
+    assert (await no_screen.start("s", "a", start_url="https://login.example.com/")).error == (
+        "This host has no screen to show the sign-in window on."
+    )
 
 
 async def test_a_host_killed_mid_setup_leaves_no_stuck_setup_on_next_start(tmp_path: Path) -> None:
