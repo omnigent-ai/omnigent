@@ -102,6 +102,13 @@ describe("supportsEffortControl with a declared effort family", () => {
     expect(supportsEffortControl({ labels: {}, harness: "cursor-native" }, "none")).toBe(false);
   });
 
+  it("shows the dial for an ACP session even though the agent, not the family, owns the ladder", () => {
+    expect(supportsEffortControl({ labels: {}, harness: "acp" }, "acp")).toBe(true);
+    expect(
+      supportsEffortControl({ labels: {}, harness: "acp", parentSessionId: "parent" }, "acp"),
+    ).toBe(false);
+  });
+
   it("never gives a sub-agent child a dial, even with a ladder", () => {
     expect(
       supportsEffortControl(
