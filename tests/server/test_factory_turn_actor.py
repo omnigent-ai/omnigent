@@ -24,6 +24,7 @@ from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native import forwarder as codex_forwarder
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.runtime import session_stream
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import (
@@ -31,6 +32,7 @@ from omnigent.server.routes._sessions.common import (
     _runner_relay_tasks,
     _session_active_response_cache,
     _session_native_turn_actors,
+    _session_status_cache,
 )
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes._sessions.orchestration import (
@@ -889,6 +891,77 @@ async def test_legacy_native_status_keeps_the_snapshot_response(turn_session) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_session", ["claude-native"], indirect=True)
+@pytest.mark.parametrize(
+    ("next_status", "opening_tag"),
+    [("running", True), ("idle", False)],
+    ids=["new-running-without-idle", "legacy-idle-different-response"],
+)
+async def test_native_status_with_a_different_response_always_publishes(
+    turn_session, next_status: str, opening_tag: bool
+) -> None:
+    case = turn_session
+    session_id = case.conversation.id
+    await case.forward(SessionEventInput(**_message("Open the first turn")), ALICE)
+    state = _session_native_turn_actors[session_id]
+    assert state.pending is not None
+    await _deliver_runner_events(
+        case.store,
+        session_id,
+        [
+            {
+                "type": "session.status",
+                "status": "running",
+                "response_id": "response-first",
+                **({"opened_by_input_id": state.pending.input_id} if opening_tag else {}),
+            }
+        ],
+    )
+    assert state.author == (ALICE if opening_tag else None)
+    await case.forward(SessionEventInput(**_message("Change the label")), BOB)
+    assert case.store.get_conversation(session_id).labels["omnigent.turn_actor"] == BOB
+    stream = session_stream.subscribe(session_id)
+
+    async def next_published_status() -> dict[str, Any]:
+        async for event in stream:
+            if event.get("type") == "session.status":
+                return event
+        raise AssertionError("Session stream ended before its status")
+
+    published = asyncio.create_task(next_published_status())
+    try:
+        await poll_until_async(lambda: session_stream.has_subscribers(session_id), timeout_s=2)
+        await _deliver_runner_events(
+            case.store,
+            session_id,
+            [{"type": "session.status", "status": next_status, "response_id": "response-next"}],
+        )
+        assert _session_status_cache[session_id] == next_status
+        expected_response = "response-next" if next_status == "running" else None
+        assert _session_active_response_cache.get(session_id) == expected_response
+        snapshot = await case.client.get(f"/v1/sessions/{session_id}")
+        assert snapshot.status_code == 200, snapshot.text
+        assert snapshot.json()["active_response_id"] == expected_response
+        event = await asyncio.wait_for(published, timeout=2)
+        assert (event["status"], event["response_id"]) == (next_status, "response-next")
+        assert state.author is None and state.pending is None
+        if next_status == "running":
+            failed, ticket = await _call(
+                case.client, case.agent, "ticket_create", title="Later turn write"
+            )
+            assert not failed, ticket
+            failed, events = await _call(
+                case.client, case.agent, "ticket_events", ticket_id=ticket["id"]
+            )
+            assert not failed, events
+            assert events["data"][0]["user_id"] == BOB
+    finally:
+        published.cancel()
+        await asyncio.gather(published, return_exceptions=True)
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_session", ["claude-native"], indirect=True)
 @pytest.mark.parametrize("hole", ["stale-pending", "untied-turn"])
 async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> None:
     case = turn_session
@@ -1051,7 +1124,10 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                 await send("Mid-turn steering", ALICE, "first")
                 ticket = await tool("ticket_create", {"title": "Attributed native write"})
                 await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Native comment"})
-                assert await authors(ticket["id"]) == [BOB, BOB]
+                assert await authors(ticket["id"]) == [BOB, BOB], (
+                    f"bound_response_id={_session_native_turn_actors[session_id].response_id!r} "
+                    f"active_response_id={_session_active_response_cache.get(session_id)!r}"
+                )
                 await status("idle", "first")
 
                 await send("Notification starts a turn", ALICE, "second", person=False)
@@ -1062,7 +1138,6 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
 
                 await send("Single-user turn", BOB, "third")
                 await status("running", "third")
-                current_response = _session_active_response_cache[session_id]
                 for late_status in ("idle", "failed"):
                     late = await server.post(
                         f"/v1/sessions/{session_id}/events",
@@ -1072,7 +1147,9 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                         },
                     )
                     assert late.status_code == 202, late.text
-                    assert _session_active_response_cache[session_id] == current_response
+                    assert _session_status_cache[session_id] == late_status
+                    assert _session_active_response_cache.get(session_id) is None
+                    assert _session_native_turn_actors[session_id].author is None
                 await send("The same user's notification", BOB, "third", person=False)
                 single = await tool("ticket_create", {"title": "Single-user write"})
                 await tool("ticket_comment", {"ticket_id": single["id"], "text": "Same author"})

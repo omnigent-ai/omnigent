@@ -280,7 +280,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_mirror_locks,
     _native_popup_forward_tasks,
-    _native_turn_actor,
     _NativeTurnActor,
     _next_status_intake,
     _pending_policy_ask_writes,
@@ -12288,28 +12287,26 @@ async def _relay_runner_stream_once(
                                 turn_last_item_id = None
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
-                            native_actor = _native_turn_actor(session_id)
-                            if native_actor is None or native_actor.response_id is None:
-                                _session_active_response_cache[session_id] = _rid
-                                opener = _session_response_opener_cache.get(session_id)
-                                if opener is None or opener[0] != _rid:
-                                    echoed_item = input_attributes(event).get("persisted_item_id")
-                                    forwarded_ids = _session_forwarded_input_ids.get(session_id)
-                                    if (
-                                        isinstance(echoed_item, str)
-                                        and forwarded_ids is not None
-                                        and echoed_item in forwarded_ids
-                                    ):
-                                        forwarded_ids.remove(echoed_item)
-                                        if not forwarded_ids:
-                                            _session_forwarded_input_ids.pop(session_id, None)
-                                        opener_item_id = echoed_item
-                                    else:
-                                        opener_item_id = None
-                                    _session_response_opener_cache[session_id] = (
-                                        _rid,
-                                        opener_item_id,
-                                    )
+                            _session_active_response_cache[session_id] = _rid
+                            opener = _session_response_opener_cache.get(session_id)
+                            if opener is None or opener[0] != _rid:
+                                echoed_item = input_attributes(event).get("persisted_item_id")
+                                forwarded_ids = _session_forwarded_input_ids.get(session_id)
+                                if (
+                                    isinstance(echoed_item, str)
+                                    and forwarded_ids is not None
+                                    and echoed_item in forwarded_ids
+                                ):
+                                    forwarded_ids.remove(echoed_item)
+                                    if not forwarded_ids:
+                                        _session_forwarded_input_ids.pop(session_id, None)
+                                    opener_item_id = echoed_item
+                                else:
+                                    opener_item_id = None
+                                _session_response_opener_cache[session_id] = (
+                                    _rid,
+                                    opener_item_id,
+                                )
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                         if isinstance(_model, str) and _model:

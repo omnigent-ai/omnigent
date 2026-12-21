@@ -301,11 +301,8 @@ class McpPolicyAdapter:
         turn_id = request.headers.get("X-Omnigent-Turn-Id")
         item_id = request.headers.get("X-Omnigent-Turn-Item-Id")
         opening_author: str | None = None
-        if (
-            native_actor is not None
-            and native_actor.response_id
-            == _session_active_response_cache.get(context.conversation.id)
-        ):
+        bound_response_id = native_actor.response_id if native_actor is not None else None
+        if native_actor is not None and bound_response_id is not None:
             opening_author = native_actor.author
         elif (
             native_actor is None
@@ -349,8 +346,7 @@ class McpPolicyAdapter:
             current = (
                 _native_turn_actor(context.conversation.id) is native_actor
                 and native_actor.author == opening_author
-                and native_actor.response_id
-                == _session_active_response_cache.get(context.conversation.id)
+                and native_actor.response_id == bound_response_id
                 if native_actor is not None
                 else _session_active_response_cache.get(context.conversation.id) == turn_id
                 and _session_response_opener_cache.get(context.conversation.id)

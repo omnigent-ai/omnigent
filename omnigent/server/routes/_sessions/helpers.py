@@ -5879,14 +5879,9 @@ def _publish_status(
             session_triggers.notify("turn.failed", session_id, occurrence=response_id)
         return
     native_actor = _native_turn_actor(session_id)
-    if (
-        native_actor is not None
-        and native_actor.response_id is not None
-        and response_id
-        and response_id != native_actor.response_id
-        and (status in {"idle", "failed"} or native_actor.author is not None)
-    ):
-        return
+    if native_actor is not None and status in {"idle", "failed"}:
+        native_actor.pending = None
+        native_actor.response_id = native_actor.author = native_actor.input_id = None
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a
     # follow-on quiescence signal. This matters for claude-native: the
@@ -5915,22 +5910,19 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
-    if native_actor is not None:
-        if status in {"running", "waiting"}:
-            if (
-                failure_origin in {"external_session_status", "relayed_runner_status"}
-                and response_id
-                and len(response_id) <= 256
-            ):
-                native_actor.bind(
-                    response_id,
-                    opened_by_input_id
-                    if isinstance(opened_by_input_id, str) and len(opened_by_input_id) <= 256
-                    else None,
-                )
-        else:
-            native_actor.pending = None
-            native_actor.response_id = native_actor.author = native_actor.input_id = None
+    if (
+        native_actor is not None
+        and status in {"running", "waiting"}
+        and failure_origin in {"external_session_status", "relayed_runner_status"}
+        and response_id
+        and len(response_id) <= 256
+    ):
+        native_actor.bind(
+            response_id,
+            opened_by_input_id
+            if isinstance(opened_by_input_id, str) and len(opened_by_input_id) <= 256
+            else None,
+        )
     if status in ("running", "waiting"):
         from omnigent.server.startup_inputs import forget_factory_idle
 
