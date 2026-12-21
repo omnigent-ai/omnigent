@@ -47,7 +47,11 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
-import { isSandboxRepoInCatalog, sandboxRepoProblem } from "@/lib/sandboxRepositories";
+import {
+  isSandboxRepoInCatalog,
+  repoIdentity,
+  sandboxRepoProblem,
+} from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
   projectConfigWithLaunch,
@@ -89,6 +93,15 @@ function Field({
 function trimOrUndef(value: string): string | undefined {
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
+}
+
+function repositorySelection(repository: ProjectConfig["repository"]): LastSandboxRepo | undefined {
+  return typeof repository?.url === "string" && repository.url
+    ? {
+        url: repository.url,
+        branch: typeof repository.branch === "string" ? repository.branch : "",
+      }
+    : undefined;
 }
 
 export function ProjectSettingsDialog({
@@ -250,17 +263,8 @@ export function ProjectSettingsDialog({
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
     // Likewise ignore a malformed repository.
-    const repository = c.repository;
-    setRepositories(
-      typeof repository?.url === "string" && repository.url
-        ? [
-            {
-              url: repository.url,
-              branch: typeof repository.branch === "string" ? repository.branch : "",
-            },
-          ]
-        : [],
-    );
+    const repository = repositorySelection(c.repository);
+    setRepositories(repository ? [repository] : []);
     setPendingRepoUrl("");
     setRepositoryChanged(false);
     setRepositoryProblem(null);
@@ -347,11 +351,11 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
-    if (factoryEnabled && repositoryVisible && repositoryEdited) {
+    if (repositoryVisible && repositoryEdited) {
       if (freeFormRepositoryVisible && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
-            "Finish or clear the repository URL before saving.",
+            "Add or clear the repository URL before saving.",
         );
         return;
       }
@@ -501,16 +505,17 @@ export function ProjectSettingsDialog({
     url: freeFormRepositoryVisible ? pendingRepoUrl : "",
     branch: "",
   };
-  const unsupportedRepository =
-    catalogMode &&
-    repositoryDraft.url !== "" &&
-    !isSandboxRepoInCatalog(repositoryDraft.url, repositoryCatalog);
-  const repositoryUrlEdited = repositoryDraft.url !== (stored?.repository?.url ?? "");
+  const savedRepository = repositorySelection(stored?.repository);
+  const catalogRepository = repositoryCatalog.find((repo) =>
+    isSandboxRepoInCatalog(repositoryDraft.url, [repo]),
+  );
+  const unsupportedRepository = catalogMode && repositoryDraft.url !== "" && !catalogRepository;
+  const repositoryUrlEdited = repositoryDraft.url !== (savedRepository?.url ?? "");
   const repositoryEdited = freeFormRepositoryVisible
     ? repositoryChanged
-    : repositoryUrlEdited || repositoryDraft.branch !== (stored?.repository?.branch ?? "");
+    : repositoryUrlEdited || repositoryDraft.branch !== (savedRepository?.branch ?? "");
   const savedRepositoryBranch =
-    catalogMode && !repositoryEdited ? stored?.repository?.branch : undefined;
+    catalogMode && !repositoryEdited ? savedRepository?.branch : undefined;
   const repositoryDescription =
     [
       unsupportedRepository && !repositoryProblem && "project-settings-repo-note",
@@ -692,10 +697,19 @@ export function ProjectSettingsDialog({
               <fieldset disabled={isLoading} className="contents">
                 {catalogMode ? (
                   <Select
-                    value={repositoryDraft.url || NONE}
+                    value={catalogRepository?.url ?? (repositoryDraft.url || NONE)}
                     disabled={isLoading}
                     onValueChange={(value) => {
-                      setRepositories(value === NONE ? [] : [{ url: value, branch: "" }]);
+                      setRepositories(
+                        value === NONE
+                          ? []
+                          : [
+                              savedRepository &&
+                              repoIdentity(value) === repoIdentity(savedRepository.url)
+                                ? savedRepository
+                                : { url: value, branch: "" },
+                            ],
+                      );
                       setRepositoryChanged(true);
                       setRepositoryProblem(null);
                     }}
@@ -710,12 +724,11 @@ export function ProjectSettingsDialog({
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value={NONE}>Provider default</SelectItem>
-                      {repositoryDraft.url &&
-                        !repositoryCatalog.some((repo) => repo.url === repositoryDraft.url) && (
-                          <SelectItem value={repositoryDraft.url} disabled>
-                            {repositoryDraft.url}
-                          </SelectItem>
-                        )}
+                      {unsupportedRepository && (
+                        <SelectItem value={repositoryDraft.url} disabled>
+                          {repositoryDraft.url}
+                        </SelectItem>
+                      )}
                       {repositoryCatalog.map((repo) => (
                         <SelectItem key={repo.url} value={repo.url}>
                           {repo.name}
@@ -728,6 +741,10 @@ export function ProjectSettingsDialog({
                     selections={repositories}
                     onChange={(next) => {
                       setRepositories(next);
+                      if (
+                        next.some((repo) => repoIdentity(repo.url) === repoIdentity(pendingRepoUrl))
+                      )
+                        setPendingRepoUrl("");
                       setRepositoryChanged(true);
                       setRepositoryProblem(null);
                     }}
@@ -757,12 +774,11 @@ export function ProjectSettingsDialog({
                 </p>
               )}
               {savedRepositoryBranch && (
-                <p
-                  id="project-settings-repo-branch-note"
-                  className="mt-1.5 text-sm text-muted-foreground"
-                >
-                  {sandboxOptionLabel(effectiveProvider)} can't start roles on a saved branch yet,
-                  so roles won't start while {savedRepositoryBranch} is saved.{" "}
+                <div className="mt-1.5 text-sm text-muted-foreground">
+                  <p id="project-settings-repo-branch-note">
+                    {sandboxOptionLabel(effectiveProvider)} can't start roles on a saved branch yet,
+                    so roles won't start while {savedRepositoryBranch} is saved.
+                  </p>
                   <Button
                     type="button"
                     variant="link"
@@ -777,7 +793,7 @@ export function ProjectSettingsDialog({
                   >
                     Clear branch
                   </Button>
-                </p>
+                </div>
               )}
             </Field>
           )}

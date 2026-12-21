@@ -8815,6 +8815,16 @@ def create_runner_app(
                                         _dispatch_mcp = ProxyMcpManager(
                                             conv_id,
                                             server_client,
+                                            claude_sdk_preapproved=functools.partial(
+                                                manager.claude_sdk_preapproved, conv_id, client
+                                            )
+                                            if harness_name == "claude-sdk"
+                                            and tool_name
+                                            in (
+                                                "sys_scheduled_task_create",
+                                                "sys_scheduled_task_update",
+                                            )
+                                            else None,
                                             turn_context=McpTurnContext.from_input(
                                                 _response_id, turn_input_identity
                                             ),

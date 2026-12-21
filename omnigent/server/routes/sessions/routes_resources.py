@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import hashlib
 import json
 import mimetypes
 import ntpath
@@ -256,11 +257,12 @@ class _RunnerJSONForwarded(Exception):
     parsed dicts to every caller that reads fields from them.
 
     :param body: The runner's response body, a JSON object.
+    :param etag: The runner's ``ETag`` for a file read, passed on to the caller.
     """
 
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, etag: str | None = None) -> None:
         super().__init__()
-        self.response = _RunnerJSONResponse(body)
+        self.response = _RunnerJSONResponse(body, headers={"ETag": etag} if etag else None)
 
 
 def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
@@ -981,7 +983,7 @@ def register_resources_routes(
                 detail="runner resource endpoint unavailable",
             ) from exc
         if forward_json and (body := _forwardable_runner_json(resp)) is not None:
-            raise _RunnerJSONForwarded(body)
+            raise _RunnerJSONForwarded(body, resp.headers.get("etag"))
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -1841,6 +1843,7 @@ def register_resources_routes(
         conversation: Conversation,
         *,
         raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a PUT request to the runner.
 
@@ -1851,6 +1854,7 @@ def register_resources_routes(
         :param raw_body: An unparsed JSON body to forward instead of *body*. A runner
             that takes chunked bodies gets it as is and refuses a bad one itself; any
             other runner gets it parsed and re-encoded here, as a small body is.
+        :param headers: Request headers to forward, e.g. ``If-Match``.
         :returns: Tuple of (status_code, parsed_json_body).
         :raises HTTPException: On transport failure or an unreadable runner reply, or
             400 when another runner's *raw_body* isn't a JSON object.
@@ -1875,13 +1879,14 @@ def register_resources_routes(
                 resp = await runner_client.put(
                     path,
                     content=content,
-                    headers={"content-type": "application/json"},
+                    headers={"content-type": "application/json", **(headers or {})},
                     timeout=10.0,
                 )
             else:
                 resp = await runner_client.put(
                     path,
                     json=body,
+                    headers=headers,
                     timeout=10.0,
                 )
         except (httpx.HTTPError, ConnectionError) as exc:
@@ -3224,12 +3229,14 @@ def register_resources_routes(
                     runner_router=runner_router or get_server_runner_router(),
                     raise_host_refusal=True,
                 )
+            if_match = request.headers.get("if-match") if request is not None else None
             status, payload = await _proxy_put_to_runner(
                 session_id,
                 path,
                 body or {},
                 conv,
                 raw_body=raw_body,
+                headers={"If-Match": if_match} if if_match is not None else None,
             )
         elif method == "PATCH":
             status, payload = await _proxy_patch_to_runner(
@@ -3276,6 +3283,30 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
+    def _file_read_etag(payload: dict[str, Any]) -> str | None:
+        """Strong ``ETag`` over the content bytes of a complete file read, else ``None``.
+
+        A write's ``If-Match`` is compared with the same hash of the file's
+        current bytes, so a truncated read, which never covers the whole file,
+        gets none.
+        """
+        content = payload.get("content")
+        if (
+            payload.get("object") != "session.environment.filesystem.file_content"
+            or payload.get("truncated") is not False
+            or not isinstance(content, str)
+        ):
+            return None
+        try:
+            data = (
+                base64.b64decode(content)
+                if payload.get("encoding") == "base64"
+                else content.encode("utf-8")
+            )
+        except ValueError:
+            return None
+        return f'"{hashlib.sha256(data).hexdigest()}"'
+
     def _skip_gzip_for_binary(
         request: Request,
         response: Response,
@@ -3299,10 +3330,22 @@ def register_resources_routes(
         :returns: *payload*, for direct return by the caller.
         """
         if isinstance(payload, _RunnerJSONResponse):
+            # The runner's ETag moves behind the scope headers to match the
+            # header order of the parsed path below.
+            runner_etag = payload.headers.get("etag")
+            if runner_etag is not None:
+                del payload.headers["etag"]
             payload.headers.raw.extend(response.headers.raw)
+            if runner_etag is not None:
+                payload.headers["ETag"] = runner_etag
             binary = _BASE64_ENCODING_MEMBER in payload.body
         else:
             binary = payload.get("encoding") == "base64"
+            etag = _file_read_etag(payload)
+            if etag is not None:
+                # A host-served read has no runner to issue one; the validator is
+                # the same strong hash of the content bytes the runner computes.
+                response.headers["ETag"] = etag
         if binary:
             skip_gzip(request)
         return payload

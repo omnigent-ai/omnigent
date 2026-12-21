@@ -4439,12 +4439,16 @@ class SideChatSummary(BaseModel):
     :param object: Fixed resource type, always ``"side_chat"``.
     :param created_at: Unix epoch seconds when the side chat was created.
     :param title: The side chat's title, when available.
+    :param source_response_id: The parent response the side chat was forked from, e.g.
+        ``"resp_abc123"``; the parent's transcript links the side chat under it. ``None``
+        when the side chat was not started from a response.
     """
 
     id: str
     object: Literal["side_chat"] = "side_chat"
     created_at: int
     title: str | None = None
+    source_response_id: str | None = None
 
 
 class SideChatList(BaseModel):
@@ -5236,8 +5240,9 @@ class SessionInterruptedPayload(BaseModel):
 
     :param requested_at: Unix epoch seconds when the interrupt
         request reached the server, e.g. ``1704067200``.
-    :param response_id: Optional active response id for terminal-backed
-        integrations, e.g. ``"codex_turn_abc123"``.
+    :param response_id: Id of the turn the Stop targeted, when the server
+        knew it, e.g. ``"resp_abc123"`` or ``"codex_turn_abc123"``. Clients
+        ignore the event for display when it names a different active turn.
     """
 
     requested_at: int

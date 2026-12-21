@@ -73,12 +73,14 @@ class Feature(StrEnum):
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
+    SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
     VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
     WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
     PROACTIVE_AGENT = "proactive_agent"
+    MAIN_SESSION = "main_session"
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
@@ -117,6 +119,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    BOUNDED_STORE_READS = "bounded_store_reads"
 
 
 class FeatureIntent(StrEnum):
@@ -523,6 +526,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.25.0",
     ),
     FeatureDefinition(
+        feature=Feature.SIDE_CHAT_ANCHORS,
+        description="Side chat from here on responses and a link under each to its side chats",
+        owner="web",
+        review_by_release="0.29.0",
+    ),
+    FeatureDefinition(
         feature=Feature.PROJECT_KANBAN,
         description="Project home page opened from a project row: composer above a sessions board",
         owner="web",
@@ -567,6 +576,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # Clients probe proactive_agent_available in GET /v1/info; the settings
         # decide whether it is enabled. It needs user_inbox to post.
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MAIN_SESSION,
+        description="A Main session per user, pinned in the sidebar and created from a setup page",
+        owner="server",
+        review_by_release="0.30.0",
+        # GET /v1/info reports the deployment's gate under this name.
+        frontend_visible=True,
     ),
     FeatureDefinition(
         feature=Feature.USER_INBOX,
@@ -848,6 +865,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_STORE_READS,
+        description=(
+            "Use bounded, index-ordered SQL statements for conversation-store reads so each "
+            "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1031,6 +1059,16 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def bounded_store_reads_enabled() -> bool:
+    """
+    Whether conversation-store reads use the bounded, index-ordered query paths.
+
+    Read at the point of use so flipping the flag takes effect live; off keeps the
+    existing SQL statements unchanged.
+    """
+    return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

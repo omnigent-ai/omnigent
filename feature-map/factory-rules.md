@@ -60,8 +60,8 @@ Only project owners can edit **Approvals**.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
-  summary above the team editor.
+  owner-only here, including the sandbox **Repository** editor. Config opens Share
+  from Ownership & access. Agent teams shows the routing summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
@@ -76,8 +76,10 @@ Only project owners can edit **Approvals**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
   Custom approvals belong to the project owner and survive edits until withdrawn.
   Landing guidance does not block Done or confer permission to merge.
-- Owners and Managers can add kinds by name, edit a kind inline or remove it
-  after clearing its approval references.
+- Owners and Managers can add kinds by name, edit a kind inline or choose **Delete**
+  after clearing its approval references. When **Ticket kinds** is empty, preview the
+  software development template to add selected kinds with suggested start guidance.
+  Guidance is editable after import. Applying the template leaves approvals unchanged.
 - `refusals`: An identities 401/403/404 hides cached Config values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other

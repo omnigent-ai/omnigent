@@ -48,6 +48,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
@@ -1653,13 +1654,13 @@ async def test_restart_reports_failure_without_partial_successor(
             monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2)
             start = asyncio.create_task(_start(case.client, case.project, case.role))
             try:
-                await asyncio.wait_for(recovering.wait(), timeout=5)
-                failed, result = await asyncio.wait_for(case.replace(), timeout=2)
+                await asyncio.wait_for(recovering.wait(), timeout=budget(5))
+                failed, result = await asyncio.wait_for(case.replace(), timeout=budget(2))
                 assert failed and "still starting" in result, result
                 assert case.wire == [] and case.ids() == case.before
             finally:
                 release.set()
-                await asyncio.wait_for(start, timeout=5)
+                await asyncio.wait_for(start, timeout=budget(5))
             assert not case.store.get_conversation(case.source).archived
             return
         if failure in {"host-unknown", "host-dead"}:

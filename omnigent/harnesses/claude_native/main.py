@@ -6122,6 +6122,15 @@ async def _resolve_cold_resume_args(
         _logger.warning(message)
         return ()
     resume_session_id = _claude_resume_session_id(external_session_id, session_id=session_id)
+    # Same fence as the runner path (runner/native/orchestration.py): a side
+    # chat's copied parent history is reference context only, so the rebuilt
+    # transcript must carry the boundary after it.
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+
+    reference_boundary = (
+        SIDE_REFERENCE_ONLY_INSTRUCTIONS if labels.get(SIDE_CHAT_LABEL_KEY) == "1" else None
+    )
     transcript = await _ensure_local_claude_resume_transcript(
         client,
         session_id=session_id,
@@ -6130,6 +6139,7 @@ async def _resolve_cold_resume_args(
         bridge_dir=bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
         resume_copy=resume_session_id != external_session_id,
         resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
+        reference_boundary=reference_boundary,
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or

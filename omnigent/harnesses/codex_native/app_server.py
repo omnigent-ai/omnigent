@@ -339,7 +339,7 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 
 
 #: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
-# updates still require Omnigent's server-side human approval.
+# updates still pass through Omnigent's server-side approval policies.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
     "sys_scheduled_task_create",

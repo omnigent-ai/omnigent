@@ -2816,6 +2816,7 @@ def _build_pi_native_args(
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
+    skill_dirs: Sequence[Path] = (),
 ) -> list[str]:
     """
     Build Pi CLI args for a runner-owned native TUI session.
@@ -2827,10 +2828,13 @@ def _build_pi_native_args(
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
+    :param skill_dirs: Omnigent skill directories Pi loads with ``--skill``.
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
     args = ["--extension", str(extension_path)]
+    for skill_dir in skill_dirs:
+        args.extend(["--skill", str(skill_dir)])
     # A user append suppresses Pi discovery, so retain CLI ordering in that case.
     # Otherwise the extension appends our instructions after Pi resolves trust.
     if system_prompt_mode == "replace" or "--append-system-prompt" in user_args:
@@ -2847,6 +2851,23 @@ def _build_pi_native_args(
             args.extend(["--session", external_session_id])
     args.extend(user_args)
     return args
+
+
+def _pi_native_session_skill_dirs(session_id: str, spec: AgentSpec | None) -> list[Path]:
+    """The skills the server offers *session_id* at this launch, e.g. ``setup-project``.
+
+    Read on every launch, so a relaunch drops a skill the server stopped offering.
+    Pi gets only these; it has no bundle that carries Omnigent's other framework skills.
+    """
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS, framework_skills
+
+    if spec is None:
+        return []
+    return [
+        skill.skill_dir
+        for skill in framework_skills(spec, session_skills=latest_session_skills(session_id))
+        if skill.name in SESSION_FRAMEWORK_SKILLS and skill.skill_dir is not None
+    ]
 
 
 async def _resolve_pi_resume_session(
@@ -3178,6 +3199,8 @@ async def _auto_create_pi_terminal(
     pi_env_unset = pi_native_env_unset(os.environ)
     pi_env = {
         PI_NATIVE_CONFIG_ENV_VAR: str(config),
+        # Set unconditionally so a host-inherited value can never name another conversation.
+        "OMNIGENT_SESSION_ID": session_id,
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
         "OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS": (
             str(instructions_path)
@@ -3262,6 +3285,7 @@ async def _auto_create_pi_terminal(
         system_prompt_mode=system_prompt_mode,
         session_dir=session_dir,
         external_session_id=resume_session_id,
+        skill_dirs=_pi_native_session_skill_dirs(session_id, pi_spec),
     )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
@@ -10303,6 +10327,7 @@ async def _auto_create_claude_terminal(
         prepare_bridge_dir,
         validate_claude_hook_interpreter_compatibility,
     )
+    from omnigent.harnesses.claude_native.caller_settings import _run_claude_settings_step
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -11361,7 +11386,14 @@ async def _auto_create_claude_terminal(
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
             launch_env_resolved=launch_env_resolved,
         )
-        ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
+        await _run_claude_settings_step(
+            functools.partial(
+                ensure_claude_workspace_trusted,
+                launch_cwd,
+                env=launch_env,
+                added_dirs=trusted_added_dirs,
+            )
+        )
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.
