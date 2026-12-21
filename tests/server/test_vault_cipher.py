@@ -183,3 +183,78 @@ def test_autodetect_single_then_ambiguous(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv(CREDENTIAL_KMS_KEY_ENV_VAR, "alias/x")
     with pytest.raises(ValueError):  # both + no selector → ambiguous, no silent precedence
         build_secret_cipher()
+
+
+class _FakeTransit:
+    """In-memory Vault Transit stand-in (not a live Vault).
+
+    Mirrors the derived-key contract the cipher relies on: a ciphertext
+    decrypts only under the same ``context`` it was encrypted with, and a
+    mismatch raises the same ``InvalidRequest`` a real Transit returns.
+    Records plaintext sizes so tests can assert the whole secret went in
+    one call.
+    """
+
+    def __init__(self) -> None:
+        self.store: dict[str, tuple[str | None, str]] = {}
+        self.plaintext_sizes: list[int] = []
+        self._n = 0
+
+    def encrypt_data(
+        self, *, name: str, mount_point: str, plaintext: str, context: str | None = None
+    ) -> Any:
+        import base64
+
+        self.plaintext_sizes.append(len(base64.b64decode(plaintext)))
+        self._n += 1
+        ciphertext = f"vault:v1:fake-{self._n}"
+        self.store[ciphertext] = (context, plaintext)
+        return {"data": {"ciphertext": ciphertext}}
+
+    def decrypt_data(
+        self, *, name: str, mount_point: str, ciphertext: str, context: str | None = None
+    ) -> Any:
+        import hvac.exceptions as vexc
+
+        entry = self.store.get(ciphertext)
+        if entry is None or entry[0] != context:
+            raise vexc.InvalidRequest("message authentication failed")
+        return {"data": {"plaintext": entry[1]}}
+
+
+class _FakeHvacClient:
+    """Minimal hvac.Client shape: only ``secrets.transit`` is used."""
+
+    def __init__(self) -> None:
+        self.transit = _FakeTransit()
+        self.secrets = type("Secrets", (), {"transit": self.transit})()
+
+
+def test_vault_large_harness_login_blob_roundtrips_without_envelope() -> None:
+    """A >4 KB harness-login blob stores via Vault with no envelope/flag.
+
+    Transit has no 4096-byte limit (unlike KMS Encrypt), so the cipher
+    must pass the whole blob in one call and bind it to the row context:
+    another user/provider reads as disconnected, never wrong plaintext.
+    Uses the labelled fake above, not a live Vault.
+    """
+    pytest.importorskip("hvac")
+    import json
+
+    client = _FakeHvacClient()
+    cipher = VaultSecretCipher("omnigent-cred", client=client)
+    blob = json.dumps(
+        {"access_token": "a" * 3000, "refresh_token": "r" * 3000, "expires_at": 1893456000}
+    )
+    assert len(blob.encode("utf-8")) > 4096
+    ctx = {
+        "workspace_id": "0",
+        "user_id": "alice@example.com",
+        "provider": "codex",
+        "account_id": "",
+    }
+    ciphertext = cipher.encrypt(blob, context=ctx)
+    assert client.transit.plaintext_sizes == [len(blob.encode("utf-8"))]
+    assert cipher.decrypt(ciphertext, context=ctx) == blob
+    assert cipher.decrypt(ciphertext, context={**ctx, "user_id": "bob@example.com"}) is None
+    assert cipher.decrypt(ciphertext, context={**ctx, "provider": "claude"}) is None
