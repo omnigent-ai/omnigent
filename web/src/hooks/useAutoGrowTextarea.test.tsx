@@ -174,19 +174,26 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.style.height).toBe("40px");
     expect(growth).toEqual([0, 20]);
 
-    // The measure's own height write comes back unchanged: nothing to redo.
+    // The measure's own height write comes back unchanged: nothing to redo. The
+    // content height changes too, so a measure here would have resized the box.
+    stubScrollHeight(ta, 52);
     report(300, 40);
+    expect(ta.style.height).toBe("40px");
     expect(growth).toEqual([0, 20]);
 
     // A narrower box re-wraps the draft, so it is measured again.
     width = 280;
+    stubScrollHeight(ta, 60);
     report(280, 40);
-    expect(growth).toEqual([0, 20, 20]);
+    expect(ta.style.height).toBe("60px");
+    expect(growth).toEqual([0, 20, 40]);
 
     // So does more padding at the same border box: the content box narrowed.
     ta.style.paddingLeft = "8px";
-    report(280, 40);
-    expect(growth).toEqual([0, 20, 20, 20]);
+    stubScrollHeight(ta, 80);
+    report(280, 60);
+    expect(ta.style.height).toBe("80px");
+    expect(growth).toEqual([0, 20, 40, 60]);
   });
 
   it("reports no growth while the element has no layout", () => {
