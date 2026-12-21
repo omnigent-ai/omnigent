@@ -330,6 +330,7 @@ async def launch_or_reuse_daemon_runner(
     from omnigent.cli_auth import databricks_request_headers
     from omnigent.session_host import set_session_host
 
+    session_env = requested_session_env()
     headers = launch_audit_headers(host_id=host_id, fresh=fresh)
     owner_host = host_id
     if fresh:
@@ -358,7 +359,12 @@ async def launch_or_reuse_daemon_runner(
             headers=headers,
         )
     runner_id, _ = await _launch_runner(
-        client, host_id=host_id, session_id=session_id, workspace=workspace, headers=headers
+        client,
+        host_id=host_id,
+        session_id=session_id,
+        workspace=workspace,
+        headers=headers,
+        session_env=session_env,
     )
     return runner_id
 
@@ -391,6 +397,7 @@ async def launch_fresh_daemon_runner(
         session_id=session_id,
         workspace=workspace,
         headers=launch_audit_headers(host_id=host_id, fresh=True),
+        session_env=requested_session_env(),
         wait_ready=True,
     )
 
@@ -402,6 +409,7 @@ async def _launch_runner(
     session_id: str,
     workspace: str,
     headers: dict[str, str],
+    session_env: dict[str, str],
     wait_ready: bool = False,
 ) -> tuple[str, bool]:
     """
@@ -412,6 +420,7 @@ async def _launch_runner(
     :param session_id: Session to bind, e.g. ``"conv_abc123"``.
     :param workspace: Absolute host path for the runner cwd.
     :param headers: Launch audit headers.
+    :param session_env: Environment to hand off to the runner.
     :param wait_ready: Ask the server to answer once the runner is ready.
     :returns: The runner id and whether the server reported it ready.
     :raises click.ClickException: If the launch request fails.
@@ -420,7 +429,6 @@ async def _launch_runner(
     """
     from omnigent.session_host import set_session_host
 
-    session_env = requested_session_env()
     # The host tunnel can be briefly absent from the server's in-memory
     # registry while it (re)connects — e.g. just after `omnigent host`
     # restarts, after a server restart/redeploy, or under a flapping tunnel.
