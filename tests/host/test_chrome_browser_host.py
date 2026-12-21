@@ -62,7 +62,7 @@ from omnigent.runner.chrome_browser_state import (
 )
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
-from tests.host.fake_chrome import PERMISSIONS_FILE
+from tests.host.fake_chrome import PERMISSIONS_FILE, PERMISSIONS_HOLD_FILE
 from tests.runner.test_chrome_browser import _FakeViewer
 
 _FAKE_CHROME = Path(__file__).with_name("fake_chrome.py")
@@ -174,7 +174,7 @@ async def test_the_host_holds_chromes_loopback_grant_and_renews_it(
     profile = tmp_path / "chrome-browser" / "profile"
     await host.start()
     assert await host.wait_until_launched(timeout=15)
-    assert _grants(profile)[0] == _LOOPBACK_GRANT
+    await poll_until_async(lambda: _grants(profile)[:1] == [_LOOPBACK_GRANT], timeout_s=10)
 
     # A viewer of this host gives no grant, so its leaving takes nothing back.
     viewer = _FakeViewer()
@@ -191,6 +191,25 @@ async def test_the_host_holds_chromes_loopback_grant_and_renews_it(
     viewer.disconnect()
     await bridge
     await poll_until_async(lambda: _granted_after_revoke(profile), timeout_s=5)
+
+
+async def test_a_host_grant_chrome_doesnt_answer_is_tried_again_while_chrome_runs(
+    host: ChromeBrowserHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its runners give no grant of their own, so the host must not give up on one."""
+    monkeypatch.setattr(chrome_browser_host_module, "LOOPBACK_RENEW_S", 0.05)
+    profile = tmp_path / "chrome-browser" / "profile"
+    profile.mkdir(parents=True)
+    (profile / PERMISSIONS_HOLD_FILE).touch()
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    pid = host.pid
+    await poll_until_async(lambda: {"withheld": True} in _grants(profile), timeout_s=10)
+
+    (profile / PERMISSIONS_HOLD_FILE).unlink()
+
+    await poll_until_async(lambda: _LOOPBACK_GRANT in _grants(profile), timeout_s=10)
+    assert host.pid == pid
 
 
 async def test_viewers_of_an_operators_own_chrome_hold_and_renew_its_loopback_grant(

@@ -49,6 +49,9 @@ DONE_URL = "https://done.example.com/home"
 # Each ``Browser.setPermission`` the headless browser took, one JSON line per grant, and
 # ``{"revoked": true}`` when a client that granted leaves.
 PERMISSIONS_FILE = "fake-permissions.jsonl"
+# While this file is in the profile folder, ``Browser.setPermission`` gets no answer and is
+# recorded as ``{"withheld": true}``, as from a Chrome that's slow to answer.
+PERMISSIONS_HOLD_FILE = "fake-permissions-hold"
 SWITCH_DELAY_S = 0.3
 WINDOW_CLOSED_MARKER = "fake-window-closed"
 
@@ -101,6 +104,13 @@ class _Browser:
         try:
             async for raw in connection:
                 command = json.loads(raw)
+                if (
+                    command["method"] == "Browser.setPermission"
+                    and (self.profile / PERMISSIONS_HOLD_FILE).exists()
+                ):
+                    with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as held:
+                        held.write(json.dumps({"withheld": True}) + "\n")
+                    continue
                 granted = granted or command["method"] == "Browser.setPermission"
                 result = self._result(command["method"], command.get("params", {}))
                 await connection.send(json.dumps({"id": command["id"], "result": result}))

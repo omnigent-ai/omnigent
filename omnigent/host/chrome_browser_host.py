@@ -491,8 +491,7 @@ class ChromeBrowserHost:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready_pid: int | None = None
         # Holds Chrome's loopback grant: Chrome drops a DevTools client's grants when it leaves.
-        self._loopback_holder: CdpConnection | None = None
-        self._loopback_renewal: asyncio.Task[None] | None = None
+        self._loopback_holder: asyncio.Task[None] | None = None
 
     @property
     def mode(self) -> ChromeBrowserMode:
@@ -870,62 +869,58 @@ class ChromeBrowserHost:
             except BaseException:
                 await self._terminate(process)
                 raise
-            await self._grant_loopback()
+            await self._release_loopback()
+            self._loopback_holder = asyncio.create_task(self._hold_loopback())
             await asyncio.to_thread(self._record_launched)
             self._ready_pid = process.pid
             _logger.info("Chrome browser started (pid %s) on %s", process.pid, self.cdp_url)
             return process
 
-    async def _grant_loopback(self) -> None:
-        """Grant browser-wide loopback access, keeping the connection so Chrome keeps it.
+    async def _hold_loopback(self) -> None:
+        """Grant browser-wide loopback access while Chrome runs, keeping the granting connection.
 
-        Renewed while Chrome runs, since any other granting client leaving takes it back.
-        A failure doesn't stop Chrome starting.
+        Chrome takes the grant back when a client that gave it leaves, any other one included,
+        so it's renewed; a failed connection or grant is tried again. Only Chrome refusing the
+        permission stops it. Chrome runs either way.
         """
-        await self._release_loopback()
+        cdp: CdpConnection | None = None
         try:
-            cdp = await asyncio.wait_for(
-                connect_cdp(await resolve_browser_websocket_url(self.cdp_url)),
-                timeout=_PROBE_TIMEOUT_S,
-            )
-        except Exception as exc:  # noqa: BLE001 - the grant is best-effort
-            _logger.info("Chrome browser loopback access not granted: %s", exc)
-            return
-        try:
-            await asyncio.wait_for(
-                cdp.command("Browser.setPermission", LOOPBACK_GRANT), timeout=_PROBE_TIMEOUT_S
-            )
-        except Exception as exc:  # noqa: BLE001
-            _logger.info("Chrome browser loopback access not granted: %s", exc)
-            with contextlib.suppress(Exception):
-                await cdp.close()
-            return
-        self._loopback_holder = cdp
-        self._loopback_renewal = asyncio.create_task(self._renew_loopback(cdp))
-
-    @staticmethod
-    async def _renew_loopback(cdp: CdpConnection) -> None:
-        while True:
-            await asyncio.sleep(LOOPBACK_RENEW_S)
-            try:
-                await cdp.command("Browser.setPermission", LOOPBACK_GRANT)
-            except TimeoutError:
-                continue
-            except (CdpCommandError, ConnectionError) as exc:
-                # Chrome refused it now, or is gone; a relaunch grants again.
-                _logger.info("Chrome browser loopback grant not renewed: %s", exc)
-                return
+            while True:
+                try:
+                    if cdp is None:
+                        cdp = await asyncio.wait_for(
+                            connect_cdp(await resolve_browser_websocket_url(self.cdp_url)),
+                            timeout=_PROBE_TIMEOUT_S,
+                        )
+                    await asyncio.wait_for(
+                        cdp.command("Browser.setPermission", LOOPBACK_GRANT),
+                        timeout=_PROBE_TIMEOUT_S,
+                    )
+                except CdpCommandError as exc:
+                    _logger.info("Chrome browser loopback access not granted: %s", exc)
+                    return
+                except Exception as exc:  # noqa: BLE001 - tried again on the next round
+                    _logger.debug("Chrome browser loopback grant failed: %s", exc)
+                    if cdp is not None:
+                        with contextlib.suppress(Exception):
+                            await cdp.close()
+                        cdp = None
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    # A stop's cancel that a client took in without raising it.
+                    raise asyncio.CancelledError
+                await asyncio.sleep(LOOPBACK_RENEW_S)
+        finally:
+            if cdp is not None:
+                with contextlib.suppress(Exception):
+                    await cdp.close()
 
     async def _release_loopback(self) -> None:
-        renewal, self._loopback_renewal = self._loopback_renewal, None
-        if renewal is not None:
-            renewal.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await renewal
         holder, self._loopback_holder = self._loopback_holder, None
         if holder is not None:
-            with contextlib.suppress(Exception):
-                await holder.close()
+            holder.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await holder
 
     async def _wait_until_answering(self, process: asyncio.subprocess.Process, port: int) -> None:
         deadline = time.monotonic() + self._startup_timeout_s
