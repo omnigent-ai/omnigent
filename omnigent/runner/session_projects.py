@@ -11,7 +11,7 @@ from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.session_host import normalize_session_id
-from omnigent.stores.conversation_store import PINNED_LABEL_KEY
+from omnigent.stores.conversation_store import PINNED_LABEL_KEY, RETIRED_PROJECT_LABEL_KEY
 from omnigent.tools.builtins.session_projects import (
     MAX_LISTED_SESSIONS,
     MAX_PROJECT_ICON_LENGTH,
@@ -321,6 +321,8 @@ def _session_changes(
     patch_labels: dict[str, str] = {}
     if project_id is not None and (current.get("project_id") or "") != project_id:
         payload["project_id"] = project_id
+        # A server older than 0.27.0 still files by this label; clear it until 0.29.0.
+        patch_labels[RETIRED_PROJECT_LABEL_KEY] = ""
     if "title" in changes and current.get("title") != changes["title"]:
         payload["title"] = changes["title"]
     if "pinned" in changes and bool(labels.get(PINNED_LABEL_KEY)) != changes["pinned"]:

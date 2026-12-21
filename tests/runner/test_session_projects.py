@@ -149,6 +149,7 @@ async def test_update_files_the_session_and_sends_the_source_header():
     assert patched.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
     assert json.loads(patched.content) == {
         "project_id": PROJECT_ID,
+        "labels": {"omni_project": ""},
     }
 
 
@@ -574,6 +575,7 @@ async def test_update_sends_title_archive_and_an_existing_project_in_one_patch()
         "project_id": PROJECT_ID,
         "title": "Done",
         "archived": True,
+        "labels": {"omni_project": ""},
     }
     assert not [r for r in requests if r.method == "POST"]
 

@@ -668,9 +668,8 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
         }
         saved = store.get_conversation(session_id)
         assert saved.project_id == existing_id
-        assert saved.labels.get("omni_project") == (
-            "Legacy folder" if session_id == target["id"] else None
-        )
+        # Filing clears the retired label, which older servers still file by.
+        assert not saved.labels.get("omni_project")
     assert store.get_conversation(source["id"]).live_status == "running"
     assert not captured.get("posts")
 

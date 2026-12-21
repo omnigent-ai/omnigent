@@ -160,10 +160,9 @@ MCP independent creation.
   `tests/server/integration/test_session_orchestration.py::test_launches_from_a_run_tree_are_shared_with_the_automation_grantees`
   and `tests/server/scheduled/test_run_sharing.py`.
 - `projects`: `sys_project_list` pages the owner's projects oldest first and
-  their own sessions with each one's project, marking the calling session; a
-  legacy label folder shows only as a session's project. It also forwards the
-  sidebar's search (titles and transcripts), its pinned filter and its
-  include-archived toggle, and marks pinned and archived rows.
+  their own sessions with each one's project, marking the calling session. It
+  also forwards the sidebar's search (titles and transcripts), its pinned
+  filter and its include-archived toggle, and marks pinned and archived rows.
   `sys_session_update` files one of those sessions into a project by name,
   creating a missing project only once the session can move, or unfiles it
   with `""`, through the sidebar's move request; it also renames, pins or
