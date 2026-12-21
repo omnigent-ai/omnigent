@@ -814,7 +814,17 @@ max_session_family_members: 300  # integer from 2 to 1000; default 100
 The server refuses to start with any other value. A larger family makes each
 sidebar listing that expands it read more sessions. Lowering the cap keeps
 larger existing families readable: they admit new members again only once enough
-archived members have left or the family is below the cap.
+archived members have left or the family is below the cap. The independent
+family-read ceiling remains 1000, so lowering the admission cap does not prevent
+existing larger families from being read.
+
+Workflow run and descendant-run requests traverse at most 100 sessions per family
+by default, even when this setting is higher. To opt in to the larger traversal,
+add `large_session_family_workflow_traversal` to `OMNIGENT_FEATURES`; it is off by
+default and is checked for each request. Each additional batch of up to 100
+visited descendants can add two batched journal statements: one to find the first
+workflow run for each session, and one to find its next-run boundary. The
+configured cap remains an upper bound, up to 1000.
 
 Set the same value on every server replica, and raise it above 100 only after
 every replica runs a version that reads this key. Older servers fail to list a

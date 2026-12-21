@@ -145,6 +145,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_PREFIX,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
+    MAX_SESSION_FAMILY_MEMBERS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
@@ -273,6 +274,8 @@ def family_full_message(cap: int) -> str:
         "Archive finished sessions to free room; the oldest archived workers leave the family "
         "automatically."
     )
+
+
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )

@@ -72,6 +72,7 @@ class Feature(StrEnum):
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
+    LARGE_SESSION_FAMILY_WORKFLOW_TRAVERSAL = "large_session_family_workflow_traversal"
     SESSION_OVERVIEW = "session_overview"
     SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
@@ -516,6 +517,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.25.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.LARGE_SESSION_FAMILY_WORKFLOW_TRAVERSAL,
+        description=(
+            "Workflow run and descendant-run requests can traverse each session family beyond "
+            "100 descendants up to max_session_family_members; each additional batch of up to "
+            "100 visited descendants can add two journal statements"
+        ),
+        owner="server",
+        review_by_release="0.35.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_OVERVIEW,
@@ -1005,6 +1018,11 @@ def _serving_feature_enabled(feature: Feature) -> bool:
     except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def large_session_family_workflow_traversal_enabled() -> bool:
+    """Whether workflow requests may inspect more than 100 descendants per family."""
+    return _serving_feature_enabled(Feature.LARGE_SESSION_FAMILY_WORKFLOW_TRAVERSAL)
 
 
 def kms_envelope_writes_enabled() -> bool:

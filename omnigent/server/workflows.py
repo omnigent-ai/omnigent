@@ -36,7 +36,11 @@ from omnigent.entities.workflow import InvalidWorkflowError, Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    large_session_family_workflow_traversal_enabled,
+)
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import is_proactive_task
 from omnigent.server.routes._auth_helpers import require_user
@@ -81,6 +85,7 @@ from omnigent.server.workflow_telemetry import log_workflow_saved
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    MAX_SESSION_FAMILY_MEMBERS,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
@@ -722,6 +727,10 @@ def create_workflows_router(
         :returns: The session IDs below each run, in order, by the run's ID, and
             each such session's first plan, by session ID.
         """
+        family_cap = conversation_store.max_session_family_members
+        if not large_session_family_workflow_traversal_enabled():
+            family_cap = min(family_cap, MAX_SESSION_FAMILY_MEMBERS)
+
         ends = journal.next_run_starts(plans)
         direct = {
             plan.id: _started_during(started.get(plan.conversation_id, ()), plan.created_at, end)
@@ -732,7 +741,6 @@ def create_workflows_router(
         # Each family gets its own budget, so a page of runs in different
         # families lists every one's runs, as each run's own page does.
         visited: Counter[str] = Counter()
-        family_cap = conversation_store.max_session_family_members
         frontier = [member.id for members in direct.values() for member in members]
         while frontier:
             level = []
