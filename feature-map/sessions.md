@@ -535,6 +535,7 @@ the header menu), and each place is a separate entry point.
   row that adds five more and carries the hidden pins' state; the page holding
   the open space always shows, and each expand starts at five again. The page
   size is fixed; the project folder setting does not change it.
+  **Edit sidebar…** can hide Spaces and its pins; Spaces then stays reachable from **More**.
 - `bulk-actions`: select several rows, then mark as read or unread, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and

@@ -33,7 +33,7 @@ function Rows({ items = ITEMS }: { items?: typeof ITEMS }) {
     <MemoryRouter>
       <PromotedNavCustomization items={ITEMS} hidden={new Set()}>
         {items.map(({ id, label, to }) => (
-          <PromotedNavItemMenu key={id} to={to}>
+          <PromotedNavItemMenu key={id} id={id} to={to}>
             <Link to={to} componentId={`test.${id}`}>
               {label}
             </Link>

@@ -59,6 +59,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
+import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as PullRequestsModule from "@/hooks/usePullRequests";
 import {
   markConversationRead,
@@ -165,10 +166,13 @@ vi.mock("@/hooks/useHosts", () => ({
 
 // Mutation hooks are only invoked on row actions; stub them. useConversations
 // is the data source under test, so it's a controllable mock.
-vi.mock("@/hooks/useConversations", async () => {
+vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
+  const { useAutomationsEnabled } = await importOriginal<typeof ConversationsModule>();
   return {
     ...conversationHooksMock(),
+    // The real gate, which the Automations row and its Edit sidebar entry depend on.
+    useAutomationsEnabled,
     PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     usePinnedConversations: () => {
       const idSet = new Set(pinnedIdsRef.current);
@@ -2376,32 +2380,33 @@ describe("Sidebar Edit sidebar", () => {
     expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
   });
 
-  it("keeps the hidden rows across a remount", () => {
+  it("keeps the hidden rows across a remount, ignoring stored IDs it can't show", () => {
+    // An unknown ID, Workflows (off for this server), and a non-string that coerces to "inbox".
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["no-such-row", "workflows", ["inbox"]]),
+    );
     mockConversations(THREE_TYPE_CONVERSATIONS);
     const first = renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
     const dialog = openEditSidebarFrom(screen.getByTestId("new-chat-button"));
     fireEvent.click(within(dialog).getByRole("switch", { name: "Automations" }));
     first.unmount();
 
     renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
     expect(screen.queryByTestId("scheduled-tasks-nav")).toBeNull();
-    expect(within(openMoreMenu()).getByRole("menuitem", { name: "Automations" })).toHaveAttribute(
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    const menu = openMoreMenu();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Automations", "Edit sidebar…"]);
+    expect(within(menu).getByRole("menuitem", { name: "Automations" })).toHaveAttribute(
       "href",
       "/tasks",
     );
-  });
-
-  it("ignores stored IDs of rows that are unknown or unavailable", () => {
-    localStorage.setItem(
-      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
-      JSON.stringify(["no-such-row", "workflows", 7]),
-    );
-    mockConversations(THREE_TYPE_CONVERSATIONS);
-    // Workflows is off for this server, so its stored hide changes nothing on screen.
-    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
-
-    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
-    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
   });
 
   it.each([
@@ -2457,6 +2462,17 @@ describe("Sidebar Edit sidebar", () => {
     let dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.getByTestId("scheduled-tasks-nav")).toHaveFocus());
+
+    // Hiding the source row and showing it again re-creates it; focus still finds the row.
+    dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(screen.queryByTestId("inbox-button")).toBeNull();
+    expect(screen.getByTestId("sidebar-more-nav")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("inbox-button")).toHaveFocus());
 
     dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
     fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));

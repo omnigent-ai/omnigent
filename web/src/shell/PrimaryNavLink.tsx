@@ -19,6 +19,8 @@ export interface PrimaryNavLinkDisclosure {
 }
 
 export interface PrimaryNavLinkProps {
+  /** The row's promoted-nav ID, which Edit sidebar stores to hide it. */
+  navItemId: string;
   to: string;
   label: string;
   icon: LucideIcon;
@@ -36,6 +38,7 @@ export interface PrimaryNavLinkProps {
 }
 
 export function PrimaryNavLink({
+  navItemId,
   to,
   label,
   icon: Icon,
@@ -75,7 +78,7 @@ export function PrimaryNavLink({
       }
     : undefined;
   return (
-    <PromotedNavItemMenu to={to}>
+    <PromotedNavItemMenu id={navItemId} to={to}>
       <Button
         asChild
         variant="ghost"

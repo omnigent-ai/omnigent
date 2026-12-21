@@ -69,6 +69,7 @@ export function ExtensionPrimaryNavigation({
   return entries.map((entry) => (
     <PrimaryNavLink
       key={entry.navigationId}
+      navItemId={entry.id}
       to={entry.to}
       label={entry.label}
       icon={entry.icon}

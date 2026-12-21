@@ -351,6 +351,7 @@ function SpacesNavRow({
   return (
     <div className="relative">
       <PrimaryNavLink
+        navItemId="spaces"
         to={SPACES_PATH}
         label="Spaces"
         icon={SPACES_ICON}

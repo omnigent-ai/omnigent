@@ -2030,7 +2030,7 @@ function SidebarImpl({
             tab; onNavClick still closes the sidebar on a plain mobile tap. */}
               <PromotedNavCustomization items={promotedNavItems} hidden={hiddenNavItems}>
                 {isNavItemShown("new-session") && (
-                  <PromotedNavItemMenu to="/">
+                  <PromotedNavItemMenu id="new-session" to="/">
                     <Button
                       asChild
                       className={cn(
@@ -2065,7 +2065,7 @@ function SidebarImpl({
                 )}
                 {/* Keep Scheduled in the primary nav group with the same row treatment as New session. */}
                 {automationsEnabled && isNavItemShown("automations") && (
-                  <PromotedNavItemMenu to="/tasks">
+                  <PromotedNavItemMenu id="automations" to="/tasks">
                     <Button
                       asChild
                       className={cn(
@@ -2095,7 +2095,7 @@ function SidebarImpl({
                   </PromotedNavItemMenu>
                 )}
                 {workflowsPageEnabled && isNavItemShown("workflows") && (
-                  <PromotedNavItemMenu to="/workflows">
+                  <PromotedNavItemMenu id="workflows" to="/workflows">
                     <Button
                       asChild
                       className={cn(
@@ -2122,7 +2122,7 @@ function SidebarImpl({
                   </PromotedNavItemMenu>
                 )}
                 {isNavItemShown("inbox") && (
-                  <PromotedNavItemMenu to="/inbox">
+                  <PromotedNavItemMenu id="inbox" to="/inbox">
                     <Button
                       asChild
                       variant="ghost"
@@ -2156,6 +2156,7 @@ function SidebarImpl({
                 />
                 {canvasEnabled && isNavItemShown("canvas") && (
                   <PrimaryNavLink
+                    navItemId="canvas"
                     to={navDestinations.canvas.to}
                     label="Canvas"
                     icon={LayoutDashboardIcon}
@@ -2171,7 +2172,7 @@ function SidebarImpl({
                   hidden={hiddenNavItems}
                 />
                 {usagePageEnabled && isNavItemShown("usage") && (
-                  <PromotedNavItemMenu to={navDestinations.usage.to}>
+                  <PromotedNavItemMenu id="usage" to={navDestinations.usage.to}>
                     <Button
                       asChild
                       variant="ghost"
