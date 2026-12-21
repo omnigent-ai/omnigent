@@ -62,6 +62,7 @@ class Feature(StrEnum):
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
+    TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -359,6 +360,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_IDENTITY_RETRIES,
+        description=(
+            "Fire a one-time timer again after a jittered, growing wait, for up to 30 minutes "
+            "after it was due, when the database scheduler couldn't act as its owner for a "
+            "reason other than revocation. Off, such a firing fails as before. Safe beside "
+            "older database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

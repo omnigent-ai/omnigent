@@ -4447,6 +4447,12 @@ async def _timer_session_problem(
     return None
 
 
+def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
+    """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_IDENTITY_RETRIES)
+
+
 def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
     """When a one-shot timer fires again after its owner couldn't be acted for, or ``None``.
 
@@ -4630,8 +4636,12 @@ class ClaimedRunExecutor:
                     "scheduled fire: could not act as the owner of task %s", task.id, exc_info=True
                 )
                 # No wake went out, and a lost one-shot timer can't be set again, so retry it.
+                # Off with ``timer_identity_retries``: the firing fails as before. A
+                # deployment's gate may read a remote flag service, so it's read off the loop.
                 retry_at = _timer_identity_retry_at(task, self._now())
-                if retry_at is not None:
+                if retry_at is not None and await asyncio.to_thread(
+                    _timer_identity_retries_enabled, self._deps
+                ):
                     await recorder.defer_timer_firing(
                         retry_at,
                         error="Could not act as the timer's owner; the firing tries again.",
