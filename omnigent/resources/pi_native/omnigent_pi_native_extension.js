@@ -2409,6 +2409,13 @@ module.exports = function (pi) {
     },
   });
 
+  // Pi checks saved decisions and settings, then prompts on this same context.
+  // Wrapping it moves only that remaining prompt into chat.
+  pi.on("project_trust", (_event, ctx) => {
+    wrapExtensionUi(ctx, config);
+    return { trusted: "undecided" };
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     rememberContext(ctx);
     restoreCumulativeUsage();
