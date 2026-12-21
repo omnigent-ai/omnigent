@@ -4289,6 +4289,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Targets the session the command posted to: a backgrounded
         // conversation must still roll its echo back, and settling the VISIBLE
         // one would clobber an unrelated chat.
+        // A denied skill never ran, so its quoted draft goes back to its own composer.
+        if (opts?.replyDraft) restoreQuotedSkillDraft(sessionId, opts.replyDraft);
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -4331,12 +4333,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
-      // A quoted draft comes back only when the server refused it; an unanswered POST may have run.
-      const refused = err instanceof ApiError && err.code !== null;
-      if (opts?.replyDraft && refused && failTarget !== null) {
-        const replyDraft = opts.replyDraft;
-        const text = serializeReplyDraft(replyDraft);
-        failSet({ failedSendDraft: { conversationId: failTarget, text, files: [], replyDraft } });
+      // A quoted draft comes back only when the error proves the runner never got it: an
+      // unanswered POST, or a coded 5xx such as `runner_unavailable`, may have run the skill.
+      if (opts?.replyDraft && provesNotDelivered(err) && failTarget !== null) {
+        restoreQuotedSkillDraft(failTarget, opts.replyDraft);
       }
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
@@ -6010,6 +6010,12 @@ function setterFor(conversationId: string | null): Setter {
   const entry = conversationRegistry.peek(conversationId);
   if (entry === undefined) return () => {};
   return entrySetter(entry);
+}
+
+/** Hand a quoted skill that never ran back to the composer of the session it was sent to. */
+function restoreQuotedSkillDraft(conversationId: string, replyDraft: StoredReplyDraft): void {
+  const text = serializeReplyDraft(replyDraft);
+  setterFor(conversationId)({ failedSendDraft: { conversationId, text, files: [], replyDraft } });
 }
 
 /**

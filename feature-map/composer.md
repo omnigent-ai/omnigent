@@ -203,8 +203,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `/side`, which creates the side chat with the quotes as its question. A skill
   or other command sent to the harness leads the message, followed by the quotes
   and the text around them. A skill that can't be sent yet, such as while the
-  host reconnects, stays in the composer. If the server refuses a quoted skill,
-  its draft returns with the quotes. Unknown slash text, or a command in a draft
+  host reconnects, stays in the composer. If a policy denies a quoted skill, or
+  the server refuses it before forwarding it, its draft returns with the quotes;
+  after a lost runner it may have run, so it doesn't. Unknown slash text, or a command in a draft
   that also carries attachments, mentions or review comments, keeps its place
   after the quotes.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`

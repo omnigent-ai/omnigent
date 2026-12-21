@@ -207,7 +207,7 @@ describe("chatStore — sendSlashCommand", () => {
     expect(state.sessionStatus).toBe("running");
   });
 
-  it("rolls back a denied slash command on the conversation that sent it", async () => {
+  it("rolls back a denied slash command and returns its quoted draft on the conversation that sent it", async () => {
     // The converse of the test above: settling must be routed, not skipped. The
     // denial has to land on the sending conversation even once it is
     // backgrounded, or its echo hangs there forever with nothing to pop it (a
@@ -226,7 +226,14 @@ describe("chatStore — sendSlashCommand", () => {
     });
 
     await useChatStore.getState().switchTo("conv_slash_bg");
-    const sending = useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/grill-me review this",
+    };
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("grill-me", "review this", "agent_xyz", { replyDraft });
     await tick();
     expect(conversationRegistry.peek("conv_slash_bg")!.getState().pendingUserMessages).toHaveLength(
       1,
@@ -241,18 +248,33 @@ describe("chatStore — sendSlashCommand", () => {
     expect(sender.pendingUserMessages).toEqual([]);
     expect(sender.status).toBe("idle");
     expect(sender.sessionStatus).toBe("idle");
+    // A denied skill never ran, so its quoted draft goes back to the sender's composer...
+    expect(sender.failedSendDraft).toEqual({
+      conversationId: "conv_slash_bg",
+      text: serializeReplyDraft(replyDraft),
+      files: [],
+      replyDraft,
+    });
     // ...without disturbing the conversation now on screen.
     expect(useChatStore.getState().conversationId).toBe("conv_slash_other");
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
   });
 
   it.each([
     [
       "returns its quoted draft when the server refuses it",
-      { error: { code: "runner_unavailable" } },
+      { error: { code: "invalid_request" } },
+      400,
       true,
     ],
-    ["withholds its quoted draft when delivery is unknown", { error: "boom" }, false],
-  ])("rolls back a failed slash command and %s", async (_case, errorBody, restored) => {
+    [
+      "withholds its quoted draft when a lost runner may have run it",
+      { error: { code: "runner_unavailable" } },
+      503,
+      false,
+    ],
+    ["withholds its quoted draft when delivery is unknown", { error: "boom" }, 500, false],
+  ])("rolls back a failed slash command and %s", async (_case, errorBody, status, restored) => {
     // Same for a thrown POST: the old code skipped the rollback entirely once
     // the sender was backgrounded, stranding the echo and leaving `status`
     // pinned at "streaming" for that conversation.
@@ -263,7 +285,7 @@ describe("chatStore — sendSlashCommand", () => {
       const url = String(input);
       if (url.endsWith("/v1/sessions/conv_slash_fail/events")) {
         return new Promise<Response>((resolve) => {
-          rejectPost = () => resolve(mockResponse(errorBody, { ok: false, status: 500 }));
+          rejectPost = () => resolve(mockResponse(errorBody, { ok: false, status }));
         });
       }
       return defaultFetchHandler(input, init);

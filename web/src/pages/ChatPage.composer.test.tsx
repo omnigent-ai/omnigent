@@ -2390,6 +2390,35 @@ describe("Composer slash-command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("clears only a quoted /loop's text when it is sent from an earlier field", async () => {
+    const { sessionHarness } = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState({ sessionHarness }));
+    // The quoted draft is saved per session; later tests reuse this session.
+    onTestFinished(clearSessionDrafts);
+    useChatStore.setState({ sessionHarness: "claude-sdk" });
+    const stopLoop = vi.spyOn(sessionTimersApi, "stopSessionLoop").mockResolvedValue("st_old");
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps({ isNativeWrapper: false });
+    render(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...savesTimers }}>
+        <Composer {...props} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.change(textarea(), { target: { value: "My context" } });
+    act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+    fireEvent.change(textarea(), { target: { value: "/loop stop" } });
+    const earlier = screen.getByLabelText("Reply text before quote 1");
+    act(() => earlier.focus());
+    fireEvent.keyDown(earlier, { key: "Enter" });
+
+    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(earlier).toHaveValue("My context");
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Use the filler pattern");
+    expect(textarea()).toHaveValue("");
+  });
+
   it.each(["delivered", "refused"] as const)(
     "/loop stop waits for the save, not the first prompt (%s)",
     async (outcome) => {

@@ -3969,7 +3969,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         const typed = `${cmd} ${arg}`;
         const commandToken = Symbol();
