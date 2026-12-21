@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import { MAX_SANDBOX_WORKSPACE_LENGTH } from "@/lib/sandboxRepositories";
 import {
   readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
@@ -1824,9 +1825,38 @@ describe("ProjectSettingsDialog", () => {
       expect(screen.queryByTestId("project-settings-repo-picker")).toBeNull();
     });
 
-    it.each([false, true])(
-      "ignores hidden pending text and keeps repository drafts across host switches (selected: %s)",
-      async (selected) => {
+    it.each([
+      {
+        scenario: "pending URL",
+        selected: false,
+        pendingUrl: "unfinished",
+        branch: "",
+        repository: undefined,
+      },
+      {
+        scenario: "selected repository with pending URL",
+        selected: true,
+        pendingUrl: "unfinished",
+        branch: "",
+        repository: { url: repoUrl, branch: "dev" },
+      },
+      {
+        scenario: "invalid selected branch",
+        selected: true,
+        pendingUrl: "",
+        branch: "bad branch",
+        repository: { url: repoUrl, branch: "dev" },
+      },
+      {
+        scenario: "overlength repository and branch",
+        selected: true,
+        pendingUrl: "",
+        branch: "x".repeat(MAX_SANDBOX_WORKSPACE_LENGTH),
+        repository: undefined,
+      },
+    ])(
+      "ignores hidden repository edits and keeps drafts across host switches ($scenario)",
+      async ({ selected, pendingUrl, branch, repository }) => {
         factoryEnabledMock.value = true;
         serverInfoMock.value = {
           ...serverInfoMock.value,
@@ -1834,11 +1864,21 @@ describe("ProjectSettingsDialog", () => {
           sandbox_provider: "modal",
           enabled_connections: ["github"],
         };
-        await openSettings({ host_id: "__sandbox__" });
-        fireEvent.change(screen.getByLabelText("Repository URL"), {
-          target: { value: "unfinished" },
+        const { onOpenChange } = await openSettings({
+          host_id: "__sandbox__",
+          ...(repository ? { repository } : {}),
         });
-        if (selected) {
+        if (repository)
+          fireEvent.click(screen.getByRole("button", { name: "Remove example-repo" }));
+        fireEvent.change(screen.getByLabelText("Repository URL"), {
+          target: { value: pendingUrl || repoUrl },
+        });
+        if (branch) {
+          fireEvent.click(screen.getByTestId("project-settings-repo-add"));
+          fireEvent.change(screen.getByLabelText("Branch for example-repo"), {
+            target: { value: branch },
+          });
+        } else if (selected) {
           fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
           fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
         }
@@ -1846,11 +1886,15 @@ describe("ProjectSettingsDialog", () => {
         expect(screen.queryByLabelText("Repository URL")).toBeNull();
         expect(screen.getByTestId("project-settings-workspace")).toBeVisible();
         chooseHost("Modal Sandbox");
-        expect(screen.getByLabelText("Repository URL")).toHaveValue("unfinished");
-        if (selected)
-          expect(
-            screen.getByRole("button", { name: "Remove example-org/other-repo" }),
-          ).toBeVisible();
+        if (branch) {
+          expect(screen.getByLabelText("Branch for example-repo")).toHaveValue(branch);
+        } else {
+          expect(screen.getByLabelText("Repository URL")).toHaveValue(pendingUrl);
+          if (selected)
+            expect(
+              screen.getByRole("button", { name: "Remove example-org/other-repo" }),
+            ).toBeVisible();
+        }
         chooseHost("Laptop");
         fireEvent.click(screen.getByText("Browse…"));
         fireEvent.click(screen.getByText("pick dir"));
@@ -1859,11 +1903,11 @@ describe("ProjectSettingsDialog", () => {
           expect(projectPatch).toHaveBeenCalledWith("p_1", {
             host_id: "h1",
             workspace: "/picked/dir",
-            ...(selected
-              ? { repository: { url: "https://github.com/example-org/other-repo" } }
-              : {}),
+            ...(repository ? { repository } : {}),
           }),
         );
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(screen.queryByRole("alert")).toBeNull();
       },
     );
 

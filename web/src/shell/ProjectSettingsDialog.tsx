@@ -277,7 +277,7 @@ export function ProjectSettingsDialog({
       !open ||
       placementChanged ||
       modeEdited ||
-      repositoryChanged ||
+      (repositoryVisible && repositoryChanged) ||
       useWorktree !== (seeded.use_worktree ?? readAlwaysUseWorktree()) ||
       baseBranch !== (seeded.base_branch ?? "") ||
       agentId !== (seeded.agent_id ?? null) ||
@@ -347,7 +347,7 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
-    if (factoryEnabled && repositoryEdited) {
+    if (factoryEnabled && repositoryVisible && repositoryEdited) {
       if (freeFormRepositoryVisible && repositories.length > 0 && pendingRepoUrl.trim() !== "") {
         setRepositoryProblem(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
