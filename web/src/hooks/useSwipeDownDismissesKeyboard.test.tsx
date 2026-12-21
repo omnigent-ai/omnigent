@@ -1,3 +1,4 @@
+// Guards dragging the chat transcript down to close the phone keyboard, web swipe and iOS native.
 import { cleanup, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -248,6 +249,16 @@ describe("useSwipeDownDismissesKeyboard", () => {
 
     await openKeyboard();
     unmount();
+    expect(drag(scroller, { dy: 60 }).some((move) => move.defaultPrevented)).toBe(false);
+    expect(document.activeElement).toBe(composer);
+
+    // A focus change queued just before teardown must not reattach the listeners.
+    composer.blur();
+    await settleFocus();
+    const late = renderSwipe();
+    composer.focus();
+    late.unmount();
+    await settleFocus();
     expect(drag(scroller, { dy: 60 }).some((move) => move.defaultPrevented)).toBe(false);
     expect(document.activeElement).toBe(composer);
   });

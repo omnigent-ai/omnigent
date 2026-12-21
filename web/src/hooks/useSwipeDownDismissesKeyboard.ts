@@ -233,8 +233,11 @@ export function useSwipeDownDismissesKeyboard(scrollEl: HTMLElement | null): voi
       scrollEl.removeEventListener("touchcancel", onTouchEnd);
     };
 
+    // A focus change queued before cleanup must not reattach the listeners after it.
+    let disposed = false;
     // Listen only while the keyboard is open; a dismissing swipe keeps its listeners until the finger lifts.
     const sync = () => {
+      if (disposed) return;
       const open = isSoftKeyboardOpen();
       if (open && !attached) attach();
       else if (!open && attached && phase !== "dismissing") detach();
@@ -248,6 +251,7 @@ export function useSwipeDownDismissesKeyboard(scrollEl: HTMLElement | null): voi
     document.addEventListener("focusout", scheduleSync);
     window.visualViewport?.addEventListener("resize", sync);
     return () => {
+      disposed = true;
       unsubscribeNative();
       document.removeEventListener("focusin", scheduleSync);
       document.removeEventListener("focusout", scheduleSync);
