@@ -52,6 +52,8 @@ function duplicateProjectMessage(): string {
   return friendlyProjectError(new Error("already exists"));
 }
 
+const FACTORY_OFF_MESSAGE = "The project was created, but Factory is off, so no Lead was started.";
+
 const ONE_REPOSITORY_MESSAGE =
   "A project works in one repository. Keep one in the sandbox's repositories to create it.";
 
@@ -131,8 +133,14 @@ export function useHomeProject({
   };
 
   const handOff = ({ project, factory, leadSessionId }: CreatedFactoryProject, brief: string) => {
-    if (factory) queueProjectSetup(project.id, { leadSessionId: leadSessionId ?? null, brief });
     createdFolder.current = null;
+    // Factory turned off during the create: no Lead has the brief, so keep it for a retry.
+    if (!factory) {
+      setPhase(null);
+      setSavedProject(project);
+      return setError({ message: FACTORY_OFF_MESSAGE, retryable: true });
+    }
+    queueProjectSetup(project.id, { leadSessionId: leadSessionId ?? null, brief });
     // The Lead's page replaces the composer, which says "Starting Lead…" until then.
     setPhase("starting");
     onCreated(project);

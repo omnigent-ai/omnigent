@@ -3540,10 +3540,12 @@ function NewChatLandingContent({
   const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
   const showNewSessionHome = isPlainNewSession && !isMobileViewport;
   // The starter cards lead into Factory setup: a card names a project Send creates.
+  // Factory must be on for this viewer, not only somewhere on the server.
   const showFactoryIdeas =
     showNewSessionHome &&
     info !== "loading" &&
     info.factory_available === true &&
+    isFeatureEnabled(info, "factory") &&
     isFeatureEnabled(info, "factory_home_ideas");
   const homeProject = useHomeProject({
     projects: projectList ?? [],
@@ -5158,7 +5160,7 @@ function NewChatLandingContent({
             ? {
                 ...option,
                 disabled: true,
-                description: "Not available in Factory projects, which keep approvals on",
+                description: "Not available in Factory projects, which don’t skip approvals",
               }
             : option,
         );
@@ -6485,7 +6487,7 @@ function NewChatLandingContent({
           field: "other",
           message: sandboxSelected
             ? "A sandboxed project can’t open the files you tagged. Remove the file tags to continue."
-            : "A new project folder doesn’t have the files you tagged. Remove the file tags, or keep the current folder.",
+            : "A new project folder doesn’t have the files you tagged. Remove the file tags, or use the current folder.",
         };
       }
     }
@@ -7958,6 +7960,7 @@ function NewChatLandingContent({
               }
             }}
             rememberedProfileId={rememberedSandboxProfileId}
+            disabled={homeProjectSaved}
           />
         </ComposerWorkspaceBar>
       )}

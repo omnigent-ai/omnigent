@@ -286,7 +286,7 @@ async function submitWhenReady() {
 
 function showFactoryIdeas(): void {
   serverInfo.factory_available = true;
-  serverInfo.features = { factory_home_ideas: true };
+  serverInfo.features = { factory: true, factory_home_ideas: true };
 }
 
 describe("embedded prompt link", () => {
@@ -319,6 +319,7 @@ describe("embedded prompt link", () => {
 
   it("hides the Factory starter cards while factory_home_ideas is off", () => {
     serverInfo.factory_available = true;
+    serverInfo.features = { factory: true };
     renderLanding();
     expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
     expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();

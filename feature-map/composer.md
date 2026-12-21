@@ -767,7 +767,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 **New-session composer** (landing page, or New session):
 
 - Open the full-page New session with no project: the brand logo sits above a
-  time-of-day greeting. With Factory available and `factory_home_ideas` on
+  time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
   (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
@@ -779,11 +779,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
   start (Pi, or Cursor without Ask, Plan or Auto-review) gets a note and a
-  disabled Create. File tags work only when the project keeps the current
+  disabled Create. File tags work only when the project uses the current
   folder. Create makes the folder and project, then opens its Lead with the
-  prompt and tags. A failed create keeps the prompt and offers **Try again**;
-  once the project is saved, its settings, card and ✕ stay locked until the
-  retry. ✕ leaves project mode, keeps the prompt and restores the replaced mode
+  prompt and tags. A failed create, or one that finds Factory off, keeps the
+  prompt and offers **Try again**; once the project is saved, its settings,
+  card and ✕ stay locked until the retry. ✕ leaves project mode, keeps the
+  prompt and restores the replaced mode
   (`starter card project mode` in `web/src/shell/NewChatDialog.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).

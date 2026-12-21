@@ -1600,10 +1600,10 @@ it.each([false, undefined])("explains unavailable nested-agent links (%s)", (cap
   expect(screen.queryByTestId("new-chat-landing-submit")).toBeNull();
 });
 
-// Factory is available and the homepage starter cards are switched on.
+// Factory is on for this viewer and the homepage starter cards are switched on.
 const FACTORY_IDEAS_INFO: Partial<ServerInfo> = {
   factory_available: true,
-  features: { codex_plan_at_launch: true, factory_home_ideas: true },
+  features: { codex_plan_at_launch: true, factory: true, factory_home_ideas: true },
 };
 
 function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
@@ -15274,7 +15274,9 @@ describe("starter card project mode", () => {
     openPermissions();
     const bypass = screen.getByTestId("new-chat-landing-permission-option-bypassPermissions");
     expect(bypass).toHaveAttribute("data-disabled");
-    expect(bypass).toHaveTextContent("Not available in Factory projects, which keep approvals on");
+    expect(bypass).toHaveTextContent(
+      "Not available in Factory projects, which don’t skip approvals",
+    );
     fireEvent.click(screen.getByTestId("new-chat-landing-permission-option-acceptEdits"));
     expect(screen.getByTestId("home-project-note")).not.toHaveTextContent("instead of");
   });
@@ -15408,7 +15410,7 @@ describe("starter card project mode", () => {
     expect(submit).toBeDisabled();
     fireEvent.pointerDown(submit.parentElement!, { pointerType: "mouse", button: 0 });
     expect(await screen.findByTestId("new-chat-landing-submit-error-tooltip")).toHaveTextContent(
-      "A new project folder doesn’t have the files you tagged. Remove the file tags, or keep the current folder.",
+      "A new project folder doesn’t have the files you tagged. Remove the file tags, or use the current folder.",
     );
 
     fireEvent.pointerDown(screen.getByTestId("home-project-folder"), { button: 0 });
@@ -15530,5 +15532,47 @@ describe("starter card project mode", () => {
     await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
     expect(factoryProject.enableFactory).toHaveBeenCalledWith(CREATED, expect.anything());
     expect(factoryProject.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])(
+    "offers no cards to a viewer whose Factory is off (project modes saved: %s)",
+    async (modesSaved) => {
+      const info = { ...FACTORY_IDEAS_INFO, factory_project_permission_modes: modesSaved };
+      const { rerenderWith } = renderLanding(info);
+      await screen.findByRole("button", { name: CARD });
+      // The server offers Factory, but this viewer's flag is off.
+      rerenderWith({ ...info, features: { ...info.features, factory: false } });
+      await waitFor(() => expect(screen.queryByRole("button", { name: CARD })).toBeNull());
+    },
+  );
+
+  it("keeps the prompt for Try again when the project is created without Factory", async () => {
+    factoryProject.create.mockResolvedValueOnce({ project: CREATED, factory: false });
+    factoryProject.enableFactory.mockResolvedValueOnce({
+      project: CREATED,
+      factory: true,
+      leadSessionId: "lead_1",
+    });
+    const prompt = await chooseCard();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    expect(await screen.findByTestId("home-project-error")).toHaveTextContent(
+      "The project was created, but Factory is off, so no Lead was started. Your prompt is kept.",
+    );
+    expect(factoryProject.queueSetup).not.toHaveBeenCalled();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
+    const leadPath = projectLeadHomePath("Codebase migration", "proj_1");
+    expect(screen.getByTestId("landing-location")).not.toHaveTextContent(leadPath);
+    // Try again only sets up Factory for the saved project, then briefs its Lead.
+    fireEvent.click(screen.getByTestId("home-project-retry"));
+    await waitFor(() =>
+      expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
+        leadSessionId: "lead_1",
+        brief: prompt,
+      }),
+    );
+    expect(factoryProject.enableFactory).toHaveBeenCalledWith(CREATED, expect.anything());
+    expect(factoryProject.create).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByTestId("landing-location")).toHaveTextContent(leadPath));
   });
 });
