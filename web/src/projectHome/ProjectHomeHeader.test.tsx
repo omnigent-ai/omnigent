@@ -18,7 +18,12 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
-import { useProjects, useRenameProject, type Conversation } from "@/hooks/useConversations";
+import {
+  useProjects,
+  useRenameProject,
+  type Conversation,
+  type ProjectSummary,
+} from "@/hooks/useConversations";
 import type * as AvailableAgentsModule from "@/hooks/useAvailableAgents";
 import type * as SidebarDataModule from "@/hooks/useSidebarData";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
@@ -755,6 +760,114 @@ describe("ProjectHomeTitle", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: "Support" })).toBeEnabled());
       expect(screen.getByTestId("location").textContent).toBe("/projects/Support");
     });
+
+    it.each([false, true])(
+      "keeps a saved title rename after a refused sidebar attempt (stale replay: %s)",
+      async (staleReplay) => {
+        resetLandingDraft();
+        localStorage.clear();
+        const state = serveProject({ boardTickets: true });
+        mocks.realFactoryProject = true;
+        let finishRefile!: () => void;
+        state.refileGate = new Promise<void>((resolve) => {
+          finishRefile = resolve;
+        });
+        const client = renderTitle({
+          factoryAvailable: true,
+          showBoard: true,
+          showConsumers: true,
+          initialEntry: "/projects/Payments?filter=unread",
+          destination: "/projects/Billing?filter=unread",
+        });
+        expect(await screen.findByText("Existing Factory ticket")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Payments" }));
+        const input = screen.getByRole("textbox", { name: "Project name" });
+        fireEvent.change(input, { target: { value: "Billing" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+        await waitFor(() => expect(state.refiling).toBe(true));
+        state.projectsError = true;
+        state.renameError = true;
+        const { result } = renderHook(() => useRenameProject(), {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={client}>{children}</QueryClientProvider>
+          ),
+        });
+        await act(async () => {
+          await expect(
+            result.current.mutateAsync({ id: "project-1", oldName: "Payments", newName: "Taken" }),
+          ).rejects.toThrow("Name is already in use");
+        });
+        expect(state.name).toBe("Billing");
+        await waitFor(() => expect(client.getQueryState(["projects"])?.status).toBe("error"));
+        let replayStaleList = staleReplay;
+        // Replay a stale list update after the saved name is published.
+        const unsubscribe = client.getQueryCache().subscribe(() => {
+          if (!replayStaleList) return;
+          const projects = client.getQueryData<ProjectSummary[]>(["projects"]);
+          if (
+            !projects ||
+            projects.find((project) => project.id === "project-1")?.name !== "Billing"
+          )
+            return;
+          replayStaleList = false;
+          client.setQueryData(
+            ["projects"],
+            projects.map((project) =>
+              project.id === "project-1" ? { ...project, name: "Payments" } : project,
+            ),
+          );
+          void client.invalidateQueries({ queryKey: ["projects"], refetchType: "none" });
+        });
+        await act(async () => finishRefile());
+        await waitFor(() =>
+          expect(client.getMutationCache().getAll()[0]?.state.status).toBe("success"),
+        );
+        await waitFor(() => expect(client.getQueryState(["projects"])?.status).toBe("error"));
+        await act(async () => {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+        unsubscribe();
+        const cachedName = staleReplay ? "Payments" : "Billing";
+        expect(client.getQueryData(["projects"])).toEqual([{ id: "project-1", name: cachedName }]);
+        if (staleReplay) {
+          expect(screen.getByTestId("location").textContent).toBe(
+            "/projects/Payments?filter=unread",
+          );
+          expect(screen.getByRole("button", { name: /^(Payments|Billing)$/ })).toBeDisabled();
+        }
+        expect(screen.getByText("Existing Factory ticket")).toBeInTheDocument();
+        state.projectsError = false;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: ["projects"] });
+        });
+        await waitFor(() =>
+          expect(screen.getByTestId("location").textContent).toBe(
+            "/projects/Billing?filter=unread",
+          ),
+        );
+        expect(await screen.findByText("Existing Factory ticket")).toBeInTheDocument();
+        fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+          target: { value: "Start after recovery" },
+        });
+        fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+        await waitFor(() => expect(state.createdSessions).toHaveLength(1));
+        expect(state.createdSessions[0]?.project_id).toBe("project-1");
+        expect(state.createdSessions[0]?.labels?.omni_project).toBeUndefined();
+        expect(state.writes).not.toContain("POST /v1/projects");
+        await waitFor(() =>
+          expect(screen.getByTestId("location").textContent).toBe("/c/created-session"),
+        );
+        fireEvent.click(screen.getByRole("link", { name: "Navigate elsewhere" }));
+        await waitFor(() =>
+          expect(screen.getByTestId("location").textContent).toBe(
+            "/projects/Billing?filter=unread",
+          ),
+        );
+        expect(await screen.findByText("Existing Factory ticket")).toBeInTheDocument();
+      },
+    );
 
     it("waits for every member move and the settled list before deciding partial navigation", async () => {
       const sessions: Conversation[] = [

@@ -124,6 +124,7 @@ export function useProjectHomeConfig(projectName: string, enabled = true) {
     isSuccess: projectsLoaded,
     isFetching: projectsFetching,
     isError: projectsFailed,
+    isStale: projectsStale,
   } = useProjects({
     enabled,
     subscribed: enabled,
@@ -142,6 +143,7 @@ export function useProjectHomeConfig(projectName: string, enabled = true) {
     projects,
     projectsFetching,
     projectsFailed,
+    projectsStale,
     projectId,
     projectName: project?.name ?? projectName,
     config,
@@ -157,6 +159,7 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
     projects,
     projectsFetching,
     projectsFailed,
+    projectsStale,
     projectId,
     projectName,
     config,
@@ -213,6 +216,9 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
       !savedRename ||
       !target ||
       latestRename.navigationHandled.current ||
+      (latestRename.status === "success" &&
+        currentName === target.oldName &&
+        (projectsFailed || projectsStale)) ||
       (latestRename.error instanceof ProjectMembersNotMovedError && projectsFetching) ||
       (!savedNameInCache && ((!projectsLoaded && !projectsFailed) || projectsFetching))
     )
@@ -238,6 +244,7 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
     projectsLoaded,
     projectsFetching,
     projectsFailed,
+    projectsStale,
     searchParams,
     location.pathname,
     location.search,

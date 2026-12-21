@@ -3570,8 +3570,9 @@ export const PROJECT_HEADER_RENAME_KEY = ["project-rename", "header"] as const;
 // Consumed navigation stays consumed across title remounts and expires with the mutation.
 const handledProjectRenameNavigation = new WeakMap<object, { current: boolean }>();
 
-// Rename attempts share ordering across mutation instances and member refiling.
-const projectRenameVersions = new Map<string, number>();
+// Attempts keep invocation order; only successful saves can own cache updates.
+let projectRenameAttempt = 0;
+const successfulProjectRenameVersions = new Map<string, number>();
 
 interface ProjectRenameVariables {
   id: string | null;
@@ -3642,22 +3643,23 @@ export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } 
   return useMutation({
     mutationKey,
     mutationFn: async ({ id, oldName, newName }: ProjectRenameVariables) => {
+      projectRenameAttempt += 1;
+      const version = projectRenameAttempt;
       // The target project id: rename the existing row (first-class), or
       // create one on demand (label-only folder being promoted).
       let projectId = id;
-      let version = 0;
       if (projectId !== null) {
-        version = (projectRenameVersions.get(projectId) ?? 0) + 1;
-        projectRenameVersions.set(projectId, version);
         await apiRenameProject(projectId, newName);
       } else {
         projectId = (await apiCreateProject(newName)).id;
-        version = (projectRenameVersions.get(projectId) ?? 0) + 1;
-        projectRenameVersions.set(projectId, version);
       }
       const savedProjectId = projectId;
+      successfulProjectRenameVersions.set(
+        savedProjectId,
+        Math.max(successfulProjectRenameVersions.get(savedProjectId) ?? 0, version),
+      );
       const cacheSavedName = () => {
-        if (projectRenameVersions.get(savedProjectId) !== version) return;
+        if (successfulProjectRenameVersions.get(savedProjectId) !== version) return;
         queryClient.setQueryData<ProjectSummary[]>(["projects"], (projects) =>
           projects?.map((project) =>
             project.id === projectId ? { ...project, name: newName } : project,
