@@ -3803,3 +3803,37 @@ def test_render_listing_default_marker_survives_non_utf8_console(
     out = buffer.getvalue().decode("cp1252")
     assert "anthropic" in out
     assert "* default" in out
+
+
+def test_adding_nexus_preserves_an_existing_provider_and_model_pin(
+    isolated_config, monkeypatch
+) -> None:
+    from omnigent.cli import _save_global_config
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.nexus_auth.nexus_executable", lambda: "/usr/bin/nexus"
+    )
+    monkeypatch.setattr("omnigent.onboarding.nexus_auth.nexus_login", lambda **kwargs: True)
+    monkeypatch.setattr(
+        "omnigent.onboarding.configure_models.nexus_auth_command",
+        lambda: "nexus key export --stored-only",
+    )
+    original = {
+        "kind": "key",
+        "default": ["openai"],
+        "openai": {
+            "base_url": "https://api.fireworks.ai/inference/v1",
+            "auth_command": "false",
+            "models": {"default": "glm-latest"},
+        },
+    }
+    _save_global_config({"providers": {"nexus": original}})
+    stdin = "\n".join(["2", "2", str(_nexus_add_menu_index()), "q", "q"]) + "\n"
+    result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
+    assert result.exit_code == 0, result.output
+    config = _config_yaml(isolated_config)
+    assert config["providers"]["nexus"] == original
+    added = [entry for name, entry in config["providers"].items() if name != "nexus"]
+    assert len(added) == 1
+    assert added[0]["openai"]["models"]["default"] == "auto"
+    assert not added[0].get("default")

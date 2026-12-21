@@ -132,6 +132,11 @@ def check_smart_routing_available(
     :returns: None when routing may proceed.
     :raises click.ClickException: When routing is unavailable, naming why.
     """
+    from omnigent.nexus_auto import host_nexus_auto_map
+
+    nexus = host_nexus_auto_map() or {}
+    if harnesses and all(nexus.get(harness) is True for harness in harnesses):
+        return
     info = _get_json(base_url=base_url, path="/v1/info")
     sources = _routing_sources(info)
     if not (sources["external"] or sources["oss"]):

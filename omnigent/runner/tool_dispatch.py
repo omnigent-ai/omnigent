@@ -2267,6 +2267,11 @@ def _dispatch_model_mismatch(harness: str, model: str) -> str | None:
         except OmnigentError as exc:
             return str(exc)
         return None
+    from omnigent.nexus_auto import nexus_auto_family
+
+    family = nexus_auto_family(config, harness)
+    if family is not None and model in family.models.values():
+        return None
     return model_family_mismatch(harness, model)
 
 

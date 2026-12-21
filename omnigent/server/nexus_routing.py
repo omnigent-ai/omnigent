@@ -1,64 +1,40 @@
-"""Provider-aware Nexus Auto routing for native harnesses.
+"""Nexus routing uses execution-host capability reports, not server credentials."""
 
-Nexus Auto chooses the downstream model after Omnigent chooses a compatible
-harness. Routing here therefore returns the exact ``auto`` model id; it never
-reads credentials or substitutes a concrete Nexus model.
-"""
-
-from __future__ import annotations
-
-import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
 
-_logger = logging.getLogger(__name__)
+from omnigent.nexus_auto import NEXUS_AUTO_HARNESSES, NEXUS_AUTO_MODEL, nexus_auto_family
 
-NEXUS_AUTO_MODEL = "auto"
-NEXUS_BASE_URL = "https://api.fireworks.ai/inference/v1"
-NEXUS_NATIVE_HARNESSES: tuple[str, ...] = ("codex-native", "pi-native")
-
-
-def _is_nexus_auto_provider(entry: Any) -> bool:  # type: ignore[explicit-any]  # ProviderEntry-shaped
-    """Identify a Nexus default without resolving or exposing credentials."""
-    if entry is None or entry.kind not in ("key", "nexus") or entry.name != "nexus":
-        return False
-    family = entry.families.get("openai")
-    return (
-        family is not None
-        and family.base_url == NEXUS_BASE_URL
-        and family.default_model == NEXUS_AUTO_MODEL
-    )
+NEXUS_NATIVE_HARNESSES = NEXUS_AUTO_HARNESSES
 
 
 def nexus_auto_harnesses(
-    installed: Sequence[str],
-    *,
-    config: Mapping[str, Any] | None = None,  # type: ignore[explicit-any]  # parsed config
+    installed: Sequence[str], *, config: Mapping[str, object] | None = None
 ) -> tuple[str, ...]:
-    """Return installed native harnesses whose default provider is Nexus Auto.
-
-    Readiness and binary checks stay with the caller. A provider with no
-    resolvable credential can still qualify here because credential resolution
-    happens at harness launch on the execution host.
-    """
-    from omnigent.inference_config import load_runtime_inference_config
-    from omnigent.onboarding.provider_config import default_provider_for_harness
-
-    runtime_config = load_runtime_inference_config(dict(config) if config is not None else None)
-    eligible: list[str] = []
-    for harness in NEXUS_NATIVE_HARNESSES:
-        if harness not in installed:
-            continue
-        try:
-            provider = default_provider_for_harness(runtime_config, harness)
-        except Exception:  # noqa: BLE001 - invalid defaults stay non-Nexus and fail later
-            _logger.debug("routing: could not read Nexus default for %s", harness, exc_info=True)
-            continue
-        if _is_nexus_auto_provider(provider):
-            eligible.append(harness)
-    return tuple(eligible)
+    """Qualify explicit local configuration; absent configuration fails closed."""
+    if config is None:
+        return ()
+    return tuple(
+        h
+        for h in NEXUS_NATIVE_HARNESSES
+        if h in installed and nexus_auto_family(dict(config), h) is not None
+    )
 
 
-def nexus_launch_model(model_override: str | None) -> str | None:
-    """Use Nexus Auto when unset; never rewrite an explicit override."""
+def host_nexus_candidates(host: object) -> tuple[str, ...]:
+    """Require an execution-host report and exact readiness for each candidate."""
+    from omnigent.server.routes._sessions.common import get_server_host_registry
+
+    registry = get_server_host_registry()
+    host_id = getattr(host, "host_id", None)
+    if registry is None or host_id is None or getattr(host, "status", None) != "online":
+        return ()
+    reported = registry.nexus_auto(host_id) or {}
+    readiness = getattr(host, "configured_harnesses", None) or {}
+    return tuple(
+        h for h in NEXUS_NATIVE_HARNESSES if reported.get(h) is True and readiness.get(h) is True
+    )
+
+
+def nexus_launch_model(model_override: str | None) -> str:
+    """An explicit model always wins over the default."""
     return model_override or NEXUS_AUTO_MODEL

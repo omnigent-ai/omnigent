@@ -218,6 +218,7 @@ class HostHelloFrame:
     runners: list[str] = field(default_factory=list)
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     interactive_shells: list[str] | None = None
     telemetry_opt_out: bool = False
     installation_id: str | None = None
@@ -255,6 +256,7 @@ class HostHarnessReadinessFrame:
 
     configured_harnesses: dict[str, HarnessAvailability]
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
 
 
 @dataclass
@@ -796,6 +798,7 @@ class HostInstallHarnessResultFrame:
     status: str
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     error: str | None = None
 
 
@@ -871,6 +874,7 @@ class HostStoreSecretResultFrame:
     status: str
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     gateway_inference: dict[str, bool] | None = None
+    nexus_auto: dict[str, bool] | None = None
     error: str | None = None
 
 
@@ -1360,6 +1364,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "runners": list(frame.runners),
                 "configured_harnesses": frame.configured_harnesses,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "interactive_shells": frame.interactive_shells,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
@@ -1382,6 +1387,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.HARNESS_READINESS.value,
                 "configured_harnesses": frame.configured_harnesses,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -1595,6 +1601,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "configured_harnesses": frame.configured_harnesses,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "error": frame.error,
             }
         )
@@ -1620,6 +1627,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "configured_harnesses": frame.configured_harnesses,
                 "gateway_inference": frame.gateway_inference,
+                "nexus_auto": frame.nexus_auto,
                 "error": frame.error,
             }
         )
@@ -2242,6 +2250,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         runners=_optional_str_list(msg, "runners"),
         configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         interactive_shells=(
             _optional_str_list(msg, "interactive_shells")
             if msg.get("interactive_shells") is not None
@@ -2269,6 +2278,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
     return HostHarnessReadinessFrame(
         configured_harnesses=configured_harnesses,
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
     )
 
 
@@ -2624,6 +2634,7 @@ def _decode_install_harness_result(msg: _JsonObject) -> HostInstallHarnessResult
         status=_required_str(msg, "status"),
         configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         error=_optional_nullable_str(msg, "error"),
     )
 
@@ -2657,6 +2668,7 @@ def _decode_store_secret_result(msg: _JsonObject) -> HostStoreSecretResultFrame:
         status=_required_str(msg, "status"),
         configured_harnesses=_optional_str_availability_map(msg, "configured_harnesses"),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        nexus_auto=optional_str_bool_map(msg, "nexus_auto"),
         error=_optional_nullable_str(msg, "error"),
     )
 

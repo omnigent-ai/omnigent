@@ -3086,14 +3086,10 @@ def create_app(
         # for a deployment whose sources say a router would answer.
         try:
             from omnigent.runtime._globals import _caps
-            from omnigent.server.nexus_routing import nexus_auto_harnesses
             from omnigent.server.routing_backend import routing_available, routing_sources
 
             smart_routing_enabled = routing_available(_caps)
             smart_routing_sources = routing_sources(_caps)
-            if nexus_auto_harnesses(("codex-native", "pi-native")):
-                smart_routing_enabled = True
-                smart_routing_sources = {key: key == "nexus_auto" for key in smart_routing_sources}
         except ImportError:
             smart_routing_enabled = False
             smart_routing_sources = {"external": False, "oss": False, "nexus_auto": False}

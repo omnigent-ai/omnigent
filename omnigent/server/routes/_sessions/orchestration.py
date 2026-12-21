@@ -6575,6 +6575,8 @@ async def _forward_event_to_runner(
                 session_id=session_id,
                 catalog_session_id=conv.parent_conversation_id,
                 runner_client=runner_client,
+                nexus_harnesses=await _session_nexus_routing_for_store(conv, host_store),
+                nexus_model_override=effective_runner_override,
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_backed,
             )
@@ -6597,6 +6599,13 @@ async def _forward_event_to_runner(
                 )
                 if _updated is not None:
                     conv = _updated
+                if _auto_verdict and _auto_verdict.get("router_source") == "nexus-auto":
+                    await asyncio.to_thread(
+                        conversation_store.set_labels,
+                        session_id,
+                        {"omnigent.routing.nexus_auto": "1"},
+                    )
+                    conv.labels = {**conv.labels, "omnigent.routing.nexus_auto": "1"}
             except (OSError, ValueError):
                 _logger.warning(
                     "auto-harness: failed to persist resolved harness for session=%s",
@@ -6673,6 +6682,9 @@ async def _forward_event_to_runner(
         and not _child_routed_before
         and (effective_runner_override is None or conv.parent_conversation_id is not None)
     )
+    if _should_route and effective_runner_override is not None:
+        if await _session_nexus_candidates_for_store(conv, host_store):
+            _should_route = False
     if _should_route:
         _user_text = _extract_user_text_for_routing(body)
         if _user_text:
@@ -6724,6 +6736,7 @@ async def _forward_event_to_runner(
                     runner_client=runner_client,
                     allowed_family=_child_family,
                     harness_candidates=_child_candidates,
+                    nexus_harnesses=await _session_nexus_routing_for_store(conv, host_store),
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_backed,
                 )
@@ -7484,6 +7497,13 @@ async def _dispatch_session_event_to_runner_impl(
         # pane cannot take must not become ``model_override``, which would
         # disable routing for every later turn and misattribute usage.
         _native_applied_model: str | None = None
+        _native_nexus = (
+            await _session_nexus_candidates_for_store(conv, host_store)
+            if _native_routing_enabled
+            else ()
+        )
+        if _native_nexus and conv.model_override is not None:
+            _native_routing_enabled = False
         if _native_routing_enabled and (
             conv.model_override is None or conv.parent_conversation_id is not None
         ):
@@ -7523,7 +7543,12 @@ async def _dispatch_session_event_to_runner_impl(
                     _user_text,
                     session_id=session_id,
                     runner_client=_native_runner_client,
-                    catalog=await _native_turn_catalog(session_id, conv, _native_runner_client),
+                    catalog=(
+                        None
+                        if _harness in _native_nexus
+                        else await _native_turn_catalog(session_id, conv, _native_runner_client)
+                    ),
+                    nexus_auto=_harness in _native_nexus,
                     gateway_backed=_native_backed,
                     allow_static_fallback=_native_backed,
                 )
@@ -9884,6 +9909,31 @@ async def _session_routing_host(
         return None
 
 
+async def _session_nexus_candidates(request: Request, conv: Conversation) -> tuple[str, ...]:
+    """Use the session's execution host, never the server's inference defaults."""
+    host_store = getattr(request.app.state, "host_store", None)
+    return await _session_nexus_candidates_for_store(conv, host_store)
+
+
+async def _session_nexus_candidates_for_store(
+    conv: Conversation, host_store: HostStore | None
+) -> tuple[str, ...]:
+    """Resolve capabilities using the session's execution-host store."""
+    from omnigent.server.nexus_routing import host_nexus_candidates
+
+    return host_nexus_candidates(await _session_routing_host(conv, host_store))
+
+
+async def _session_nexus_routing_for_store(
+    conv: Conversation, host_store: HostStore | None
+) -> tuple[str, ...] | None:
+    """A known Nexus session cannot fall through to another provider on outage."""
+    candidates = await _session_nexus_candidates_for_store(conv, host_store)
+    if candidates or conv.labels.get("omnigent.routing.nexus_auto") == "1":
+        return candidates
+    return None
+
+
 async def _spawn_gateway_backed(
     request: Request,
     conv: Conversation,
@@ -9998,6 +10048,10 @@ async def _reject_ungatewayed_model_routing(
     if _oss_routing_available():
         return
     host = await _routing_host_for_create(body, request, user_id)
+    from omnigent.server.nexus_routing import host_nexus_candidates
+
+    if harness in host_nexus_candidates(host):
+        return
     if not _ungatewayed_native_harnesses(host, (harness,)):
         return
     raise OmnigentError(_ungatewayed_model_routing_error(harness), code=ErrorCode.INVALID_INPUT)
@@ -10191,6 +10245,8 @@ def _fixed_native_routing_harness(
     if body.model_override is not None:
         return None
     harness = _create_resolved_harness(agent, body.harness_override, agent_cache)
+    if harness == "pi-native":
+        return harness
     return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
 
 
@@ -10299,21 +10355,23 @@ async def _resolve_fixed_native_model_routing(
     :raises HTTPException: 404 if ``host_id`` is unknown, 403 if it belongs
         to another user.
     """
-    from omnigent.server.nexus_routing import NEXUS_AUTO_MODEL, nexus_auto_harnesses
+    from omnigent.server.nexus_routing import NEXUS_AUTO_MODEL, host_nexus_candidates
     from omnigent.server.smart_routing import models_in_family, route_session_harness
 
-    if harness in nexus_auto_harnesses((harness,)):
+    host = await _routing_host_for_create(body, request, user_id)
+    if harness in host_nexus_candidates(host):
         return (
-            NEXUS_AUTO_MODEL,
+            getattr(body, "model_override", None) or NEXUS_AUTO_MODEL,
             {
-                "model": NEXUS_AUTO_MODEL,
+                "model": getattr(body, "model_override", None) or NEXUS_AUTO_MODEL,
                 "rationale": "Nexus Auto selects this pinned harness's model downstream.",
                 "router_source": "nexus-auto",
             },
             None,
         )
 
-    host = await _routing_host_for_create(body, request, user_id)
+    if harness == "pi-native":
+        return None, None, "Pi automatic model routing needs Nexus Auto on its execution host."
     # Off the gateway the built-in judge answers, and the static table's
     # ``databricks-*`` ids are unreachable — the host's pre-launch catalog is the
     # only provider-accurate candidate source.
@@ -10380,7 +10438,7 @@ async def _resolve_native_smart_routing(
     """
     from omnigent.server.nexus_routing import (
         NEXUS_AUTO_MODEL,
-        nexus_auto_harnesses,
+        host_nexus_candidates,
         nexus_launch_model,
     )
     from omnigent.server.smart_routing import (
@@ -10391,30 +10449,9 @@ async def _resolve_native_smart_routing(
     )
 
     host = await _routing_host_for_create(body, request, user_id)
-    # Both arms must be gateway-backed before the WORKSPACE router may choose
-    # between them: an arm off the gateway cannot run its picks, and the pick is
-    # made after the create commits, so there is no safe half-menu. That only
-    # ends the create when the built-in judge is unavailable too — it names
-    # models from each arm's own pre-launch catalog, which every arm can run.
-    ungatewayed = _ungatewayed_native_harnesses(host, AUTO_NATIVE_ROUTING_HARNESSES)
-    if ungatewayed and not _oss_routing_available():
-        return None, None, None, _ungatewayed_auto_routing_error(ungatewayed)
-    backed = not ungatewayed
-    installed = _installed_native_harnesses(host)
-    if not installed:
-        return None, None, None, "No native CLI is installed on this host."
-
-    nexus_candidates = nexus_auto_harnesses(installed)
+    nexus_candidates = host_nexus_candidates(host)
     if nexus_candidates:
-        catalog = await _pre_session_model_catalog(request, host, nexus_candidates)
-        offered: dict[str, list[str]] = {}
-        for candidate in nexus_candidates:
-            candidate_models = catalog.get(candidate, ())
-            offered[candidate] = [
-                model_id
-                for model_id in candidate_models
-                if model_id == NEXUS_AUTO_MODEL or models_in_family(candidate, [model_id])
-            ] or [NEXUS_AUTO_MODEL]
+        offered = {candidate: [NEXUS_AUTO_MODEL] for candidate in nexus_candidates}
         from omnigent.runtime._globals import _caps
         from omnigent.server.routing_backend import backends_from_caps
 
@@ -10432,7 +10469,10 @@ async def _resolve_native_smart_routing(
         model = nexus_launch_model(pinned_model)
         rationale = result.rationale
         if pinned_model not in (None, NEXUS_AUTO_MODEL):
-            rationale = f"{rationale} Model {pinned_model} was pinned explicitly."
+            rationale = rationale.replace(
+                "Nexus Auto selects its model downstream.",
+                f"Nexus model {pinned_model} was pinned explicitly.",
+            )
         native_agent = native_coding_agent_for_harness(result.harness)
         return (
             native_agent.agent_name if native_agent is not None else None,
@@ -10444,6 +10484,32 @@ async def _resolve_native_smart_routing(
             },
             None,
         )
+
+    if host is not None:
+        from omnigent.server.routes._sessions.common import get_server_host_registry
+
+        _nexus_registry = get_server_host_registry()
+        _nexus_report = _nexus_registry.nexus_auto(host.host_id) if _nexus_registry else None
+        if _nexus_report and any(_nexus_report.values()):
+            return (
+                None,
+                None,
+                None,
+                "No eligible Nexus Auto CLI is ready on this host; "
+                "install or sign in to Codex or Pi.",
+            )
+    # Both arms must be gateway-backed before the WORKSPACE router may choose
+    # between them: an arm off the gateway cannot run its picks, and the pick is
+    # made after the create commits, so there is no safe half-menu. That only
+    # ends the create when the built-in judge is unavailable too — it names
+    # models from each arm's own pre-launch catalog, which every arm can run.
+    ungatewayed = _ungatewayed_native_harnesses(host, AUTO_NATIVE_ROUTING_HARNESSES)
+    if ungatewayed and not _oss_routing_available():
+        return None, None, None, _ungatewayed_auto_routing_error(ungatewayed)
+    backed = not ungatewayed
+    installed = _installed_native_harnesses(host)
+    if not installed:
+        return None, None, None, "No native CLI is installed on this host."
 
     # Choosing BETWEEN native panes belongs to the workspace router: its menu is
     # what ranks two CLIs against one task, and the pick is baked into the
@@ -10635,6 +10701,12 @@ async def _create_session_from_existing_agent(
         if _native_smart_routing or _spec_auto_brain
         else await asyncio.to_thread(_fixed_native_routing_harness, body, agent, agent_cache)
     )
+    if _fixed_native_harness == "pi-native":
+        from omnigent.server.nexus_routing import host_nexus_candidates
+
+        _fixed_host = await _routing_host_for_create(body, request, user_id)
+        if "pi-native" not in host_nexus_candidates(_fixed_host):
+            _fixed_native_harness = None
     _fixed_routed_model: str | None = None
     _fixed_routing_verdict: dict[str, Any] | None = None
     _fixed_routing_error: str | None = None
@@ -10800,7 +10872,18 @@ async def _create_session_from_existing_agent(
         harness_override = "auto"
         # Ignore any orchestrator-supplied model; routing picks it. (The spec
         # opt-in never reaches here with a client model, so none is dropped.)
-        model_override = None
+        from omnigent.server.nexus_routing import host_nexus_candidates
+
+        _preserve_nexus_model = body.model_override is not None and (
+            (
+                _force_auto_for_child
+                and _parent_for_routing is not None
+                and _parent_for_routing.labels.get("omnigent.routing.nexus_auto") == "1"
+            )
+            or bool(host_nexus_candidates(await _routing_host_for_create(body, request, user_id)))
+        )
+        if not _preserve_nexus_model:
+            model_override = None
     else:
         harness_override = await asyncio.to_thread(
             _validated_harness_override, body.harness_override, agent
@@ -11118,7 +11201,14 @@ async def _create_session_from_existing_agent(
         from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
 
         initial_labels[AUTO_HARNESS_LABEL_KEY] = "1"
+        if (
+            _native_routing_verdict
+            and _native_routing_verdict.get("router_source") == "nexus-auto"
+        ):
+            initial_labels["omnigent.routing.nexus_auto"] = "1"
 
+    if _fixed_routing_verdict and _fixed_routing_verdict.get("router_source") == "nexus-auto":
+        initial_labels["omnigent.routing.nexus_auto"] = "1"
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
     )
@@ -11228,7 +11318,7 @@ async def _create_session_from_existing_agent(
         # which native harness + model was chosen (or why it fell back).
         _routed_native = native_coding_agent_for_agent_name(agent.name)
         if _native_routed_model is not None and _native_routing_verdict is not None:
-            await _emit_server_routing_decision(
+            _native_decision_id = await _emit_server_routing_decision(
                 conv.id,
                 conversation_store,
                 _native_routed_model,
@@ -11236,6 +11326,10 @@ async def _create_session_from_existing_agent(
                 scope="session",
                 harness=_routed_native.harness if _routed_native is not None else None,
             )
+            if _native_routing_verdict.get("router_source") == "nexus-auto":
+                await _stamp_routing_decision_label(
+                    conv.id, conversation_store, _native_decision_id
+                )
             # The same prompt is submitted again inside the harness, where the
             # first-prompt hook would score it a second time for the verdict
             # this session is already pinned to. Fingerprint what was routed so

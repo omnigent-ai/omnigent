@@ -611,6 +611,9 @@ async def resolve_turn_route(
 
     if conv is None:
         return _allow("session not found")
+    labels = getattr(conv, "labels", None) or {}
+    if labels.get("omnigent.routing.nexus_auto") == "1" and getattr(conv, "model_override", None):
+        return _allow("Nexus session model is pinned", terminal=True)
     if already_routed(conv):
         return _allow("this session already has a routing decision", terminal=True)
     if not routing_enabled(

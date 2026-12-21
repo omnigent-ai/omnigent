@@ -712,7 +712,7 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         console.print("  [dim]Using Nexus browser sign-in (nexus login if needed)…[/dim]")
         if not nexus_login(executable=executable):
             return "✗ Nexus login not completed — provider not added"
-        name = "nexus"
+        name = _unique_provider_name(_load_global_config(), "nexus")
         entry = build_nexus_provider_entry()
         _clear_detection_dismissal(name)
 

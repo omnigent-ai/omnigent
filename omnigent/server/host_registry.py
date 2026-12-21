@@ -531,6 +531,7 @@ class HostRegistry:
         # answer) and lost with the process, which is the point — a restarted
         # server re-learns it from the reconnect handshake.
         self._gateway_inference: dict[str, dict[str, bool]] = {}
+        self._nexus_auto: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
@@ -781,6 +782,21 @@ class HostRegistry:
         with self._lock:
             reported = self._gateway_inference.get(_canonical_host_id(host_id))
         return dict(reported) if reported is not None else None
+
+    def record_nexus_auto(self, host_id: str, reported: Mapping[str, bool] | None) -> None:
+        """Keep execution-host capability reports transient and credential-free."""
+        with self._lock:
+            key = _canonical_host_id(host_id)
+            if reported is None:
+                self._nexus_auto.pop(key, None)
+            else:
+                self._nexus_auto[key] = dict(reported)
+
+    def nexus_auto(self, host_id: str) -> dict[str, bool] | None:
+        """Return a copy; unknown hosts cannot qualify for Nexus routing."""
+        with self._lock:
+            reported = self._nexus_auto.get(_canonical_host_id(host_id))
+            return dict(reported) if reported is not None else None
 
     def interactive_shells(self, host_id: str) -> list[str] | None:
         """Return the ordered shell inventory last reported by *host_id*."""

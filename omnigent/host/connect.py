@@ -1231,6 +1231,7 @@ class HostProcess:
         # refresh task keeps it current.
         self._configured_harnesses: dict[str, HarnessAvailability] | None = None
         self._gateway_inference: dict[str, bool] | None = None
+        self._nexus_auto: dict[str, bool] | None = None
         self._capabilities_initialized = False
         # Invalidates deferred probe results when an install or credential
         # write has already produced a fresher snapshot. Capability state is
@@ -3419,7 +3420,16 @@ class HostProcess:
         :returns: The catalog listing, or ``None`` when unavailable.
         """
         from omnigent.harnesses.codex_native.app_server import codex_launch_catalog
+        from omnigent.inference_config import load_runtime_inference_config
+        from omnigent.nexus_auto import nexus_auto_family
 
+        family = nexus_auto_family(load_runtime_inference_config(), "codex-native")
+        if family is not None:
+            configured = list(dict.fromkeys(family.models.values()))
+            return ModelOptionsResult(
+                models=[{"id": model, "name": model} for model in configured],
+                routable_models=configured,
+            )
         try:
             rows = await codex_launch_catalog()
         except Exception:  # noqa: BLE001 — no catalog, never a crash
@@ -3470,6 +3480,32 @@ class HostProcess:
         re-reads that authoritative snapshot after bind.
         """
         harness = canonicalize_harness(frame.harness) or frame.harness
+        from omnigent.inference_config import load_runtime_inference_config
+        from omnigent.nexus_auto import nexus_auto_family
+
+        family = nexus_auto_family(load_runtime_inference_config(), harness)
+        if family is not None:
+            configured = list(dict.fromkeys(family.models.values()))
+            from omnigent.onboarding.provider_config import wire_api_for_harness
+
+            provider_id = (
+                "omnigent-completions"
+                if wire_api_for_harness(family, harness) == "chat"
+                else "omnigent-openai"
+            )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=[
+                    {
+                        "id": f"{provider_id}/{model}" if harness == "pi-native" else model,
+                        "displayName": model,
+                        "isDefault": model == "auto",
+                    }
+                    for model in configured
+                ],
+                routable_models=configured,
+            )
         with_source = functools.partial(_with_model_configuration_source, harness=harness)
         if harness == "codex-native":
             # Harness-truth lane: every launch shape is answered from the
@@ -3945,6 +3981,9 @@ class HostProcess:
         """Replace the advisory snapshot and invalidate older probe results."""
         self._configured_harnesses = dict(configured) if configured is not None else None
         self._gateway_inference = dict(gateway) if gateway is not None else None
+        from omnigent.nexus_auto import host_nexus_auto_map
+
+        self._nexus_auto = host_nexus_auto_map()
         self._capability_generation += 1
 
     def _start_capability_discovery(self) -> None:
@@ -4693,6 +4732,7 @@ class HostProcess:
             runners=self._alive_runner_ids(),
             configured_harnesses=self._configured_harnesses,
             gateway_inference=self._gateway_inference,
+            nexus_auto=self._nexus_auto,
             interactive_shells=self._interactive_shells,
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
@@ -4765,6 +4805,7 @@ class HostProcess:
         """Refresh advisory capabilities without endangering the tunnel."""
         published_configured = self._configured_harnesses
         published_gateway = self._gateway_inference
+        published_nexus = self._nexus_auto
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
@@ -4788,16 +4829,23 @@ class HostProcess:
                 latest = await self._probe_configured_harnesses(startup=False)
                 latest_gateway = await self._probe_gateway_inference(startup=False)
                 next_full = now + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
+                from omnigent.nexus_auto import host_nexus_auto_map
+
+                latest_nexus = await asyncio.to_thread(host_nexus_auto_map)
                 new_configured = latest if latest is not None else configured
                 new_gateway = latest_gateway if latest_gateway is not None else gateway
                 if self._capability_generation == generation and (
-                    new_configured != configured or new_gateway != gateway
+                    new_configured != configured
+                    or new_gateway != gateway
+                    or latest_nexus != self._nexus_auto
                 ):
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
             if configured is not None and (
-                configured != published_configured or gateway != published_gateway
+                configured != published_configured
+                or gateway != published_gateway
+                or self._nexus_auto != published_nexus
             ):
                 await self._send_text(
                     ws,
@@ -4805,11 +4853,13 @@ class HostProcess:
                         HostHarnessReadinessFrame(
                             configured_harnesses=configured,
                             gateway_inference=gateway,
+                            nexus_auto=self._nexus_auto,
                         )
                     ),
                 )
                 published_configured = configured
                 published_gateway = gateway
+                published_nexus = self._nexus_auto
 
     def _raise_connection_error(self, frame: HostConnectionErrorFrame) -> None:
         """Raise the lifecycle exception requested by a server error frame."""

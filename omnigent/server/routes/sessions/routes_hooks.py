@@ -1650,12 +1650,17 @@ def register_hooks_routes(
         # Offer the live catalog: the static table lags model generations, and
         # a pick the workspace serves must not look unservable and get
         # substituted down a tier.
-        catalog = await _route_subagent_catalog(session_id)
+        from omnigent.server.routes._sessions.orchestration import _session_nexus_candidates
+
+        nexus_harnesses = await _session_nexus_candidates(request, conv)
+        nexus_session = nexus_harnesses or conv.labels.get("omnigent.routing.nexus_auto") == "1"
+        catalog = None if nexus_session else await _route_subagent_catalog(session_id)
         decision = await resolve_subagent_route(
             session_id,
             route_request,
             caps=get_caps(),
             catalog=catalog,
+            nexus_harnesses=nexus_harnesses if nexus_session else None,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
             allow_static_fallback=gateway_backed,
@@ -1742,9 +1747,14 @@ def register_hooks_routes(
             parent = await asyncio.to_thread(
                 conversation_store.get_conversation, conv.parent_conversation_id
             )
+        from omnigent.server.routes._sessions.orchestration import _session_nexus_candidates
+
+        nexus_harnesses = (
+            await _session_nexus_candidates(request, conv) if conv is not None else ()
+        )
         runner_client = None
         catalog = None
-        if conv is not None:
+        if conv is not None and route_request.harness not in nexus_harnesses:
             try:
                 runner_client = await _get_runner_client(
                     session_id, runner_router or get_server_runner_router()
@@ -1769,6 +1779,12 @@ def register_hooks_routes(
         async def _route(
             harness: str | None, prompt: str
         ) -> tuple[str | None, dict[str, Any] | None]:
+            if harness in nexus_harnesses:
+                return "auto", {
+                    "model": "auto",
+                    "router_source": "nexus-auto",
+                    "rationale": "Pinned Omnigent harness; Nexus Auto selects its model downstream.",
+                }
             return await _route_turn_seam(
                 harness,
                 prompt,

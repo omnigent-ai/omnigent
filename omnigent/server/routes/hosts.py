@@ -724,6 +724,7 @@ def create_hosts_router(
                     # emitted as-is so a client can tell "unknown" from "not
                     # gateway-backed".
                     "gateway_inference": host_registry.gateway_inference(host.host_id),
+                    "nexus_auto": host_registry.nexus_auto(host.host_id),
                     "interactive_shells": host_registry.interactive_shells(host.host_id),
                 }
             )
@@ -767,6 +768,7 @@ def create_hosts_router(
             # Same semantics as list_hosts: reported on connect and held in
             # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
+            "nexus_auto": host_registry.nexus_auto(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
             "runners": [],
         }
@@ -1558,6 +1560,7 @@ def create_hosts_router(
         # Decoded through the same tolerant reader the tunnel path uses: this
         # is a host-supplied reply body, so a non-mapping is "unknown", not a
         # 500 out of ``dict(...)``.
+        host_registry.record_nexus_auto(host.host_id, optional_str_bool_map(result, "nexus_auto"))
         installed_gateway = optional_str_bool_map(result, "gateway_inference")
         if installed_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, installed_gateway)
@@ -1670,6 +1673,7 @@ def create_hosts_router(
         # does, so record the recomputed map now rather than on the host's next
         # readiness push.
         # Same tolerant decode as the install route above.
+        host_registry.record_nexus_auto(host.host_id, optional_str_bool_map(result, "nexus_auto"))
         written_gateway = optional_str_bool_map(result, "gateway_inference")
         if written_gateway is not None:
             host_registry.record_gateway_inference(host.host_id, written_gateway)

@@ -608,3 +608,28 @@ def test_acp_override_uses_selected_agents_inference_binding(tmp_path: Path) -> 
         with pytest.raises(OmnigentError, match="configured model list"):
             _build_spawn_env_from_spec(spec, "acp:custom", model_override="unlisted")
     assert spec.executor.config["harness"] == "acp:other"
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
+def test_nexus_auto_dispatch_uses_contextual_provider_compatibility(harness, monkeypatch) -> None:
+    from omnigent.models.model_override import model_family_mismatch
+    from omnigent.runner.tool_dispatch import _dispatch_model_mismatch
+
+    config = {
+        "providers": {
+            "nexus": {
+                "kind": "key",
+                "default": True,
+                "openai": {
+                    "base_url": "https://api.fireworks.ai/inference/v1",
+                    "auth_command": "false",
+                    "wire_apis": ["responses", "chat"],
+                    "models": {"default": "auto", "glm": "glm-latest"},
+                },
+            }
+        }
+    }
+    monkeypatch.setattr("omnigent.inference_config.load_runtime_inference_config", lambda: config)
+    assert _dispatch_model_mismatch(harness, "auto") is None
+    assert _dispatch_model_mismatch(harness, "glm-latest") is None
+    assert model_family_mismatch("codex-native", "auto") is not None

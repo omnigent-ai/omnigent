@@ -308,6 +308,21 @@ def test_mcp_servers_result_rejects_malformed_inventory(servers: object) -> None
         )
 
 
+@pytest.mark.parametrize(
+    "frame",
+    [
+        HostHelloFrame(
+            version="1", frame_protocol_version=1, name="host", nexus_auto={"pi-native": True}
+        ),
+        HostHarnessReadinessFrame(
+            configured_harnesses={"pi-native": True}, nexus_auto={"pi-native": True}
+        ),
+    ],
+)
+def test_nexus_capability_frame_round_trip(frame) -> None:
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+
+
 def test_import_local_session_chunk_frame_round_trip() -> None:
     """A session slice survives the tunnel with its ordering metadata."""
     chunk = decode_host_frame(

@@ -116,6 +116,7 @@ def _isolated_model_catalog_store(
     ``OMNIGENT_DATA_DIR`` itself stays untouched so log-path tests keep
     seeing the real default layout.
     """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path_factory.mktemp("config")))
     store_dir = tmp_path_factory.mktemp("model_catalog_store")
     monkeypatch.setattr("omnigent.models.model_catalog_store._data_dir", lambda: store_dir)
 
@@ -8844,3 +8845,25 @@ def test_run_host_process_classifies_how_the_host_ended(
         )
 
     assert _host_exit_reasons(caplog) == [expected]
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
+async def test_nexus_host_picker_keeps_auto_without_auth_probe(harness, monkeypatch) -> None:
+    from omnigent.onboarding.provider_config import FamilyConfig
+
+    family = FamilyConfig(
+        base_url="https://api.fireworks.ai/inference/v1",
+        models={"default": "auto", "glm": "glm-latest"},
+    )
+    monkeypatch.setattr("omnigent.nexus_auto.nexus_auto_family", lambda config, selected: family)
+    host = _make_host_process()
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_1", harness=harness)
+    )
+    assert result.status == "ok"
+    assert result.routable_models == ["auto", "glm-latest"]
+    expected = ["auto", "glm-latest"]
+    if harness == "pi-native":
+        expected = [f"omnigent-openai/{model}" for model in expected]
+    assert [model["id"] for model in result.models] == expected
+    _cleanup_host(host)

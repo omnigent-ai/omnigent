@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import sqlalchemy as sa
+from fastapi import HTTPException
 
 from omnigent.db.db_models import SqlConversation
 from omnigent.db.utils import generate_agent_id
@@ -129,6 +130,7 @@ async def _native_wrappers(client: httpx.AsyncClient, db_uri: str) -> dict[str, 
     for harness, agent_name in (
         ("claude-native", "claude-native-ui"),
         ("codex-native", "codex-native-ui"),
+        ("pi-native", "pi-native-ui"),
     ):
         agent_id = generate_agent_id()
         store.create(agent_id, name=agent_name, bundle_location=bundle.bundle_location)
@@ -1102,7 +1104,7 @@ async def test_nexus_auto_lets_the_judge_choose_codex_or_pi() -> None:
         result = await NexusAutoRoutingClient(delegate=judge).route("build it", catalog)
         assert result is not None
         assert (result.harness, result.model) == (harness, "auto")
-        assert judge.offered == [catalog]
+        assert judge.offered == [{h: ["auto"] for h in catalog}]
 
 
 async def test_nexus_auto_deterministic_fallback_uses_an_eligible_harness() -> None:
@@ -1143,16 +1145,13 @@ async def test_nexus_auto_create_sends_exact_auto_and_names_provenance() -> None
     async def _catalog(*args: Any, **kwargs: Any) -> dict[str, list[str]]:  # type: ignore[explicit-any]
         return catalog
 
+    host = _nexus_host({"codex-native": True, "pi-native": True})
     with (
-        patch(
-            "omnigent.server.nexus_routing.nexus_auto_harnesses",
-            return_value=("codex-native", "pi-native"),
-        ),
         patch.object(orchestration, "_pre_session_model_catalog", new=_catalog),
     ):
         agent_name, model, verdict, error = await orchestration._resolve_native_smart_routing(
             cast("Any", body),
-            cast("Any", _routing_request(_host_reporting(None))),
+            cast("Any", _routing_request(host)),
             "alice@example.com",
         )
 
@@ -1176,13 +1175,13 @@ async def test_nexus_auto_create_preserves_an_explicit_model_override() -> None:
     async def _catalog(*args: Any, **kwargs: Any) -> dict[str, list[str]]:  # type: ignore[explicit-any]
         return {"pi-native": ["auto"]}
 
+    host = _nexus_host({"pi-native": True})
     with (
-        patch("omnigent.server.nexus_routing.nexus_auto_harnesses", return_value=("pi-native",)),
         patch.object(orchestration, "_pre_session_model_catalog", new=_catalog),
     ):
         agent_name, model, verdict, error = await orchestration._resolve_native_smart_routing(
             cast("Any", body),
-            cast("Any", _routing_request(_host_reporting(None))),
+            cast("Any", _routing_request(host)),
             "alice@example.com",
         )
 
@@ -1194,13 +1193,10 @@ async def test_nexus_auto_create_preserves_an_explicit_model_override() -> None:
 
 async def test_pinned_nexus_harness_uses_auto_without_another_router() -> None:
     body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
-    with patch(
-        "omnigent.server.nexus_routing.nexus_auto_harnesses",
-        return_value=("codex-native",),
-    ):
-        model, verdict, error = await _resolve_fixed_native_model_routing(
-            cast("Any", body), cast("Any", _routing_request(_host(None))), "alice", "codex-native"
-        )
+    host = _nexus_host({"codex-native": True})
+    model, verdict, error = await _resolve_fixed_native_model_routing(
+        cast("Any", body), cast("Any", _routing_request(host)), "alice@example.com", "codex-native"
+    )
 
     assert error is None
     assert (model, verdict is not None, verdict["router_source"]) == ("auto", True, "nexus-auto")
@@ -2491,3 +2487,157 @@ def test_routed_spelling_types_a_managed_picker_row_verbatim() -> None:
         )
     finally:
         _orchestration._model_options_cache.pop("conv_managed", None)
+
+
+def _nexus_host(readiness: dict[str, bool]) -> Host:
+    host = _host(readiness)
+    registry = get_server_host_registry()
+    assert registry is not None
+    registry.record_nexus_auto(host.host_id, {"codex-native": True, "pi-native": True})
+    registry.record_gateway_inference(host.host_id, {"codex-native": False, "pi-native": False})
+    return host
+
+
+@pytest.mark.parametrize(
+    "readiness,expected",
+    [
+        ({"pi-native": True}, ("pi-native",)),
+        ({"codex-native": True}, ("codex-native",)),
+        ({"codex-native": "needs-auth", "pi-native": True}, ("pi-native",)),
+        ({"codex-native": False}, ()),
+        ({}, ()),
+    ],
+)
+def test_nexus_execution_host_requires_exact_readiness(readiness, expected) -> None:
+    from omnigent.server.nexus_routing import host_nexus_candidates
+
+    assert host_nexus_candidates(_nexus_host(readiness)) == expected
+
+
+async def test_nexus_host_is_authorized_before_routing() -> None:
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    with pytest.raises(HTTPException) as caught:
+        await _resolve_fixed_native_model_routing(
+            body,
+            _routing_request(_nexus_host({"codex-native": True})),
+            "other@example.com",
+            "codex-native",
+        )
+    assert caught.value.status_code == 403
+
+
+async def test_nexus_judge_failure_never_exposes_error_details() -> None:
+    from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+    class FailingJudge:
+        async def route(self, message, available_models):
+            raise RuntimeError("private-provider-detail")
+
+    router = NexusAutoRoutingClient(delegate=FailingJudge())
+    result = await router.route("task", {"pi-native": ["auto"]})
+    assert result is not None
+    assert "deterministic fallback" in result.rationale
+    assert "private-provider-detail" not in result.rationale
+    assert "private-provider-detail" not in (router.last_error or "")
+
+
+@pytest.mark.parametrize(
+    "wire,default,expected",
+    [
+        ("responses", "auto", ("codex-native", "pi-native")),
+        ("chat", "auto", ("pi-native",)),
+        ("responses", "glm-latest", ()),
+    ],
+)
+def test_nexus_qualification_respects_wire_and_model_pins(wire, default, expected) -> None:
+    from omnigent.server.nexus_routing import nexus_auto_harnesses
+
+    config = _nexus_auto_config()
+    family = config["providers"]["nexus"]["openai"]
+    family.pop("wire_apis")
+    family["wire_api"] = wire
+    family["models"]["default"] = default
+    config["providers"]["renamed-provider"] = config["providers"].pop("nexus")
+    assert (
+        nexus_auto_harnesses(["codex-native", "pi-native", "claude-native"], config=config)
+        == expected
+    )
+
+
+def test_nexus_binding_allowlist_cannot_enable_auto_it_excludes() -> None:
+    from omnigent.server.nexus_routing import nexus_auto_harnesses
+
+    config = _nexus_auto_config()
+    config["inference"] = {
+        "harnesses": {"codex-native": {"provider": "nexus", "model_allowlist": ["glm-latest"]}}
+    }
+    assert nexus_auto_harnesses(["codex-native"], config=config) == ()
+
+
+async def test_nexus_local_judge_can_select_pi_without_external_router() -> None:
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routing_backend import RoutingBackends
+
+    judge = FakeRoutingClient(
+        RoutingResult(model="ignored", harness="pi-native", rationale="task")
+    )
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    with patch(
+        "omnigent.server.routing_backend.backends_from_caps",
+        return_value=RoutingBackends(local=judge),
+    ):
+        agent, model, verdict, error = await orchestration._resolve_native_smart_routing(
+            body,
+            _routing_request(_nexus_host({"codex-native": True, "pi-native": True})),
+            "alice@example.com",
+        )
+    assert (agent, model, error) == ("pi-native-ui", "auto", None)
+    assert verdict["router_source"] == "nexus-auto"
+
+
+async def test_nexus_builtin_judge_does_not_log_private_failures(caplog) -> None:
+    from omnigent.server.smart_routing import LLMRoutingClient, NexusAutoRoutingClient
+
+    class FailedLLM:
+        async def create(self, **kwargs):
+            raise RuntimeError("private-provider-detail")
+
+    router = NexusAutoRoutingClient(delegate=LLMRoutingClient(FailedLLM()))
+    result = await router.route("task", {"codex-native": ["auto"]})
+    assert result is not None
+    assert "private-provider-detail" not in caplog.text
+    assert "private-provider-detail" not in result.rationale
+
+
+async def test_nexus_generic_auto_routes_sdk_harness_without_external_backend() -> None:
+    from omnigent.server.routing_backend import RoutingBackends
+    from omnigent.server.smart_routing import route_session_harness
+
+    judge = FakeRoutingClient(
+        RoutingResult(model="ignored", harness="pi-native", rationale="task")
+    )
+    with patch(
+        "omnigent.server.routing_backend.backends_from_caps",
+        return_value=RoutingBackends(local=judge),
+    ):
+        harness, model, verdict, error = await route_session_harness(
+            "task", nexus_harnesses=("codex-native", "pi-native")
+        )
+    assert (harness, model, error) == ("pi", "auto", None)
+    assert verdict["router_source"] == "nexus-auto"
+
+
+async def test_nexus_generic_auto_preserves_model_pin_and_provenance() -> None:
+    from omnigent.server.routing_backend import RoutingBackends
+    from omnigent.server.smart_routing import route_session_harness
+
+    with patch(
+        "omnigent.server.routing_backend.backends_from_caps", return_value=RoutingBackends()
+    ):
+        harness, model, verdict, error = await route_session_harness(
+            "task", nexus_harnesses=("pi-native",), nexus_model_override="glm-latest"
+        )
+    assert (harness, model, error) == ("pi", "glm-latest", None)
+    assert verdict["model"] == "glm-latest"
+    assert "pinned explicitly" in verdict["rationale"]
+    assert "selects its model downstream" not in verdict["rationale"]

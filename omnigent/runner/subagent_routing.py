@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -687,6 +687,7 @@ async def resolve_subagent_route(
     *,
     caps: Any = None,
     available_models: dict[str, list[str]] | None = None,
+    nexus_harnesses: Sequence[str] | None = None,
     catalog: Mapping[str, list[str]] | None = None,
     cross_harness: bool = False,
     gateway_backed: bool = True,
@@ -721,6 +722,39 @@ async def resolve_subagent_route(
         from omnigent.runtime import get_caps
 
         caps = get_caps()
+
+    if nexus_harnesses is not None and not req.fork:
+        from omnigent.server.routing_backend import backends_from_caps
+        from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+        eligible = tuple(h for h in nexus_harnesses if cross_harness or h == req.harness)
+        result = await NexusAutoRoutingClient(delegate=backends_from_caps(caps).local).route(
+            _routing_task(req), {h: ["auto"] for h in eligible}
+        )
+        if result is None:
+            decision = _unavailable_decision("No ready Nexus Auto harness on the execution host")
+        else:
+            model = req.requested_model or "auto"
+            decision = SubagentRouteDecision(
+                action="redirect" if result.harness != req.harness else "rewrite",
+                harness=result.harness if result.harness != req.harness else None,
+                model=model,
+                raw_model=model,
+                rationale=(
+                    result.rationale.replace(
+                        "Nexus Auto selects its model downstream.",
+                        f"Explicit child model {model} preserved.",
+                    )
+                    if req.requested_model
+                    else result.rationale
+                ),
+            )
+        if persist is not None:
+            try:
+                await persist(decision_record(req, decision))
+            except Exception:  # noqa: BLE001
+                _logger.warning("Nexus subagent decision could not be recorded for %s", session_id)
+        return decision
 
     decision = await _decide(
         session_id,

@@ -1481,3 +1481,55 @@ def test_decision_record_names_the_task_it_governed() -> None:
     assert record.task_description == "Implement token refresh"
     # A spawn that carried no label records none.
     assert decision_record(_request(), decision).task_description is None
+
+
+@pytest.mark.parametrize("requested", [None, "glm-latest", "kimi-latest"])
+async def test_nexus_cross_harness_child_preserves_explicit_model(requested) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from omnigent.server.routing_backend import RoutingBackends
+    from omnigent.server.smart_routing import RoutingResult
+
+    class Judge:
+        async def route(self, message, available_models):
+            assert available_models == {"codex-native": ["auto"], "pi-native": ["auto"]}
+            return RoutingResult(model="ignored", harness="pi-native", rationale="task")
+
+    req = SubagentRouteRequest(harness="codex-native", requested_model=requested)
+    with patch(
+        "omnigent.server.routing_backend.backends_from_caps",
+        return_value=RoutingBackends(local=Judge()),
+    ):
+        decision = await resolve_subagent_route(
+            "conv_1",
+            req,
+            caps=SimpleNamespace(),
+            nexus_harnesses=("codex-native", "pi-native"),
+            cross_harness=True,
+        )
+    assert (decision.action, decision.harness, decision.model) == (
+        "redirect",
+        "pi-native",
+        requested or "auto",
+    )
+
+
+async def test_nexus_pinned_child_cannot_switch_harness() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from omnigent.server.routing_backend import RoutingBackends
+
+    req = SubagentRouteRequest(harness="codex-native")
+    with patch(
+        "omnigent.server.routing_backend.backends_from_caps", return_value=RoutingBackends()
+    ):
+        decision = await resolve_subagent_route(
+            "conv_1",
+            req,
+            caps=SimpleNamespace(),
+            nexus_harnesses=("codex-native", "pi-native"),
+            cross_harness=False,
+        )
+    assert (decision.action, decision.harness, decision.model) == ("rewrite", None, "auto")

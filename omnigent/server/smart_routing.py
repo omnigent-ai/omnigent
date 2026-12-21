@@ -283,27 +283,40 @@ class NexusAutoRoutingClient:
         message: str,
         available_models: dict[str, list[str]],
     ) -> RoutingResult | None:
-        eligible = tuple(available_models)
+        self.last_error = None
+        eligible = tuple(
+            h for h in ("codex-native", "pi-native") if "auto" in available_models.get(h, ())
+        )
         if not eligible:
             return None
         harness: str | None = None
-        if self.delegate is not None and message:
+        fallback = "No local harness judge configured; deterministic fallback."
+        delegate = self.delegate
+        if isinstance(delegate, LLMRoutingClient):
+            delegate = LLMRoutingClient(delegate._llm, redact_errors=True)
+        if delegate is not None and message:
             try:
-                judged = await self.delegate.route(message, available_models)
-            except Exception as exc:  # noqa: BLE001 - Nexus Auto still needs a harness
-                self.last_error = failure_detail(exc)
+                judged = await asyncio.wait_for(
+                    delegate.route(message, {h: ["auto"] for h in eligible}), timeout=5.0
+                )
+            except Exception:  # noqa: BLE001
+                fallback = "Local harness judge unavailable; deterministic fallback."
             else:
-                if judged is not None and judged.harness in available_models:
+                if judged is not None and judged.harness in eligible:
                     harness = judged.harness
-                elif judged is None:
-                    self.last_error = getattr(self.delegate, "last_error", None)
+                else:
+                    fallback = (
+                        "Local harness judge returned no eligible harness; deterministic fallback."
+                    )
         if harness is None:
-            harness = next(
-                candidate for candidate in ("codex-native", "pi-native") if candidate in eligible
-            )
+            self.last_error = fallback
+            harness = eligible[0]
         return RoutingResult(
             model="auto",
-            rationale=(f"Omnigent selected {harness}; Nexus Auto selects its model downstream."),
+            rationale=(
+                f"Omnigent selected {harness}; Nexus Auto selects its model downstream."
+                + (f" {fallback}" if self.last_error else "")
+            ),
             harness=harness,
         )
 
@@ -606,8 +619,9 @@ class LLMRoutingClient:
     on the same budget the external router gets.
     """
 
-    def __init__(self, llm_client: Any) -> None:
+    def __init__(self, llm_client: Any, *, redact_errors: bool = False) -> None:
         self._llm = llm_client
+        self._redact_errors = redact_errors
         # Reason the most recent route() returned None; see RoutingClient.
         self.last_error: str | None = None
 
@@ -654,11 +668,18 @@ class LLMRoutingClient:
             text = response.output[0].content[0].text
             # The verdict can echo prompt text in its rationale, so keep it off
             # INFO; the chosen model is logged by the caller either way.
-            _logger.debug("LLMRoutingClient: raw response: %s", text[:500])
+            if not self._redact_errors:
+                _logger.debug("LLMRoutingClient: raw response: %s", text[:500])
             verdict = json.loads(text)
         except Exception as exc:  # noqa: BLE001  # fail-open
-            _logger.warning("LLMRoutingClient: judge call failed", exc_info=True)
-            self.last_error = f"routing judge call failed: {failure_detail(exc)}"
+            _logger.warning(
+                "LLMRoutingClient: judge call failed", exc_info=not self._redact_errors
+            )
+            self.last_error = (
+                "routing judge unavailable"
+                if self._redact_errors
+                else f"routing judge call failed: {failure_detail(exc)}"
+            )
             return None
 
         model = verdict.get("model")
@@ -2068,6 +2089,8 @@ async def route_session_harness(
     runner_client: httpx.AsyncClient | None = None,
     allowed_family: str | None = None,
     harness_candidates: Sequence[str] | None = None,
+    nexus_harnesses: Sequence[str] | None = None,
+    nexus_model_override: str | None = None,
     catalog: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
@@ -2126,6 +2149,28 @@ async def route_session_harness(
     )
 
     backends = backends_from_caps(_caps)
+    if nexus_harnesses is not None:
+        aliases = {"codex": "codex-native", "pi": "pi-native"}
+        offered = tuple(harness_candidates or ("codex", "pi"))
+        eligible = {aliases.get(h, h): h for h in offered if aliases.get(h, h) in nexus_harnesses}
+        result = await NexusAutoRoutingClient(delegate=backends.local).route(
+            user_message, {h: ["auto"] for h in eligible}
+        )
+        if result is None or result.harness not in eligible:
+            return None, None, None, "No eligible Nexus Auto harness on the execution host."
+        model = nexus_model_override or "auto"
+        rationale = result.rationale
+        if model != "auto":
+            rationale = rationale.replace(
+                "Nexus Auto selects its model downstream.",
+                f"Nexus model {model} is pinned explicitly.",
+            )
+        return (
+            eligible[result.harness],
+            model,
+            {"model": model, "rationale": rationale, "router_source": "nexus-auto"},
+            None,
+        )
     if select_router(backends, gateway_backed=gateway_backed) is None:
         return None, None, None, "Smart routing is not configured on this server."
 
@@ -2310,6 +2355,7 @@ async def route_turn(
     catalog: Sequence[str] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    nexus_auto: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Pick the best model for a turn via the deployment's routing backends.
 
@@ -2331,6 +2377,12 @@ async def route_turn(
         all ``databricks-*`` ids, so off the gateway it would route the turn
         onto a model the pane cannot switch to. ``False`` declines instead.
     """
+    if nexus_auto:
+        return "auto", {
+            "model": "auto",
+            "router_source": "nexus-auto",
+            "rationale": "Pinned Omnigent harness; Nexus Auto selects its model downstream.",
+        }
     try:
         from omnigent.runtime._globals import _caps
     except ImportError:
