@@ -249,7 +249,8 @@ export function ComposerPermissionPicker({
   value: string;
   harness?: string | null;
   selectedValue?: string | null;
-  options: readonly { value: string; label: string }[];
+  /** A row with a ``disabledReason`` is greyed out and shows why, e.g. a host's admin policy. */
+  options: readonly { value: string; label: string; disabledReason?: string }[];
   disabled?: boolean;
   /** Hover text explaining why the picker is disabled. */
   disabledReason?: string;
@@ -329,11 +330,19 @@ export function ComposerPermissionPicker({
             <DropdownMenuRadioItem
               key={option.value}
               value={option.value}
+              disabled={option.disabledReason !== undefined}
               data-testid={`${testIdPrefix}-permission-option-${option.value}`}
               data-permission-concept={permissionModeConcept(harness, option.value)}
               className="mobile-touch-target whitespace-normal break-words"
             >
-              {option.label}
+              {option.disabledReason === undefined ? (
+                option.label
+              ) : (
+                <span className="flex flex-col">
+                  <span>{option.label}</span>
+                  <span className="text-xs text-muted-foreground">{option.disabledReason}</span>
+                </span>
+              )}
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>
