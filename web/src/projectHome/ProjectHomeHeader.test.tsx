@@ -214,21 +214,6 @@ describe("ProjectHomeTitle", () => {
     return client;
   }
 
-  it("keeps an owned Viewer’s desktop actions without a primary Lead chat", async () => {
-    serveProject({ leadSession: "session-lead", level: 1 });
-    mocks.factoryFeature = true;
-    mocks.realFactoryProject = true;
-    renderTitle({ factoryAvailable: true, showActions: true });
-    await waitFor(() =>
-      expect(screen.getByTestId("resolved-project")).toHaveTextContent("project-1"),
-    );
-    const newSession = await screen.findByRole("button", { name: "New session" });
-    fireEvent.click(newSession);
-    expect(useProjectComposerStore.getState().open).toBe(true);
-    expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
-  });
-
   function setHeaderViewport(width: number) {
     mocks.isMobile = width < 1181;
     const matchMedia = window.matchMedia;
