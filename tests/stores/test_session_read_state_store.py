@@ -1,8 +1,14 @@
 """Stored session read state against the suite's real database backend."""
 
 import uuid
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects.mysql.mariadb import MariaDBDialect
+from sqlalchemy.engine import Dialect
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import OmnigentError
@@ -105,3 +111,14 @@ def test_a_deleted_account_cannot_write_read_state(
 
     with pytest.raises(OmnigentError, match="revoked"):
         store.put("alice", str(uuid.uuid4()), last_seen=1, unread=True, revision=1)
+
+
+@pytest.mark.parametrize("dialect", [mysql.dialect(), MariaDBDialect()], ids=lambda d: d.name)
+def test_mysql_and_mariadb_upsert_on_duplicate_key(dialect: Dialect) -> None:
+    session = cast(Session, SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=dialect)))
+    values = {"workspace_id": 0, "user_id": "alice", "session_id": uuid.uuid4()}
+    statement = session_read_state_store._upsert(
+        session, {**values, "last_seen": 1, "unread": True, "revision": 1}
+    )
+
+    assert "ON DUPLICATE KEY UPDATE" in str(statement.compile(dialect=dialect))

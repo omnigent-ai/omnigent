@@ -743,6 +743,33 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
     return revision
 
 
+def _restore_read_state(
+    user_id: str | None, session_id: str, previous: tuple[int | None, bool, int | None]
+) -> None:
+    """
+    Put back the caller's in-memory read state that a rejected write replaced.
+
+    :param user_id: Authenticated user id, or ``None`` in single-user mode.
+    :param session_id: Session/conversation identifier.
+    :param previous: ``(last_seen, unread, revision)`` as :func:`_read_state_entry`
+        read it from memory before the write.
+    """
+    key = _discovery_key(user_id)
+    last_seen, unread, revision = previous
+    if last_seen is None:
+        _read_last_seen.get(key, {}).pop(session_id, None)
+    else:
+        _read_last_seen.setdefault(key, {})[session_id] = last_seen
+    if revision is None:
+        _read_state_revision.get(session_id, {}).pop(key, None)
+    else:
+        _read_state_revision.setdefault(session_id, {})[key] = revision
+    if unread:
+        _read_explicit_unread.setdefault(key, set()).add(session_id)
+    else:
+        _read_explicit_unread.get(key, set()).discard(session_id)
+
+
 def _prune_session_read_state(session_id: str) -> None:
     """
     Drop a session's read-state from every user's caches.
@@ -814,7 +841,7 @@ async def _write_read_state(
     :param last_seen: Wall-clock baseline in seconds.
     :param unread: Whether the session is explicitly flagged unread.
     :returns: The stored revision, or the in-memory one when nothing was stored.
-    :raises OmnigentError: The caller's account was revoked.
+    :raises OmnigentError: The caller's account was revoked; memory is left as it was.
     """
     if not durable_read_state_enabled():
         return _set_read_state(user_id, session_id, last_seen, unread)
@@ -834,11 +861,13 @@ async def _write_read_state(
     write_lock.writers += 1
     try:
         async with write_lock.lock:
+            previous = _read_state_entry(user_id, session_id)
             revision = _set_read_state(user_id, session_id, last_seen, unread)
             try:
                 # Joined, so a cancelled caller still holds the lock until its write lands.
                 stored = await to_thread_joined(store, revision)
             except OmnigentError:
+                _restore_read_state(user_id, session_id, previous)
                 raise
             except Exception:  # noqa: BLE001 - the write is kept in memory
                 _logger.warning("Could not store session read state", exc_info=True)

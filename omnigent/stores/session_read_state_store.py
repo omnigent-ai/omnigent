@@ -250,7 +250,7 @@ def _upsert(session: Session, values: Mapping[str, object]) -> Insert:
         }
 
     dialect = session.get_bind().dialect.name
-    if dialect == "mysql":
+    if dialect in ("mysql", "mariadb"):
         mysql_stmt = mysql_insert(SqlSessionReadState).values(**values)
         return mysql_stmt.on_duplicate_key_update(**updates(mysql_stmt.inserted))
     stmt = (

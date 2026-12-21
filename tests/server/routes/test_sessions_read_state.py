@@ -30,6 +30,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.server import feature_flags
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes.sessions import create_sessions_router
@@ -237,6 +238,34 @@ async def test_durable_writes_land_in_the_order_they_were_accepted(
     assert SessionReadStateStore(db_uri).get_many("alice", [session_id]) == {
         session_id: StoredReadState(last_seen=2_000, unread=False, revision=second_revision)
     }
+
+
+async def test_a_rejected_durable_write_leaves_memory_as_it_was(db_uri: str) -> None:
+    """A deleted account's write fails without changing this replica's memory."""
+    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
+    feature_flags.serve_feature_flags(lambda: flags)
+    accounts = SqlAlchemyAccountStore(db_uri)
+    accounts.create_user_with_password("alice", "test-password-hash")
+    conversation_store = SimpleNamespace(storage_location=db_uri)
+    seen, never_written = uuid.uuid4().hex, uuid.uuid4().hex
+    await session_helpers._write_read_state(
+        conversation_store, "alice", seen, last_seen=1_000, unread=False
+    )
+    expected = {
+        seen: sessions_mod._read_state_entry("alice", seen),
+        never_written: (None, False, None),
+    }
+    assert accounts.delete_user("alice") is True
+
+    for session_id in expected:
+        with pytest.raises(OmnigentError, match="revoked"):
+            await session_helpers._write_read_state(
+                conversation_store, "alice", session_id, last_seen=2_000, unread=True
+            )
+
+    assert {
+        session_id: sessions_mod._read_state_entry("alice", session_id) for session_id in expected
+    } == expected
 
 
 def test_list_item_reports_a_booting_session_as_running() -> None:
