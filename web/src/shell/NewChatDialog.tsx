@@ -5130,6 +5130,7 @@ function NewChatLandingContent({
     }
     if (acpPermissionHarness) {
       setAcpPermissionMode(mode);
+      rememberPickerOptions(acpPermissionHarness, { mode });
       return;
     }
     if (!selectedNativeHarness) return;
@@ -5314,6 +5315,19 @@ function NewChatLandingContent({
     ).some((option) => option.value === projectDefaultEffort)
       ? projectDefaultEffort
       : null;
+  // An ACP chat starts on the mode last picked for its harness, else Ask.
+  useEffect(() => {
+    if (!acpPermissionHarness) return;
+    const edited =
+      pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === acpPermissionHarness
+        ? pickerEdits.options.mode
+        : undefined;
+    const stored = edited ?? readRememberedHarnessOptions(acpPermissionHarness).mode;
+    const offered = acpPermissionOptions(acpPermissionHarness).some((m) => m.value === stored);
+    setAcpPermissionMode(offered && stored != null ? stored : ACP_DEFAULT_PERMISSION_MODE);
+    // Reseed only on a harness switch, so an in-composer pick isn't clobbered.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [acpPermissionHarness, readRememberedHarnessOptions]);
   // Seed the harness's knobs from the user's last picks when the selected
   // harness changes (including the first mount), so a returning user starts a
   // new session on the options they used last for that harness instead of the
