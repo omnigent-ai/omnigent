@@ -899,6 +899,7 @@ class SpaceService:
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
+        home_router: Callable[[str, str, str], Any] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -919,6 +920,10 @@ class SpaceService:
         :param on_created: Called with a space ID once this request has finished making it, or
             removed it after a failure: a request that read the space while it was made may
             have cached it half made, and that is dropped.
+        :param home_router: Returns the router conversation a project's Home space routes actions
+            to, as ``home_router(space_id, project_id, viewer_id)``, or ``None`` when the project
+            does not route this space to it. Consulted only for a space-session lookup that names
+            a project; any exception, including the eligibility check, counts as no route.
         """
         self.store = store
         self.access = access
@@ -943,6 +948,7 @@ class SpaceService:
         # Called with a space ID whose grants this request removed while the space stayed (a
         # delete that did not finish), so the viewers watching it are checked again.
         self._on_access_lost = on_access_lost
+        self._home_router = home_router
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -2865,21 +2871,71 @@ class SpaceService:
             self._files(space), "data/_actions", limits=_STATE_STORE_LIMITS
         )
 
-    def get_space_session(self, app_id: str) -> dict:
-        """The viewer's own space session for this space, if they registered one."""
-        space, _ = self._resolve(app_id)
+    def get_space_session(self, app_id: str, project_id: str | None = None) -> dict:
+        """The viewer's own space session for this space, if they registered one.
+
+        With *project_id* (the Home tab names the project it shows the space in), the answer
+        also has ``home_session_id``: the project's router session when the project routes this
+        space's actions there, else ``None``. This read registers nothing; the caller registers
+        that session with :meth:`set_space_session`, which is the fenced write.
+        """
+        space, permissions = self._resolve(app_id)
+        home = None if project_id is None else self._home_session(space, permissions, project_id)
+        home_id, checked_project_id = home if home is not None else (None, None)
+        # A session the Home check just validated needs no second check for the registration.
+        result = self._registered_space_session(
+            space, validated=home_id, checked_project_id=checked_project_id
+        )
+        if project_id is not None:
+            result["home_session_id"] = home_id
+        return result
+
+    def _registered_space_session(
+        self, space: Space, *, validated: str | None = None, checked_project_id: str | None = None
+    ) -> dict:
         record = self._viewer_record(space)
         if record is None:
             return {"session_id": None, "version": None}
         session_id = record.value.get("session_id")
-        if isinstance(session_id, str) and not self._takes_actions(session_id):
+        if (
+            isinstance(session_id, str)
+            and session_id != validated
+            and not self._takes_actions(session_id, checked_project_id=checked_project_id)
+        ):
             # A deleted or archived session, or one since shared with edit access, no longer
             # takes the space's work; the next one started from the space replaces it.
             return {"session_id": None, "version": record.version}
         return {"session_id": session_id, "version": record.version}
 
-    def _takes_actions(self, session_id: str) -> bool:
-        return self.sessions is None or self.sessions.takes_actions(session_id)
+    def _home_session(
+        self, space: Space, permissions: SpacePermissions, project_id: str
+    ) -> tuple[str, str | None] | None:
+        """The Home router session and its already-checked project, or ``None`` when refused.
+
+        The resolver and :meth:`SessionStateReader.home_eligible` decide eligibility.
+        """
+        if self._home_router is None or not permissions.publish:
+            return None
+        try:
+            found = self._home_router(space.id, project_id, self.viewer.user_id)
+            if found is None:
+                return None
+            router = found.conversation
+            if self.sessions is not None and not self.sessions.home_eligible(
+                router, project_input_checked=found.project_input_checked
+            ):
+                return None
+            session_id = router.id
+            checked_project_id = router.project_id if found.project_input_checked else None
+        except Exception:  # noqa: BLE001 - logged; the action keeps today's routing
+            _log.warning("could not resolve a Home space's router session", exc_info=True)
+            return None
+        return (session_id, checked_project_id) if isinstance(session_id, str) else None
+
+    def _takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
+        return self.sessions is None or self.sessions.takes_actions(
+            session_id, checked_project_id=checked_project_id
+        )
 
     def set_space_session(self, app_id: str, body: dict) -> dict:
         """Registers one of the sessions the viewer can read as their space session."""

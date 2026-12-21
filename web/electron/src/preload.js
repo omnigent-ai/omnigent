@@ -131,9 +131,17 @@ function macChromeViewerBridge() {
       ipcRenderer.invoke("omnigent:mac-chrome:sign-in-cancel", { userId }),
     previewCopySignIns: (domains, { userId } = {}) =>
       ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins-preview", { domains, userId }),
-    copySignIns: (domains, { userId } = {}) =>
-      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", { domains, userId }),
+    // Its importer takes every site (`all`), so the pane may offer "All sites".
+    copyAllSites: true,
+    copySignIns: (domains, { userId, all } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", {
+        domains,
+        userId,
+        all: all === true,
+      }),
     resetBrowser: ({ userId } = {}) => ipcRenderer.invoke("omnigent:mac-chrome:reset", { userId }),
+    // A host Chrome's Okta Verify link, for a session whose host is this Mac; main checks the scheme.
+    openOktaVerify: (url) => ipcRenderer.invoke("omnigent:mac-chrome:open-okta-verify", { url }),
   };
 }
 
@@ -144,6 +152,8 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     process.platform === "darwin"
       ? {
           version: 1,
+          // The Mac's loopback is open to every session; the relay sends no session host.
+          loopbackAnyHost: true,
           deviceId: () => ipcRenderer.invoke("omnigent:mac-chrome:device-id"),
           // "get", "ask" (main's own dialog; { again } re-asks after a no) or "revoke".
           consent: (sessionId, op, options = {}) =>

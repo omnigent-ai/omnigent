@@ -50,6 +50,12 @@
   padding: clamp(48px, 10vh, 104px) 40px 40px;
 }
 
+.new-session-home-content-centered {
+  /* Auto margins center short content but collapse when it needs to scroll. */
+  margin-block: auto;
+  padding-block: 40px;
+}
+
 .new-session-home-heading {
   --text-3xl: calc(var(--ui-ramp-anchor) * 2);
   display: flex;
@@ -252,7 +258,7 @@
     border-color 150ms;
 }
 
-.home-idea-card:hover {
+.home-idea-card:hover:not(:disabled) {
   background-color: var(--home-card-hover);
   border-color: var(--home-card-border);
 }
@@ -372,6 +378,126 @@
     animation: none;
   }
   .home-idea-card {
+    transition: none;
+  }
+}
+
+/* Project mode: a starter card names a new Factory project the composer creates. */
+.new-session-home {
+  --home-project-accent: oklch(from var(--primary) min(l, 0.56) c h);
+  --home-project-soft: color-mix(in srgb, var(--primary) 9%, var(--background));
+  --home-project-line: color-mix(in srgb, var(--primary) 34%, transparent);
+}
+
+.dark .new-session-home {
+  --home-project-accent: oklch(from var(--primary) max(l, 0.78) calc(c * 0.8) h);
+  --home-project-soft: color-mix(in srgb, var(--primary) 14%, var(--background));
+  --home-project-line: color-mix(in srgb, var(--primary) 40%, transparent);
+}
+
+.new-session-home .new-session-home-surface[data-home-project] .composer-reference-surface,
+.new-session-home
+  .new-session-home-surface[data-home-project]:focus-within
+  .composer-reference-surface {
+  border-color: var(--home-project-line);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.new-session-home .new-session-home-surface[data-home-project] .composer-context-bar {
+  border-color: var(--home-project-line);
+  background: color-mix(in srgb, var(--primary) 4%, var(--home-tray-bg));
+}
+
+.new-session-home .new-session-home-surface[data-home-project="flash"] .composer-reference-surface {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+
+.home-project-tag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 4px;
+  border-radius: 6px;
+  background: var(--home-project-soft);
+  color: var(--home-project-accent);
+}
+
+.home-project-name-input {
+  border-color: var(--home-project-line);
+}
+
+.home-project-note {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 7px;
+  max-width: 620px;
+  margin: 10px auto 0;
+  color: var(--muted-foreground);
+  text-wrap: pretty;
+}
+
+.home-project-note svg {
+  margin-top: 2px;
+  color: var(--home-project-accent);
+}
+
+.home-project-note b {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.home-project-note-error,
+.home-project-note-error svg {
+  color: var(--destructive);
+}
+
+.home-project-retry {
+  margin-left: 4px;
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.home-project-retry:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.home-idea-card-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 10px;
+  color: var(--home-project-accent);
+  font-weight: 500;
+  opacity: 0;
+  transform: translateY(2px);
+  transition:
+    opacity 150ms,
+    transform 150ms;
+}
+
+.home-idea-card:hover:not(:disabled) .home-idea-card-cta,
+.home-idea-card:focus-visible .home-idea-card-cta,
+.home-idea-card[data-chosen] .home-idea-card-cta {
+  opacity: 1;
+  transform: none;
+}
+
+.home-idea-card[data-chosen] {
+  border-color: var(--home-project-line);
+}
+
+.home-idea-card:disabled {
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-idea-card-cta {
     transition: none;
   }
 }
