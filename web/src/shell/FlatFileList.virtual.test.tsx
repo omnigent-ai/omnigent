@@ -5,8 +5,22 @@ import { useRef } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
 import { FlatFileList } from "./FlatFileList";
+import type * as WorkspaceFileIconModule from "./WorkspaceFileIcon";
 
 vi.unmock("@tanstack/react-virtual");
+
+const iconRenders = vi.hoisted(() => ({ count: 0 }));
+// Each row draws one file icon per render, so the icon's render count is the row render count.
+vi.mock("./WorkspaceFileIcon", async (importOriginal) => {
+  const actual = await importOriginal<typeof WorkspaceFileIconModule>();
+  return {
+    ...actual,
+    WorkspaceFileIcon: (props: Parameters<typeof actual.WorkspaceFileIcon>[0]) => {
+      iconRenders.count += 1;
+      return actual.WorkspaceFileIcon(props);
+    },
+  };
+});
 
 const VIEWPORT_HEIGHT = 300;
 const ROW_HEIGHT = 24;
@@ -247,5 +261,40 @@ describe("FlatFileList windowing", () => {
     expect(screen.getByRole("button", { name: "api/src/file-0500.ts" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "web/src/file-0500.ts" })).toBeNull();
     expect(mountedRows("api/").length + mountedRows("web/").length).toBeLessThan(MAX_MOUNTED_ROWS);
+  });
+});
+
+describe("FlatFileList row renders", () => {
+  it("re-renders only the rows whose file changed", () => {
+    const onFileSelect = vi.fn();
+    // FilesPanel passes a fresh hidden-files callback on every render.
+    function Panel({ files }: { files: WorkspaceChangedFile[] }) {
+      const scroller = useRef<HTMLElement>(null);
+      return (
+        <section ref={scroller} className="overflow-y-auto">
+          <FlatFileList
+            {...listProps(files)}
+            onFileSelect={onFileSelect}
+            onShowHidden={() => {}}
+            scrollParentRef={scroller}
+          />
+        </section>
+      );
+    }
+    const files = manyFiles(5);
+    const view = render(<Panel files={files} />);
+    expect(mountedRows()).toHaveLength(5);
+
+    iconRenders.count = 0;
+    view.rerender(<Panel files={files} />);
+    expect(iconRenders.count).toBe(0);
+
+    view.rerender(
+      <Panel
+        files={files.map((file, index) => (index === 2 ? { ...file, lines_added: 7 } : file))}
+      />,
+    );
+    expect(iconRenders.count).toBe(1);
+    expect(screen.getByText("+7")).toBeInTheDocument();
   });
 });
