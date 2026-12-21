@@ -1835,6 +1835,28 @@ describe("stepping through changes and files", () => {
     expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
   });
 
+  it("drops a step still scrolling once another key or placement takes over", async () => {
+    const view = render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    // A modifier on the way to a step keeps it; a scrolling key moves the reader on.
+    press("n");
+    fireEvent.keyDown(screen.getByTestId("code-view"), { key: "Shift" });
+    press("n");
+    expect(status()).toBe(`Change 2 of 3: ${FIRST}, line 200`);
+    await settle();
+    press("n");
+    fireEvent.keyDown(screen.getByTestId("code-view"), { key: "PageDown" });
+    press("n");
+    expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
+    await settle();
+
+    // So does the parent revealing another file while the step scrolls.
+    press("n");
+    view.rerender(<DiffReview {...twoChangedFiles({ revealPath: SECOND })} />);
+    press("n");
+    expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
+  });
+
   it("steps through files with Shift, announcing each", async () => {
     everythingOnScreen();
     render(<DiffReview {...twoChangedFiles()} />);

@@ -449,7 +449,6 @@ describe("ChangesReview", () => {
     const file = (change: string, isBinary = false) => ({ change, isBinary }) as never;
     expect(editFile!.canEdit(file("modified"))).toBe(true);
     expect(editFile!.canEdit(file("added"))).toBe(true);
-    // Nothing is left to edit of a deleted file, and a binary one has no text.
     expect(editFile!.canEdit(file("deleted"))).toBe(false);
     expect(editFile!.canEdit(file("modified", true))).toBe(false);
     editFile!.open("src/app.ts", 12);

@@ -297,6 +297,14 @@ const STEP_SHORTCUTS: readonly { id: ShortcutId; unit: "change" | "file"; direct
   { id: "diffReview.previousFile", unit: "file", direction: -1 },
 ];
 
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
+/** A stepping key, or a modifier pressed on the way to one: neither moves the reader. */
+function isStepOrModifierKey(event: KeyboardEvent): boolean {
+  return (
+    MODIFIER_KEYS.has(event.key) || STEP_SHORTCUTS.some(({ id }) => matchesShortcut(event, id))
+  );
+}
+
 /** Focus that keeps plain letter keys: text, menus, lists, and the changed-files tree. */
 const LETTER_KEY_OWNERS =
   '[role="menu"], [role="menuitem"], [role="listbox"], [role="option"], [role="tree"], ' +
@@ -841,6 +849,8 @@ export function DiffReview<A = undefined>({
   // Programmatic placement yields to the reader: input on the review cancels
   // pending reveals and restores, and a newer placement supersedes an older one.
   const placement = useRef(0);
+  // Counts only the placements code starts, not the reader's input that cancels them.
+  const programmaticPlacement = useRef(0);
   const latestRevealPath = useRef(revealPath);
   latestRevealPath.current = revealPath;
   const latestRevealTarget = useRef(revealTarget);
@@ -854,6 +864,7 @@ export function DiffReview<A = undefined>({
    */
   const startPlacement = useCallback((options: { keepsWidthAnchor?: boolean } = {}) => {
     const generation = ++placement.current;
+    programmaticPlacement.current += 1;
     if (!options.keepsWidthAnchor) widthAnchor.current.reset();
     return () => placement.current === generation;
   }, []);
@@ -1949,14 +1960,16 @@ export function DiffReview<A = undefined>({
     [listedFiles, contents, headerOnlyPaths],
   );
   const changeCursor = useRef<ChangeStop | null>(null);
-  // The stop a step is still scrolling to, until it lands or the reader scrolls or clicks.
-  const stepInFlight = useRef<ChangeStop | null>(null);
+  // The stop a step is still scrolling to, until it lands, a newer placement starts, or the
+  // reader scrolls, clicks or presses a key other than a step.
+  const stepInFlight = useRef<{ stop: ChangeStop; placement: number } | null>(null);
   useEffect(() => {
     if (!shell) return;
-    const readerTookOver = () => {
+    const readerTookOver = (event: Event) => {
+      if (event instanceof KeyboardEvent && isStepOrModifierKey(event)) return;
       stepInFlight.current = null;
     };
-    const events = ["wheel", "touchstart", "pointerdown"] as const;
+    const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     for (const event of events) {
       shell.addEventListener(event, readerTookOver, { passive: true, capture: true });
     }
@@ -1984,18 +1997,22 @@ export function DiffReview<A = undefined>({
     const bounds = row.getBoundingClientRect();
     return bounds.bottom > view.top && bounds.top < view.bottom;
   }, []);
-  // Steps to `stop`; the returned callback says the scroll to it has landed.
+  // Steps to `stop`, once the placement scrolling to it has started; the returned callback says
+  // the scroll has landed.
   const startStep = useCallback((stop: ChangeStop) => {
     changeCursor.current = stop;
-    stepInFlight.current = stop;
+    const step = { stop, placement: programmaticPlacement.current };
+    stepInFlight.current = step;
     return () => {
-      if (stepInFlight.current === stop) stepInFlight.current = null;
+      if (stepInFlight.current === step) stepInFlight.current = null;
     };
   }, []);
   /** The stop last stepped to, while it's still the reader's place. */
   const currentStop = useCallback((): ChangeStop | null => {
     const cursor = changeCursor.current;
-    return cursor && (stepInFlight.current === cursor || stopOnScreen(cursor)) ? cursor : null;
+    const step = stepInFlight.current;
+    const inFlight = step?.stop === cursor && step.placement === programmaticPlacement.current;
+    return cursor && (inFlight || stopOnScreen(cursor)) ? cursor : null;
   }, [stopOnScreen]);
   const readerPosition = useCallback((): ReviewPosition | undefined => {
     const cursor = currentStop();
@@ -2012,15 +2029,16 @@ export function DiffReview<A = undefined>({
   const showStop = useCallback(
     (stop: ChangeStop) => {
       const previous = changeCursor.current;
-      const landed = startStep(stop);
       const { line, side } = stop;
       if (line === undefined || !side) {
         scrollToFile(stop.path);
         flashFileWhenRendered(stop.path);
-        afterLayout(landed);
+        afterLayout(startStep(stop));
         return;
       }
       const id = reviewItemId(stop.path);
+      const isCurrent = startPlacement();
+      const landed = startStep(stop);
       revealLineThen(
         id,
         line,
@@ -2038,7 +2056,7 @@ export function DiffReview<A = undefined>({
           afterLayout(landed);
           if (previous?.path !== stop.path) flashFileWhenRendered(stop.path);
         },
-        startPlacement(),
+        isCurrent,
       );
     },
     [startStep, scrollToFile, flashFileWhenRendered, revealLineThen, startPlacement],
@@ -2274,8 +2292,8 @@ export function DiffReview<A = undefined>({
       const paths = listedFiles.map((file) => file.path);
       const path = adjacentFile(paths, from, direction);
       if (!path) return;
-      afterLayout(startStep({ path, currentLine: 0 }));
       navigateToFile(path);
+      afterLayout(startStep({ path, currentLine: 0 }));
       setStepAnnouncement(`File ${paths.indexOf(path) + 1} of ${paths.length}: ${path}`);
     },
     [currentFile, currentStop, listedFiles, navigateToFile, startStep],
