@@ -494,9 +494,12 @@ or, without one, when you close the window; either way Chrome must show a
 signed-in account, or setup fails. The host then relaunches
 headless Chrome on that profile and the same port, reopens each session's
 pages. If you typed an address that bounced to the sign-in page, the tab opens
-it again. A window with no
-page change for 10 minutes, or closed without an account, ends setup: Chrome
-comes back as it was, and the tab shows why with **Try again**.
+it again. The window stays open as long as you need, through the identity
+provider's sign-in, MFA and Chrome's work-profile prompt; **Cancel** in the tab
+ends it. A window closed without an account ends setup: Chrome comes back as it
+was, and the tab shows why with **Try again**. However setup ends, Chrome's next
+launch uses the profile it ended signed in on, such as the work profile a
+sign-in created.
 
 One setup runs per host, and at most 3 start in 10 minutes, whichever way they
 start, because each one restarts the Chrome every session uses. While it runs, the Chrome browser tab
