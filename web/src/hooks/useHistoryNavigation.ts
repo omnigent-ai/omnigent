@@ -32,6 +32,26 @@ let firstAppEntry = 0;
 /** The last entry Forward can reach; a push drops the entries after it. */
 let lastReachableIndex: number | null = null;
 
+/** How long requested steps have to land before the next one counts from the current entry. */
+const STEP_LANDING_TIMEOUT_MS = 1_000;
+
+/** Steps requested but not landed yet, and the entry they reach at the least. */
+let pendingSteps: { count: number; index: number; requestedAt: number } | null = null;
+
+function unlandedSteps(): typeof pendingSteps {
+  if (!pendingSteps || performance.now() - pendingSteps.requestedAt >= STEP_LANDING_TIMEOUT_MS) {
+    return null;
+  }
+  return pendingSteps;
+}
+
+/** Each step that moves lands with one popstate, before React renders it. */
+function recordLandedStep(): void {
+  if (!pendingSteps) return;
+  pendingSteps.count -= 1;
+  if (pendingSteps.count === 0) pendingSteps = null;
+}
+
 interface HistoryNavigationAvailability {
   canGoBack: boolean;
   canGoForward: boolean;
@@ -68,6 +88,7 @@ export function useHistoryNavigationAvailability(): HistoryNavigationAvailabilit
 export function resetHistoryNavigationForTests(): void {
   firstAppEntry = 0;
   lastReachableIndex = null;
+  pendingSteps = null;
   availability = NO_HISTORY;
 }
 
@@ -89,7 +110,17 @@ export function useHistoryNavigation(isMac = isMacPlatform()): void {
   // Back stops at the first in-app entry rather than leaving for a sign-in or setup page.
   const go = useCallback(
     (delta: HistoryNavigationDirection) => {
-      if (delta === -1 && historyIndex() <= firstAppEntry) return;
+      // Steps land asynchronously, so a repeat counts from where the earlier ones go.
+      const pending = unlandedSteps();
+      const from = pending?.index ?? historyIndex();
+      if (delta === -1 && from <= firstAppEntry) return;
+      // Entries up to the current one exist; Forward from it may find none, so it isn't counted.
+      const moves = delta === -1 || from < historyIndex();
+      pendingSteps = {
+        count: (pending?.count ?? 0) + 1,
+        index: moves ? from + delta : from,
+        requestedAt: performance.now(),
+      };
       void navigate(delta);
     },
     [navigate],
@@ -121,12 +152,14 @@ export function useHistoryNavigation(isMac = isMacPlatform()): void {
     };
     const electron = isElectronShell();
     window.addEventListener(HISTORY_NAVIGATION_REQUEST_EVENT, onRequest);
+    window.addEventListener("popstate", recordLandedStep);
     if (electron) {
       window.addEventListener("keydown", onKeyDown);
       window.addEventListener("mouseup", onMouseUp);
     }
     return () => {
       window.removeEventListener(HISTORY_NAVIGATION_REQUEST_EVENT, onRequest);
+      window.removeEventListener("popstate", recordLandedStep);
       if (electron) {
         window.removeEventListener("keydown", onKeyDown);
         window.removeEventListener("mouseup", onMouseUp);
