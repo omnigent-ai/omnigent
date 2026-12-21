@@ -447,13 +447,26 @@ def create_session_journal_router(
     def _store() -> SessionJournalStore:
         return _require_store(conversation_store)
 
-    def _read_session(user_id: str | None, session_id: str, level: int) -> Conversation:
+    def _read_session(
+        user_id: str | None,
+        session_id: str,
+        level: int,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation:
         """Authorize the caller and read the session over one pool checkout."""
         with shared_read_scope():
             access = require_access_and_level_sync(
-                user_id, session_id, level, permission_store, conversation_store
+                user_id,
+                session_id,
+                level,
+                permission_store,
+                conversation_store,
+                label_keys=label_keys,
             )
-            conversation = access.conversation or conversation_store.get_conversation(session_id)
+            conversation = access.conversation or conversation_store.get_conversation(
+                session_id, label_keys=label_keys
+            )
         if conversation is None:
             raise session_not_found()
         return conversation
@@ -485,7 +498,8 @@ def create_session_journal_router(
             # One worker hop: the access check, the session row and the page share
             # a pool checkout. A plan's revision is read after that closes.
             with shared_read_scope():
-                session = _read_session(user_id, session_id, LEVEL_READ)
+                # Only writes need the session's automation provenance labels.
+                session = _read_session(user_id, session_id, LEVEL_READ, label_keys=())
                 store = _store()
                 try:
                     page = store.list_entries(

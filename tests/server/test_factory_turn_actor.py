@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ from sqlalchemy import delete
 
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.factory.project_settings import factory_settings
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions.helpers import _publish_status
@@ -23,6 +25,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -32,6 +35,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import BOB
+from tests.server.test_factory_lead_home_space_set import _lead_with_spaces
 from tests.server.test_factory_tools import _call, _session_of, _with_tools
 
 
@@ -90,11 +94,13 @@ async def _deliver_runner_events(
     "case",
     [
         "opener",
+        "stage-edit",
         "non-uuid4-opener",
         "access-check-cost",
         "different-author-access-check-cost",
         "different-author-child-access-check-cost",
         "missing-item",
+        "ambiguous-item",
         "forwarded-anonymous",
         "queued-response",
         "revoked-author",
@@ -261,6 +267,21 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                         SqlConversationItem.id == opening_id,
                     )
                 )
+        elif case == "ambiguous-item":
+            with store._conv_session("test_setup") as session:
+                row = session.get(
+                    SqlConversationItem,
+                    (
+                        current_workspace_id(),
+                        session_id,
+                        opening_id,
+                        opening.created_at,
+                    ),
+                )
+                assert row is not None
+                values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+                values["created_at"] += 1
+                session.add(SqlConversationItem(**values))
         elif case == "forwarded-anonymous":
             item_id = await _forward_user_input(store, session_id)
             turn_id = f"resp_{uuid.uuid4().hex}"
@@ -291,18 +312,19 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         elif case == "foreign-session":
             foreign = store.create_conversation()
-            [item] = store.append(
+            item_id = await _forward_user_input(store, foreign.id, created_by=ALICE)
+            turn_id = f"resp_{uuid.uuid4().hex}"
+            await _deliver_runner_events(
+                store,
                 foreign.id,
                 [
-                    NewConversationItem(
-                        type="message",
-                        response_id=turn_id,
-                        created_by=ALICE,
-                        data=MessageData(role="user", content=[]),
-                    )
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": turn_id},
+                        "persisted_item_id": item_id,
+                    }
                 ],
             )
-            item_id = item.id
         elif case == "wrong-response":
             turn_id = "different-response"
         elif case == "old-turn":
@@ -342,7 +364,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         elif case == "unknown-item":
             item_id = uuid.uuid4().hex
-        if case in {"foreign-session", "output", "anonymous", "empty-author", "unknown-item"}:
+        if case in {"output", "anonymous", "empty-author", "unknown-item"}:
             turn_id = f"resp_{uuid.uuid4().hex}"
             await _deliver_runner_events(
                 store,
@@ -412,6 +434,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             "X-Omnigent-Session-Id": session_id,
             "X-Omnigent-Turn-Id": turn_id,
             "X-Omnigent-Turn-Item-Id": item_id,
+            "X-Omnigent-Turn-Actor": "carol@example.com",
         }
         if case in {"missing-turn-header", "no-headers"}:
             headers.pop("X-Omnigent-Turn-Id")
@@ -423,6 +446,16 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             tool, arguments = "ticket_list", {}
         elif case == "file-comments-list":
             tool, arguments = "file_comments", {"action": "list", "file_id": "0" * 32}
+        elif case == "stage-edit":
+            failed, ticket = await _call(client, agent, "ticket_create", title="Draft")
+            assert not failed, ticket
+            tool, arguments = (
+                "stages_set",
+                {
+                    "stages": [{"id": "draft", "name": "Draft"}, {"id": "done", "name": "Done"}],
+                    "moves": {"open": "draft"},
+                },
+            )
         baseline: list[str] = []
         baseline_reads: int | None = None
         if case in {
@@ -469,7 +502,9 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             ticket = json.loads(result["content"][0]["text"])
             failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
             assert not failed, events
-            assert events["data"][0]["user_id"] == (
+            credited_actor = events["data"][0]["user_id"]
+            assert credited_actor != headers["X-Omnigent-Turn-Actor"]
+            assert credited_actor == (
                 opener_author
                 if case
                 in {
@@ -484,6 +519,12 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                 }
                 else BOB
             )
+        elif tool == "stages_set":
+            assert not result.get("isError"), result
+            failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+            assert not failed, events
+            assert events["data"][-1]["user_id"] == opener_author
+            assert events["data"][-1]["session_id"] == session_id
         if baseline_reads is not None:
             reads = [sql for sql in statements if sql.startswith("SELECT")]
             extra_reads = 1 if case == "access-check-cost" else 3
@@ -533,6 +574,104 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert "conversation_items.conversation_id =" in where
             assert "conversation_items.id =" in where
             assert "response_id" not in where
-            assert "ORDER BY" not in item_reads[0] and "LIMIT" not in item_reads[0]
+            assert "ORDER BY conversation_items.created_at" in item_reads[0]
+            assert "LIMIT" in item_reads[0]
     finally:
         _publish_status(session_id, "idle", persist_live_status=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "case"),
+    [
+        ("/v1/factory/mcp", "owner-opened"),
+        (f"/v1/mcp/{FACTORY_MCP_SERVICE}", "owner-opened"),
+        ("/v1/factory/mcp", "no-proof"),
+        ("/v1/factory/mcp", "editor-opened-grant-revoked"),
+        ("/v1/factory/mcp", "editor-opened-grant-revoked-no-proof"),
+        ("/v1/factory/mcp", "owner-opened-shared-session"),
+    ],
+)
+async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    endpoint: str,
+    case: str,
+) -> None:
+    """The tool needs the verified opening input of the turn to be the owner's. With no proof
+    (another replica, missing headers) it refuses rather than use the latest actor, the owner
+    who posted mid-turn; a turn an editor opened is refused whether or not the proof holds."""
+    client, project_id, lead, spaces = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    session_id, _ = _session_of(lead)
+    space = published_space(spaces, owner=ALICE)
+    no_proof = case.endswith("no-proof")
+    editor_opened = case.startswith("editor-opened")
+    author = "editor@example.com" if editor_opened else ALICE
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    if editor_opened or case == "owner-opened-shared-session":
+        permissions.ensure_user("editor@example.com")
+        permissions.grant("editor@example.com", session_id, LEVEL_EDIT)
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    async with httpx.AsyncClient(
+        base_url="http://runner",
+        transport=httpx.MockTransport(lambda request: httpx.Response(202, json={"queued": True})),
+    ) as runner:
+        opening_id = await _forward_event_to_runner(
+            session_id,
+            conversation,
+            SessionEventInput(**_message("Open the turn")),
+            store,
+            runner,
+            created_by=author,
+        )
+        runtime_id = f"resp_{uuid.uuid4().hex}"
+        await _deliver_runner_events(
+            store,
+            session_id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": runtime_id, "model": "test"},
+                    "persisted_item_id": opening_id,
+                }
+            ],
+        )
+        # The owner's message arrives mid-turn and becomes the session's latest actor.
+        await _forward_event_to_runner(
+            session_id,
+            conversation,
+            SessionEventInput(**_message("Owner input")),
+            store,
+            runner,
+            created_by=ALICE,
+        )
+    if "grant-revoked" in case:
+        permissions.revoke("editor@example.com", session_id)
+    called = await client.post(
+        endpoint,
+        headers={
+            **lead,
+            "X-Omnigent-Session-Id": session_id,
+            **({} if no_proof else {"X-Omnigent-Turn-Id": runtime_id}),
+            **({} if no_proof else {"X-Omnigent-Turn-Item-Id": opening_id}),
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "home_space_set", "arguments": {"space_id": space}},
+        },
+    )
+    assert called.status_code == 200, called.text
+    result = called.json()["result"]
+    stored = client._transport.app.state.factory.project(project_id)
+    linked = factory_settings(stored.config).get("home_space_id")
+    if case == "owner-opened":
+        assert not result.get("isError"), result
+        assert linked == space
+    else:
+        assert result.get("isError"), result
+        assert linked is None

@@ -83,35 +83,33 @@ function FactoryIdeaPanel({
         >
           {[...section.cards]
             .sort((left, right) => Number(!!right.emphasized) - Number(!!left.emphasized))
-            .map((idea) => {
-              const Icon = idea.icon;
-              return (
-                <button
-                  key={idea.title}
-                  type="button"
-                  tabIndex={active ? 0 : -1}
-                  className={cn(
-                    "home-idea-card",
-                    idea.emphasized && "home-idea-card-featured",
-                    idea.placement,
-                  )}
-                  onClick={() =>
-                    onChooseIdea(
-                      idea.title +
-                        ". " +
-                        idea.description +
-                        " Help me scope the work and make a plan before making changes.",
-                    )
-                  }
-                >
-                  <Icon size={22} strokeWidth={1.6} aria-hidden="true" />
-                  <span className="home-idea-card-copy">
-                    <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
-                    <span className="home-idea-card-description text-sm">{idea.description}</span>
-                  </span>
-                </button>
-              );
-            })}
+            .map((idea) => (
+              <button
+                key={idea.title}
+                type="button"
+                tabIndex={active ? 0 : -1}
+                className={cn(
+                  "home-idea-card",
+                  idea.emphasized && "home-idea-card-featured",
+                  idea.placement,
+                )}
+                onClick={() =>
+                  onChooseIdea(
+                    idea.prompt + " Help me scope the work and make a plan before making changes.",
+                  )
+                }
+              >
+                <span className="flex gap-2" aria-hidden="true">
+                  {idea.icons.map((Icon, index) => (
+                    <Icon key={Icon.displayName ?? index} size={22} strokeWidth={1.6} />
+                  ))}
+                </span>
+                <span className="home-idea-card-copy">
+                  <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
+                  <span className="home-idea-card-description text-sm">{idea.description}</span>
+                </span>
+              </button>
+            ))}
         </div>
       </div>
     </TabsContent>

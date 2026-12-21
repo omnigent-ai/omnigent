@@ -33,6 +33,8 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     labels: dict[str, str] = Field(default_factory=dict)
     reasoning_effort: str | None = None
     model_override: str | None = None
+    # The model the harness last reported running; a Default resume relaunches on it.
+    reported_model: str | None = None
     harness_override: str | None = None
     cost_control_mode_override: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -98,6 +100,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The server's live answer for agents' browser tools in host Chrome; older servers
     # leave it out, and the runner then keeps what it knew.
     chrome_browser_agent_tools: bool | None = None
+    # The server's live ``chrome_browser`` answer, which gates the owner's Mac Chrome;
+    # older servers leave it out, and the runner then keeps what it knew.
+    chrome_browser: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
@@ -187,6 +192,7 @@ def build_runner_session_init_payload(
     smart_routing_available: bool | None = None,
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
+    chrome_browser: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -198,6 +204,8 @@ def build_runner_session_init_payload(
         process that can route, so no call site has to remember to pass it.
     :param chrome_browser_agent_tools: The host-Chrome answer to stamp; ``None``
         stamps this server's live one.
+    :param chrome_browser: The ``chrome_browser`` answer to stamp; ``None`` stamps
+        this server's live one.
     """
     from omnigent.inference_config import snapshot_runtime_config
 
@@ -211,6 +219,10 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
 
         chrome_browser_agent_tools = host_chrome_agent_tools_stamp()
+    if chrome_browser is None:
+        from omnigent.server.feature_flags import chrome_browser_stamp
+
+        chrome_browser = chrome_browser_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -227,6 +239,7 @@ def build_runner_session_init_payload(
         smart_routing_available=smart_routing_available,
         agent_revision=agent_revision,
         chrome_browser_agent_tools=chrome_browser_agent_tools,
+        chrome_browser=chrome_browser,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -234,6 +247,7 @@ def build_runner_session_init_payload(
             labels=_launch_labels(conversation, None),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
+            reported_model=conversation.reported_model,
             harness_override=conversation.harness_override,
             cost_control_mode_override=conversation.cost_control_mode_override,
             terminal_launch_args=conversation.terminal_launch_args,

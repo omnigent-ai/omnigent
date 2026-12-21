@@ -2479,6 +2479,39 @@ def _assistant_text_entry(uuid: str, text: str) -> dict[str, Any]:
     }
 
 
+def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_limit(
+    tmp_path: Path,
+) -> None:
+    """
+    A byte limit counts from the read's offset and ends it before the record that would
+    pass it, at a byte offset a later read resumes from.
+    """
+    lines = [_transcript_line(_assistant_text_entry(f"a{n}", f"text {n}")) for n in range(4)]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("".join(lines), encoding="utf-8")
+    start = len(lines[0])
+    two_records = len(lines[1]) + len(lines[2])
+
+    def read(byte_offset: int, byte_limit: int) -> claude_native_bridge.TranscriptReadResult:
+        return read_transcript_items_from_offset(
+            transcript_path,
+            byte_offset,
+            start_line=0,
+            agent_name="claude-native-ui",
+            byte_limit=byte_limit,
+        )
+
+    def records(result: claude_native_bridge.TranscriptReadResult) -> list[str]:
+        return [item.source_id.partition(":")[0] for item in result.items]
+
+    limited = read(start, two_records)
+    assert records(limited) == ["a1", "a2"]
+    assert limited.byte_limit_reached and limited.byte_offset == start + two_records
+    assert records(read(start, two_records - 1)) == ["a1"]
+    rest = read(limited.byte_offset, two_records)
+    assert records(rest) == ["a3"] and not rest.byte_limit_reached
+
+
 def test_scheduled_wake_opens_marked_turn(tmp_path: Path) -> None:
     """
     Assistant output inheriting a settled turn id opens a marked new turn.
@@ -5116,6 +5149,7 @@ _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_journal_write_note",
     "mcp__omnigent__sys_timer_set",
     "mcp__omnigent__sys_timer_cancel",
+    "mcp__omnigent__sys_watch_cancel",
     "mcp__omnigent__sys_reminder_set",
     "mcp__omnigent__sys_workflow_list",
     "mcp__omnigent__sys_workflow_load",
@@ -6425,25 +6459,65 @@ def _rejection_pane(name: str, draft: str = "") -> str:
 """
 
 
+def _pasted_draft(pastes: list[bytes]) -> str:
+    """
+    Render the composer draft Claude Code shows for *pastes*, in order.
+
+    A paste with three or more line breaks, or a long one, collapses into a
+    ``[Pasted text #N +X lines]`` placeholder; any other shows as typed.
+
+    :param pastes: Paste payloads, e.g. ``[b"/setup-project ", b"a\\rb\\rc\\rd"]``.
+    :returns: The draft, e.g. ``"/setup-project [Pasted text #1 +3 lines]"``.
+    """
+    shown = []
+    collapsed = 0
+    for paste in pastes:
+        line_breaks = paste.count(b"\r")
+        if line_breaks >= 3 or len(paste) > 1_000:
+            collapsed += 1
+            shown.append(f"[Pasted text #{collapsed} +{line_breaks} lines]")
+        else:
+            shown.append(paste.decode().replace("\r", "\n  "))
+    return "".join(shown)
+
+
+def _submitted(timeline: list[tuple[str, str]]) -> list[str]:
+    """
+    Return what each Enter in *timeline* submitted, in order.
+
+    :param timeline: Events from :func:`_run_unknown_command_injection`.
+    :returns: The submitted texts, e.g. ``["/my-skill do it"]``.
+    """
+    return [text for event, text in timeline if event == "enter"]
+
+
 def _run_unknown_command_injection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     content: str,
     reject_name: str | None,
+    render_lag: int = 0,
+    unrendered: bytes | None = None,
+    timeline: list[tuple[str, str]] | None = None,
 ) -> list[bytes]:
     """
     Drive ``inject_user_message`` against a fake TUI, optionally rejecting.
 
-    The fake pane accepts the paste into the composer; on Enter it either
-    starts a turn silently (``reject_name=None`` — a recognized skill) or
-    prints the "Unknown command" rejection line the way Claude Code does
-    for a name it cannot resolve.
+    The fake pane shows each paste in the composer (see :func:`_pasted_draft`);
+    on Enter it either starts a turn silently (``reject_name=None`` — a
+    recognized skill) or prints the "Unknown command" rejection line the
+    way Claude Code does for a name it cannot resolve.
 
     :param tmp_path: Test temp dir for the bridge directory.
     :param monkeypatch: Pytest monkeypatch for subprocess + timeouts.
     :param content: User text to inject.
     :param reject_name: Command name the fake TUI rejects, or ``None``.
+    :param render_lag: Pane captures a paste stays unrendered for, e.g. ``3``.
+    :param unrendered: A paste payload that never shows, e.g. ``b"/my-skill "``.
+    :param timeline: Receives ``("load", payload)``, ``("shown", draft)``,
+        ``("clear", "")`` (of a box holding pastes) and ``("enter", submitted)``
+        events in order, when given.
     :returns: The byte payloads delivered via ``load-buffer``, in order.
     """
     bridge_dir = tmp_path / "bridge"
@@ -6460,7 +6534,8 @@ def _run_unknown_command_injection(
     )
 
     loaded_payloads: list[bytes] = []
-    tui: dict[str, Any] = {"pane": _composer_pane(), "submits": 0}
+    events = timeline if timeline is not None else []
+    tui: dict[str, Any] = {"pane": _composer_pane(), "submits": 0, "pastes": [], "lag": 0}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6472,13 +6547,27 @@ def _run_unknown_command_injection(
         """
         del kwargs
         if "capture-pane" in cmd:
+            if tui["lag"] > 0:
+                tui["lag"] -= 1
+                if tui["lag"] == 0:
+                    tui["pane"] = _composer_pane(_pasted_draft(tui["pastes"]))
+                    events.append(("shown", _pasted_draft(tui["pastes"])))
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
+            events.append(("load", loaded_payloads[-1].decode()))
         if "paste-buffer" in cmd:
-            tui["pane"] = _composer_pane("[Pasted text #1 +2 lines]")
+            tui["pastes"].append(loaded_payloads[-1])
+            tui["lag"] = 0 if loaded_payloads[-1] == unrendered else render_lag + 1
+        if cmd[-1] == _CLEAR_ONE_ROW_COMPOSER and tui["pastes"]:
+            events.append(("clear", ""))
+            tui["pastes"] = []
+            tui["pane"] = _composer_pane()
         if cmd[-1] == "Enter":
+            events.append(("enter", b"".join(tui["pastes"]).decode()))
             tui["submits"] += 1
+            tui["pastes"] = []
+            tui["lag"] = 0
             if reject_name is not None and tui["submits"] == 1:
                 tui["pane"] = _rejection_pane(reject_name)
             else:
@@ -6503,40 +6592,190 @@ def test_unknown_command_rejection_redelivers_escaped(
     the message again with the space escape so it reaches the model
     as plain user text.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
         content="/not-a-real-skill hello world",
         reject_name="not-a-real-skill",
+        timeline=timeline,
     )
-    assert len(payloads) == 2, (
-        f"Expected the rejected message to be pasted twice (raw, then escaped); "
-        f"got {len(payloads)} paste(s)."
-    )
-    assert payloads[0].startswith(b"/not-a-real-skill")
-    assert payloads[1].startswith(b" /not-a-real-skill hello world")
+    # The command and its arguments, then the whole message escaped in one paste.
+    assert payloads == [
+        b"/not-a-real-skill ",
+        b"hello world",
+        b" /not-a-real-skill hello world",
+    ]
+    assert _submitted(timeline) == [
+        "/not-a-real-skill hello world",
+        " /not-a-real-skill hello world",
+    ]
 
 
-def test_unknown_name_accepted_as_skill_is_not_redelivered(
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("/my-real-skill do the thing", [b"/my-real-skill ", b"do the thing"]),
+        # An argument found in the command's own name doesn't mark the draft as complete.
+        ("/my-real-skill e", [b"/my-real-skill ", b"e"]),
+        # A project brief after the command keeps every line, each break as the CR a paste carries.
+        (
+            "/setup-project Triage support escalations.\nAsk me for the repos.",
+            [b"/setup-project ", b"Triage support escalations.\rAsk me for the repos."],
+        ),
+        # Briefs that collapse into a placeholder, by their line breaks or their length.
+        (
+            "/setup-project Triage\nfile\nassign\nreport",
+            [b"/setup-project ", b"Triage\rfile\rassign\rreport"],
+        ),
+        ("/setup-project " + "x" * 2_000, [b"/setup-project ", b"x" * 2_000]),
+        # A brief on the line under the command still follows one space.
+        ("/setup-project\nTriage escalations.", [b"/setup-project ", b"Triage escalations."]),
+        # A last line found in the command's name doesn't mark the draft as complete either.
+        ("/setup-project fix it\nsetup-project", [b"/setup-project ", b"fix it\rsetup-project"]),
+    ],
+    ids=[
+        "short",
+        "letter-in-name",
+        "two-lines",
+        "many-lines",
+        "long-line",
+        "brief-below-command",
+        "last-line-in-name",
+    ],
+)
+def test_an_accepted_skill_runs_once_its_arguments_pasted_after_its_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: list[bytes],
 ) -> None:
     """
-    An unknown-to-the-bridge name Claude Code accepts runs exactly once.
+    A skill command runs once, with its arguments pasted after its ``/name `` renders.
 
-    A real skill invocation prints no rejection, so the watch must lapse
-    without a second paste — re-delivering would run the skill twice.
+    Pasted with the command, arguments that collapse into a placeholder take
+    it along as plain text, so the skill never runs. A real skill prints no
+    rejection, so the watch lapses without re-delivery, which would run it twice.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
-        content="/my-real-skill do the thing",
+        content=content,
         reject_name=None,
+        render_lag=2,
+        timeline=timeline,
     )
-    assert len(payloads) == 1, (
-        f"Expected a single paste for an accepted skill; got {len(payloads)}."
+    assert payloads == pasted
+    # The arguments wait for the slow-rendering command, and Enter waits for both.
+    command, arguments = (paste.decode() for paste in pasted)
+    assert timeline == [
+        ("load", command),
+        ("shown", command),
+        ("load", arguments),
+        ("shown", _pasted_draft(pasted)),
+        ("enter", command + arguments),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("unrendered", "before_clear"),
+    [
+        (b"/setup-project ", [("load", "/setup-project ")]),
+        (
+            b"Triage escalations.",
+            [
+                ("load", "/setup-project "),
+                ("shown", "/setup-project "),
+                ("load", "Triage escalations."),
+            ],
+        ),
+    ],
+    ids=["command-never-shows", "arguments-never-show"],
+)
+def test_a_split_paste_that_never_shows_is_pasted_whole_after_the_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unrendered: bytes,
+    before_clear: list[tuple[str, str]],
+) -> None:
+    """
+    A ``/name `` or its arguments that never render end the wait with the paste budget.
+
+    An older Claude Code or a stalled redraw may not show them. The box is
+    cleared and the message pasted at once, as before the split, so the
+    arguments never land in a box that may not hold the command, and a box
+    holding only the command is never submitted without its arguments.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_COMMIT_TIMEOUT_S", 0.3)
+    timeline: list[tuple[str, str]] = []
+    _run_unknown_command_injection(
+        tmp_path,
+        monkeypatch,
+        content="/setup-project Triage escalations.",
+        reject_name=None,
+        unrendered=unrendered,
+        timeline=timeline,
     )
-    assert payloads[0].startswith(b"/my-real-skill")
+    assert timeline == [
+        *before_clear,
+        ("clear", ""),
+        ("load", "/setup-project Triage escalations."),
+        ("shown", "/setup-project Triage escalations."),
+        ("enter", "/setup-project Triage escalations."),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("first\nsecond\nthird\nfourth", b"first\rsecond\rthird\rfourth"),
+        # Built-ins keep one paste: /model is allowed, /help is escaped to plain text.
+        ("/model claude-opus-5-5", b"/model claude-opus-5-5"),
+        ("/help me\nwith\nthis\nplease", b" /help me\rwith\rthis\rplease"),
+        # A skill with nothing after its name has nothing to collapse.
+        ("/my-real-skill", b"/my-real-skill"),
+    ],
+    ids=["plain-multiline", "allowed-built-in", "dropped-built-in", "skill-without-args"],
+)
+def test_plain_messages_and_built_ins_are_pasted_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: bytes,
+) -> None:
+    """Only a skill command with arguments is split; everything else is still one paste."""
+    timeline: list[tuple[str, str]] = []
+    payloads = _run_unknown_command_injection(
+        tmp_path,
+        monkeypatch,
+        content=content,
+        reject_name=None,
+        timeline=timeline,
+    )
+    assert payloads == [pasted]
+    assert _submitted(timeline) == [pasted.decode()]
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("/setup-project Triage\nescalations", ("/setup-project ", "Triage\nescalations")),
+        ("/setup-project\n\n  Triage", ("/setup-project ", "Triage")),
+        ("/setup-project", None),
+        ("/setup-project  \n", None),
+        # A control character alone is dropped from the paste, leaving no arguments.
+        ("/setup-project \x07", None),
+        ("/model claude-opus-5-5", None),
+        ("/help me", None),
+        # Claude Code reads a command after leading whitespace as plain text.
+        (" /setup-project Triage", None),
+        ("Triage /setup-project", None),
+    ],
+)
+def test_skill_command_paste_parts(text: str, parts: tuple[str, str] | None) -> None:
+    """Only a guessed skill command with arguments splits, at the whitespace after its name."""
+    assert claude_native_bridge._skill_command_paste_parts(text) == parts
 
 
 def test_plain_text_skips_the_rejection_watch(
@@ -6582,7 +6821,8 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
     stale = "● Unknown command: /my-skill\n"
 
     loaded_payloads: list[bytes] = []
-    tui = {"pane": stale + _composer_pane()}
+    submitted: list[bytes] = []
+    tui: dict[str, Any] = {"pane": stale + _composer_pane(), "draft": b""}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6598,18 +6838,20 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
         if "paste-buffer" in cmd:
+            tui["draft"] += loaded_payloads[-1]
             tui["pane"] = stale + _composer_pane("[Pasted text #1 +2 lines]")
         if cmd[-1] == "Enter":
             # Accepted this time: the stale rejection stays, no new one.
+            submitted.append(tui["draft"])
+            tui["draft"] = b""
             tui["pane"] = stale + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     inject_user_message(bridge_dir, content="/my-skill retry after typo fix")
-    assert len(loaded_payloads) == 1, (
-        f"A stale rejection must not trigger escaped re-delivery; "
-        f"got {len(loaded_payloads)} paste(s)."
-    )
+    # A stale rejection must not trigger an escaped re-delivery.
+    assert loaded_payloads == [b"/my-skill ", b"retry after typo fix"]
+    assert submitted == [b"/my-skill retry after typo fix"]
 
 
 def test_rejection_line_matching_ignores_message_echo() -> None:
@@ -11188,6 +11430,29 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> Path:
     return home / ".claude.json"
 
 
+def test_ensure_trusted_keys_projects_with_forward_slashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The ``projects`` key is the POSIX-form resolved path Claude Code writes.
+
+    On Windows ``str()`` yields backslashes, which Claude Code never writes, so
+    the trust gate would miss. ``as_posix()`` makes the key match on every host.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "worktrees" / "feature-y"
+    workspace.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace)
+
+    projects = json.loads(config_path.read_text())["projects"]
+    expected_key = workspace.resolve().as_posix()
+    assert expected_key in projects
+    assert projects[expected_key]["hasTrustDialogAccepted"] is True
+    assert not any("\\" in key for key in projects)
+
+
 def test_ensure_trusted_creates_config_when_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11218,6 +11483,9 @@ def test_ensure_trusted_creates_config_when_missing(
     # Declined auto-mode default question — without this Claude asks "Make
     # auto mode your default permission mode?" when settings pin another mode.
     assert data["hasSeenAutoDefaultNudge"] is True
+    # Declined fullscreen-renderer offer — without this Claude asks "Try the new
+    # fullscreen renderer?" with "Yes, try it" pre-selected.
+    assert data["fullscreenUpsellSeenCount"] == 3
     # Per-directory trust gate, keyed by the RESOLVED absolute path —
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
@@ -11250,7 +11518,31 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
 
     ensure_claude_workspace_trusted(workspace)
 
-    assert json.loads(config_path.read_text()) == {**existing, "hasSeenAutoDefaultNudge": True}
+    assert json.loads(config_path.read_text()) == {
+        **existing,
+        "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
+    }
+
+
+@pytest.mark.parametrize(("existing_count", "expected_count"), [(1, 3), (7, 7), ("x", 3)])
+def test_ensure_trusted_declines_fullscreen_upsell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_count: object,
+    expected_count: int,
+) -> None:
+    """
+    The fullscreen-renderer offer's seen count is raised to its cap, never lowered.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    config_path.write_text(json.dumps({"fullscreenUpsellSeenCount": existing_count}))
+
+    ensure_claude_workspace_trusted(workspace)
+
+    assert json.loads(config_path.read_text())["fullscreenUpsellSeenCount"] == expected_count
 
 
 def test_ensure_trusted_preserves_existing_state(
@@ -11318,6 +11610,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     already = {
         "hasCompletedOnboarding": True,
         "hasSeenAutoDefaultNudge": True,
+        "fullscreenUpsellSeenCount": 3,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
             str(added_dir.resolve()): {"hasTrustDialogAccepted": True},

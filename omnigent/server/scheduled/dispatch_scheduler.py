@@ -507,6 +507,9 @@ BusyUntil = Callable[[ScheduledTask, int, int], Awaitable[int | None]]
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
 # only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
 SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
+# Whether the session an automation continues waits on an approval or a question. Asked
+# only for automations whose ``overlap_mode`` is ``allow`` and that continue a session.
+SessionAwaitsAnswer = Callable[[ScheduledTask], Awaitable[bool]]
 
 # With a busy check, the server tries to poll a trigger automation this often instead of
 # following the trigger's saved schedule.
@@ -606,6 +609,7 @@ class PersistentTaskScheduler:
         on_fire: ClaimedFire,
         on_expired: ReconcileStartup,
         *,
+        on_purge: Callable[[ScheduledTask], None] | None = None,
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
@@ -613,6 +617,7 @@ class PersistentTaskScheduler:
         trigger_poll_policy: Callable[[], Callable[[ScheduledTask], int]] | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
+        session_awaits_answer: SessionAwaitsAnswer | None = None,
         groups_events: bool = False,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
@@ -640,12 +645,14 @@ class PersistentTaskScheduler:
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
+        self._on_purge = on_purge
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
+        self._session_awaits_answer = session_awaits_answer
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
@@ -1182,6 +1189,71 @@ class PersistentTaskScheduler:
         )
         return "deferred"
 
+    async def _skip_occurrence_awaiting_answer(
+        self, task: ScheduledTask, *, now: int, next_run: int | None, host_id: str | None
+    ) -> bool:
+        """Skip a due occurrence whose continued session waits on an approval or a question.
+
+        Asked only for a non-trigger automation that continues a session under ``allow``.
+        Nothing in the session runs until a person answers, so the occurrence is recorded as
+        ``skipped`` with ``session_awaiting_answer`` rather than delivered behind the wait.
+        A schedule's last occurrence always starts, as under ``skip``, and a failed check
+        starts the occurrence. Returns True when this occurrence must not be claimed.
+        """
+        if (
+            self._session_awaits_answer is None
+            or task.overlap_mode != "allow"
+            or task.kind != "automation"
+            or task.session_mode != "continue"
+            or task.session_id is None
+            or is_trigger_automation(task)
+            or next_run is None
+        ):
+            return False
+        assert task.next_run_at is not None
+        try:
+            with workspace_scope(task.workspace_id):
+                awaiting = await self._session_awaits_answer(task)
+        except Exception:
+            _logger.exception(
+                "Could not check whether task %s's session is waiting for an answer; "
+                "starting this occurrence",
+                task.id,
+            )
+            return False
+        if not awaiting:
+            return False
+        with workspace_scope(task.workspace_id):
+            run = await asyncio.to_thread(
+                self._store.skip_overlapping_occurrence,
+                task,
+                now=now,
+                next_run_at=next_run,
+                host_id=host_id,
+                running_since=None,
+                error_code="session_awaiting_answer",
+            )
+        if run is None:
+            # The task changed since it was listed; the next poll decides again.
+            return True
+        _log_event(
+            _logger.info,
+            "Skipped occurrence %s of task %s: its session is waiting for an answer",
+            task.next_run_at,
+            task.id,
+            extra=debug_event(
+                "scheduled_run_skipped_awaiting_answer",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+                scheduled_at=task.next_run_at,
+                trigger_key=scheduled_trigger_key(task.next_run_at),
+                target=task.execution_target,
+                run_id=run.id,
+                error_code=run.error_code,
+            ),
+        )
+        return True
+
     async def _previous_run_going(
         self, task: ScheduledTask, now: int
     ) -> Literal["run", "session"] | None:
@@ -1256,7 +1328,10 @@ class PersistentTaskScheduler:
             )
         try:
             self._cleanup_cursor = await asyncio.to_thread(
-                self._store.purge_deleted_tasks, after=self._cleanup_cursor, limit=self._batch_size
+                self._store.purge_deleted_tasks,
+                after=self._cleanup_cursor,
+                limit=self._batch_size,
+                **({"on_purged": self._on_purge} if self._on_purge is not None else {}),
             )
         except Exception:
             _logger.exception(
@@ -1561,6 +1636,10 @@ class PersistentTaskScheduler:
                     # is always sent.
                     if next_run is not None and await self._skip_busy_occurrence(
                         task, now=now, next_run=next_run
+                    ):
+                        continue
+                    if await self._skip_occurrence_awaiting_answer(
+                        task, now=now, next_run=next_run, host_id=host_id
                     ):
                         continue
                     overlap = await self._defer_overlapping_occurrence(

@@ -425,10 +425,11 @@ def _seed_sessions_behind_side_chats(
 
 
 @pytest.mark.parametrize(
-    ("project", "limit", "visible_count", "side_chat_count"),
+    ("project", "limit", "visible_count", "side_chat_count", "before"),
     [
-        pytest.param(None, 30, 14, 17, id="sidebar"),
-        pytest.param("X", 20, 2, 20, id="project-folder"),
+        pytest.param(None, 30, 14, 17, None, id="sidebar"),
+        pytest.param(None, 30, 14, 17, "", id="sidebar-empty-before"),
+        pytest.param("X", 20, 2, 20, None, id="project-folder"),
     ],
 )
 @pytest.mark.usefixtures("distinct_store_clock")
@@ -439,8 +440,13 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
     limit: int,
     visible_count: int,
     side_chat_count: int,
+    before: str | None,
 ) -> None:
-    """Newer hidden side chats leave a full page of visible sessions and accurate has_more."""
+    """Newer hidden side chats leave a full page of visible sessions and accurate has_more.
+
+    An empty ``before`` (``?before=``) behaves like omitting the cursor,
+    including the page refill that a real ``before`` cursor disables.
+    """
     visible = _seed_sessions_behind_side_chats(
         db_uri,
         visible_count=visible_count,
@@ -453,6 +459,8 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
     params: dict[str, str | int] = {**_SIDEBAR_LIST_PARAMS, "limit": limit}
     if project:
         params["project"] = project
+    if before is not None:
+        params["before"] = before
 
     resp = await client.get("/v1/sessions", params=params)
     assert resp.status_code == 200, resp.text
@@ -1979,6 +1987,32 @@ async def test_patch_rejects_client_supplied_sandbox_labels(
         conv = conv_store.get_conversation(session_id)
         assert conv is not None
         assert key not in conv.labels
+
+
+@pytest.mark.parametrize("via", ["create", "patch"])
+async def test_client_cannot_write_the_side_chat_anchor_label(
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    via: str,
+) -> None:
+    """``omnigent.side_chat.source_response_id`` places a side chat's link under a
+    parent response; the server stamps it when it forks, so a client write is
+    rejected and nothing persisted."""
+    from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY
+
+    labels = {SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY: "resp_forged"}
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    if via == "create":
+        agent = await create_test_agent(client, name="forged-anchor-create")
+        resp = await client.post("/v1/sessions", json={"agent_id": agent["id"], "labels": labels})
+        assert resp.status_code == 400, resp.text
+        return
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"labels": labels})
+    assert resp.status_code == 400, resp.text
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in conv.labels
 
 
 async def test_patch_rejects_client_supplied_side_chat_thread_id_label(
