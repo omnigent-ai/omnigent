@@ -145,7 +145,11 @@ def resolve_host_owner(
     :raises HTTPException: 404 if the host is unknown; 403 if it is
         owned by a different user.
     """
-    host = host_store.get_host(host_id)
+    return require_host_owner(host_store.get_host(host_id), user_id=user_id)
+
+
+def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:
+    """Apply the same ownership check to single and batch-loaded hosts."""
     if host is None:
         raise HTTPException(status_code=404, detail="host not found")
     if user_id is not None and host.user_id != user_id:

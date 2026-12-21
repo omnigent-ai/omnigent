@@ -80,6 +80,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
+from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -127,6 +128,7 @@ from .executor import (
     is_interruption_marker,
     without_tool_history,
 )
+from .model_credential import static_printf_secret as _static_printf_secret
 from .model_signing import SIGNING_REJECTED_ERROR_CODE
 from .native_attachments import (
     TEXT_INLINE_BUDGET_BYTES,
@@ -1647,9 +1649,6 @@ def _ensure_sdk() -> ModuleType:
 # ``_stable_tool_executor``. Every other tool (Claude Code's ``Skill`` and
 # ``ToolSearch``, or a user-configured MCP server) runs inside the CLI.
 _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
-# Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
-# CLI asks no consent for them.
-_OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
 
 
 class _RelayConsents:
@@ -2053,31 +2052,6 @@ _STATIC_API_KEY_HELPER_CODE = (
 # Characters that would be reinterpreted by cmd.exe (``%`` / ``!`` expansion)
 # or by POSIX sh (``$`` / backtick / backslash-escape) inside double quotes.
 _UNSAFE_HELPER_PATH_CHARS = frozenset('"%!$`\n\r')
-
-
-def _static_printf_secret(command: str | None) -> str | None:
-    """Return the literal key iff *command* is Omnigent's static-key helper form.
-
-    Only an exact ``printf %s <shlex.quote(key)>`` round-trip is recognized,
-    so a user-supplied command that merely *looks* similar (e.g.
-    ``printf %s "$TOKEN"``, which a shell would expand, or anything with
-    trailing shell syntax) is never treated as a static key.
-
-    :param command: An apiKeyHelper command, e.g. ``"printf %s sk-dummy"``.
-    :returns: The literal key, or ``None`` when *command* is not that form.
-    """
-    if not command or not command.startswith("printf %s "):
-        return None
-    try:
-        parts = shlex.split(command, posix=True)
-    except ValueError:
-        return None
-    if len(parts) != 3 or parts[0] != "printf" or parts[1] != "%s" or not parts[2]:
-        return None
-    secret = parts[2]
-    if command != f"printf %s {shlex.quote(secret)}":
-        return None
-    return secret
 
 
 def _windows_static_key_helper_command(
@@ -2555,6 +2529,7 @@ def prepare_claude_cli_path(
                     allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
                     require_auth=True,
                     credential_rewrites=credential_runtime.rewrites,
+                    mtls_identities=credential_runtime.mtls_identities,
                     request_body_transform=request_body_transform,
                     model_access=model_access,
                 )
@@ -3389,7 +3364,7 @@ class ClaudeSDKExecutor(Executor):
         from claude_agent_sdk import PermissionResultAllow
 
         async def dispatch(name: str, arguments: ToolArgs) -> ToolResult:
-            if self._permission_mode not in _OMNIGENT_TOOLS_PREAPPROVED_MODES and not (
+            if self._permission_mode not in CLAUDE_PREAPPROVED_MODES and not (
                 consents.consume(name, arguments)
             ):
                 verdict = await self._can_use_tool_gate(
@@ -4767,7 +4742,7 @@ class ClaudeSDKExecutor(Executor):
         # When ``allowed_tools`` is empty the SDK omits ``--allowedTools``
         # entirely, letting Claude's normal permission flow apply.
         allowed_tools: list[str] = []
-        if self._permission_mode in _OMNIGENT_TOOLS_PREAPPROVED_MODES:
+        if self._permission_mode in CLAUDE_PREAPPROVED_MODES:
             # Allow all Omnigent MCP tools (no per-call human gate needed)
             for schema in tools:
                 raw_tname = schema.get("name")

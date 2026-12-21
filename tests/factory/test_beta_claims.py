@@ -143,7 +143,7 @@ def test_hooked_pods_walk_claims_once_per_cycle(
         store.release_lease("sweep", "legacy")
 
     def tick(holder: str) -> None:
-        run_sweep(store, holder=holder, owns_project=lambda _: False)
+        run_sweep(store, holder=holder, filter_projects=lambda _: set())
 
     with patch.object(store, "next_claim_workspace", wraps=store.next_claim_workspace) as walk:
         tick("first")

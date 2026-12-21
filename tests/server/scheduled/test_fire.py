@@ -350,6 +350,7 @@ class FakeStartupInputs:
         headers: Headers,
         first: bool = True,
         factory_level_cap: int | None = None,
+        user_authored: bool = False,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
@@ -1223,13 +1224,15 @@ async def test_a_task_saved_on_another_users_agent_moves_to_its_owners_copy(
     store = FakeScheduledTaskStore(rows={"task_1": task})
     deps = _deps(store, agent_store=agents, artifact_store=artifacts)
 
-    moved = await fire_mod._own_task_agent(deps, task)
+    moved, bound = await fire_mod._own_task_agent(deps, task)
 
     copy = agents.get(moved.agent_id)
     assert copy is not None and copy.id != agent_id
     assert (copy.name, copy.created_by) == ("orion", "bob@example.com")
     assert store.updates == [{"id": "task_1", "agent_id": copy.id}]
-    assert (await fire_mod._own_task_agent(deps, moved)).agent_id == copy.id
+    assert bound is not None and bound.id == copy.id
+    again, _ = await fire_mod._own_task_agent(deps, moved)
+    assert again.agent_id == copy.id
     assert len(store.updates) == 1, "the owner's own copy is never copied again"
 
 
@@ -1409,9 +1412,9 @@ async def test_permission_mode_launch_options(
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
     agent = deps.agent_store.get(task.agent_id)
-    selected = await fire_mod.scheduled_agent_harness(agent, deps.agent_cache)
+    selected, executor = await fire_mod._scheduled_agent_executor(agent, deps.agent_cache)
     launch_args, labels = await fire_mod._permission_mode_launch_options(
-        deps, task, agent=agent, harness=selected
+        deps, task, agent=agent, harness=selected, executor=executor
     )
 
     assert launch_args == args
@@ -1531,23 +1534,68 @@ async def test_permission_mode_becomes_terminal_launch_args(
 
 
 @pytest.mark.asyncio
-async def test_unset_permission_mode_sends_no_launch_args() -> None:
-    """No permission_mode → no terminal_launch_args (agent default applies)."""
+@pytest.mark.parametrize(
+    ("kind", "mode", "expected"),
+    [
+        ("off", None, None),
+        ("task", None, "auto"),
+        ("task", "default", "default"),
+        ("manager", None, "auto"),
+        ("role-copy", None, "auto"),
+        ("role-plan", None, "default"),
+        ("source-plan", None, None),
+    ],
+)
+async def test_fresh_factory_run_permission_mode(
+    kind: str, mode: str | None, expected: str | None
+) -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    project_id = "1" * 32
+    task = _task(project_id=project_id, permission_mode=mode)
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
-
-    async def _launch(conv: Any, task: Any) -> None:
-        return None
-
-    on_fire = build_on_fire(
-        _claude_agent_deps(store, conv_store, harness="claude-native"),
-        launch_dispatch=_launch,
+    if kind == "manager":
+        task = _task(**manager_configuration(project_id, "2" * 32, "C0FORWARD"))
+    elif kind in ("role-copy", "role-plan", "source-plan"):
+        task = replace(task, source_session_id="conv_source")
+        conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+            id=conversation_id,
+            agent_id="ag_1",
+            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
+            terminal_launch_args=["--permission-mode", "plan"] if kind != "role-copy" else None,
+        )
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    deps = _claude_agent_deps(store, conv_store, harness="claude-native")
+    deps.project_store = FakeProjectStore({(project_id, RESERVED_USER_LOCAL)})
+    project = SimpleNamespace(
+        id=project_id, user_id=RESERVED_USER_LOCAL, config={"factory": {"enabled": True}}
     )
-    await on_fire(0, "task_1")
-    await _drain()
-
-    assert len(conv_store.created) == 1
-    assert conv_store.created[0]["terminal_launch_args"] is None
+    factory = SimpleNamespace(
+        may_be_enabled=lambda: True,
+        enabled_for=lambda owner: kind != "off",
+        project_active=Mock(return_value=True),
+        project=Mock(return_value=project),
+        slack_manager_preflight=lambda *args, **kwargs: None,
+        slack_manager_clear_checkpoint=None,
+        slack_manager_first_start=None,
+    )
+    deps.app_state = SimpleNamespace(factory=factory)
+    assert len(await _fire_once(deps)) == 1
+    assert factory.project_active.call_count == int(mode is None and kind != "off")
+    if kind == "manager":
+        factory.project.assert_called_once_with(project_id, refresh_gate=False)
+        factory.project_active.assert_called_once_with(project)
+        assert conv_store.created[0]["project_id"] is None
+    else:
+        factory.project.assert_not_called()
+        assert len(deps.project_store.lookups) == 1
+    args = (
+        conv_store.forked[0]["override_terminal_launch_args"]
+        if task.source_session_id is not None
+        else conv_store.created[0]["terminal_launch_args"]
+    )
+    assert args == (["--permission-mode", expected] if expected else None)
 
 
 @pytest.mark.asyncio
@@ -3456,7 +3504,7 @@ class _ExistingConversationStore(FakeConversationStore):
         super().__init__()
         self.existing = {conv.id: conv for conv in conversations}
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(self, conversation_id: str, **_: Any) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
     def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:

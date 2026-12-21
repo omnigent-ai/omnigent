@@ -892,12 +892,17 @@ export const MessageResponse = memo(
                   // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
                   className={cn(
                     "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                    // Streamdown's memo ignores parseIncompleteMarkdown, so a settle with unchanged
+                    // text re-renders only through a prop it compares, such as className.
+                    isStreaming && "message-markdown-streaming",
                     className,
                   )}
                   plugins={STREAMDOWN_PLUGINS}
                   // Let links open on a plain click (and cmd/ctrl-click in a new tab)
                   // instead of Streamdown's default "Open external link?" modal.
                   linkSafety={CHAT_LINK_SAFETY}
+                  // Close unfinished emphasis only while text grows; a lone "__" in finished text stays as written.
+                  parseIncompleteMarkdown={isStreaming}
                   {...props}
                   BlockComponent={StreamingTextBlock}
                   components={messageComponents}
