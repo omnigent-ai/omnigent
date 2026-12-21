@@ -1835,6 +1835,25 @@ describe("stepping through changes and files", () => {
     expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
   });
 
+  it("goes on from a step still scrolling when the toolbar's button is pressed again", async () => {
+    render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    const clickNext = () => {
+      const button = screen.getByRole("button", { name: "Next change" });
+      fireEvent.pointerDown(button);
+      fireEvent.click(button);
+    };
+    clickNext();
+    clickNext();
+    expect(status()).toBe(`Change 2 of 3: ${FIRST}, line 200`);
+    await settle();
+    // A press anywhere else in the review is the reader taking over.
+    clickNext();
+    fireEvent.pointerDown(screen.getByTestId("code-view"));
+    clickNext();
+    expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
+  });
+
   it("drops a step still scrolling once another key or placement takes over", async () => {
     const view = render(<DiffReview {...twoChangedFiles()} />);
     await settle();

@@ -221,8 +221,8 @@ export function DiffReviewToolbar({
         />
       )}
       <span className="ml-auto flex items-center pr-1">{status}</span>
-      {previousChange && <ToolbarButton command={previousChange} />}
-      {nextChange && <ToolbarButton command={nextChange} />}
+      {previousChange && <ToolbarButton command={previousChange} stepsReview />}
+      {nextChange && <ToolbarButton command={nextChange} stepsReview />}
       {compact && !gatherIntoOptions && (
         <>
           <DiffReviewOptions
@@ -472,7 +472,14 @@ function TreeToggle({ command, popover }: { command: DiffReviewCommand; popover:
   );
 }
 
-function ToolbarButton({ command }: { command: DiffReviewCommand }) {
+/** With `stepsReview`, a press continues a change step still scrolling rather than ending it. */
+function ToolbarButton({
+  command,
+  stepsReview = false,
+}: {
+  command: DiffReviewCommand;
+  stepsReview?: boolean;
+}) {
   const keys = command.shortcut ? shortcutKeys(command.shortcut) : [];
   return (
     <Tooltip>
@@ -486,6 +493,7 @@ function ToolbarButton({ command }: { command: DiffReviewCommand }) {
           aria-pressed={command.pressed}
           disabled={command.unavailableReason !== undefined}
           data-state={command.pressed ? "on" : "off"}
+          data-review-step={stepsReview || undefined}
           className="data-[state=on]:bg-accent data-[state=on]:text-accent-foreground"
           onClick={command.run}
         >

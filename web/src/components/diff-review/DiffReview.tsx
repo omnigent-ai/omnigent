@@ -297,6 +297,11 @@ const STEP_SHORTCUTS: readonly { id: ShortcutId; unit: "change" | "file"; direct
   { id: "diffReview.previousFile", unit: "file", direction: -1 },
 ];
 
+// The step buttons and Edit act on the step in flight, so pressing one doesn't end it.
+function isReviewStepControl(node: EventTarget): boolean {
+  return node instanceof Element && node.hasAttribute("data-review-step");
+}
+
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 /** A stepping key, or a modifier pressed on the way to one: neither moves the reader. */
 function isStepOrModifierKey(event: KeyboardEvent): boolean {
@@ -1967,6 +1972,7 @@ export function DiffReview<A = undefined>({
     if (!shell) return;
     const readerTookOver = (event: Event) => {
       if (event instanceof KeyboardEvent && isStepOrModifierKey(event)) return;
+      if (event.composedPath().some(isReviewStepControl)) return;
       stepInFlight.current = null;
     };
     const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
@@ -2997,6 +3003,7 @@ function EditFileButton({ path, onEdit }: { path: string; onEdit: () => void }) 
           variant="ghost"
           size="icon-xs"
           aria-label={`Edit ${path}`}
+          data-review-step
           className="text-muted-foreground"
           // The header toggles its file; editing shouldn't.
           onClick={(event) => {
