@@ -16,6 +16,7 @@
  * see the result; only the next send clears it.
  */
 export interface ActiveResponse {
+  inputStableId?: string;
   responseId: string;
   state: "streaming" | "completed" | "cancelled" | "failed" | "incomplete";
   /** Free-form error message (HTTP error, parse error, abort). Empty

@@ -1,5 +1,9 @@
 # Server-side streaming dictation
 
+> For opt-in cloud transcription providers, read-aloud synthesis, and voice
+> profiles built on this WebSocket protocol, see
+> [Provider-neutral voice interfaces](provider-neutral-voice.md).
+
 ## Problem
 
 The composer mic button (`web/src/components/ComposerMicButton.tsx`) relies on

@@ -566,6 +566,40 @@ describe("authenticatedFetch", () => {
     expect(init.signal).toBe(controller.signal);
   });
 
+  it("applies pinnedRoutingKey from options without leaking it onto fetch init", async () => {
+    vi.doMock("./host", () => ({
+      getOmnigentHostConfig: vi.fn(() => ({ fetcher: () => fetch })),
+      hostFetch: fetchMock,
+      isDatabricksWorkspace: vi.fn(() => true),
+      isHostRoutingEnabled: vi.fn(() => true),
+    }));
+    const { authenticatedFetch } = await import("./identity");
+    fetchMock
+      .mockResolvedValueOnce(mockJsonResponse({}))
+      .mockResolvedValueOnce(mockJsonResponse({}));
+
+    await authenticatedFetch("/v1/voice/sessions", {
+      method: "POST",
+      pinnedRoutingKey: "host_pinned_1",
+    });
+    const pinnedInit = fetchMock.mock.calls[0][1] as Record<string, unknown>;
+    expect(
+      new Headers(pinnedInit.headers as HeadersInit).get("X-Databricks-Omnigent-Slice-Key"),
+    ).toBe("host_pinned_1");
+    expect("pinnedRoutingKey" in pinnedInit).toBe(false);
+
+    await authenticatedFetch("/v1/voice/sessions/vs_1", {
+      method: "DELETE",
+      pinnedRoutingKey: null,
+    });
+    const keylessInit = fetchMock.mock.calls[1][1] as Record<string, unknown>;
+    const keylessRouting = fetchMock.mock.calls[1][2] as { unkeyed?: boolean };
+    expect(
+      new Headers(keylessInit.headers as HeadersInit).get("X-Databricks-Omnigent-Slice-Key"),
+    ).toBeNull();
+    expect(keylessRouting.unkeyed).toBe(true);
+  });
+
   describe("slice-key routing (host sharding)", () => {
     it.each([
       {

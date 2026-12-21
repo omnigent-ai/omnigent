@@ -273,6 +273,7 @@ export interface OmnigentHostConfig {
 
 let hostConfig: OmnigentHostConfig = {};
 let hostConfigGeneration = 0;
+const hostConfigListeners = new Set<() => void>();
 let embedRoot: HTMLElement | null = null;
 let embedScopeRoot: HTMLElement | null = null;
 
@@ -306,6 +307,18 @@ export function setOmnigentHostConfig(config: OmnigentHostConfig): void {
   if (!config?.fetcher && hostConfig.fetcher) return;
   hostConfig = config ?? {};
   hostConfigGeneration += 1;
+  if (hostConfigListeners.size) {
+    queueMicrotask(() => {
+      for (const listener of hostConfigListeners) listener();
+    });
+  }
+}
+
+export function subscribeOmnigentHost(listener: () => void): () => void {
+  hostConfigListeners.add(listener);
+  return () => {
+    hostConfigListeners.delete(listener);
+  };
 }
 
 export function getOmnigentHostConfig(): OmnigentHostConfig {

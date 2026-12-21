@@ -355,6 +355,7 @@ function* beginResponse(state: ReducerState, response: Response): Generator<AnyB
     ctx: ctx(state),
     model: state.agent,
     responseId: response.id,
+    ...(response.inputStableId ? { inputStableId: response.inputStableId } : {}),
     // Header carries conversation.id → navigate to /c/:id immediately.
     conversationId: response.conversation?.id ?? null,
   } satisfies ResponseStartBlock;

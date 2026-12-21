@@ -7,6 +7,8 @@ export interface ComposerSendOptions {
   queue?: boolean;
   /** Stop the running turn and send this message ahead of the queue (Mod+Alt+Enter). */
   interrupt?: boolean;
+  /** Client-minted idempotency/correlation key for voice-dispatched turns. */
+  stableId?: string;
 }
 
 // Preserve FIFO even with always-steer enabled or a transient idle status.
