@@ -608,13 +608,17 @@ describe("Sidebar session list", () => {
     onTestFinished(() => {
       vi.stubGlobal("fetch", originalFetch);
     });
-    const enabledInfo = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const enabledInfo = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     const sidebar = renderSidebar(true, "/", undefined, enabledInfo);
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
-    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    // The Lead stays visible while its children remain in Team.
+    await waitFor(() => expect(screen.getByText(lead.id)).toBeVisible());
     expect(screen.queryByText(child(lead).id)).toBeNull();
     expect(screen.getByText(child(ordinary).id)).toBeVisible();
     const newRole = conv("new_review_session", "codex-native-ui", {
@@ -839,7 +843,11 @@ describe("Sidebar session list", () => {
       child("complete", "complete-child"),
       conv("complete-head", "agent", { project_id: "complete" }),
     ];
-    const info = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     mockConversations(rows);
     const sidebar = renderSidebar(true, "/", undefined, info);
     act(() => {
@@ -864,8 +872,8 @@ describe("Sidebar session list", () => {
     remounted.refresh();
     expect(screen.getByText("later")).toBeVisible();
     expect(reads.sort()).toEqual([
-      "/v1/projects/refused/identities?limit=100",
-      "/v1/projects/team/identities?limit=100",
+      "/v1/projects/refused/identities?limit=100&include_sessions=true",
+      "/v1/projects/team/identities?limit=100&include_sessions=true",
     ]);
   });
 

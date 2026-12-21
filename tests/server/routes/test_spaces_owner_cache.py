@@ -488,7 +488,9 @@ async def test_the_off_path_makes_no_ownership_call(
         return shapes
 
     # A fixed budget for the get and list pair, on and off: a query added to both shows here.
-    expected = {"account registration": 4, "deleted account check": 2}
+    # An account's registration and whether it is gone come from one read, so no separate
+    # deleted-account check.
+    expected = {"account registration": 4}
     assert inventory(off_statements) == inventory(on_statements) == expected
 
     assert readback.json()["result"]["value"] == {"title": "v2"}

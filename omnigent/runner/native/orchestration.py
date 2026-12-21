@@ -10720,9 +10720,17 @@ async def _auto_create_claude_terminal(
     # The launch model without the session's pick: the agent-spec pin, else
     # the provider's own default. Also what a pick the provider cannot serve
     # falls back to.
+    spec_model = _claude_native_model_from_spec(agent_spec)
+    is_default_resume = (
+        session_external_id is not None and not session_model_override and not spec_model
+    )
+    provider_default_model = claude_config.model if claude_config is not None else None
+    discovery_failed = claude_config is not None and claude_config.catalog_stale
+    if is_default_resume and discovery_failed:
+        # A resumed Default must reach the stale-catalog path without a cached pin.
+        provider_default_model = None
     unpinned_launch_model = resolve_claude_native_model_selection(
-        _claude_native_model_from_spec(agent_spec)
-        or (claude_config.model if claude_config is not None else None),
+        spec_model or provider_default_model,
         claude_config,
     )
     launch_model = (
@@ -10730,10 +10738,14 @@ async def _auto_create_claude_terminal(
         if session_model_override
         else unpinned_launch_model
     )
+    reported_resume_model = launch_metadata.reported_model if is_default_resume else None
+    preserve_reported_resume_model = (
+        claude_binding is None and discovery_failed and bool(reported_resume_model)
+    )
+    if preserve_reported_resume_model:
+        launch_model = None
     if claude_binding is not None:
-        unpinned_launch_model = resolve_bound_model(
-            inference_config, "claude-native", _claude_native_model_from_spec(agent_spec)
-        )
+        unpinned_launch_model = resolve_bound_model(inference_config, "claude-native", spec_model)
         launch_model = resolve_bound_model(
             inference_config, "claude-native", session_model_override or unpinned_launch_model
         )
@@ -10762,10 +10774,16 @@ async def _auto_create_claude_terminal(
 
         launch_catalog_was_stale = False
         try:
-            # Read staleness BEFORE the fetch: the fetch itself kicks the
-            # background re-probe, which could land between the two reads and
-            # make a same-launch check call yesterday's rows fresh.
-            launch_catalog_was_stale = claude_launch_catalog_is_stale(claude_config)
+            # Explicit picks retain cached namesake mapping after discovery fails;
+            # the catalog store's own TTL still requires a re-probe.
+            freshness_config = (
+                dataclasses.replace(claude_config, catalog_stale=False)
+                if session_model_override and claude_config is not None and discovery_failed
+                else claude_config
+            )
+            # Read staleness BEFORE the fetch: its background re-probe could land
+            # between the two reads and make yesterday's rows look fresh.
+            launch_catalog_was_stale = claude_launch_catalog_is_stale(freshness_config)
             launch_catalog = await claude_launch_catalog(claude_config)
         except Exception:  # no catalog means no validation/default
             _logger.warning(
@@ -10888,23 +10906,26 @@ async def _auto_create_claude_terminal(
                         extra={"session_id": session_id},
                     )
                     launch_model = unpinned_launch_model
-        if launch_model is None and launch_catalog:
-            # A Default resume keeps its reported model while a fresh catalog offers it.
+        if launch_model is None and (
+            launch_catalog or (discovery_failed and reported_resume_model)
+        ):
+            # Failed discovery cannot retire the model a Default session last ran.
             resumed_model: str | None = None
-            reported_model = launch_metadata.reported_model
+            reported_model = reported_resume_model
+            if reported_model:
+                try:
+                    reported_model = validate_model_override(reported_model)
+                except ValueError:
+                    reported_model = None
             from omnigent.models.claude_model_vocabulary import (
                 LONG_CONTEXT_MARKER,
+                MODEL_VOCABULARY_ENV_VARS,
                 canonical_claude_id,
                 normalized_model_id,
             )
 
-            if (
-                reported_model
-                and session_external_id is not None
-                and not session_model_override
-                and not launch_catalog_was_stale
-            ):
-                resumed_default = default_row(launch_catalog)
+            if reported_model and (discovery_failed or not launch_catalog_was_stale):
+                resumed_default = default_row(launch_catalog or [])
                 resumed_default_model = (
                     str(resumed_default.get("model") or resumed_default.get("id") or "") or None
                     if resumed_default is not None
@@ -10922,7 +10943,25 @@ async def _auto_create_claude_terminal(
                 ):
                     resumed_model = resumed_default_model
                 else:
-                    resumed_model = claude_catalog_launch_spelling(launch_catalog, reported_model)
+                    resumed_model = claude_catalog_launch_spelling(
+                        launch_catalog or [], reported_model
+                    )
+            if (
+                resumed_model is None
+                and discovery_failed
+                and reported_resume_model
+                and claude_config is not None
+            ):
+                pinned_matches = {
+                    model
+                    for key in MODEL_VOCABULARY_ENV_VARS
+                    if (model := claude_config.env.get(key))
+                    and reported_model
+                    and normalized_model_id(model) == normalized_model_id(reported_model)
+                }
+                resumed_model = (
+                    pinned_matches.pop() if len(pinned_matches) == 1 else claude_config.model
+                )
             if resumed_model:
                 _logger.info(
                     "claude session=%s resumes on its reported model %r",
@@ -10944,7 +10983,7 @@ async def _auto_create_claude_terminal(
                     session_id,
                 )
             else:
-                catalog_default = default_row(launch_catalog)
+                catalog_default = default_row(launch_catalog or [])
                 if catalog_default is not None:
                     launch_model = (
                         str(catalog_default.get("model") or catalog_default.get("id") or "")

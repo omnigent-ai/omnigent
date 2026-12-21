@@ -28,6 +28,7 @@ import base64
 import binascii
 import email.policy
 import hmac
+import importlib
 import ipaddress
 import logging
 import socket
@@ -288,6 +289,13 @@ class EgressProxy:
         mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
     ) -> None:
+        self._alpn_protocols = ["http/1.1"]
+        try:
+            importlib.import_module("h2.connection")
+        except ImportError:
+            logger.warning("HTTP/2 unavailable because h2 isn't installed; using HTTP/1.1")
+        else:
+            self._alpn_protocols = ["h2", "http/1.1"]
         self._rules = rules
         self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
@@ -313,9 +321,8 @@ class EgressProxy:
         else:
             self._upstream_ssl_ctx = ssl.create_default_context()
             self._upstream_h2_ssl_ctx = ssl.create_default_context()
-        # Offer both h2 and http/1.1 upstream so dual-protocol clients talking to
-        # HTTP/1.1-only TLS upstreams fall back transparently inside http2.py.
-        self._upstream_h2_ssl_ctx.set_alpn_protocols(["h2", "http/1.1"])
+        # Offer h2 when available, with http/1.1 for transparent upstream fallback.
+        self._upstream_h2_ssl_ctx.set_alpn_protocols(self._alpn_protocols)
         self._block_private_destinations = block_private_destinations
         self._auth_token = auth_token
         # Two indexes over the rewrite rules:
@@ -631,7 +638,7 @@ class EgressProxy:
         ssl_ctx = self._cert_cache.get_ssl_context(host)
         self._configure_server_ssl_context(host, ssl_ctx)
         if self._allows_http2(host):
-            ssl_ctx.set_alpn_protocols(["h2", "http/1.1"])
+            ssl_ctx.set_alpn_protocols(self._alpn_protocols)
         else:
             ssl_ctx.set_alpn_protocols(["http/1.1"])
 
