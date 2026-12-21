@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Which mounted list a kept toast's Undo or Try Again runs through: the newest one, or, where two
 // share a scope, the newest one that lists the PR.
 

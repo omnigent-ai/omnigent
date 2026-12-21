@@ -1,22 +1,23 @@
 import {
   createContext,
   forwardRef,
-  useCallback,
   useContext,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithRef,
   type ComponentPropsWithoutRef,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
-  type Ref,
   type RefObject,
 } from "react";
 import { ArrowUpIcon, Loader2Icon, SquareIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import { cn } from "@/lib/utils";
+import { composeRefs } from "@/lib/composeRefs";
 import { insertComposerText } from "@/lib/composerText";
 import {
   COMPOSER_INPUT_ID_ATTRIBUTE,
@@ -33,6 +34,7 @@ import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   isComposerAltNewlineKey,
+  isComposerInterruptSendKey,
   isComposerSendKey,
   isComposerSteerAllKey,
 } from "@/lib/composerSendShortcutPreferences";
@@ -84,6 +86,8 @@ export interface ComposerKeyIntent {
   shouldSubmitFromKeyboard: boolean;
   shouldPreferSendOverCompletion: boolean;
   shouldSteerAllFromKeyboard: boolean;
+  /** Mod+Alt+Enter: stop the running turn and send the draft first. */
+  shouldInterruptAndSendFromKeyboard: boolean;
 }
 
 /** Input props for a composer that only ever renders today's textarea. */
@@ -188,13 +192,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   ref,
 ) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const setRoot = useCallback(
-    (element: HTMLDivElement | null) => {
-      rootRef.current = element;
-      assignRef(ref, element);
-    },
-    [ref],
-  );
+  const setRoot = useMemo(() => composeRefs(rootRef, ref), [ref]);
   const isMobile = useIsMobileViewport();
   // The editor renders only once its chunk has loaded; until then the textarea stays.
   const chunkReady = useCodeMirrorComposerLoad().status === "ready";
@@ -227,6 +225,16 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   const leadingRef = useRef<HTMLDivElement>(null);
   const trailingRef = useRef<HTMLDivElement>(null);
   useCollapsedComposerLabels(actionRowRef, actionWidthRef, leadingRef, trailingRef, isMobile);
+  // Kept so a click on the body's empty space can focus whichever engine is rendered.
+  const inputHandle = useRef<ComposerTextTarget | null>(null);
+  const bindInput = useMemo(() => composeRefs(inputHandle, input.ref), [input.ref]);
+  const focusInputOnBodyClick = (event: MouseEvent<HTMLDivElement>) => {
+    // Only the body's own empty space: its text, chips, controls and editor keep their clicks.
+    if (event.target !== event.currentTarget || event.button !== 0) return;
+    // Keeps focus from falling to the page, so the input's own selection stays put.
+    event.preventDefault();
+    inputHandle.current?.focus();
+  };
   return (
     <div
       ref={setRoot}
@@ -259,6 +267,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
       {slots?.beforeInput}
       <ComposerInputArea
         data-composer-input-area
+        onMouseDown={focusInputOnBodyClick}
         className={cn(
           panel && "flex min-h-0 flex-1 flex-col overflow-y-auto",
           // A host can lower these caps with CSS variables, as a space's composer popover does
@@ -279,6 +288,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
               input={{
                 ...input,
                 ...inputLayout,
+                ref: bindInput,
                 onChange: (event) => {
                   trackUncontrolled(event.currentTarget.value);
                   input.onChange?.(event);
@@ -291,6 +301,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
               input={{
                 ...input,
                 ...inputLayout,
+                ref: bindInput,
                 inputId: input.inputId ?? COMPOSER_TAIL_INPUT_ID,
                 ...(panel && { heightMode: "unbounded" as const }),
                 onChange: (event) => {
@@ -458,7 +469,16 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     insertComposerText(event.currentTarget, "\n");
     return;
   }
-  if (keyboard.preventsKeyboardSubmit && event.key === "Enter") return;
+  // On a touch or narrow layout plain Enter stays a newline; an attached
+  // keyboard's Cmd/Ctrl+Enter chords still reach the send logic below.
+  if (
+    keyboard.preventsKeyboardSubmit &&
+    event.key === "Enter" &&
+    !event.metaKey &&
+    !event.ctrlKey
+  ) {
+    return;
+  }
   const insertNewline =
     event.key === "Enter" &&
     (event.shiftKey || keyboard.submitWithModEnter) &&
@@ -482,8 +502,10 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
   );
   onKeyDown?.(event, {
     shouldSubmitFromKeyboard,
-    shouldPreferSendOverCompletion: keyboard.submitWithModEnter && shouldSubmitFromKeyboard,
+    shouldPreferSendOverCompletion:
+      (keyboard.submitWithModEnter || keyboard.preventsKeyboardSubmit) && shouldSubmitFromKeyboard,
     shouldSteerAllFromKeyboard,
+    shouldInterruptAndSendFromKeyboard: isComposerInterruptSendKey(keyEvent),
   });
   if (event.defaultPrevented) return;
   const edit = listStartEdit ?? listEdit;
@@ -544,10 +566,7 @@ export function ComposerEngineInput({
   const autoFocusOnMount = autoFocus && !inputMounted.current;
   const handleKeyDown = (event: ComposerKeyboardEvent) =>
     handleComposerKeyDown(event, keyboard, onKeyDown);
-  const setTextarea = useCallback(
-    (element: HTMLTextAreaElement | null) => assignRef(ref, element),
-    [ref],
-  );
+  const setTextarea = useMemo(() => composeRefs(ref), [ref]);
   if (engine === "codemirror" && load.status === "ready") {
     const CodeMirrorInput = load.Component;
     return (
@@ -575,11 +594,6 @@ export function ComposerEngineInput({
       onKeyDown={handleKeyDown}
     />
   );
-}
-
-function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
-  if (typeof ref === "function") ref(value);
-  else if (ref) (ref as { current: T | null }).current = value;
 }
 
 function composerListStartEdit(target: ComposerTextTarget) {
@@ -758,7 +772,7 @@ export const ComposerSendButton = forwardRef<
       ref={ref}
       type="submit"
       size="icon"
-      variant={interrupt ? "destructive" : "default"}
+      variant={interrupt ? "secondary" : "default"}
       className={cn(
         "size-8 mobile-touch-target shrink-0 rounded-lg transition-opacity md:size-7",
         !interrupt &&
@@ -773,7 +787,7 @@ export const ComposerSendButton = forwardRef<
       {busy ? (
         <Loader2Icon className="size-4 animate-spin" />
       ) : interrupt ? (
-        <SquareIcon className="size-4 fill-current" />
+        <SquareIcon className="size-4 scale-[0.6] fill-current" />
       ) : (
         <ArrowUpIcon className="size-4" viewBox="4 4 16 16" />
       )}

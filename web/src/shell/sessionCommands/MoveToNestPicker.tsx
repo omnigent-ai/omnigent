@@ -8,8 +8,7 @@ import { Button } from "@/components/ui/button";
 import { QuickPickDialog, type QuickPickItem } from "@/components/ui/quick-pick";
 import { type Conversation, useSessionSearch } from "@/hooks/useConversations";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
-import { useOptionalLoadedConversations } from "@/hooks/useSidebarData";
-import { useViewerId } from "@/hooks/useViewerId";
+import { useOptionalLoadedConversations, useSidebarViewerId } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
 import { nestDestinations, nestLabel } from "../nestDestinations";
@@ -40,7 +39,7 @@ export function MoveToNestPicker({
   const debouncedQuery = useDebouncedValue(trimmed, 300);
   const serverInfo = useServerInfo();
   const canJoin = serverInfo !== "loading" && serverInfo.sibling_sessions === true;
-  const viewerId = useViewerId();
+  const viewerId = useSidebarViewerId();
   const loadedPages = useOptionalLoadedConversations()?.pages ?? [];
   const search = useSessionSearch(debouncedQuery, "title", {
     enabled: canJoin,

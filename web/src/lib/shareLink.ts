@@ -11,12 +11,44 @@ export function getSessionSharePath(sessionId: string, filePath?: string): strin
 }
 
 /**
- * The absolute URL people outside Omnigent use to open a session.
+ * The absolute URL people outside Omnigent use to open an app *path*, with *params* in
+ * its query.
  *
- * The basename-rebased session path goes through the host's
- * `transformShareLink` in the embed, which returns the full URL (its own
- * origin, routing, and query). Standalone has no transform, so the deployment
- * base path (e.g. `/proxy/6767`) and the page's origin are added here.
+ * The basename-rebased path goes through the host's `transformShareLink` in the embed,
+ * which returns the full URL (its own origin, routing, and query). Standalone has no
+ * transform, so the deployment base path (e.g. `/proxy/6767`) and the page's origin
+ * are added here.
+ *
+ * @param path - An app path, e.g. `"/projects/web"`.
+ * @param rebasePath - The active `useRebasePath()` primitive.
+ * @param params - Query parameters to set on the app route, even under hash routing.
+ */
+export function getShareableAppLink(
+  path: string,
+  rebasePath: (path: string) => string,
+  params?: URLSearchParams,
+): string {
+  const rebased = rebasePath(path);
+  const transform = getOmnigentTransformShareLink();
+  const fallbackLink = `${window.location.origin}${withBasePath(rebased)}`;
+  const link = transform ? transform(rebased) : fallbackLink;
+
+  // Always resolve the link, so a host transform's relative result still becomes absolute.
+  let url: URL;
+  try {
+    url = new URL(link, window.location.origin);
+  } catch {
+    url = new URL(fallbackLink);
+  }
+  if (!params) return url.toString();
+  const target = url.hash.startsWith("#/") ? new URL(url.hash.slice(1), url.origin) : url;
+  for (const [key, value] of params) target.searchParams.set(key, value);
+  if (target !== url) url.hash = `${target.pathname}${target.search}${target.hash}`;
+  return url.toString();
+}
+
+/**
+ * The absolute URL people outside Omnigent use to open a session.
  *
  * @param sessionId - The session to link, e.g. `"conv_123"`.
  * @param rebasePath - The active `useRebasePath()` primitive.
@@ -27,20 +59,9 @@ export function getShareableSessionLink(
   rebasePath: (path: string) => string,
   filePath?: string,
 ): string {
-  const path = rebasePath(getSessionSharePath(sessionId));
-  const transform = getOmnigentTransformShareLink();
-  const fallbackLink = `${window.location.origin}${withBasePath(path)}`;
-  const link = transform ? transform(path) : fallbackLink;
-  if (!filePath) return link;
-
-  let url: URL;
-  try {
-    url = new URL(link, window.location.origin);
-  } catch {
-    url = new URL(fallbackLink);
-  }
-  const target = url.hash.startsWith("#/") ? new URL(url.hash.slice(1), url.origin) : url;
-  for (const [key, value] of fileShareParams(filePath)) target.searchParams.set(key, value);
-  if (target !== url) url.hash = `${target.pathname}${target.search}${target.hash}`;
-  return url.toString();
+  return getShareableAppLink(
+    getSessionSharePath(sessionId),
+    rebasePath,
+    filePath ? fileShareParams(filePath) : undefined,
+  );
 }

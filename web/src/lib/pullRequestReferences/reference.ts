@@ -3,6 +3,7 @@
 // guesses beyond that: on a page with no PR of its own, `#123` names nothing.
 
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { pullRequestKey } from "@/lib/pullRequestReference";
 import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
 
 import { detectPullRequestShorthand } from "./detect";
@@ -94,8 +95,7 @@ export function sessionReferenceContext(
   if (!wanted) return null;
   const hosts = new Map<string, CodeHostPullRequest>();
   for (const pr of pullRequests) {
-    const githubHosts = pr.host && (!pr.provider || pr.provider === "github") ? [pr.host] : [];
-    const target = parseCodeHostPullRequestUrl(pr.url, githubHosts);
+    const target = parseCodeHostPullRequestUrl(pr.url, githubHostOf(pr));
     if (target?.repository.toLowerCase() === wanted) {
       hosts.set(`${target.provider} ${target.host}`, target);
     }
@@ -103,6 +103,36 @@ export function sessionReferenceContext(
   if (hosts.size !== 1) return null;
   const [only] = hosts.values();
   return { provider: only!.provider, host: only!.host, repository: only!.repository };
+}
+
+/**
+ * The GitHub hosts the session's own PRs are on, a GitHub Enterprise host included: the only hosts
+ * besides github.com its chat reads as GitHub, so a link elsewhere is never taken for a GitHub PR.
+ */
+export function sessionGithubHosts(pullRequests: readonly SessionPullRequest[]): string[] {
+  return [...new Set(pullRequests.flatMap(githubHostOf))];
+}
+
+/**
+ * The PR `url` names, as the session's own stored PR has it: its provider and host come from that
+ * PR, so an Enterprise PR stays GitHub's. Null when none of the session's PRs is that one.
+ */
+export function sessionPullRequestTarget(
+  url: string,
+  pullRequests: readonly SessionPullRequest[],
+): CodeHostPullRequest | null {
+  const key = pullRequestKey(url);
+  for (const pr of pullRequests) {
+    if (pullRequestKey(pr.url) !== key) continue;
+    const target = parseCodeHostPullRequestUrl(pr.url, githubHostOf(pr));
+    if (target) return target;
+  }
+  return null;
+}
+
+/** A session PR's host, where the session reports it as GitHub's (no provider means GitHub). */
+function githubHostOf(pr: SessionPullRequest): string[] {
+  return pr.host && (!pr.provider || pr.provider === "github") ? [pr.host] : [];
 }
 
 /** A link to one of a PR's tabs or commits, such as `…/pull/12/files`, as the PR's own link. */

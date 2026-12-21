@@ -41,6 +41,7 @@ grants we still need).
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -162,14 +163,14 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     return mapping
 
 
-def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
+def _holds_space_data(user: SqlUser, space_store: SpaceStore | None, *, prune: bool) -> bool:
     """Whether *user* has space data a remap would strand.
 
     Their own spaces and shelf are in *space_store*, owned under their username's
-    registration. The shelf counts only while it pins or shows a space that still exists:
-    unpinning, hiding and deleting a space leave its documents and IDs behind, and those
-    strand nothing. Each check reads at most
-    a few pages; more empty session documents than that count as holding data.
+    registration. The shelf counts only while it pins, shows or keeps hidden a space that still
+    exists: unpinning, hiding and deleting a space leave its documents and IDs behind, and those
+    strand nothing. Each check reads at most a few pages; more session documents than that count
+    as holding data.
     """
     if space_store is None:
         return False
@@ -210,30 +211,49 @@ def _holds_space_data(user: SqlUser, space_store: SpaceStore | None) -> bool:
             [item.get("id") for item in items if isinstance(item, dict)]
         ):
             return True
-        # Emptying a session's list removes its document, so a live one with spaces is
-        # data; empty ones left by older builds are passed over, a bounded number of pages.
+        # A session's document keeps the spaces hidden from it, so a live shown or hidden space
+        # is data. A document naming no space still there is dead history: a run that prunes
+        # removes it, and both kinds of run scan the same bounded pages, so a dry run predicts
+        # the real one. Documents beyond the pages read count as holding data.
         cursor = None
-        for _ in range(_SHELF_PAGES_CHECKED):
+        pruned = 0
+        for _ in range(_SHELF_PAGES):
             page = shelf.list("sessions", limit=_SHELF_SESSIONS_PER_PAGE, cursor=cursor)
-            shown = [
-                space_id
-                for document in page.items
-                if isinstance(document.value.get("spaces"), list)
-                for space_id in document.value["spaces"]
-            ]
-            if any_live(shown):
-                return True
+            for document in page.items:
+                listed = [
+                    space_id
+                    for key in ("spaces", "hidden")
+                    if isinstance(document.value.get(key), list)
+                    for space_id in document.value[key]
+                    if isinstance(space_id, str)
+                ]
+                if any_live(listed):
+                    return True
+                if prune and pruned < _SHELF_PRUNE_DOCUMENTS:
+                    digest = hashlib.sha256(
+                        f"{document.id}\n{document.version}".encode()
+                    ).hexdigest()
+                    shelf.delete(
+                        "sessions",
+                        document.id,
+                        document.version,
+                        "sessions-prune-" + digest[:32],
+                        user.id,
+                    )
+                    pruned += 1
             cursor = page.next_cursor
             if cursor is None:
                 return False
     except NotFound:
         return False
-    return True  # More empty documents than one check reads: treated as in use.
+    return True
 
 
-# A shelf's session documents one check reads: pages, and documents per page.
-_SHELF_PAGES_CHECKED = 4
+# A shelf's session documents a check reads: pages, and documents per page. A run removes at most
+# _SHELF_PRUNE_DOCUMENTS dead ones; the rest are read past and refuse the remap until a later run.
+_SHELF_PAGES = 10
 _SHELF_SESSIONS_PER_PAGE = 50
+_SHELF_PRUNE_DOCUMENTS = 500
 
 
 def remap_identities(
@@ -288,7 +308,7 @@ def remap_identities(
                 report.skipped_missing.append(old_id)
                 continue
 
-            if _holds_space_data(old_user, space_store):
+            if _holds_space_data(old_user, space_store, prune=not dry_run):
                 report.refused_spaces.append(f"{old_id} -> {new_id}")
                 continue
 
