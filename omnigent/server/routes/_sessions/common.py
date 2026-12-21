@@ -756,9 +756,13 @@ _session_native_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str 
 class _NativeOpenerReceipts:
     """Bounded proof candidates plus the owning Factory runtime's live, query-free gate."""
 
-    enabled: Callable[[], bool]
+    enabled_for: Callable[[str | None], bool]
+    owner_id: str | None
     receipts: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=16))
     acknowledged: tuple[str, str] | None = None
+
+    def enabled(self) -> bool:
+        return self.enabled_for(self.owner_id)
 
 
 # Eligible receipt IDs survive status/receipt reordering, bounded to 16 per 1024 sessions.

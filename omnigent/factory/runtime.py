@@ -810,10 +810,14 @@ class FactoryRuntime:
 
     def session_events_open(self, project_id: str | None) -> bool:
         """Use the existing project gate at enqueue time and again before sending."""
+        return self.session_events_project(project_id) is not None
+
+    def session_events_project(self, project_id: str | None) -> Project | None:
+        """Resolve an active project once, retaining its owner for live flag checks."""
         if project_id is None or not self.may_be_enabled():
-            return False
-        project = self.project(project_id)
-        return project is not None and self.project_active(project)
+            return None
+        project = self.project(project_id, refresh_gate=False)
+        return project if self.refresh_project_gate(project_id, project) else None
 
     # ── Beta gate ───────────────────────────────────────────────────────────
 

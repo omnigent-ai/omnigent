@@ -111,6 +111,7 @@ class _FakeResponse:
 
     def __init__(self, body: dict[str, Any] | None = None) -> None:
         self._body = body or {}
+        self.headers: dict[str, str] = {}
 
     def raise_for_status(self) -> None:
         return None

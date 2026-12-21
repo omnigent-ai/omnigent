@@ -31,6 +31,7 @@ from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.native._native_post_delivery import post_external_session_status
 from omnigent.runtime import pending_inputs
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import (
     _runner_relay_tasks,
@@ -829,6 +830,8 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
             await poll_until_async(lambda: not inputs._drains, timeout_s=10)
         project_reads = [sql for sql in statements if "FROM projects" in sql]
         assert len(project_reads) == 1, project_reads
+        lead_reads = [sql for sql in statements if "FROM project_identities" in sql]
+        assert len(lead_reads) == 1, lead_reads
     if kind != "scheduled":
         await asyncio.wait_for(case.delivered.wait(), 10)
     failed, ticket = await _call(
@@ -876,6 +879,19 @@ async def test_native_factory_writes_keep_the_opening_sender(
     client, agent, store, conversation = case.client, case.agent, case.store, case.conversation
     session_id, harness = conversation.id, conversation.harness_override
     inputs, delivery_app = case.inputs, case.app
+    enabled_owners = {ALICE, BOB}
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return (
+                user_id in enabled_owners
+                if feature is Feature.FACTORY
+                else super().enabled_for(feature, user_id)
+            )
+
+    delivery_app.state.feature_flags = OwnerFlags(
+        delivery_app.state.feature_flags.enabled_features
+    )
     spec = AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
@@ -1193,6 +1209,13 @@ async def test_native_factory_writes_keep_the_opening_sender(
                     await status("running", "third", pane=True)
                     assert len(acknowledgements) == acknowledged_before + 1
                     assert not before_status.done() and not after_status.done()
+                    enabled_owners.remove(ALICE)
+                    assert delivery_app.state.factory.enabled_for(BOB)
+                    assert not delivery_app.state.factory.enabled_for(ALICE)
+                    assert delivery_app.state.factory.may_be_enabled()
+                    await status("running", "third", pane=True)
+                    assert len(acknowledgements) == acknowledged_before + 1
+                    enabled_owners.add(ALICE)
                     await status("running", "third", pane=True)
                     assert len(acknowledgements) == acknowledged_before + 2
                     assert acknowledgements[-1] == acknowledgements[-2]

@@ -10442,6 +10442,7 @@ async def _dispatch_session_event_to_runner_impl(
     sender_context: bool = False,
     user_authored: bool = False,
     factory_live: bool | None = None,
+    factory_project: Project | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10817,16 +10818,22 @@ async def _dispatch_session_event_to_runner_impl(
                 and factory is not None
                 and conv.project_id is not None
                 and factory.may_be_enabled()
+                and factory_live is not False
                 and (
-                    factory_live
-                    if factory_live is not None
-                    else await asyncio.to_thread(factory.session_events_open, conv.project_id)
+                    factory_project is not None
+                    or (
+                        factory_project := await asyncio.to_thread(
+                            factory.session_events_project, conv.project_id
+                        )
+                    )
+                    is not None
                 )
             ):
                 # Pane statuses must establish native identity before replacing lifecycle tracking.
                 _session_native_response_opener_cache.setdefault(session_id, ("", None))
                 _session_native_opener_receipts.setdefault(
-                    session_id, _NativeOpenerReceipts(factory.may_be_enabled)
+                    session_id,
+                    _NativeOpenerReceipts(factory.enabled_for, factory_project.user_id),
                 )
                 await _record_turn_actor(
                     conversation_store,
@@ -16123,7 +16130,14 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            sender_context = await session_sender_context(request.app, target)
+            factory_project = (
+                await asyncio.to_thread(factory.session_events_project, target.project_id)
+                if factory is not None
+                and target.project_id is not None
+                and factory.may_be_enabled()
+                else None
+            )
+            sender_context = factory_project is not None
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -16155,6 +16169,8 @@ async def _create_session_from_existing_agent(
                             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
                         ),
                         sender_context=sender_context,
+                        factory_live=sender_context,
+                        factory_project=factory_project,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(
