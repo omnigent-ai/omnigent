@@ -1,8 +1,10 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { MemoryRouter } from "react-router-dom";
 
 import { SessionTitleInstructionsControl } from "./SessionTitleInstructionsControl";
+import { supersededWriteError } from "@/lib/supersededWrite";
 import {
   getSessionTitleInstructions,
   saveSessionTitleInstructions,
@@ -18,7 +20,10 @@ const getMock = vi.mocked(getSessionTitleInstructions);
 const saveMock = vi.mocked(saveSessionTitleInstructions);
 
 function renderControl() {
-  return render(<SessionTitleInstructionsControl />);
+  // The row reveals itself from the URL hash, so it renders under a router.
+  return render(<SessionTitleInstructionsControl />, {
+    wrapper: ({ children }) => <MemoryRouter>{children}</MemoryRouter>,
+  });
 }
 
 async function loadedInput(): Promise<HTMLTextAreaElement> {
@@ -63,6 +68,22 @@ describe("SessionTitleInstructionsControl", () => {
     await waitFor(() => expect(input).toHaveValue("Use French titles."));
     expect(toast.success).toHaveBeenCalledWith("Title instructions saved");
     expect(screen.getByTestId("session-title-instructions-save")).toBeDisabled();
+  });
+
+  it("says nothing when a newer save replaced this one while it waited out a rate limit", async () => {
+    saveMock.mockRejectedValueOnce(supersededWriteError());
+    renderControl();
+    const input = await loadedInput();
+
+    fireEvent.change(input, { target: { value: "Use French titles." } });
+    fireEvent.click(screen.getByTestId("session-title-instructions-save"));
+
+    await waitFor(() => expect(saveMock).toHaveBeenCalledWith("Use French titles."));
+    await waitFor(() =>
+      expect(screen.getByTestId("session-title-instructions-save")).toBeEnabled(),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("clears saved instructions", async () => {

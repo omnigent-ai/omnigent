@@ -22,9 +22,12 @@ import {
   useProjects,
 } from "@/hooks/useConversations";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => useTestConversations().data,
+  ),
 }));
 
 vi.mock("@/hooks/useSkills", () => ({
@@ -93,6 +96,7 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -195,7 +199,10 @@ function setRepoIsGit(): void {
   });
 }
 
-function renderLanding(): { rerender: (ui: ReactNode) => void; unmount: () => void } {
+function renderLanding(onClose?: () => void): {
+  rerender: (ui: ReactNode) => void;
+  unmount: () => void;
+} {
   const info: ServerInfo = {
     accounts_enabled: false,
     single_user: false,
@@ -225,12 +232,20 @@ function renderLanding(): { rerender: (ui: ReactNode) => void; unmount: () => vo
       </QueryClientProvider>
     );
   }
-  const { rerender, unmount } = render(<NewChatLandingScreen />, { wrapper: Wrapper });
+  const { rerender, unmount } = render(<NewChatLandingScreen onClose={onClose} />, {
+    wrapper: Wrapper,
+  });
   return { rerender, unmount };
 }
 
-/** Same as renderLanding, but with the managed-sandbox host option enabled. */
-function renderSandboxLanding(): { rerender: (ui: ReactNode) => void } {
+/**
+ * Same as renderLanding, but with the managed-sandbox host option enabled.
+ * `sandboxProviders` lists every offered provider; omitted means only the default.
+ */
+function renderSandboxLanding(
+  sandboxProviders?: string[],
+  onClose?: () => void,
+): { rerender: (ui: ReactNode) => void } {
   const info: ServerInfo = {
     accounts_enabled: false,
     single_user: false,
@@ -240,6 +255,7 @@ function renderSandboxLanding(): { rerender: (ui: ReactNode) => void } {
     enabled_connections: [],
     managed_sandboxes_enabled: true,
     sandbox_provider: "modal",
+    sandbox_providers: sandboxProviders,
     sharing_mode: "on",
     public_sharing_enabled: true,
     server_version: null,
@@ -260,7 +276,7 @@ function renderSandboxLanding(): { rerender: (ui: ReactNode) => void } {
       </QueryClientProvider>
     );
   }
-  const { rerender } = render(<NewChatLandingScreen />, { wrapper: Wrapper });
+  const { rerender } = render(<NewChatLandingScreen onClose={onClose} />, { wrapper: Wrapper });
   return { rerender };
 }
 
@@ -365,6 +381,22 @@ afterEach(() => {
 });
 
 describe("NewChatLandingScreen project prefill", () => {
+  it.each([false, true])("forwards the toolbar close action (sandbox=%s)", async (sandbox) => {
+    const onClose = vi.fn();
+    if (sandbox) {
+      renderSandboxLanding(undefined, onClose);
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+      expect(await screen.findByTestId("new-chat-landing-repo-chip")).toBeInTheDocument();
+    } else {
+      renderLanding(onClose);
+      expect(await screen.findByTestId("new-chat-landing-workspace-chip")).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
   it("discards project A's parked draft slots so project B's remount seeds B's defaults", async () => {
     const BETA_REPO = "/Users/corey/projects/beta";
     // Distinct stored defaults per project: Alpha pins ag_other + its repo,
@@ -404,7 +436,7 @@ describe("NewChatLandingScreen project prefill", () => {
     expect("workspace" in body).toBe(false);
   });
 
-  it("keeps the draft's picked agent on a same-project remount", async () => {
+  it("keeps the draft's prompt, attachment and picked agent on a same-project remount", async () => {
     // Same project back and forth: the draft is the user's in-progress
     // composition for THIS project, so an explicit agent pick must survive
     // the unmount/remount — only a project switch discards it.
@@ -414,9 +446,18 @@ describe("NewChatLandingScreen project prefill", () => {
       expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alpha"),
     );
     selectAgent("ag_other");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Unsent project draft" },
+    });
+    fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
+      target: { files: [new File(["data"], "diagram.png", { type: "image/png" })] },
+    });
+    expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     unmount();
 
     renderLanding();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Unsent project draft");
+    expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     const body = await submitAndReadBody();
     // The explicit pick differs from the config agent, so it rides
     // explicitly; the untouched config workspace is omitted (default-fill).
@@ -1674,5 +1715,100 @@ describe("NewChatLandingScreen global always-use-worktree default", () => {
     const body = await submitAndReadBody();
     expect(body.workspace).toBe(REPO);
     expect(body.git).toBeUndefined();
+  });
+});
+
+describe("NewChatLandingScreen project repository prefill", () => {
+  const repoUrl = "https://github.com/org/alpha-repo";
+
+  /** Serve one profile for `provider`; the picker fetches on render, so call before rendering. */
+  function serveProfile(provider: string): void {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: `${provider}-large`,
+          name: `${provider} large`,
+          provider,
+          revision: "revision-1",
+          description: "",
+        },
+      ],
+      managed_providers: [provider],
+      next_cursor: null,
+    });
+  }
+
+  /** Pick the served profile, which enables submit for a sandbox create. */
+  async function pickProfile(provider: string): Promise<void> {
+    fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Choose profile" }));
+    fireEvent.click(screen.getByRole("option", { name: `${provider} large` }));
+  }
+
+  it("submits a sandbox project's saved repository and branch as its workspace", async () => {
+    setProjectConfig({
+      host_id: "__sandbox__",
+      sandbox_provider: "modal",
+      repository: { url: repoUrl, branch: "dev" },
+    });
+    serveProfile("modal");
+    renderSandboxLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-repo-chip")).toBeVisible());
+    await pickProfile("modal");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hello" } });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    const body = await submitAndReadBody();
+    expect(body.host_type).toBe("managed");
+    expect(body.workspaces).toEqual([`${repoUrl}#dev`]);
+  });
+
+  it("starts on the saved non-default provider when the server offers both", async () => {
+    setProjectConfig({
+      host_id: "__sandbox__",
+      sandbox_provider: "daytona",
+      repository: { url: repoUrl },
+    });
+    serveProfile("daytona");
+    renderSandboxLanding(["modal", "daytona"]);
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-repo-chip")).toBeVisible());
+    await pickProfile("daytona");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hello" } });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    const body = await submitAndReadBody();
+    expect(body.sandbox_provider).toBe("daytona");
+    expect(body.workspaces).toEqual([repoUrl]);
+  });
+
+  it("ignores a saved repository URL the picker rejects and leaves submit usable", async () => {
+    setProjectConfig({
+      host_id: "__sandbox__",
+      repository: { url: "not a url" },
+    });
+    serveProfile("modal");
+    renderSandboxLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-repo-chip")).toBeVisible());
+    await pickProfile("modal");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hello" } });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    const body = await submitAndReadBody();
+    expect(body.workspaces).toEqual([]);
+  });
+
+  it("ignores a legacy string repository and leaves the composer usable", async () => {
+    setProjectConfig({
+      host_id: "__sandbox__",
+      repository: repoUrl,
+    } as unknown as ProjectConfig);
+    serveProfile("modal");
+    renderSandboxLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-repo-chip")).toBeVisible());
+    await pickProfile("modal");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hello" } });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    const body = await submitAndReadBody();
+    expect(body.workspaces).toEqual([]);
   });
 });

@@ -43,6 +43,7 @@ import type {} from "@tiptap/extension-table";
 import type {} from "@tiptap/extension-list";
 import { TableMap, cellAround, colCount, findTable, isInTable } from "@tiptap/pm/tables";
 import { cn } from "@/lib/utils";
+import { LinkToolbarButton } from "./MarkdownLinkEditor";
 
 export function ToolbarBtn({
   children,
@@ -430,6 +431,7 @@ export function ToolbarPlugin({
       >
         <Code className="size-3.5" />
       </ToolbarBtn>
+      {editor && <LinkToolbarButton editor={editor} />}
       <Divider />
       <ToolbarBtn
         title="Bullet list"
