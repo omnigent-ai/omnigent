@@ -503,7 +503,6 @@ async def test_wait_for_runner_client_never_connected_makes_no_lookup(
         "cancelled",
         "dead",
         "expired",
-        "signed_in_at_deadline",
     ],
 )
 async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) -> None:
@@ -563,8 +562,6 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
         # Late pending follows alive, a cancelled poll, then a fresh deadline query.
         if status_calls == 1 or (outcome == "late_pending" and status_calls == 3):
             return "sign_in_pending"
-        if outcome == "signed_in_at_deadline" and status_calls >= 4:
-            return "alive"
         status_poll_started.set()
         if status_calls == (5 if outcome == "late_pending" else 3):
             pending_rechecked.set()
@@ -583,7 +580,6 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
             host_conn=connection,
             host_registry=registry,
             conversation_store=store,
-            boot_extension_s=20.0,
         )
     )
     try:
@@ -622,15 +618,6 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
             elif outcome == "dead":
                 next_status.put_nowait("dead")
                 assert await task is None
-            elif outcome == "signed_in_at_deadline":
-                clock.now = 145.0
-                next_status.put_nowait("alive")
-                await pending_rechecked.wait()
-                assert waits == [30.0, 150.0, 5.0]
-                clock.now = 150.0
-                connection_results.put_nowait(clock_tick)
-                connection_results.put_nowait(client)
-                assert await task is None, "boot extension outlived the sign-in deadline"
             else:
                 clock.now = 149.0
                 connection_results.put_nowait(clock_tick)
@@ -640,100 +627,124 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
                 connection_results.put_nowait(clock_tick)
                 assert await task is None
             assert not active
-            assert len(waits) == (3 if outcome == "signed_in_at_deadline" else 2)
+            assert len(waits) == 2
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 
-_BOOT_CLIENT = object()
-_BOOT_GRACE_S = 10.0
-_BOOT_EXTENSION_S = 20.0
+@pytest.mark.parametrize("outcome", ["connects", "expires", "host_replaced", "no_alive_budget"])
+async def test_alive_runner_keeps_its_wait_past_the_grace(monkeypatch, outcome) -> None:
+    """A runner the host still reports alive when the grace ends is waited for, bounded.
 
-
-async def _wait_for_booting_runner(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    status_value: str,
-    connects_in_s: float | None,
-    boot_extension_s: float,
-) -> tuple[object | None, list[float]]:
-    """Run the host-bound wait; the runner connects ``connects_in_s`` after it starts."""
+    Its tunnel may be throttled; a relaunch would stop it and fail the other
+    messages waiting for it. The extra wait sends the host no further status
+    queries; it runs to the alive budget unless the host connection is replaced.
+    """
     from omnigent.server.routes._sessions import orchestration
 
-    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0)
-    elapsed = 0.0
+    clock = _VirtualTime()
+    monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0.01)
+    connection = SimpleNamespace(host_id="host-alive")
+    registered = {"host-alive": connection}
+    registry = SimpleNamespace(get=registered.get)
+    client = object()
     waits: list[float] = []
+    queries: list[str] = []
+    grace_over = asyncio.Event()
+    extended = asyncio.Event()
+    connections: asyncio.Queue[object] = asyncio.Queue()
+    statuses: asyncio.Queue[str] = asyncio.Queue()
 
-    async def wait(*_args, timeout_s, **_kwargs):
-        nonlocal elapsed
+    async def wait(*_args: Any, timeout_s: float, **_kwargs: Any) -> object:
         waits.append(timeout_s)
-        if connects_in_s is not None and elapsed + timeout_s >= connects_in_s:
-            elapsed = connects_in_s
-            return _BOOT_CLIENT
-        elapsed += timeout_s
-        await asyncio.sleep(0)
-        return None
+        if len(waits) == 1:
+            clock.now = 10.0
+            grace_over.set()
+            return None
+        extended.set()
+        return await connections.get()
 
-    async def status(*_args):
-        await asyncio.sleep(0)
-        return status_value
+    async def status(*_args: Any) -> str:
+        queries.append("status")
+        return await statuses.get()
 
     monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
     monkeypatch.setattr(orchestration, "_query_host_runner_status", status)
-    connection = SimpleNamespace(host_id="host-boot")
-    result = await asyncio.wait_for(
+    task = asyncio.create_task(
         orchestration._wait_for_host_bound_runner_client(
-            "session-boot",
+            "session-alive",
             None,
             None,
-            runner_id="runner-boot",
-            timeout_s=_BOOT_GRACE_S,
+            runner_id="runner-alive",
+            timeout_s=10.0,
             runner_exit_reports=None,
             host_conn=connection,
-            host_registry=SimpleNamespace(get=lambda _host_id: connection),
-            boot_extension_s=boot_extension_s,
-        ),
-        timeout=budget(5),
+            host_registry=registry,
+            alive_timeout_s=None if outcome == "no_alive_budget" else 60.0,
+        )
     )
-    return result, waits
+    try:
+        async with asyncio.timeout(budget(5)):
+            await grace_over.wait()
+            statuses.put_nowait("alive")
+            if outcome == "no_alive_budget":
+                assert await task is None
+                assert waits == [10.0]
+                return
+            await extended.wait()
+            assert waits == [10.0, 50.0], "a live runner gets the rest of the alive budget"
+            # Queries before the grace ended only; none during the extra wait.
+            polled = len(queries)
+            if outcome == "host_replaced":
+                registered["host-alive"] = SimpleNamespace(host_id="host-alive")
+                assert await task is None
+            else:
+                connections.put_nowait(client if outcome == "connects" else None)
+                assert await task is (client if outcome == "connects" else None)
+            assert len(queries) == polled <= 2
+            assert waits == [10.0, 50.0]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_alive_runner_booting_past_the_grace_is_not_replaced(monkeypatch) -> None:
-    result, waits = await _wait_for_booting_runner(
-        monkeypatch, status_value="alive", connects_in_s=18.0, boot_extension_s=_BOOT_EXTENSION_S
-    )
+async def test_runner_that_finished_sign_in_gets_no_alive_extension(monkeypatch) -> None:
+    """Sign-in keeps its own bounds: once it finishes, only the ordinary startup grace applies."""
+    from omnigent.server.routes._sessions import orchestration
 
-    assert result is _BOOT_CLIENT
-    assert waits == [_BOOT_GRACE_S, _BOOT_EXTENSION_S]
+    clock = _VirtualTime()
+    monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0)
+    monkeypatch.setattr("omnigent.runner.identity.RUNNER_SIGN_IN_PENDING_WAIT_S", 150.0)
+    connection = SimpleNamespace(host_id="host-sign-in")
+    registry = SimpleNamespace(get=lambda _host_id: connection)
+    waits: list[float] = []
+    statuses = iter(["sign_in_pending"])
 
+    async def wait(*_args: Any, timeout_s: float, **_kwargs: Any) -> None:
+        waits.append(timeout_s)
+        if len(waits) < 3:
+            await asyncio.Event().wait()  # the grace, then the sign-in wait, are replaced
+        clock.now += timeout_s  # startup after sign-in runs out
 
-async def test_alive_runner_is_waited_for_only_one_extension(monkeypatch) -> None:
-    result, waits = await _wait_for_booting_runner(
-        monkeypatch, status_value="alive", connects_in_s=None, boot_extension_s=_BOOT_EXTENSION_S
-    )
+    async def status(*_args: Any) -> str:
+        return next(statuses, "alive")
 
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    monkeypatch.setattr(orchestration, "_query_host_runner_status", status)
+    async with asyncio.timeout(budget(5)):
+        result = await orchestration._wait_for_host_bound_runner_client(
+            "session-sign-in",
+            None,
+            None,
+            runner_id="runner-sign-in",
+            timeout_s=10.0,
+            runner_exit_reports=None,
+            host_conn=connection,
+            host_registry=registry,
+            alive_timeout_s=60.0,
+        )
     assert result is None
-    assert waits == [_BOOT_GRACE_S, _BOOT_EXTENSION_S]
-
-
-@pytest.mark.parametrize("status_value", ["dead", "unknown"])
-async def test_runner_not_reported_alive_is_replaced_at_once(monkeypatch, status_value) -> None:
-    result, waits = await _wait_for_booting_runner(
-        monkeypatch,
-        status_value=status_value,
-        connects_in_s=None,
-        boot_extension_s=_BOOT_EXTENSION_S,
-    )
-
-    assert result is None
-    assert waits == [_BOOT_GRACE_S]
-
-
-async def test_grace_ends_the_wait_without_a_boot_extension(monkeypatch) -> None:
-    result, waits = await _wait_for_booting_runner(
-        monkeypatch, status_value="alive", connects_in_s=18.0, boot_extension_s=0.0
-    )
-
-    assert result is None
-    assert waits == [_BOOT_GRACE_S]
+    assert waits == [10.0, 150.0, 10.0], "a finished sign-in must not get the alive extension"

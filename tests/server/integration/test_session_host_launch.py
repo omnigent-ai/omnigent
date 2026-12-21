@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -73,6 +74,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent
@@ -231,7 +233,11 @@ async def test_host_notifications_survive_recovery_retirement(
 
 
 async def _connect_host(
-    app: FastAPI, host_id: str = _HOST_ID, *, name: str = "laptop"
+    app: FastAPI,
+    host_id: str = _HOST_ID,
+    *,
+    name: str = "laptop",
+    recover_interrupted_sessions: bool = False,
 ) -> ApplicationCommunicator:
     """Connect a mock host over the WebSocket tunnel and wait for it
     to register in the app's host registry.
@@ -247,7 +253,12 @@ async def _connect_host(
     assert accepted["type"] == "websocket.accept"
 
     hello = encode_host_frame(
-        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name=name,
+            recover_interrupted_sessions=recover_interrupted_sessions,
+        )
     )
     await comm.send_input({"type": "websocket.receive", "text": hello})
     registry = app.state.host_registry
@@ -589,6 +600,35 @@ async def test_inline_launch_stamps_terminal_view_label_at_creation(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(body["id"])
     assert conv is not None
     assert conv.labels.get("omnigent.ui") == "terminal"
+
+
+async def test_inline_launch_gives_genie_no_terminal_view_label(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A host-launched genie session gets no ``omnigent.ui`` label.
+
+    Its runner hosts no REPL terminal (genie has no TUI yet), so the label would
+    show a Terminal view stuck on "Starting up…".
+    """
+    comm = await _connect_host(app)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "genie"}}
+    )
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await responder
+
+    assert resp.status_code == 201, resp.text
+    assert "omnigent.ui" not in resp.json()["labels"]
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert "omnigent.ui" not in conv.labels
 
 
 @pytest.mark.parametrize("harness", ["pi-native", "native-pi", "claude-native", "codex-native"])
@@ -2000,6 +2040,54 @@ async def test_stopped_host_session_message_relaunches_runner(
     )
 
 
+async def test_server_written_turn_relaunches_an_idle_sessions_runner_on_its_host(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that comes back doesn't relaunch an idle session's runner, so a Factory
+    turn for that session must be saved and sent through the message route, which
+    launches one. Mutation check: count only managed hosts in ``drains_here`` and the
+    turn is neither accepted nor saved."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.startup_inputs import deliver_turn
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    app = _host_app(db_uri, tmp_path, project_store=SqlAlchemyProjectStore(db_uri))
+    inputs = app.state.session_inputs
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        comm = await _connect_host(app)
+        try:
+            session = await _inline_launch_session(client, comm)
+            # The launched runner never connects: the session is bound to a connected,
+            # self-registered host and has no runner, as after the host restarts.
+            set_runner_client(None)
+            store = SqlAlchemyConversationStore(db_uri)
+            conv = store.get_conversation(session["id"])
+            assert conv is not None
+            assert not app.state.host_registry.get(_HOST_ID).registered_with_managed_token
+
+            assert await deliver_turn(
+                app, inputs, conv, "A ticket was created", user_id=None, stable_id="a" * 32
+            )
+            launch_frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+            assert launch_frame is not None, "the saved turn didn't relaunch the runner"
+            assert launch_frame.workspace == _WORKSPACE
+            saved = store.get_item(session["id"], "a" * 32)
+            assert saved is not None and "A ticket was created" in json.dumps(
+                saved.model_dump(mode="json")
+            )
+        finally:
+            await inputs.shutdown()
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            with contextlib.suppress(Exception):
+                await comm.wait(timeout=budget(5.0))
+
+
 @pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
 @pytest.mark.parametrize("liveness_source", ["missing", "local", "sibling"])
 async def test_message_relaunch_classifies_replacement_runner_liveness(
@@ -2652,6 +2740,92 @@ async def test_native_message_relaunch_runner_never_connects_keeps_runner_failed
     assert (event.attributes["outcome"], event.attributes["attempts"]) == ("never_connected", 0)
 
 
+async def _serve_launches_until_cancelled(
+    comm: ApplicationCommunicator, served: list[HostLaunchRunnerFrame]
+) -> None:
+    """Acknowledge each launch the host is asked for; the runners never connect."""
+    while True:
+        served.append(await _serve_one_launch(comm, launch_status="launched"))
+
+
+async def test_saved_native_input_runner_never_connects_fails_once(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued input whose relaunched runner never connects fails once, with its error.
+
+    The real saved-input dispatch launches; the send route raises instead of persisting a
+    failure turn, so the input fails through its delivery path. Later recovery passes skip it.
+    """
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.3)
+    queued_text = "Queued while the host was away."
+
+    app = _host_app(
+        db_uri,
+        tmp_path,
+        host_session_recovery=True,
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+    comm = await _connect_host(app, recover_interrupted_sessions=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    served: list[HostLaunchRunnerFrame] = []
+    recoverer = app.state.host_session_recoverer
+    responder: asyncio.Task[None] | None = None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        try:
+            session_id = await _native_host_session(client, app, db_uri, comm)
+            store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                        stable_id=uuid4().hex,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": queued_text}]
+                        ),
+                    )
+                ],
+            )
+            responder = asyncio.create_task(_serve_launches_until_cancelled(comm, served))
+            connection = app.state.host_registry.get(_HOST_ID)
+            for _ in range(3):
+                await recoverer.recover(connection, [])
+        finally:
+            if responder is not None:
+                responder.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await responder
+            if recoverer is not None and recoverer.startup_inputs is not None:
+                await recoverer.startup_inputs.shutdown()
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait(timeout=budget(5.0))
+
+    assert len(served) == 1
+    assert [saved.status for saved in store.list_pending_inputs(session_id)] == ["failed"]
+    items = store.list_items(session_id, limit=100).data
+    assert [item.data.message for item in items if item.type == "error"] == [
+        f"The message is saved but could not be delivered. {_RUNNER_NOT_AVAILABLE}"
+    ]
+    delivered = [
+        item
+        for item in items
+        if item.type == "message" and item.data.content[0]["text"] == queued_text
+    ]
+    assert delivered == []
+
+
 async def test_native_message_relaunch_unanswered_launch_is_not_host_offline_while_connected(
     client: httpx.AsyncClient,
     app: FastAPI,
@@ -3219,15 +3393,13 @@ async def test_first_message_during_host_spawn_does_not_launch_replacement(
         await comm.wait(timeout=budget(5.0))
 
 
-@pytest.mark.parametrize(
-    "host_status", [None, "sign_in_pending", "alive"], ids=["in-grace", "sign-in", "alive"]
-)
+@pytest.mark.parametrize("sign_in_pending", [False, True])
 async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     client: httpx.AsyncClient,
     app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    host_status: str | None,
+    sign_in_pending: bool,
 ) -> None:
     """The first message waits for the already-bound runner to register.
 
@@ -3246,13 +3418,13 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     """
     from omnigent.server.routes import sessions as sessions_module
 
-    if host_status is not None:
+    if sign_in_pending:
         from omnigent.server.routes._sessions import orchestration
 
         monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
         monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0.01, raising=False)
         monkeypatch.setattr(
-            orchestration, "_query_host_runner_status", AsyncMock(return_value=host_status)
+            orchestration, "_query_host_runner_status", AsyncMock(return_value="sign_in_pending")
         )
 
     comm = await _connect_host(app)
@@ -3286,7 +3458,9 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     )
     resolve_calls = {"n": 0}
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
         :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
@@ -3325,8 +3499,8 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
             )
         )
         await _wait_for_runner_connect_waiter(app, original_runner_id)
-        if host_status is not None:
-            # Past the normal startup grace while the host still reports the runner starting.
+        if sign_in_pending:
+            # Longer than normal startup grace, still inside the explicit sign-in window.
             await asyncio.sleep(0.1)
             current = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
             assert current is not None and current.runner_id == original_runner_id
@@ -3497,7 +3671,9 @@ async def test_relaunch_posts_session_init_before_forwarding_message(
         base_url="http://runner",
     )
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Resolve an already-connected native runner, or drive relaunch.
 
         :param sid: Session id being routed (unused; one session here).

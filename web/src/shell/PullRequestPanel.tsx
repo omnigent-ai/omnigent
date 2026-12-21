@@ -46,6 +46,7 @@ import {
   CircleDotIcon,
   CircleMinusIcon,
   CircleXIcon,
+  Columns3Icon,
   DownloadIcon,
   ExternalLinkIcon,
   GitBranchIcon,
@@ -61,7 +62,9 @@ import {
   TerminalIcon,
   Trash2Icon,
 } from "lucide-react";
+import { pullRequestLifecycleVisual } from "@/shell/PullRequestLifecycleBadge";
 import { cn } from "@/lib/utils";
+import { pullRequestMentionSource } from "@/lib/pullRequestMentions";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "sonner";
 import { useLocalReviewNavigation } from "@/lib/localReviewContext";
@@ -69,6 +72,7 @@ import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
@@ -97,6 +101,7 @@ import {
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
+import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
 import {
   sessionPullRequestsKey,
   type StoredPullRequests,
@@ -107,6 +112,13 @@ import {
 } from "@/hooks/useSessionPullRequests";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { gitProviderCopy, type GitProviderCopy } from "@/lib/gitProviders";
+import {
+  PULL_REQUEST_PANEL_FIELDS,
+  type PullRequestPanelField,
+  type PullRequestPanelFields,
+  usePullRequestPanelFields,
+  writePullRequestPanelFields,
+} from "@/lib/pullRequestPanelFieldPreferences";
 import { NO_REMOTE_COPY } from "@/lib/codeHostRecovery";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
@@ -133,7 +145,9 @@ import {
   PullRequestDescription,
   PullRequestTitle,
 } from "./PullRequestDetails";
+import { PullRequestAuthorAvatar, pullRequestAuthorHues } from "./PullRequestAvatar";
 import { PullRequestLabels } from "./PullRequestLabels";
+import { PullRequestMilestoneSection, PullRequestProjects } from "./PullRequestPlanning";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import { PanelMessage, PullRequestChangesTab } from "./PullRequestChangesTab";
@@ -472,56 +486,19 @@ function CheckPill({
 // ── Summary and Comments tabs ────────────────────────────────────────────
 // Reviewer assignments, CI checks, the PR description, and conversation comments.
 
-/**
- * Space colors evenly and group shared suffixes without provider-specific rules.
- * The same author set keeps its colors; adding or removing authors can shift them.
- */
-function pullRequestAuthorHues(comments: PullRequestComment[]): Map<string, number> {
-  const identities = comments.flatMap(({ author }) => (author ? [author.toLowerCase()] : []));
-  const authors = [...new Set(identities)].sort((a, b) => {
-    const reversedA = [...a].reverse().join("");
-    const reversedB = [...b].reverse().join("");
-    return reversedA < reversedB ? -1 : reversedA > reversedB ? 1 : 0;
-  });
-  return new Map(authors.map((author, index) => [author, (index * 360) / authors.length]));
-}
-
-function PullRequestAuthorAvatar({
-  author,
-  hue,
-}: {
-  author: string | null | undefined;
-  hue: number | undefined;
-}) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold",
-        hue === undefined && "bg-muted text-muted-foreground",
-      )}
-      style={
-        // Uniform perceptual lightness keeps white initials legible across the hue wheel.
-        hue === undefined
-          ? undefined
-          : { backgroundColor: `oklch(0.48 0.13 ${hue})`, color: "#fff" }
-      }
-    >
-      {author?.[0]?.toUpperCase() ?? "?"}
-    </span>
-  );
-}
-
 // The PR's description and its conversation comments (from `gh pr view`) are both
 // rendered as GitHub-flavored markdown via the shared MessageResponse.
 /** One comment card: an author + relative-time header over the markdown body. */
 function PullRequestCommentCard({
   comment,
   providerLabel,
+  host,
   authorHue,
 }: {
   comment: PullRequestComment;
   providerLabel: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
 }) {
   const ts = comment.created_at ? Date.parse(comment.created_at) : NaN;
@@ -529,7 +506,7 @@ function PullRequestCommentCard({
   return (
     <li className="pull-request-comment-surface rounded-lg border border-border p-3">
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-medium text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -671,12 +648,14 @@ function PullRequestCheckCounts({
   );
 }
 
-/** The Summary tab body: reviewers beside labels (stacked when narrow), then CI checks with the
- *  Merge button, then the PR description, with dividers between. When the token can't read
- *  check runs, the Checks area says so instead of counts. */
+/** The Summary tab body: reviewers beside labels, projects, and milestone (stacked when
+ *  narrow), then CI checks with the Merge button, then the PR description, with dividers
+ *  between. When the token can't read check runs, the Checks area says so instead of counts. */
 function PullRequestSummaryTab({
   reviewers,
   labels,
+  projects,
+  milestone,
   merge,
   checks,
   checksSupported,
@@ -685,6 +664,8 @@ function PullRequestSummaryTab({
 }: {
   reviewers: React.ReactNode;
   labels: React.ReactNode;
+  projects: React.ReactNode;
+  milestone: React.ReactNode;
   merge: React.ReactNode;
   checks: PullRequestChecks;
   checksSupported: boolean;
@@ -693,7 +674,8 @@ function PullRequestSummaryTab({
 }) {
   const showChecks = checks.total > 0 || checks.partial || !checksSupported;
   const showReviewers = !!reviewers;
-  const showPeople = showReviewers || !!labels;
+  const showTriage = !!labels || !!projects || !!milestone;
+  const showPeople = showReviewers || showTriage;
   const showStatus = showChecks || !!merge;
   return (
     // Blocks carry their own padding so the dividers between them span the full width.
@@ -701,14 +683,16 @@ function PullRequestSummaryTab({
       {showPeople && (
         <div className="flex @max-[480px]:flex-col">
           {showReviewers && <div className="min-w-0 flex-1 p-3">{reviewers}</div>}
-          {labels && (
+          {showTriage && (
             <div
               className={cn(
-                "min-w-0 flex-1 p-3",
+                "min-w-0 flex-1 space-y-3 p-3",
                 showReviewers && "border-l @max-[480px]:border-t @max-[480px]:border-l-0",
               )}
             >
               {labels}
+              {projects}
+              {milestone}
             </div>
           )}
         </div>
@@ -765,8 +749,12 @@ function PullRequestCommentsTab({
   providerLabel: string;
 }) {
   const commentKeys = listKeys(comments, (c) => [c.url, c.created_at, c.author_id ?? c.author]);
-  const authorHues = useMemo(() => pullRequestAuthorHues(comments), [comments]);
-  const prHref = parseHttpUrl(prUrl)?.href;
+  const authorHues = useMemo(
+    () => pullRequestAuthorHues(comments.map((comment) => comment.author)),
+    [comments],
+  );
+  const prLink = parseHttpUrl(prUrl);
+  const prHref = prLink?.href;
   const entries = [
     ...comments.map((comment, index) => ({
       created_at: comment.created_at,
@@ -775,6 +763,7 @@ function PullRequestCommentsTab({
           key={commentKeys[index]}
           comment={comment}
           providerLabel={providerLabel}
+          host={prLink?.host}
           authorHue={authorHues.get(comment.author?.toLowerCase() ?? "")}
         />
       ),
@@ -820,12 +809,21 @@ function PullRequestCommentsTab({
   );
 }
 
-/** A PR's picker label, in its own provider's copy (else the session's). */
-function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
+/** A PR's repository and number, in its own provider's copy (else the session's). */
+function pullRequestIdentityParts(pr: PullRequestAssociation, sessionProvider?: string | null) {
   const copy = gitProviderCopy(pr.provider ?? sessionProvider, undefined, pr.provider_display);
   const host = pr.host === copy.defaultHost ? "" : `${pr.host}/`;
-  const inferred = pr.relationship === "inferred" ? " (from branch)" : "";
-  const identity = `${host}${pr.repository} ${copy.prNumberPrefix}${pr.number}${inferred}`;
+  return {
+    repository: `${host}${pr.repository}`,
+    number: `${copy.prNumberPrefix}${pr.number}`,
+    inferred: pr.relationship === "inferred" ? "(from branch)" : "",
+  };
+}
+
+/** A PR's picker label: its full identity, then its title. */
+function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
+  const { repository, number, inferred } = pullRequestIdentityParts(pr, sessionProvider);
+  const identity = [repository, number, inferred].filter(Boolean).join(" ");
   const title = pr.title?.trim();
   return title ? `${identity} — ${title}` : identity;
 }
@@ -865,6 +863,7 @@ function PullRequestListRow({
   unlinkPending,
   hostOffline,
   sandboxAsleep,
+  fields,
 }: {
   conversationId: string;
   info: PullRequestInfoQuery;
@@ -874,6 +873,7 @@ function PullRequestListRow({
   unlinkPending: boolean;
   hostOffline: boolean;
   sandboxAsleep: boolean;
+  fields: PullRequestPanelFields;
 }) {
   const sandboxStarting = useSandboxStarting(conversationId);
   const canEdit = useCanEdit(conversationId);
@@ -894,9 +894,20 @@ function PullRequestListRow({
       {checksUnavailable && <span title="Some checks could not be loaded">Incomplete checks</span>}
     </>
   );
+  const lifecycle = pullRequestLifecycleVisual(summary.state ?? "", Boolean(summary.is_draft));
+  const LifecycleIcon = lifecycle.Icon;
   const title = (pr?.title ?? association.title)?.trim();
   const identity = pullRequestLabel({ ...association, title: null });
   const label = title ? `${identity} — ${title}` : identity;
+  const identityParts = pullRequestIdentityParts(association);
+  // The from-branch marker says why the PR is listed, so no field toggle hides it.
+  const shownIdentity = [
+    fields.repository && identityParts.repository,
+    fields.number && identityParts.number,
+    identityParts.inferred,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const providerCopy = gitProviderCopy(
     association.provider,
     undefined,
@@ -914,25 +925,21 @@ function PullRequestListRow({
         aria-label={label}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 text-left text-ui focus-visible:outline-ring"
       >
-        <GitPullRequestIcon
-          aria-hidden
-          className={cn(
-            "size-4 shrink-0",
-            !summary.state || summary.is_draft
-              ? "text-muted-foreground"
-              : summary.state === "OPEN"
-                ? "text-green-600"
-                : summary.state === "MERGED"
-                  ? "text-purple-500"
-                  : "text-red-500",
-          )}
-        />
-        <span className="truncate">
-          <span className="text-muted-foreground">{identity}</span>
-          {title && (
+        <LifecycleIcon aria-hidden className={cn("size-4 shrink-0", lifecycle.textClassName)} />
+        {/* The title keeps its width; a long identity after it truncates first. */}
+        <span className="flex min-w-0 items-baseline gap-1.5 overflow-hidden">
+          <span
+            className={cn(
+              "max-w-full shrink-0 truncate",
+              title ? "font-medium" : "text-muted-foreground",
+            )}
+          >
+            {title || identity}
+          </span>
+          {title && shownIdentity && (
             <>
               {" "}
-              · <span className="font-medium">{title}</span>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">{shownIdentity}</span>
             </>
           )}
         </span>
@@ -940,12 +947,13 @@ function PullRequestListRow({
       <div className="flex max-w-[45%] shrink-0 flex-wrap items-center justify-end gap-1 text-xs text-muted-foreground">
         {offline ? (
           <>
-            {association.state && (
+            {fields.status && association.state && (
               <PullRequestStatus
                 state={association.state}
                 isDraft={association.is_draft === true}
               />
             )}
+            {/* Shown even with Status hidden: it says why the row's details are stale. */}
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -964,7 +972,7 @@ function PullRequestListRow({
               </Tooltip>
             </TooltipProvider>
           </>
-        ) : ready && pr ? (
+        ) : !fields.status ? null : ready && pr ? (
           (checksUnavailable || !!checks?.failing || !!checks?.pending) && checkStatus
         ) : info.error ? (
           <span title={String(info.error)}>Status unavailable</span>
@@ -1116,6 +1124,64 @@ function PullRequestStatusFilter({
             option(lifecycle, PULL_REQUEST_LIFECYCLE_LABELS[lifecycle], counts[lifecycle]),
           )}
         </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+const PULL_REQUEST_PANEL_FIELD_LABELS: Record<PullRequestPanelField, string> = {
+  number: "Number",
+  repository: "Repository",
+  status: "Status",
+};
+
+/** Chooses which fields the list rows show; the title always shows. */
+function PullRequestFieldMenu({
+  fields,
+  onChange,
+}: {
+  fields: PullRequestPanelFields;
+  onChange: (next: PullRequestPanelFields) => void;
+}) {
+  const label = "Show fields";
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Closing the menu hands focus back to the trigger, which would otherwise reopen the tooltip.
+  const tooltip = useMenuGuardedTooltip(menuOpen);
+  return (
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+      <Tooltip open={tooltip.open} onOpenChange={tooltip.onOpenChange}>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={label}
+              className="shrink-0 text-muted-foreground"
+              {...tooltip.triggerProps}
+            >
+              <Columns3Icon className="size-3.5" aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align="end" className="min-w-40 [&_[role=menuitemcheckbox]]:text-ui">
+        <DropdownMenuLabel className="text-sm text-muted-foreground">{label}</DropdownMenuLabel>
+        <DropdownMenuCheckboxItem className="mobile-touch-target" checked disabled>
+          Title
+        </DropdownMenuCheckboxItem>
+        {PULL_REQUEST_PANEL_FIELDS.map((field) => (
+          <DropdownMenuCheckboxItem
+            key={field}
+            className="mobile-touch-target"
+            checked={fields[field]}
+            // Keep the menu open so several fields can be toggled in one go.
+            onSelect={(event) => event.preventDefault()}
+            onCheckedChange={(checked) => onChange({ ...fields, [field]: checked })}
+          >
+            {PULL_REQUEST_PANEL_FIELD_LABELS[field]}
+          </DropdownMenuCheckboxItem>
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -1437,6 +1503,7 @@ export function PullRequestPanel({
   const showsList =
     (listedPrs.length > 1 || (!!onOpenPullRequest && listedPrs.length > 0)) && !showingDetails;
   // Row details stay polled while filtered out, so a PR moves between filters as its state changes.
+  const rowFields = usePullRequestPanelFields();
   const listInfos = usePullRequestInfos(
     conversationId,
     showsList ? listedPrs.map((pr) => pr.url) : [],
@@ -1477,6 +1544,9 @@ export function PullRequestPanel({
           total={listRows.length}
           onChange={(next) => updateView({ statusFilter: next })}
         />
+      )}
+      {listRows.length > 0 && (
+        <PullRequestFieldMenu fields={rowFields} onChange={writePullRequestPanelFields} />
       )}
       <IconButton label="Refresh" disabled={refreshing} onClick={refresh}>
         {refreshIcon}
@@ -1594,6 +1664,7 @@ export function PullRequestPanel({
                 association={association}
                 hostOffline={hostOffline}
                 sandboxAsleep={sandboxAsleep}
+                fields={rowFields}
                 unlinkPending={unlink.isPending}
                 onUnlink={
                   associations?.tracking_available && !branchPr && !ownerOnlyChanges
@@ -1981,15 +2052,20 @@ export function PullRequestPanelDetails({
       // TODO: offer a "Create PR" action here once the panel can open PRs.
       // No account selector here: the repo resolved, so the account is correct —
       // this is a genuine "no PR yet", not a misconfiguration to fix.
+      // The branch is the workspace checkout's HEAD, which agents working in
+      // other worktrees never move, so it's context rather than the title.
       return (
         <PullRequestEmptyState
           icon={GitPullRequestIcon}
-          title={
-            <>
-              No open PR for <span className="font-mono">{panelState.branch ?? "this branch"}</span>
-            </>
-          }
+          title="No PR linked to this session"
           hint="Pull requests created in this session appear here. You can also link an existing PR."
+          note={
+            panelState.branch && (
+              <span className="text-xs">
+                Workspace checkout: <span className="font-mono">{panelState.branch}</span>
+              </span>
+            )
+          }
         >
           {emptyStateAction}
         </PullRequestEmptyState>
@@ -2107,6 +2183,10 @@ export function PullRequestPanelDetails({
                 />
               )
             }
+            projects={pr.projects !== undefined && <PullRequestProjects projects={pr.projects} />}
+            milestone={
+              pr.milestone !== undefined && <PullRequestMilestoneSection milestone={pr.milestone} />
+            }
             merge={
               canEdit &&
               data.capabilities.merging &&
@@ -2161,6 +2241,12 @@ export function PullRequestPanelDetails({
               conversationId={conversationId}
               prUrl={data.selected_pr_url}
               account={data.auth.selected_account}
+              mentions={pullRequestMentionSource(
+                conversationId,
+                data.selected_pr_url,
+                pr,
+                data.capabilities,
+              )}
             />
           )}
         </TabsContent>

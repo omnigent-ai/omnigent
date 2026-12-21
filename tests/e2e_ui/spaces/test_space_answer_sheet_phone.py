@@ -62,7 +62,7 @@ def test_phone_answer_sheet_takes_a_tap_on_an_option(page: Page, spaces_server: 
 
     # The live-status consent dialog's buttons are touch-sized on a phone.
     frame.get_by_role("button", name="Show live status").click()
-    _expect_touch_size(page.get_by_role("button", name="Close", exact=True), "consent Close")
+    _expect_touch_size(page.get_by_role("button", name="Not now", exact=True), "consent Not now")
     _expect_touch_size(page.get_by_role("button", name="Allow", exact=True), "consent Allow")
     _expect_touch_size(
         page.get_by_role("button", name="Don’t allow", exact=True), "consent decline"

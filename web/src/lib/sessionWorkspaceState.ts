@@ -6,6 +6,7 @@
 // Shell tabs restore to whichever terminals still exist — the AppShell prune
 // effect drops keys whose PTY has gone away once the terminal list loads.
 
+import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
 import type { RightRailTab } from "@/shell/railTabs";
 import { parseTerminalSplitState, type TerminalSplitState } from "./terminalSplitLayout";
 import type { DefaultWorkspaceTab } from "./workspaceTabPreferences";
@@ -20,6 +21,7 @@ const WORKSPACE_PANEL_TABS: readonly DefaultWorkspaceTab[] = [
 const RAIL_TABS: readonly RightRailTab[] = [
   ...WORKSPACE_PANEL_TABS,
   "browser",
+  "chrome-browser",
   "sidechat",
   "content-search",
   "space",
@@ -44,6 +46,14 @@ export interface SessionWorkspaceState {
   selectedTerminalKey?: string | null;
   openBrowsers?: string[];
   selectedBrowserId?: string | null;
+  /** Whether the Chrome browser tab is open in the rail's tab strip. */
+  chromeBrowserOpen?: boolean;
+  /** The session's Chrome tabs as the host last listed them, each a rail tab. */
+  chromeBrowserTabs?: SavedChromeBrowserTab[];
+  /** The Chrome tab the host showed last. */
+  shownChromeBrowserTab?: string | null;
+  /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
+  closingChromeBrowserTabs?: string[];
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -58,6 +68,49 @@ export interface SessionWorkspaceState {
   selectedSpaceKey?: string | null;
   /** Split panes of the main terminal view; absent while unsplit. */
   terminalSplit?: TerminalSplitState;
+}
+
+/** One of the session's Chrome tabs, as the host listed it. */
+export type SavedChromeBrowserTab = ChromeBrowserTab;
+
+// Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
+const MAX_SAVED_CHROME_TABS = 100;
+
+/** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
+function savedChromeTabTitle(title: string): string {
+  const trimmed = title.trim();
+  // A web address is checked even with spaces in it, as Chrome shows a query's spaces.
+  if (/^https?:\/\//i.test(trimmed) && !isPersistableBrowserUrl(trimmed.replace(/\s/g, "%20"))) {
+    return "";
+  }
+  // Otherwise an address has no spaces, so "Re: meeting notes" stays a title; one with or
+  // without a scheme is kept only as Browser pages keep addresses.
+  if (trimmed !== "" && !/\s/.test(trimmed)) {
+    const address = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || /[./?#;]/.test(trimmed)) {
+      if (URL.canParse(address) && !isPersistableBrowserUrl(address)) return "";
+    }
+  }
+  return title.slice(0, MAX_BROWSER_TITLE_LENGTH);
+}
+
+function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tabs: SavedChromeBrowserTab[] = [];
+  for (const raw of value.slice(0, MAX_SAVED_CHROME_TABS)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const { id, title, url } = raw as Record<string, unknown>;
+    if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
+    // Like Browser pages, an address that may carry a credential isn't kept, nor the title of
+    // its page, which Chrome may have made from the address.
+    const keepUrl = isPersistableBrowserUrl(url);
+    tabs.push({
+      id,
+      title: keepUrl && typeof title === "string" ? savedChromeTabTitle(title) : "",
+      url: keepUrl ? url : "",
+    });
+  }
+  return tabs;
 }
 
 /** A browser tab's last http(s) page. */
@@ -219,6 +272,17 @@ function sanitize(entry: unknown): SessionWorkspaceState {
     state.selectedTerminalKey = record.selectedTerminalKey;
   }
   if (Array.isArray(record.openBrowsers)) state.openBrowsers = uniqueIds(record.openBrowsers);
+  if (typeof record.chromeBrowserOpen === "boolean") {
+    state.chromeBrowserOpen = record.chromeBrowserOpen;
+  }
+  const chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(record.chromeBrowserTabs);
+  if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
+  if (record.shownChromeBrowserTab === null || typeof record.shownChromeBrowserTab === "string") {
+    state.shownChromeBrowserTab = record.shownChromeBrowserTab;
+  }
+  if (Array.isArray(record.closingChromeBrowserTabs)) {
+    state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
+  }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;
   }
@@ -270,13 +334,16 @@ function writeStore(store: Store): boolean {
     if (
       !(error instanceof DOMException) ||
       error.name !== "QuotaExceededError" ||
-      !store.some(({ state }) => state.browserPages)
+      !store.some(({ state }) => state.browserPages || state.chromeBrowserTabs)
     ) {
       return false;
     }
   }
   // Page metadata is expendable when it prevents workspace settings from being saved.
-  for (const { state } of store) delete state.browserPages;
+  for (const { state } of store) {
+    delete state.browserPages;
+    delete state.chromeBrowserTabs;
+  }
   try {
     window.localStorage.setItem(SESSION_WORKSPACE_STATE_KEY, JSON.stringify(store));
     return true;
@@ -300,6 +367,15 @@ export function saveSessionWorkspaceState(
   const existingIdx = store.findIndex((e) => e.id === conversationId);
   const prev = existingIdx >= 0 ? store[existingIdx].state : {};
   const next = { ...prev, ...patch };
+  // What the host reported goes through the same checks a read applies.
+  if (patch.chromeBrowserTabs) {
+    next.chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(patch.chromeBrowserTabs);
+  }
+  if (patch.closingChromeBrowserTabs) {
+    next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(
+      -MAX_SAVED_CHROME_TABS,
+    );
+  }
   // Keep only the most-recent open-file tabs (tabs are appended in open order).
   if (next.openFiles && next.openFiles.length > MAX_OPEN_TABS) {
     next.openFiles = next.openFiles.slice(-MAX_OPEN_TABS);
