@@ -2186,13 +2186,8 @@ def ensure_claude_workspace_trusted(
     prompts — those still route to the web UI via the ``PermissionRequest``
     hook; only the unhookable startup gates are pre-accepted.
 
-    Concurrency: this is a read-modify-write of a file Claude itself also
-    rewrites. It runs once, before the terminal is launched (so Claude is
-    not yet writing for this session), and uses an atomic replace. Two
-    runners starting on the same host within the same instant could still
-    race on last-writer-wins; the only consequence is that one session may
-    re-show the trust prompt, which a relaunch clears. Matching this to
-    Claude's own lock-free writes keeps the helper simple.
+    Runners sharing a config serialize updates across sessions. Claude Code
+    itself writes the file independently.
 
     :param workspace: The runner workspace Claude will launch in, e.g.
         ``Path("/home/user/repo-worktrees/feature-x")``. Resolved to an
@@ -2221,6 +2216,22 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
+    directories = (workspace, *added_dirs)
+    # A fully configured, read-only profile must still be usable.
+    if _claude_trust_update(config_path, directories) is None:
+        return
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    # Claude reserves <config>.lock for a directory. Re-read under our own
+    # lock so a concurrent launch cannot overwrite another session's overlay.
+    with FileLock(f"{config_path}.omnigent.lock", mode=0o600, timeout=5):
+        updated = _claude_trust_update(config_path, directories)
+        if updated is not None:
+            _atomic_write_user_json(config_path, updated)
+
+
+def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _JsonObject | None:
+    """Return the updated config, or None when all startup gates are satisfied."""
     if config_path.exists():
         if not config_path.is_file():
             raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
@@ -2253,7 +2264,7 @@ def ensure_claude_workspace_trusted(
     projects = data.setdefault("projects", {})
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
-    for directory in (workspace, *added_dirs):
+    for directory in directories:
         # Forward slashes on Windows match the key format Claude Code writes.
         project_key = directory.resolve().as_posix()
         project = projects.setdefault(project_key, {})
@@ -2266,10 +2277,7 @@ def ensure_claude_workspace_trusted(
             project["hasTrustDialogAccepted"] = True
             changed = True
 
-    if not changed:
-        return
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_user_json(config_path, data)
+    return data if changed else None
 
 
 def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
