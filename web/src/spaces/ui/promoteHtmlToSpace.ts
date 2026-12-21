@@ -27,6 +27,25 @@ import {
 import { invalidateSpaces, spaceKey, updateCachedSpace } from "./spaceQueries";
 
 const FALLBACK_LINK_STORAGE_PREFIX = "omnigent:html-space-link:";
+const memoryFallbackLinks = new Map<string, RememberedHtmlSpaceLink>();
+let fallbackLinkRevision = 0;
+const fallbackLinkListeners = new Set<() => void>();
+
+function notifyHtmlSpaceLinkChange(): void {
+  fallbackLinkRevision += 1;
+  for (const listener of fallbackLinkListeners) listener();
+}
+
+export function subscribeHtmlSpaceLinks(listener: () => void): () => void {
+  fallbackLinkListeners.add(listener);
+  return () => {
+    fallbackLinkListeners.delete(listener);
+  };
+}
+
+export function getHtmlSpaceLinkRevision(): number {
+  return fallbackLinkRevision;
+}
 const PERMISSIVE_COLLECTION_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: true,
@@ -195,11 +214,13 @@ export function rememberHtmlSpaceLink(
 ): void {
   if (!locatorKey || !SPACE_ID_PATTERN.test(spaceId)) return;
   const entry: RememberedHtmlSpaceLink = { spaceId, replacedMetaId };
+  memoryFallbackLinks.set(locatorKey, entry);
   try {
     sessionStorage.setItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`, JSON.stringify(entry));
   } catch {
-    // Storage unavailable (private mode / quota).
+    // Storage unavailable (private mode / quota); memoryFallbackLinks still serves this tab.
   }
+  notifyHtmlSpaceLinkChange();
 }
 
 /** Reads the full remembered link entry for `locatorKey`, or null if absent/malformed. */
@@ -228,7 +249,7 @@ export function getRememberedHtmlSpaceLinkEntry(
       replacedMetaId: typeof entry.replacedMetaId === "string" ? entry.replacedMetaId : null,
     };
   } catch {
-    return null;
+    return memoryFallbackLinks.get(locatorKey) ?? null;
   }
 }
 
@@ -244,11 +265,13 @@ export function getRememberedHtmlSpaceLink(
 
 export function clearRememberedHtmlSpaceLink(locatorKey: string): void {
   if (!locatorKey) return;
+  memoryFallbackLinks.delete(locatorKey);
   try {
     sessionStorage.removeItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`);
   } catch {
     // Storage unavailable.
   }
+  notifyHtmlSpaceLinkChange();
 }
 
 async function applyWriteBack(

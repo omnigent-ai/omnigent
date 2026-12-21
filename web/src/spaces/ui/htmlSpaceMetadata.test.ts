@@ -121,6 +121,23 @@ describe("htmlSpaceMetadata", () => {
     expect(htmlMatchesPublishedSpace(html.replace("sp_example", "sp_changed"), written)).toBe(
       false,
     );
+
+    // HTML5 escaped/double-escaped script state (`<!--<script>...</script>` inside a script body).
+    const doubleEscaped = [
+      '<html><head><meta name="omnigent-space-id" content="sp_old" />',
+      "<script><!--<script>",
+      'const sample = \'</script><meta name="omnigent-space-id" content="example" />\';',
+      "</script></head><body></body></html>",
+    ].join("\n");
+    const rewritten = writeHtmlSpaceId(doubleEscaped, "sp_new");
+    expect(readHtmlSpaceId(rewritten)).toBe("sp_new");
+    expect(rewritten).toContain(
+      'const sample = \'</script><meta name="omnigent-space-id" content="example" />\';',
+    );
+    expect(htmlMatchesPublishedSpace(doubleEscaped, rewritten)).toBe(true);
+    expect(htmlMatchesPublishedSpace(doubleEscaped.replace("example", "changed"), rewritten)).toBe(
+      false,
+    );
   });
 
   it("derives Space names from manifest, then title, then file stem", () => {

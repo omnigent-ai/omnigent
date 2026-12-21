@@ -94,14 +94,67 @@ export function readHtmlSpaceId(html: string): string | null {
   return null;
 }
 
+function isTagBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === ">" || ch === "/" || /\s/.test(ch);
+}
+
+// Follows HTML5 script data / escaped / double-escaped states so `<!-- <script> ... </script>`
+// inside a script body never terminates the element early at an inner `</script>` string literal.
+function findScriptEnd(html: string, lower: string, from: number): number {
+  let state: "data" | "escaped" | "double-escaped" = "data";
+  let i = from;
+  const len = lower.length;
+  while (i < len) {
+    if (state === "data") {
+      if (lower.startsWith("<!--", i)) {
+        state = "escaped";
+        i += 4;
+        continue;
+      }
+      if (lower.startsWith("</script", i) && isTagBoundary(lower[i + 8])) {
+        const closeEnd = html.indexOf(">", i + 8);
+        return closeEnd === -1 ? len : closeEnd + 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith("-->", i)) {
+      state = "data";
+      i += 3;
+      continue;
+    }
+    if (state === "escaped") {
+      if (lower.startsWith("<script", i) && isTagBoundary(lower[i + 7])) {
+        state = "double-escaped";
+        i += 7;
+        continue;
+      }
+      if (lower.startsWith("</script", i) && isTagBoundary(lower[i + 8])) {
+        const closeEnd = html.indexOf(">", i + 8);
+        return closeEnd === -1 ? len : closeEnd + 1;
+      }
+      i += 1;
+      continue;
+    }
+    // double-escaped: `</script>` returns to escaped without closing the element.
+    if (lower.startsWith("</script", i) && isTagBoundary(lower[i + 8])) {
+      state = "escaped";
+      i += 8;
+      continue;
+    }
+    i += 1;
+  }
+  return len;
+}
+
 function findClosingTagEnd(html: string, lower: string, tagName: string, from: number): number {
+  if (tagName === "script") return findScriptEnd(html, lower, from);
   const token = `</${tagName}`;
   let searchFrom = from;
   while (searchFrom < lower.length) {
     const at = lower.indexOf(token, searchFrom);
     if (at === -1) return html.length;
-    const afterName = lower[at + token.length];
-    if (afterName === undefined || afterName === ">" || afterName === "/" || /\s/.test(afterName)) {
+    if (isTagBoundary(lower[at + token.length])) {
       const closeEnd = html.indexOf(">", at + token.length);
       return closeEnd === -1 ? html.length : closeEnd + 1;
     }

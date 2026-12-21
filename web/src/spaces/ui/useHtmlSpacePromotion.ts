@@ -1,7 +1,7 @@
 // Coordinates promoting an HTML file to a Space, updating an already-linked Space, opening it,
 // and sharing it through PermissionsModal.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
@@ -16,10 +16,11 @@ import {
 } from "./htmlSpaceMetadata";
 import {
   type ObservedDataCollection,
-  type RememberedHtmlSpaceLink,
   clearRememberedHtmlSpaceLink,
+  getHtmlSpaceLinkRevision,
   getRememberedHtmlSpaceLinkEntry,
   promoteHtmlToSpace,
+  subscribeHtmlSpaceLinks,
 } from "./promoteHtmlToSpace";
 import { spaceErrorMessage } from "./spaceNavigation";
 import { SPACES_KEY, isSpaceUnavailable, useSpace } from "./spaceQueries";
@@ -118,15 +119,9 @@ export function useHtmlSpacePromotion({
     () => (enabled && html !== null ? readHtmlSpaceId(html) : null),
     [enabled, html],
   );
-  // Scoped to `locatorKey` synchronously so switching files never reads the previous file's link.
-  const [rememberedState, setRememberedState] = useState<{
-    locatorKey: string;
-    link: RememberedHtmlSpaceLink | null;
-  } | null>(null);
-  const rememberedLink =
-    rememberedState?.locatorKey === locatorKey
-      ? rememberedState.link
-      : getRememberedHtmlSpaceLinkEntry(locatorKey);
+  // Authoritative per-file fallback store: stays accurate across file switches and offscreen completions.
+  useSyncExternalStore(subscribeHtmlSpaceLinks, getHtmlSpaceLinkRevision);
+  const rememberedLink = getRememberedHtmlSpaceLinkEntry(locatorKey);
 
   // An explicit local override applies only while the file still carries the inline ID it replaced.
   const activeRememberedSpaceId =
@@ -138,7 +133,6 @@ export function useHtmlSpacePromotion({
   useEffect(() => {
     if (activeRememberedSpaceId && spaceQuery.isError && isSpaceUnavailable(spaceQuery.error)) {
       clearRememberedHtmlSpaceLink(locatorKey);
-      setRememberedState({ locatorKey, link: null });
     }
   }, [activeRememberedSpaceId, locatorKey, spaceQuery.error, spaceQuery.isError]);
 
@@ -288,19 +282,6 @@ export function useHtmlSpacePromotion({
           queryClient,
         });
         const stillSameContext = isSameFileContext(snapshot);
-        if (stillSameContext) {
-          if (!result.wroteMeta) {
-            setRememberedState({
-              locatorKey: snapshot.locatorKey,
-              link: {
-                spaceId: result.space.id,
-                replacedMetaId: snapshot.metaSpaceId,
-              },
-            });
-          } else {
-            setRememberedState({ locatorKey: snapshot.locatorKey, link: null });
-          }
-        }
         if (options?.openShare && stillSameContext) {
           setShareTarget(result.space);
           setShareOpen(true);

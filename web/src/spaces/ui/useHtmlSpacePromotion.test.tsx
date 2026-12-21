@@ -797,4 +797,148 @@ describe("useHtmlSpacePromotion", () => {
     expect(revisionPayloads[1].base_revision_id).toBe("rev_other");
     expect(publishPayloads[1].if_version).toBe("v2");
   });
+
+  it("retains a newly forked Space link when Publish as new Space completes while viewing another file (A -> B -> A)", async () => {
+    const fileAHtml =
+      '<html><head><meta name="omnigent-space-id" content="sp_a" /></head><body>A</body></html>';
+    let finishFork!: () => void;
+    const postPaths: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        if (method === "POST") postPaths.push(url.pathname);
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_a") {
+          return new Response(JSON.stringify(makeSpace({ id: "sp_a", name: "Original A" })), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_a/revisions") {
+          return new Response(JSON.stringify({ id: "rev_a2" }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_a/publish") {
+          return new Response(
+            JSON.stringify(
+              makeSpace({
+                id: "sp_a",
+                name: "Original A",
+                published_revision: "rev_a2",
+                version: "v2",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces") {
+          await new Promise<void>((resolve) => {
+            finishFork = resolve;
+          });
+          return new Response(
+            JSON.stringify(
+              makeSpace({ id: "sp_fork", name: "Forked A", published_revision: null }),
+            ),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_fork/revisions") {
+          return new Response(JSON.stringify({ id: "rev_f1" }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_fork/publish") {
+          return new Response(
+            JSON.stringify(
+              makeSpace({
+                id: "sp_fork",
+                name: "Forked A",
+                published_revision: "rev_f1",
+                version: "v2",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_fork") {
+          return new Response(
+            JSON.stringify(
+              makeSpace({
+                id: "sp_fork",
+                name: "Forked A",
+                published_revision: "rev_f1",
+                version: "v2",
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            revision_id: "rev_1",
+            html: fileAHtml,
+            sdk_version: 1,
+            capabilities: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const { result, rerender } = renderHook(
+      (props: UseHtmlSpacePromotionOptions) => useHtmlSpacePromotion(props),
+      {
+        initialProps: {
+          enabled: true,
+          html: fileAHtml,
+          path: "a.html",
+          locatorKey: "session:s1:a.html",
+        },
+        wrapper: makeWrapper(queryClient),
+      },
+    );
+
+    await waitFor(() => expect(result.current.linkedSpace?.id).toBe("sp_a"));
+
+    // Step 1: Update A first so inline-meta path runs.
+    await act(async () => {
+      await result.current.updateLinked();
+    });
+
+    // Step 2: Start Publish as new Space on A, then switch to file B before it finishes.
+    const pendingFork = result.current.publishNew();
+    await waitFor(() => expect(finishFork).toBeTypeOf("function"));
+    rerender({
+      enabled: true,
+      html: "<html><body>B</body></html>",
+      path: "b.html",
+      locatorKey: "session:s1:b.html",
+    });
+
+    // Step 3: Fork completes offscreen while B is active.
+    await act(async () => {
+      finishFork();
+      await pendingFork;
+    });
+
+    // Step 4: Return to A — must select sp_fork, not fall back to sp_a.
+    rerender({
+      enabled: true,
+      html: fileAHtml,
+      path: "a.html",
+      locatorKey: "session:s1:a.html",
+    });
+    await waitFor(() => expect(result.current.linkedSpace?.id).toBe("sp_fork"));
+
+    postPaths.length = 0;
+    await act(async () => {
+      await result.current.updateLinked();
+    });
+    expect(postPaths).toEqual(["/v1/spaces/sp_fork/revisions", "/v1/spaces/sp_fork/publish"]);
+  });
 });
