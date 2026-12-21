@@ -1,9 +1,16 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
-import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factorySettingsSocket, factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { showFactoryProject, watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import {
+  showFactoryProject,
+  watchProjectSettings,
+  watchTicketActivity,
+} from "@/lib/ticketActivityUpdates";
+
+const subscribeSettingsStatus = (listener: () => void) =>
+  factorySettingsSocket.subscribeStatus(listener);
 
 /** Set the board route before its ticket effects subscribe. */
 export function useFactoryUpdatesProject(projectId: string | null) {
@@ -69,4 +76,35 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
     };
   }, [projectId, ticketId, enabled, client]);
   return state.key === key ? state : { key, position: null, live: false, removed: false };
+}
+
+/**
+ * An owner's displayed board keeps its settings connection open, and re-reads the
+ * project's settings when the server pushes a change or acknowledges a reconnect.
+ *
+ * @returns Whether that push channel is live, so the board's timed re-read can stand down.
+ */
+export function useOwnerSettingsPush(projectId: string, enabled: boolean): boolean {
+  const client = useQueryClient();
+  const info = useServerInfo();
+  const capable = info !== "loading" && info.factory_project_updates === true;
+  const watching = enabled && capable;
+  const live = useSyncExternalStore(
+    subscribeSettingsStatus,
+    () =>
+      watching && factorySettingsSocket.isConnected() && factorySettingsSocket.routesToProject(),
+    () => false,
+  );
+  useEffect(() => {
+    if (!watching) return;
+    return watchProjectSettings((frame) => {
+      if (
+        (frame.type === "settings_changed" && frame.project_id === projectId) ||
+        frame.type === "snapshot"
+      ) {
+        void client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
+    });
+  }, [client, projectId, watching]);
+  return live;
 }

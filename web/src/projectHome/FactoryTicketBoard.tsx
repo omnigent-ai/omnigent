@@ -853,6 +853,9 @@ function FactoryProjectHome({
             "home_space_id" in settings.data &&
             !settings.data.home_space_id
           }
+          // An owner's board hears every settings change (the Lead can replace a linked Home
+          // space too), so it doesn't wait for the timed re-read while its socket is live.
+          watchSettings={owner}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard

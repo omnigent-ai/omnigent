@@ -60,7 +60,9 @@ export type SessionUpdatesFrame =
   // Local control: a different socket now owns this tab's subscriptions.
   | { type: "ticket_subscriptions_reset" }
   | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
-  | { type: "ticket_removed"; project_id: string; ticket_id: string };
+  | { type: "ticket_removed"; project_id: string; ticket_id: string }
+  // Sent only to a project's owner on a socket that opted in with `changes`.
+  | { type: "settings_changed"; project_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -167,9 +169,17 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private serverWatched: ReadonlySet<string> = new Set();
 
   private readonly path: string;
+  // Project change kinds this socket opts in to; sent only on a per-project route.
+  private readonly changes: readonly string[];
 
-  constructor(path = "/v1/sessions/updates") {
+  constructor(path = "/v1/sessions/updates", changes: readonly string[] = []) {
     this.path = path;
+    this.changes = changes;
+  }
+
+  /** Whether this socket is currently routed to a project (not the root fallback). */
+  routesToProject(): boolean {
+    return this.routedProjectId !== null;
   }
 
   // A restart and a rejected upgrade look alike. Retry on the root route with
@@ -511,6 +521,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
           ...(this.path === FACTORY_UPDATES_PATH && this.ticketsEnabled
             ? { tickets: this.tickets }
             : {}),
+          ...(this.changes.length > 0 && this.routedProjectId !== null
+            ? { changes: this.changes }
+            : {}),
         }),
       );
       this.unansweredWatches.push(this.watched);
@@ -615,12 +628,21 @@ export const factoryUpdatesSocket = new SharedSessionUpdates(
   sharedUpdatesEligibilityPending,
 );
 
+/**
+ * An owner board's own per-project connection for settings changes. It is not
+ * tab-shared: each tab that shows the owner's board opens one, with no ticket watches.
+ */
+export const factorySettingsSocket = new SessionUpdatesSocket(FACTORY_UPDATES_PATH, ["settings"]);
+
 /** Move both the transport and its tab-sharing group to the displayed project. */
 export function setFactoryUpdatesProject(projectId: string | null): void {
   const route = getCachedServerInfo()?.factory_project_updates ? projectId : null;
   if (factoryProjectId === route) return;
   factoryProjectId = route;
   factoryUpdatesSocket.refreshRouting();
+  // Stop first: a started socket reroutes by starting again, which would dial the root route.
+  if (route === null) factorySettingsSocket.stop();
+  else factorySettingsSocket.refreshRouting();
 }
 
 /**

@@ -8,9 +8,11 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy.orm import Session
 
 import omnigent.factory.ticket_updates as ticket_updates
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import SettingsHint
 from omnigent.server.auth import LEVEL_READ
@@ -236,3 +238,48 @@ def test_a_burst_of_hints_yields_one_frame_per_gap() -> None:
         tickets.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_transferred_owner_stops_getting_settings_frames(board: Any, db_uri: str) -> None:
+    app, client, project, _ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    with (
+        client.websocket_connect(_path(project), headers=AS_ALICE) as former_owner,
+        client.websocket_connect(_path(project), headers=AS_BOB) as new_owner,
+    ):
+        _watch(former_owner, ["settings"])
+        _watch(new_owner, ["settings"])
+        # Workspace 0 is the test workspace; the owner change is a plain row update.
+        with Session(get_or_create_engine(db_uri)) as session:
+            row = session.get(SqlProject, (0, project))
+            assert row is not None
+            row.user_id = BOB
+            session.commit()
+        app.state.factory.settings.update(
+            project, actor_user_id=BOB, changes={"mandate": "After transfer"}
+        )
+        frame = _recv_until(new_owner, {SETTINGS_FRAME}, deadline=time.monotonic() + 15)
+        assert frame == {"type": SETTINGS_FRAME, "project_id": project}
+        assert SETTINGS_FRAME not in _types(_quiet(former_owner, 0.5))
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_another_projects_socket_gets_no_settings_frames(board: Any, db_uri: str) -> None:
+    app, client, project, _ticket = board
+    response = client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    other = response.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        other, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    with (
+        client.websocket_connect(_path(project), headers=AS_ALICE) as watched,
+        client.websocket_connect(_path(other), headers=AS_ALICE) as unrelated,
+    ):
+        _watch(watched, ["settings"])
+        _watch(unrelated, ["settings"])
+        _local_mandate(app, project, "Only this project")
+        frame = _recv_until(watched, {SETTINGS_FRAME}, deadline=time.monotonic() + 15)
+        assert frame == {"type": SETTINGS_FRAME, "project_id": project}
+        assert SETTINGS_FRAME not in _types(_quiet(unrelated, 0.5))
