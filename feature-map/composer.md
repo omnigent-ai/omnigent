@@ -543,11 +543,21 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
   for editing remain drafts.
-- `edit-sent-message`: Edit and resend (pencil) on your own sent message copies
-  its text and "@"-mentions into that pane's composer; attachments stay with the
-  original message, which the agent already has. The transcript is unchanged.
-  Sending is a new message, steered or queued like any mid-turn send, and Edit
-  never stops the agent. A non-empty draft asks "Replace your draft?" first.
+- `edit-sent-message`: Edit and resend (pencil) on your own sent message. In the
+  main chat of a session that offers `slash-rewind`, it asks "Edit and resend
+  this message?" and then rewinds to just before that message, exactly like
+  choosing it in `/rewind`: the chat continues in a new session without that
+  message and everything after it, with the message, attachments included, back
+  in the composer to edit and send. It does not ask about the composer's draft.
+  While the agent is working it only shows "Stop the agent before editing a sent
+  message."; it never stops the agent itself.
+  Elsewhere (other harnesses, side chats, sub-agent sessions, viewers who aren't the owner,
+  grid panes, shell commands, skill echoes, messages not saved yet, or a server without
+  `session_rewind`) it copies the text and "@"-mentions into
+  that pane's composer; attachments stay with the original message, which the
+  agent already has. The transcript is unchanged. Sending is a new message,
+  steered or queued like any mid-turn send, and Edit never stops the agent. A
+  non-empty draft asks "Replace your draft?" first.
   Side chats and writable sub-agent Workspace tabs edit into their own composer,
   where "@"-mentions return as attachment markers. A grid session pane edits its
   session's shared draft, where "@"-mentions return as tokens. Edit
@@ -709,9 +719,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
   turn stops and the message is answered next. Or click the zap button on a
   queued message to do the same with it.
-- Hover one of your sent messages and click Edit and resend (pencil) to copy
-  its text into the message box, revise, and send it as a new message.
-  Attachments stay on the original message.
+- Hover one of your sent messages and click Edit and resend (pencil). In a
+  claude-sdk or Claude Code native chat, confirm **Rewind and edit**: the chat
+  continues in a new session from just before that message, with it in the
+  message box to revise and send. Elsewhere the text is copied into the message
+  box to send as a new message, and attachments stay on the original.
 - With the in-session message box empty, press Up to recall a previous prompt
   (or the last queued message). While writing a draft, Up stops at the top.
 - With a native session's host offline, send a message; it waits in the queue
@@ -1517,7 +1529,14 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   Multiline, whitespace, quotes, and queued drafts have component coverage in
   `web/src/pages/ChatPage.composer.test.tsx`. The new-session and side-chat
   composers have no prompt recall; the vendor terminal owns its own history.
-- **`edit-sent-message`:**
+- **`edit-sent-message`:** the rewind path runs against a real Claude CLI on
+  the mock LLM in
+  `tests/e2e_ui/chat/test_claude_sdk_rewind.py::test_claude_sdk_edit_and_resend_rewinds_to_the_message`,
+  `tests/e2e_ui/chat/test_claude_sdk_rewind.py::test_claude_sdk_edit_and_resend_waits_for_a_stopped_turn`
+  and
+  `tests/e2e_ui/chat/test_claude_native_edit_and_resend.py`; its dialog, refusal
+  while running and fallbacks have component coverage in
+  `web/src/pages/ChatPage.composer.test.tsx`. For the copy path,
   `tests/e2e_ui/chat/test_edit_sent_message.py` covers editing a message with
   an image (only its text is copied), editing mid-turn, and side chats. The
   replace-draft dialog, pending messages, other authors, and read-only composers

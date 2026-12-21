@@ -2752,6 +2752,76 @@ describe("buildBubbles — reasoning", () => {
   });
 });
 
+describe("buildBubbles — the saved prompt a user bubble shows", () => {
+  const userBubbles = (blocks: AnyBlock[]) =>
+    buildBubbles(blocks, null).filter(
+      (b): b is Extract<Bubble, { kind: "user" }> => b.kind === "user",
+    );
+
+  it("carries the item id of a saved user message", () => {
+    const [bubble] = userBubbles([
+      {
+        type: "user_message",
+        ctx: ctx({ itemId: "msg_1" }),
+        content: [{ type: "input_text", text: "hi" }],
+      },
+    ]);
+    expect(bubble?.promptItemId).toBe("msg_1");
+  });
+
+  it("has none for a message without an item id, a shell command or a system notice", () => {
+    const bubbles = userBubbles([
+      { type: "user_message", ctx: ctx(), content: [{ type: "input_text", text: "live" }] },
+      {
+        type: "terminal_command",
+        ctx: ctx({ itemId: "cmd_1", responseId: "cmd_1" }),
+        kind: "input",
+        input: "ls",
+        stdout: null,
+        stderr: null,
+      },
+      {
+        type: "user_message",
+        ctx: ctx({ itemId: "msg_2" }),
+        content: [{ type: "input_text", text: "[System: timer build fired]" }],
+      },
+    ]);
+    expect(bubbles.map((b) => b.promptItemId)).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("has none for a skill command echoed from history or the live stream", () => {
+    const fromHistory = itemsToBlocks([
+      {
+        id: "sc_hist",
+        response_id: "resp_hist",
+        type: "slash_command",
+        status: "completed",
+        kind: "skill",
+        name: "simplify",
+        arguments: "",
+        model: "claude-native-ui",
+      },
+    ]);
+    const live = new BlockStream().reduceSync([
+      {
+        type: "slash_command",
+        kind: "skill",
+        name: "simplify",
+        arguments: "",
+        output: null,
+        agentName: "claude-native-ui",
+        itemId: "sc_live",
+        responseId: "resp_live",
+      },
+    ]);
+    for (const blocks of [fromHistory, live]) {
+      const [bubble] = userBubbles(blocks);
+      expect(bubble?.itemId).toMatch(/:user$/);
+      expect(bubble?.promptItemId).toBeUndefined();
+    }
+  });
+});
+
 describe("buildBubbles — slash_command items", () => {
   it("slash_command block becomes a slash_command RenderItem inside its bubble", () => {
     const blocks: AnyBlock[] = [

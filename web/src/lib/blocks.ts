@@ -257,6 +257,8 @@ export interface UserMessageBlock {
   stableKey?: string;
   /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
   origin?: string;
+  /** A typed skill command echoed from its receipt; its item id is derived, not a saved prompt. */
+  skillEcho?: true;
 }
 
 // ── Tool calls ───────────────────────────────────────────

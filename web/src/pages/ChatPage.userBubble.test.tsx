@@ -690,13 +690,14 @@ describe("UserBubble edit button", () => {
       { type: "input_file", file_id: "file_1", filename: "notes.pdf" },
       { type: "input_text", text: "summarize this\n\n[Attached: src/app.ts]" },
     ];
-    const editMessage = renderEditable(userBubble("", { content }));
+    const editMessage = renderEditable(userBubble("", { content, promptItemId: "u1" }));
 
     fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
 
     // The composer turns the sent mention markers back into tags.
     expect(editMessage).toHaveBeenCalledWith({
       text: "summarize this\n\n[Attached: src/app.ts]",
+      itemId: "u1",
     });
     // Editing copies the message; the bubble stays in the transcript.
     expect(screen.getByText(/summarize this/)).toBeInTheDocument();
@@ -741,7 +742,16 @@ describe("UserBubble edit button", () => {
     const onEdit = renderEditable(pendingSend(true));
     expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
-    expect(onEdit).toHaveBeenCalledWith({ text: "hello" });
+    // No saved prompt to rewind to yet, so the composer copies it.
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith({ text: "hello" });
+  });
+
+  it("hands a shell command over with no prompt to rewind to", () => {
+    const onEdit = renderEditable(
+      userBubble("!ls -la", { shellCommand: "ls -la", promptItemId: "u2" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith({ text: "!ls -la" });
   });
 
   it("offers Edit on an accepted send that started a turn", () => {

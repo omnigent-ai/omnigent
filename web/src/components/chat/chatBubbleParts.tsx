@@ -1475,6 +1475,9 @@ function UserBubble({
                 onClick={() =>
                   editSentMessage({
                     text: isShellCommand ? text : userMessageBody(bubble.content),
+                    ...(bubble.promptItemId !== undefined && !isShellCommand
+                      ? { itemId: bubble.promptItemId }
+                      : {}),
                   })
                 }
                 componentId="chat.message.edit_user"

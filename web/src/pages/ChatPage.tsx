@@ -111,7 +111,7 @@ import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
 import { SideChatAnchorsProvider } from "@/components/chat/sideChatAnchors";
 import { getProject } from "@/lib/projectsApi";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import { PROJECT_LABEL_KEY, SIDE_CHAT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
@@ -2478,6 +2478,23 @@ export function composerOffersRewind(
   return (harness === "claude-native" || harness === "claude-sdk") && info.session_rewind === true;
 }
 
+/** Whether Edit and resend rewinds; the server rewinds only its owner's top-level, non-side chats. */
+export function composerEditRewinds(
+  showRewind: boolean,
+  session: Pick<Session, "kind" | "labels"> | null | undefined,
+  permissionLevel: number | null,
+  permissionPending: boolean,
+): boolean {
+  return (
+    showRewind &&
+    session != null &&
+    session.kind !== "sub_agent" &&
+    session.labels?.[SIDE_CHAT_LABEL_KEY] !== "1" &&
+    !permissionPending &&
+    isOwnerLevel(permissionLevel)
+  );
+}
+
 /** Harnesses whose sessions the composer offers ``/loop`` on. */
 const LOOP_HARNESSES: ReadonlySet<string> = new Set([
   "claude-native",
@@ -3453,6 +3470,16 @@ function ComposerImpl(
     }
   }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
+  // Errors show under the composer; the rewound chat opens on success.
+  const rewindToPrompt = (itemId: string) => {
+    setCommandError(null);
+    void useChatStore
+      .getState()
+      .rewindToPrompt(itemId)
+      .catch((err: unknown) => {
+        setCommandError(err instanceof Error ? err.message : "Rewind failed");
+      });
+  };
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
   // vendor TUI (see submit) — the forwarder relays its answer to the overlay.
@@ -4570,6 +4597,11 @@ function ComposerImpl(
       setMentionedItems(recalled.files);
     },
     focusComposer: () => textareaRef.current?.focus(),
+    rewindTo:
+      composerSessionId &&
+      composerEditRewinds(showRewind, composerSession, permissionLevel, permissionPending)
+        ? { turnRunning: () => turnRunning, rewind: rewindToPrompt }
+        : null,
   });
 
   const replyQuoteInsertedRef = useRef(false);
@@ -5600,12 +5632,7 @@ function ComposerImpl(
                   onOpenChange={setRewindPickerOpen}
                   onPick={(prompt) => {
                     setRewindPickerOpen(false);
-                    void useChatStore
-                      .getState()
-                      .rewindToPrompt(prompt.itemId)
-                      .catch((err: unknown) => {
-                        setCommandError(err instanceof Error ? err.message : "Rewind failed");
-                      });
+                    rewindToPrompt(prompt.itemId);
                   }}
                 />
               )}
