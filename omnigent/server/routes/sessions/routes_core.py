@@ -82,7 +82,11 @@ from omnigent.inner._subprocess_lifecycle import (
     to_thread_joined,
 )
 from omnigent.models.model_override import validate_model_override
-from omnigent.native._native_supersession import supersession_notice_text
+from omnigent.native._native_supersession import (
+    REWIND_LINK_TEXT,
+    REWIND_OUTCOME,
+    supersession_notice_text,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
@@ -8155,9 +8159,7 @@ def register_core_routes(
             command="/rewind",
             title=conv.title or "",
             notice=lambda new_id: supersession_notice_text(
-                new_id,
-                outcome="This conversation was rewound with `/rewind`.",
-                link_text="the rewound chat",
+                new_id, outcome=REWIND_OUTCOME, link_text=REWIND_LINK_TEXT
             ),
             reason="rewind",
             copied_files=copied_files,

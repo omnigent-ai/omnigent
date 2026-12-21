@@ -239,6 +239,16 @@ implements them separately, so a fix for one harness does not reach the others.
   session's pane is neither rewound nor stopped: it keeps the full
   conversation, a message sent there resumes it, and otherwise it closes on
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
+- `claude-terminal-rewind`: Claude Code's own `/rewind` run in the terminal
+  (Restore conversation) opens a fork of the session up to the last kept
+  reply, moves the terminal to it, and sends chat viewers there with a notice on
+  the old session, which keeps the full conversation. The move follows the
+  confirmation dialog on the pane (read every couple of seconds with the other
+  pane signals) when the restored prompt appears in the input box, and
+  otherwise happens when the next prompt continues from an earlier record;
+  nothing is written to the transcript before that. A rewind to before the first
+  prompt continues in an empty session. Rewinding only the code, summarizing,
+  or two identical prompts that fit the dialog are left for the next prompt.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.

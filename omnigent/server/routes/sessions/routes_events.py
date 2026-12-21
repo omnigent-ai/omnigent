@@ -13,7 +13,7 @@ import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Never, cast
+from typing import Any, Literal, Never, cast, get_args
 
 import httpx
 from fastapi import (
@@ -345,6 +345,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     McpServerStartup,
     SessionEventInput,
+    SupersessionReason,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
@@ -3460,9 +3461,16 @@ def register_events_routes(
                     "data.target_conversation_id",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            reason = body.data.get("reason", "clear")
+            if reason not in get_args(SupersessionReason):
+                raise OmnigentError(
+                    "external_session_superseded data.reason must be one of "
+                    f"{', '.join(get_args(SupersessionReason))}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
-            _publish_session_superseded(session_id, target_conversation_id.strip())
+            _publish_session_superseded(session_id, target_conversation_id.strip(), reason=reason)
             return {"queued": False}
         if body.type == _EXTERNAL_BTW_SIDECHAT_TYPE:
             question = body.data.get("question")

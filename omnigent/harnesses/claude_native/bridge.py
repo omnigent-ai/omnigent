@@ -6609,6 +6609,113 @@ def _api_retry_from_pane(pane: str) -> ApiRetry | None:
     return None
 
 
+# ── /rewind confirmation ───────────────────────────────────────────
+# Claude Code's own ``/rewind`` rewinds in memory and writes nothing to the
+# transcript until the next prompt, so the confirmation dialog and the
+# restored draft are the only immediate signals that the conversation moved.
+_REWIND_CONFIRM_HEADLINE = "Confirm you want to restore to the point before you sent this message"
+_REWIND_QUOTE_GLYPH = "│"
+_REWIND_AGE_RE = re.compile(r"^\((?P<amount>\d+)(?P<unit>[smhdw]) ago\)$")
+_REWIND_AGE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_ELLIPSES = ("…", "...")
+
+
+@dataclass(frozen=True)
+class RewindConfirmation:
+    """
+    The prompt Claude Code's ``/rewind`` confirmation asks to restore to.
+
+    :param prompt: The quoted prompt, whitespace-collapsed. A long prompt is
+        clipped by the dialog, so it can be a prefix of the real text.
+    :param age_seconds: The age the dialog shows ("32s ago" is ``32``), or
+        ``None`` when it shows none.
+    :param age_unit_seconds: The unit the age is rounded to, e.g. ``60`` for
+        "2m ago", so a match can allow for the rounding.
+    """
+
+    prompt: str
+    age_seconds: int | None = None
+    age_unit_seconds: int = 1
+
+
+def collapse_whitespace(text: str) -> str:
+    """Return *text* with every whitespace run replaced by one space."""
+    return " ".join(text.split())
+
+
+def prompt_matches_quote(prompt: str, quote: str) -> bool:
+    """
+    Return whether *quote*, as a pane shows it, reads as the start of *prompt*.
+
+    :param prompt: A prompt's full text.
+    :param quote: Text read off the pane, possibly clipped with an ellipsis.
+    :returns: ``True`` when both agree once whitespace is collapsed.
+    """
+    wanted = collapse_whitespace(prompt)
+    shown = collapse_whitespace(quote)
+    for ellipsis in _ELLIPSES:
+        shown = shown.removesuffix(ellipsis).rstrip()
+    return bool(shown) and wanted.startswith(shown)
+
+
+def _rewind_confirmation_from_pane(pane: str) -> RewindConfirmation | None:
+    """
+    Read the ``/rewind`` confirmation dialog's quoted prompt off a captured pane.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The prompt the dialog asks to restore to, or ``None`` when the
+        dialog is not on screen.
+    """
+    lines = pane.splitlines()
+    headline = next(
+        (
+            index
+            for index in range(len(lines) - 1, -1, -1)
+            if _REWIND_CONFIRM_HEADLINE in lines[index]
+        ),
+        None,
+    )
+    if headline is None:
+        return None
+    quoted: list[str] = []
+    age: re.Match[str] | None = None
+    for line in lines[headline + 1 :]:
+        stripped = line.strip()
+        if not stripped and not quoted:
+            continue
+        if not stripped.startswith(_REWIND_QUOTE_GLYPH):
+            break
+        text = stripped.removeprefix(_REWIND_QUOTE_GLYPH).strip()
+        age = _REWIND_AGE_RE.match(text)
+        if age is not None:
+            break
+        quoted.append(text)
+    prompt = collapse_whitespace(" ".join(quoted))
+    if not prompt:
+        return None
+    if age is None:
+        return RewindConfirmation(prompt=prompt)
+    unit = _REWIND_AGE_UNIT_SECONDS[age.group("unit")]
+    return RewindConfirmation(
+        prompt=prompt, age_seconds=int(age.group("amount")) * unit, age_unit_seconds=unit
+    )
+
+
+def _composer_draft_from_pane(pane: str) -> str | None:
+    """
+    Read the text sitting in Claude Code's input box, whitespace-collapsed.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The draft, ``""`` for an empty box, or ``None`` when no input
+        box is on screen.
+    """
+    box = _composer_box(pane)
+    if box is None or not box.rows:
+        return None
+    first = box.rows[0].strip().removeprefix(_CLAUDE_PROMPT_GLYPH)
+    return collapse_whitespace(" ".join([first, *box.rows[1:]]))
+
+
 # ── /btw side-chat overlay ─────────────────────────────────────────
 # Claude Code's ``/btw`` ("by the way") opens an in-TUI overlay that
 # answers a side question without ever persisting it — not to the
@@ -6679,11 +6786,17 @@ class PaneSignals:
     :param btw_overlay: A settled ``/btw`` side-chat overlay, or ``None``
         when none is shown / it is still generating.
     :param api_retry: The API request retry Claude Code shows, or ``None``.
+    :param rewind_confirmation: The ``/rewind`` confirmation dialog on screen,
+        or ``None``.
+    :param composer_draft: The text in the input box, or ``None`` when no
+        input box is on screen.
     """
 
     permission_mode: str | None = None
     btw_overlay: BtwOverlay | None = None
     api_retry: ApiRetry | None = None
+    rewind_confirmation: RewindConfirmation | None = None
+    composer_draft: str | None = None
 
 
 def _btw_overlay_parts(pane: str) -> tuple[list[str], str] | None:
@@ -10964,6 +11077,8 @@ def read_pane_signals(bridge_dir: Path) -> PaneSignals:
         permission_mode=_permission_mode_from_pane(pane),
         btw_overlay=_btw_overlay_from_pane(pane),
         api_retry=_api_retry_from_pane(pane),
+        rewind_confirmation=_rewind_confirmation_from_pane(pane),
+        composer_draft=_composer_draft_from_pane(pane),
     )
 
 
