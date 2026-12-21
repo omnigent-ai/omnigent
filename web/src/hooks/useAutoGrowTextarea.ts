@@ -109,8 +109,7 @@ function measureTextarea(
       // offset (a large deletion, or re-measuring a draft that just capped).
       ta.scrollTop = Math.min(restoreScrollTop, Math.max(0, ta.scrollHeight - ta.clientHeight));
       // Layout is clean here, so reading the box costs nothing.
-      const box = ta.getBoundingClientRect();
-      sizedBox = boxKey(box.width, box.height, cs);
+      sizedBox = boxKey(getComputedStyle(ta));
       if (restoreAncestorScrollTops) {
         restoreAncestorScrollTops();
       }
@@ -139,11 +138,12 @@ function measureTextarea(
 }
 
 /** The box a measure sized: what decides its result besides the draft and the row cap. */
-function boxKey(width: number, height: number, cs: CSSStyleDeclaration): string {
-  // Longhands: an engine may serialize the computed shorthands as "".
+function boxKey(cs: CSSStyleDeclaration): string {
+  // Computed sizes ignore ancestor transforms (a dialog's scale-in), unlike the client rect, and
+  // read back identically in the observer. Longhands: an engine may serialize shorthands as "".
   return [
-    width,
-    height,
+    cs.width,
+    cs.height,
     cs.paddingTop,
     cs.paddingRight,
     cs.paddingBottom,
@@ -237,12 +237,11 @@ export function useAutoGrowTextarea(
       sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
     }
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(([entry]) => {
+    const ro = new ResizeObserver(() => {
       // A report of the box the last measure sized (the first one after observe(), or
       // the measure's own height write) would measure the same: skip its layouts.
-      const box = entry?.borderBoxSize?.[0];
-      const key = box && boxKey(box.inlineSize, box.blockSize, getComputedStyle(ta));
-      if (key && key === sizedBoxRef.current) return;
+      // Observers run after layout, so reading the box here normally costs nothing.
+      if (boxKey(getComputedStyle(ta)) === sizedBoxRef.current) return;
       sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
     });
     ro.observe(ta);

@@ -160,40 +160,58 @@ describe("useAutoGrowTextarea", () => {
     const growth: number[] = [];
     const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
     const ta = getByTestId("ta") as HTMLTextAreaElement;
+    // jsdom has no layout, so an inline width stands in for the laid-out one.
+    ta.style.width = "300px";
     stubScrollHeight(ta, 40);
-    let width = 300;
-    ta.getBoundingClientRect = () => ({ width, height: parseFloat(ta.style.height) }) as DOMRect;
-    const report = (inlineSize: number, blockSize: number) =>
-      roCallback?.(
-        [{ borderBoxSize: [{ inlineSize, blockSize }] } as unknown as ResizeObserverEntry],
-        {} as ResizeObserver,
-      );
+    const report = () => roCallback?.([], {} as ResizeObserver);
 
     // The mount measure found no layout, so the first box is measured.
-    report(300, 20);
+    report();
     expect(ta.style.height).toBe("40px");
     expect(growth).toEqual([0, 20]);
 
     // The measure's own height write comes back unchanged: nothing to redo. The
     // content height changes too, so a measure here would have resized the box.
     stubScrollHeight(ta, 52);
-    report(300, 40);
+    report();
     expect(ta.style.height).toBe("40px");
     expect(growth).toEqual([0, 20]);
 
     // A narrower box re-wraps the draft, so it is measured again.
-    width = 280;
+    ta.style.width = "280px";
     stubScrollHeight(ta, 60);
-    report(280, 40);
+    report();
     expect(ta.style.height).toBe("60px");
     expect(growth).toEqual([0, 20, 40]);
 
     // So does more padding at the same border box: the content box narrowed.
     ta.style.paddingLeft = "8px";
     stubScrollHeight(ta, 80);
-    report(280, 60);
+    report();
     expect(ta.style.height).toBe("80px");
     expect(growth).toEqual([0, 20, 40, 60]);
+  });
+
+  it("skips the box it sized under a scaled ancestor", () => {
+    // An opening dialog scales its content in, which shrinks the client rect but not the
+    // laid-out box the observer reports. jsdom can't transform, so the rect is stubbed.
+    const growth: number[] = [];
+    const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
+    const ta = getByTestId("ta") as HTMLTextAreaElement;
+    ta.style.width = "300px";
+    ta.getBoundingClientRect = () => ({ width: 285, height: 38 }) as DOMRect;
+    stubScrollHeight(ta, 40);
+    roCallback?.([], {} as ResizeObserver);
+    expect(growth).toEqual([0, 20]);
+
+    // The measure's own height write comes back: a measure would resize to 52px.
+    stubScrollHeight(ta, 52);
+    roCallback?.(
+      [{ borderBoxSize: [{ inlineSize: 300, blockSize: 40 }] } as unknown as ResizeObserverEntry],
+      {} as ResizeObserver,
+    );
+    expect(ta.style.height).toBe("40px");
+    expect(growth).toEqual([0, 20]);
   });
 
   it("reports no growth while the element has no layout", () => {
@@ -209,7 +227,8 @@ describe("useAutoGrowTextarea", () => {
     // Callers use this to react to the textarea's capped growth without
     // remeasuring its content independently.
     const growth: number[] = [];
-    const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
+    const onGrowth = (px: number) => growth.push(px);
+    const { getByTestId, rerender } = render(<Harness value="x" onGrowth={onGrowth} />);
     const ta = getByTestId("ta") as HTMLTextAreaElement;
 
     // One 20px row: resting height, nothing to float.
@@ -219,13 +238,13 @@ describe("useAutoGrowTextarea", () => {
 
     // Four rows: three of them past resting.
     stubScrollHeight(ta, 80);
-    roCallback?.([], {} as ResizeObserver);
+    rerender(<Harness value={"x\n\n\n"} onGrowth={onGrowth} />);
     expect(growth.at(-1)).toBe(60);
 
     // Past the 10-row cap the box scrolls instead of growing, so the reported
     // growth caps with it rather than tracking the content.
     stubScrollHeight(ta, 800);
-    roCallback?.([], {} as ResizeObserver);
+    rerender(<Harness value={"y\n".repeat(40)} onGrowth={onGrowth} />);
     expect(growth.at(-1)).toBe(180);
   });
 
