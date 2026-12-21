@@ -32,6 +32,7 @@ import { toast } from "sonner";
 import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { resetHtmlSpaceLinksForTesting } from "@/spaces/ui/promoteHtmlToSpace";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
@@ -4208,6 +4209,7 @@ describe("HTML Space promotion", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     sessionStorage.clear();
+    resetHtmlSpaceLinksForTesting();
   });
 
   it("hides Space actions when spaces is off and promotes without unconditional file overwrite when spaces is on", async () => {

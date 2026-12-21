@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import type { Space } from "@/spaces/api/spaceApi";
+import { resetHtmlSpaceLinksForTesting } from "./promoteHtmlToSpace";
 import { useHtmlSpacePromotion, type UseHtmlSpacePromotionOptions } from "./useHtmlSpacePromotion";
 
 const SERVER_INFO: ServerInfo = {
@@ -52,6 +53,7 @@ describe("useHtmlSpacePromotion", () => {
   beforeEach(() => {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     sessionStorage.clear();
+    resetHtmlSpaceLinksForTesting();
   });
 
   afterEach(() => {
@@ -941,4 +943,115 @@ describe("useHtmlSpacePromotion", () => {
     });
     expect(postPaths).toEqual(["/v1/spaces/sp_fork/revisions", "/v1/spaces/sp_fork/publish"]);
   });
+
+  it.each([
+    ["empty sessionStorage", null],
+    ["previously populated sessionStorage", "sp_older"],
+  ] as const)(
+    "keeps the newly published Space as the update target when sessionStorage writes fail (%s)",
+    async (_label, priorStoredId) => {
+      const locatorKey = "session:s1:quota.html";
+      if (priorStoredId) {
+        sessionStorage.setItem(
+          `omnigent:html-space-link:${locatorKey}`,
+          JSON.stringify({ spaceId: priorStoredId, replacedMetaId: null }),
+        );
+      }
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new Error("QuotaExceededError");
+      });
+
+      const postPaths: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input), "http://localhost");
+          const method = init?.method ?? "GET";
+          if (method === "POST") postPaths.push(url.pathname);
+          if (method === "GET" && url.pathname === "/v1/spaces/sp_older") {
+            return new Response(JSON.stringify(makeSpace({ id: "sp_older", name: "Older" })), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (method === "POST" && url.pathname === "/v1/spaces") {
+            return new Response(
+              JSON.stringify(
+                makeSpace({ id: "sp_mem", name: "New Space", published_revision: null }),
+              ),
+              { status: 201, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (method === "POST" && url.pathname === "/v1/spaces/sp_mem/revisions") {
+            return new Response(JSON.stringify({ id: "rev_m1" }), {
+              status: 201,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (method === "POST" && url.pathname === "/v1/spaces/sp_mem/publish") {
+            return new Response(
+              JSON.stringify(
+                makeSpace({
+                  id: "sp_mem",
+                  name: "New Space",
+                  published_revision: "rev_m1",
+                  version: "v2",
+                }),
+              ),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (method === "GET" && url.pathname === "/v1/spaces/sp_mem") {
+            return new Response(
+              JSON.stringify(
+                makeSpace({
+                  id: "sp_mem",
+                  name: "New Space",
+                  published_revision: "rev_m1",
+                  version: "v2",
+                }),
+              ),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              revision_id: "rev_1",
+              html: "<html><body>hi</body></html>",
+              sdk_version: 1,
+              capabilities: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const { result } = renderHook(
+        () =>
+          useHtmlSpacePromotion({
+            enabled: true,
+            html: "<html><body>hi</body></html>",
+            path: "quota.html",
+            locatorKey,
+          }),
+        { wrapper: makeWrapper(queryClient) },
+      );
+
+      if (priorStoredId) {
+        await waitFor(() => expect(result.current.linkedSpace?.id).toBe("sp_older"));
+      }
+
+      await act(async () => {
+        await result.current.publishNew();
+      });
+
+      await waitFor(() => expect(result.current.linkedSpace?.id).toBe("sp_mem"));
+
+      postPaths.length = 0;
+      await act(async () => {
+        await result.current.updateLinked();
+      });
+      expect(postPaths).toEqual(["/v1/spaces/sp_mem/revisions", "/v1/spaces/sp_mem/publish"]);
+    },
+  );
 });

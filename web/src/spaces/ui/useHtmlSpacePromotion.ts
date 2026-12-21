@@ -190,7 +190,7 @@ export function useHtmlSpacePromotion({
   const observedCollectionsRef = useRef(new Map<string, boolean>());
   useEffect(() => {
     observedCollectionsRef.current.clear();
-  }, [locatorKey]);
+  }, [locatorKey, html]);
   const recordPreviewCollection = useCallback((collection: string, write = false) => {
     if (!COLLECTION_NAME_PATTERN.test(collection)) return;
     observedCollectionsRef.current.set(

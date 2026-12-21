@@ -9,6 +9,7 @@ import {
   clearRememberedHtmlSpaceLink,
   getRememberedHtmlSpaceLink,
   promoteHtmlToSpace,
+  resetHtmlSpaceLinksForTesting,
 } from "./promoteHtmlToSpace";
 
 interface RecordedRequest {
@@ -59,6 +60,7 @@ describe("promoteHtmlToSpace", () => {
   beforeEach(() => {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     sessionStorage.clear();
+    resetHtmlSpaceLinksForTesting();
   });
 
   afterEach(() => {

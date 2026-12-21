@@ -27,7 +27,8 @@ import {
 import { invalidateSpaces, spaceKey, updateCachedSpace } from "./spaceQueries";
 
 const FALLBACK_LINK_STORAGE_PREFIX = "omnigent:html-space-link:";
-const memoryFallbackLinks = new Map<string, RememberedHtmlSpaceLink>();
+// Authoritative for the current page load (`null` records an explicit clear even if storage fails).
+const memoryFallbackLinks = new Map<string, RememberedHtmlSpaceLink | null>();
 let fallbackLinkRevision = 0;
 const fallbackLinkListeners = new Set<() => void>();
 
@@ -45,6 +46,12 @@ export function subscribeHtmlSpaceLinks(listener: () => void): () => void {
 
 export function getHtmlSpaceLinkRevision(): number {
   return fallbackLinkRevision;
+}
+
+/** Clears the in-memory fallback link cache between unit tests. */
+export function resetHtmlSpaceLinksForTesting(): void {
+  memoryFallbackLinks.clear();
+  notifyHtmlSpaceLinkChange();
 }
 const PERMISSIVE_COLLECTION_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -228,6 +235,9 @@ export function getRememberedHtmlSpaceLinkEntry(
   locatorKey: string,
 ): RememberedHtmlSpaceLink | null {
   if (!locatorKey) return null;
+  if (memoryFallbackLinks.has(locatorKey)) {
+    return memoryFallbackLinks.get(locatorKey) ?? null;
+  }
   try {
     const raw = sessionStorage.getItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`);
     if (!raw) return null;
@@ -249,7 +259,7 @@ export function getRememberedHtmlSpaceLinkEntry(
       replacedMetaId: typeof entry.replacedMetaId === "string" ? entry.replacedMetaId : null,
     };
   } catch {
-    return memoryFallbackLinks.get(locatorKey) ?? null;
+    return null;
   }
 }
 
@@ -265,11 +275,11 @@ export function getRememberedHtmlSpaceLink(
 
 export function clearRememberedHtmlSpaceLink(locatorKey: string): void {
   if (!locatorKey) return;
-  memoryFallbackLinks.delete(locatorKey);
+  memoryFallbackLinks.set(locatorKey, null);
   try {
     sessionStorage.removeItem(`${FALLBACK_LINK_STORAGE_PREFIX}${locatorKey}`);
   } catch {
-    // Storage unavailable.
+    // Storage unavailable; the in-memory tombstone keeps this page consistent.
   }
   notifyHtmlSpaceLinkChange();
 }
