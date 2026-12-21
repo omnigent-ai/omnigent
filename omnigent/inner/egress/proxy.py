@@ -84,6 +84,8 @@ class HostScopedRequestBodyTransform:
 _CONNECT_RESPONSE = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 _HTTP2_PREFACE_FIRST_LINE = b"PRI * HTTP/2.0\r\n"
 _BUF_SIZE = 65536
+# The extras that bring h2, which inspecting HTTP/2 needs.
+_H2_INSTALL_HINT = "install omnigent[linux-bwrap] or omnigent[darwin-seatbelt]"
 _HEADER_MAX = 65536
 # S6 (security): the smallest printable ASCII byte (SP). Any byte below
 # this is a control byte and is rejected in the inner request line — see
@@ -293,7 +295,10 @@ class EgressProxy:
         try:
             importlib.import_module("h2.connection")
         except ImportError:
-            logger.warning("HTTP/2 unavailable because h2 isn't installed; using HTTP/1.1")
+            logger.warning(
+                "HTTP/2 unavailable because h2 isn't installed; using HTTP/1.1 (%s)",
+                _H2_INSTALL_HINT,
+            )
         else:
             self._alpn_protocols = ["h2", "http/1.1"]
         self._rules = rules
@@ -708,6 +713,13 @@ class EgressProxy:
                     if not self._allows_http2(host):
                         await self._send_forbidden(
                             tls_writer, "HTTP/2 cannot bypass request inspection"
+                        )
+                        return
+                    # A client can send the preface without negotiating h2 over ALPN.
+                    if "h2" not in self._alpn_protocols:
+                        logger.warning("BLOCKED-H2 https://%s:%d - h2 isn't installed", host, port)
+                        await self._send_forbidden(
+                            tls_writer, f"HTTP/2 inspection needs h2 ({_H2_INSTALL_HINT})"
                         )
                         return
                     await self._forward_http2(tls_reader, tls_writer, host, port, inner_first)
