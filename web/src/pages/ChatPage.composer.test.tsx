@@ -11011,6 +11011,127 @@ describe("Composer — editing a sent message", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(toasts).toEqual(["The composer can't take a message right now."]);
   });
+
+  describe("in a session that can rewind", () => {
+    const savedMessage = { text: "Add parser tests", itemId: "msg_second" };
+    const REWIND_DIALOG = "Edit and resend this message?";
+
+    function renderRewindableComposer(
+      harness: "claude-sdk" | "claude-native",
+      advertised: Partial<typeof FALLBACK_SERVER_INFO> = { session_rewind: true },
+    ) {
+      const { sessionHarness } = useChatStore.getState();
+      onTestFinished(() => useChatStore.setState({ sessionHarness }));
+      useChatStore.setState({ sessionHarness: harness, sessionStatus: "idle" });
+      const rewindToPrompt = vi
+        .spyOn(useChatStore.getState(), "rewindToPrompt")
+        .mockClear()
+        .mockResolvedValue();
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      const props = composerProps({ isNativeWrapper: harness !== "claude-sdk" });
+      renderWithTooltips(
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...advertised }}>
+          <Composer {...props} ref={ref} />
+        </CapabilitiesProvider>,
+      );
+      return { ref, rewindToPrompt, props };
+    }
+
+    it.each(["claude-sdk", "claude-native"] as const)(
+      "%s confirms, then rewinds to the message instead of copying it",
+      async (harness) => {
+        const { ref, rewindToPrompt, props } = renderRewindableComposer(harness);
+
+        act(() => ref.current?.editSentMessage(savedMessage));
+        const dialog = await screen.findByRole("dialog", { name: REWIND_DIALOG });
+        expect(dialog).toHaveTextContent("Workspace files aren't rolled back.");
+        fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(rewindToPrompt).not.toHaveBeenCalled();
+
+        act(() => ref.current?.editSentMessage(savedMessage));
+        fireEvent.click(
+          within(await screen.findByRole("dialog", { name: REWIND_DIALOG })).getByRole("button", {
+            name: "Rewind and edit",
+          }),
+        );
+
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        expect(rewindToPrompt).toHaveBeenCalledExactlyOnceWith("msg_second");
+        // The rewound chat's composer gets the message; this one is untouched.
+        expect(textarea()).toHaveValue("");
+        expect(props.onSend).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps the draft and skips the draft question, which belongs to this chat", async () => {
+      const { ref, rewindToPrompt } = renderRewindableComposer("claude-sdk");
+      fireEvent.change(textarea(), { target: { value: "half-written thought" } });
+
+      act(() => ref.current?.editSentMessage(savedMessage));
+      const dialog = await screen.findByRole("dialog", { name: REWIND_DIALOG });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Rewind and edit" }));
+
+      await waitFor(() => expect(rewindToPrompt).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("dialog", { name: "Replace your draft?" })).toBeNull();
+      expect(textarea()).toHaveValue("half-written thought");
+    });
+
+    it("asks to stop a running turn first, including one that starts while confirming", async () => {
+      const { ref, rewindToPrompt } = renderRewindableComposer("claude-native");
+      act(() => useChatStore.setState({ sessionStatus: "running" }));
+
+      act(() => ref.current?.editSentMessage(savedMessage));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(toasts).toEqual(["Stop the agent before editing a sent message."]);
+
+      act(() => useChatStore.setState({ sessionStatus: "idle" }));
+      act(() => ref.current?.editSentMessage(savedMessage));
+      const dialog = await screen.findByRole("dialog", { name: REWIND_DIALOG });
+      act(() => useChatStore.setState({ sessionStatus: "running" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Rewind and edit" }));
+
+      await waitFor(() => expect(toasts).toHaveLength(2));
+      expect(rewindToPrompt).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue("");
+    });
+
+    it("shows a failed rewind under the composer", async () => {
+      const { ref, rewindToPrompt } = renderRewindableComposer("claude-sdk");
+      rewindToPrompt.mockRejectedValue(
+        new Error("Can't run /rewind while this session's runner is offline."),
+      );
+
+      act(() => ref.current?.editSentMessage(savedMessage));
+      fireEvent.click(
+        within(await screen.findByRole("dialog", { name: REWIND_DIALOG })).getByRole("button", {
+          name: "Rewind and edit",
+        }),
+      );
+
+      expect(
+        await screen.findByText("Can't run /rewind while this session's runner is offline."),
+      ).toBeTruthy();
+    });
+
+    it.each([
+      [
+        "a pending message, with no saved prompt",
+        "claude-sdk",
+        { session_rewind: true },
+        sentMessage,
+      ],
+      ["a server without rewind", "claude-sdk", {}, { ...sentMessage, itemId: "msg_second" }],
+    ] as const)("copies %s into the composer", (_case, harness, advertised, message) => {
+      const { ref, rewindToPrompt } = renderRewindableComposer(harness, advertised);
+
+      act(() => ref.current?.editSentMessage(message));
+
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(textarea()).toHaveValue("Summarize these @src/app.ts");
+      expect(rewindToPrompt).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe("Composer config gear", () => {

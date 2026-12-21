@@ -3446,6 +3446,16 @@ function ComposerImpl(
     }
   }, [loopFeedback, composerSessionId, settledConversationId, setValue]);
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
+  // From the /rewind picker or Edit and resend on a sent message.
+  const rewindToPrompt = (itemId: string) => {
+    setCommandError(null);
+    void useChatStore
+      .getState()
+      .rewindToPrompt(itemId)
+      .catch((err: unknown) => {
+        setCommandError(err instanceof Error ? err.message : "Rewind failed");
+      });
+  };
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
   // vendor TUI (see submit) — the forwarder relays its answer to the overlay.
@@ -4563,6 +4573,10 @@ function ComposerImpl(
       setMentionedItems(recalled.files);
     },
     focusComposer: () => textareaRef.current?.focus(),
+    rewindTo:
+      showRewind && composerSessionId
+        ? { turnRunning: () => turnRunning, rewind: rewindToPrompt }
+        : null,
   });
 
   const replyQuoteInsertedRef = useRef(false);
@@ -5593,12 +5607,7 @@ function ComposerImpl(
                   onOpenChange={setRewindPickerOpen}
                   onPick={(prompt) => {
                     setRewindPickerOpen(false);
-                    void useChatStore
-                      .getState()
-                      .rewindToPrompt(prompt.itemId)
-                      .catch((err: unknown) => {
-                        setCommandError(err instanceof Error ? err.message : "Rewind failed");
-                      });
+                    rewindToPrompt(prompt.itemId);
                   }}
                 />
               )}
