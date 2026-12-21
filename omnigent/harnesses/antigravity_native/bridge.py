@@ -2393,14 +2393,14 @@ def _agy_prompt_row_at(
     """
     Return whether ``rows[index]`` is agy's ``>`` prompt row.
 
-    A numbered ``> 1. Yes`` row is a menu's cursor, unless no menu key hints are drawn
-    from it down and it opens agy's ruled box or shows the first line Omnigent pasted,
-    as a message such as ``1. run the tests`` does.
+    A numbered ``> 1. Yes`` row is a menu's cursor unless no menu key hints are drawn
+    from it down and it opens agy's ruled box. A matching pasted line is not enough:
+    an approval menu may replace the composer with the same text.
 
     :param rows: Screen rows.
     :param index: Row to check.
     :param pasted: First line of the message Omnigent pasted, or ``""`` before a paste.
-    :param opens_box: Whether the row is the first one inside agy's ruled box.
+    :param opens_box: Whether the row is inside agy's ruled composer box.
     :returns: Whether the row is agy's prompt row.
     """
     stripped = rows[index].strip()
@@ -2410,7 +2410,7 @@ def _agy_prompt_row_at(
         hint in row for row in rows[index:] for hint in _AGY_MENU_KEY_HINTS
     ):
         return False
-    return opens_box or _agy_shows_pasted_line(stripped, pasted)
+    return opens_box
 
 
 def _agy_input_box_marker_at(
@@ -2442,7 +2442,7 @@ def _agy_prompt_box(lines: list[str], *, pasted: str = "") -> tuple[int, int, in
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
         filled = [row for row in range(top + 1, bottom) if lines[row].strip()]
         for row in filled:
-            if _agy_input_box_marker_at(lines, row, pasted=pasted, opens_box=row == filled[0]):
+            if _agy_input_box_marker_at(lines, row, pasted=pasted, opens_box=True):
                 return top, bottom, row
     return None
 
