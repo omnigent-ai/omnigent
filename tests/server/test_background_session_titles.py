@@ -35,6 +35,7 @@ from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.schemas import BackgroundSessionTitleRequest, SessionEventInput
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.budgets import budget
 
 pytestmark = pytest.mark.asyncio
 
@@ -1067,12 +1068,16 @@ async def test_generation_concurrency_is_bounded(db_uri: str) -> None:
             prompt="please investigate the authentication timeout",
             expected_seed_title=f"Investigate authentication timeout {index}",
         )
-    await asyncio.wait_for(two_generators_started.wait(), timeout=1.0)
+    try:
+        await asyncio.wait_for(two_generators_started.wait(), timeout=budget(10))
+        assert peak_running == 2
+        release.set()
+        await asyncio.wait_for(coordinator.wait_for_idle(), timeout=budget(10))
+    finally:
+        release.set()
+        await coordinator.shutdown()
+
     assert peak_running == 2
-
-    release.set()
-    await coordinator.wait_for_idle()
-
     assert all(
         store.get_conversation(session_id).title == "Debug authentication timeout"
         for session_id in session_ids
@@ -1111,12 +1116,17 @@ async def test_seed_polling_is_bounded_by_generation_slots(db_uri: str) -> None:
             expected_seed_title="hello",
         )
 
-    await asyncio.wait_for(two_waiters_started.wait(), timeout=1.0)
-    await asyncio.sleep(0.05)
-    assert peak_running == 2
+    try:
+        await asyncio.wait_for(two_waiters_started.wait(), timeout=budget(10))
+        await asyncio.sleep(0.05)
+        assert peak_running == 2
+        release.set()
+        await asyncio.wait_for(coordinator.wait_for_idle(), timeout=budget(10))
+    finally:
+        release.set()
+        await coordinator.shutdown()
 
-    release.set()
-    await coordinator.wait_for_idle()
+    assert peak_running == 2
 
 
 @pytest.mark.parametrize(

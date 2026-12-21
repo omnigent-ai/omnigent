@@ -31,7 +31,7 @@ from omnigent.databricks_ai_gateway import (
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 
-from .credential_proxy import CredentialRewriteRule
+from .credential_proxy import CredentialRewriteRule, MtlsIdentityRule
 from .datamodel import CredentialSourceSpec
 from .egress.proxy import EgressProxy, RequestBodyTransform
 from .egress.rules import EgressRule, is_dns_safe_host, parse_rules
@@ -615,6 +615,7 @@ class ClaudeModelAccess:
         block_private_destinations: bool = True,
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
     ) -> EgressProxy:
         if upstream_ca_bundle is None:
@@ -628,6 +629,7 @@ class ClaudeModelAccess:
             block_private_destinations=block_private_destinations,
             auth_token=auth_token,
             credential_rewrites=credential_rewrites,
+            mtls_identities=mtls_identities,
             request_body_transform=request_body_transform,
         )
 
@@ -696,6 +698,7 @@ class _ClaudeRelay(_SignerRelay):
         block_private_destinations: bool,
         auth_token: str | None,
         credential_rewrites: list[CredentialRewriteRule] | None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None,
     ) -> None:
         super().__init__(
@@ -735,9 +738,12 @@ class _ClaudeRelay(_SignerRelay):
             self._cred_by_host[rule.host.lower()] = rule
             if rule.synthetic is not None:
                 self._cred_by_synthetic.setdefault(rule.synthetic, {})[rule.host.lower()] = rule
+        # Register mTLS rules directly since _SignerRelay.__init__ does not take them.
+        self._register_mtls_identities(mtls_identities, forbidden_host=access.host)
 
-    def _allows_http2_passthrough(self, host: str) -> bool:
-        return host.lower() != self._access.host and super()._allows_http2_passthrough(host)
+    def _allows_http2(self, host: str) -> bool:
+        # Skip _SignerRelay's False override so non-model hosts still get inspected H2.
+        return host.lower() != self._access.host and EgressProxy._allows_http2(self, host)
 
     async def _relay_response_observing_status(
         self,
