@@ -116,10 +116,12 @@ MCP independent creation.
   With `sibling_sessions` enabled they share one sidebar family and do not appear
   as child agents; with it disabled they remain standalone. A family admits 100
   sessions by default; the server config can set `max_session_family_members`
-  from 2 to 1000 (see `deploy/README.md`). The independent family-read ceiling
-  remains 1000, so existing larger families remain readable. Workflow run
-  listings still traverse at most 100 descendants per family unless
-  `large_session_family_workflow_traversal` is enabled. A full family drops its
+  from 2 to 500 (see `deploy/README.md`). The independent family-read ceiling
+  remains 500, so existing larger families remain readable. With
+  `large_session_families` off, new sibling admission and workflow family
+  discovery remain at 100; enable it only after every replica can read 500-member
+  families. Before rolling back to older readers, turn it off and shrink families
+  to 100 members or fewer. A full family drops its
   oldest archived workers, then refuses with the configured number.
   Managed creation uses the server's configured default sandbox provider. A
   sibling stays in its creator's project, and an unavailable source project is

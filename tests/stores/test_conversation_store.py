@@ -12345,6 +12345,66 @@ async def test_live_family_limit_cleans_up_rejected_creation(
     assert {member.id for member in store.get_session_family(source.id)} == retained
 
 
+def test_max_family_hydration_precheck_and_eviction_stay_within_500_keys(
+    conversation_store,
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        SESSION_FAMILY_MEMBERS_CEILING,
+    )
+
+    store = conversation_store
+    store.max_session_family_members = SESSION_FAMILY_MEMBERS_CEILING
+    large_families_enabled = [True]
+    store.large_session_families_enabled = lambda: large_families_enabled[0]
+    source = store.create_conversation()
+    workers = []
+    for number in range(SESSION_FAMILY_MEMBERS_CEILING - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(source.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    second_source = store.create_conversation()
+    for _ in range(SESSION_FAMILY_MEMBERS_CEILING - 1):
+        store.add_new_sibling(second_source.id, store.create_conversation().id, user_id="alice")
+
+    def largest_in_clause(statements: list[str]) -> int:
+        return max(
+            (
+                match.group(1).count("?")
+                for statement in statements
+                for match in re.finditer(r"\bIN\s*\(([^()]*)\)", statement, re.IGNORECASE)
+            ),
+            default=0,
+        )
+
+    with recorded_statements(store.storage_location) as full_family_reads:
+        families = store.get_session_families([source.id, second_source.id])
+        assert len(families[source.id]) == SESSION_FAMILY_MEMBERS_CEILING
+        assert len(families[second_source.id]) == SESSION_FAMILY_MEMBERS_CEILING
+        with pytest.raises(OmnigentError, match="Session family full: 500 sessions"):
+            store.check_sibling_room(source.id)
+    assert largest_in_clause(full_family_reads) <= 500
+
+    # Turning the gate off stops larger admissions but does not hide an existing family.
+    large_families_enabled[0] = False
+    with recorded_statements(store.storage_location) as existing_family_reads:
+        assert len(store.get_session_family(source.id)) == SESSION_FAMILY_MEMBERS_CEILING
+    assert largest_in_clause(existing_family_reads) <= 500
+
+    for number, worker in enumerate(workers, start=1):
+        store.update_conversation(worker, archived=True)
+        store.set_labels(worker, {ARCHIVED_AT_LABEL_KEY: str(number)})
+    store.max_session_family_members = 2
+    with recorded_statements(store.storage_location) as downsizing:
+        # The precheck sees enough archived workers to make this admission succeed.
+        store.check_sibling_room(source.id)
+        admitted = store.create_conversation()
+        store.add_new_sibling(source.id, admitted.id, user_id="alice")
+        assert len(store.get_session_family(source.id)) == 2
+    assert largest_in_clause(downsizing) <= 500
+
+
 @pytest.mark.parametrize("above_default", [False, True], ids=["below-default", "above-default"])
 def test_sibling_room_check_uses_configured_family_cap(
     conversation_store, above_default: bool
@@ -12356,6 +12416,7 @@ def test_sibling_room_check_uses_configured_family_cap(
     cap = MAX_SESSION_FAMILY_MEMBERS + 2 if above_default else 4
     current_size = MAX_SESSION_FAMILY_MEMBERS + 1 if above_default else cap - 1
     store.max_session_family_members = cap
+    store.large_session_families_enabled = lambda: above_default
     source = store.create_conversation()
     for _ in range(current_size - 1):
         worker = store.create_conversation()
@@ -12368,6 +12429,34 @@ def test_sibling_room_check_uses_configured_family_cap(
     assert len(store.get_session_family(source.id)) == cap
     with pytest.raises(OmnigentError, match=f"Session family full: {cap} sessions"):
         store.check_sibling_room(source.id)
+    if above_default:
+        with pytest.raises(OmnigentError, match=f"Session family full: {cap} sessions"):
+            store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
+
+
+def test_configured_cap_above_100_requires_live_flag(conversation_store) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    store = conversation_store
+    store.max_session_family_members = 300
+    enabled = [False]
+    store.large_session_families_enabled = lambda: enabled[0]
+    source = store.create_conversation()
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
+    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS
+    with pytest.raises(OmnigentError, match="Session family full: 100 sessions"):
+        store.check_sibling_room(source.id)
+    rejected = store.create_conversation()
+    with pytest.raises(OmnigentError, match="Session family full: 100 sessions"):
+        store.add_new_sibling(source.id, rejected.id, user_id="alice")
+    assert store.get_conversation(rejected.id).family_id is None
+
+    enabled[0] = True
+    admitted = store.create_conversation()
+    store.add_new_sibling(source.id, admitted.id, user_id="alice")
+    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS + 1
 
 
 def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_store):
@@ -12586,20 +12675,6 @@ def test_full_family_protects_its_key_member_and_source(conversation_store, coll
     assert store.get_conversation(root.id).archived
     departed = store.get_conversation(archived_worker)
     assert departed.archived and departed.family_id is None
-
-
-def test_configured_family_cap_admits_past_the_default(conversation_store):
-    from omnigent.errors import OmnigentError
-    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
-
-    store = conversation_store
-    store.max_session_family_members = MAX_SESSION_FAMILY_MEMBERS + 2
-    source = store.create_conversation()
-    for _ in range(MAX_SESSION_FAMILY_MEMBERS + 1):
-        store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
-    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS + 2
-    with pytest.raises(OmnigentError, match=f"family full: {MAX_SESSION_FAMILY_MEMBERS + 2} "):
-        store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
 
 
 def test_lowered_family_cap_keeps_larger_families_readable(conversation_store):

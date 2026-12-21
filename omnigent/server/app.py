@@ -142,6 +142,7 @@ from omnigent.server.feature_flags import (
     deployment_gate_enabled,
     factory_enabled,
     harness_install_enabled,
+    large_session_families_enabled,
     resolve_feature_flags,
     serve_feature_flags,
 )
@@ -2952,6 +2953,7 @@ def create_app(
     conversation_store.max_session_family_members = max_session_family_members(
         resolved_server_config
     )
+    conversation_store.large_session_families_enabled = large_session_families_enabled
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )

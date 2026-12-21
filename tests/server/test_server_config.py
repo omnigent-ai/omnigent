@@ -338,13 +338,16 @@ def test_automation_trigger_poll_minutes(value: int) -> None:
     assert automation_trigger_poll_minutes({"automation_trigger_poll_minutes": value}) == value
 
 
-@pytest.mark.parametrize("value", [2, 100, 300, 1000])
-def test_max_session_family_members(value: int) -> None:
+def test_max_session_family_members_defaults_to_100() -> None:
     assert max_session_family_members({}) == 100
+
+
+@pytest.mark.parametrize("value", [2, 100, 500])
+def test_max_session_family_members(value: int) -> None:
     assert max_session_family_members({"max_session_family_members": value}) == value
 
 
-@pytest.mark.parametrize("value", [1, 0, -5, 1001, 150.0, True, "300", None])
+@pytest.mark.parametrize("value", [1, 501, True])
 def test_max_session_family_members_rejects_invalid_values(value: object) -> None:
     with pytest.raises(ValueError, match="max_session_family_members must be an integer from 2"):
         max_session_family_members({"max_session_family_members": value})

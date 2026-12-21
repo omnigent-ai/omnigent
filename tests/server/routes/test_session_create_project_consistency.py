@@ -137,21 +137,6 @@ async def test_server_config_sets_the_session_family_cap(
     assert "Session family full: 3 sessions" in refused.text
 
 
-async def test_invalid_session_family_cap_stops_startup(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    with pytest.raises(ValueError, match="max_session_family_members must be an integer"):
-        create_app(
-            agent_store=SqlAlchemyAgentStore(db_uri),
-            file_store=SqlAlchemyFileStore(db_uri),
-            conversation_store=SqlAlchemyConversationStore(db_uri),
-            artifact_store=artifact_store,
-            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-            server_config={"max_session_family_members": 0},
-        )
-
-
 @pytest.mark.parametrize("archived_workers", [False, True], ids=["all-live", "archived"])
 async def test_full_session_family_reuses_archived_workers(
     project_create_client: httpx.AsyncClient,
@@ -305,6 +290,45 @@ async def test_full_session_family_refusal_with_and_without_the_precheck(
         assert not precheck_reads, precheck_reads
         # The join refuses after the insert, and the create's undo deletes the session.
         assert any(statement.lstrip().upper().startswith("INSERT") for statement in writes)
+
+
+@pytest.mark.parametrize(
+    "project_create_app", [{"max_session_family_members": 300}], indirect=True
+)
+async def test_configured_family_cap_waits_for_live_rollout_flag(
+    project_create_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    from omnigent.server.feature_flags import large_session_families_enabled, resolve_feature_flags
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sibling_room_precheck"}
+    )
+    created = await project_create_client.post(
+        "/v1/sessions", json={"agent_id": CUSTOM_AGENT_ID}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.large_session_families_enabled = large_session_families_enabled
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
+        store.add_new_sibling(source_id, worker.id, user_id=ALICE)
+
+    sibling = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": source_id}
+    refused = await project_create_client.post("/v1/sessions", json=sibling, headers=_headers())
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["message"].startswith("Session family full: 100 sessions")
+    assert len(store.get_session_family(source_id)) == MAX_SESSION_FAMILY_MEMBERS
+
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sibling_room_precheck,large_session_families"}
+    )
+    admitted = await project_create_client.post("/v1/sessions", json=sibling, headers=_headers())
+    assert admitted.status_code == 201, admitted.text
+    assert len(store.get_session_family(source_id)) == MAX_SESSION_FAMILY_MEMBERS + 1
 
 
 def _record_precheck_scope(monkeypatch: pytest.MonkeyPatch):

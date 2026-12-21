@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 import string
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -952,6 +953,7 @@ async def test_large_workflow_family_queries_require_the_live_opt_in(
     worker_workflow = await _save_workflow(client, "Run family workers")
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.max_session_family_members = 102
+    conversations.large_session_families_enabled = lambda: True
     journal = SessionJournalStore(db_uri)
     root = _session(db_uri, title="Family root")
     root_plan = journal.append(
@@ -979,6 +981,16 @@ async def test_large_workflow_family_queries_require_the_live_opt_in(
     def journal_statements(statements: list[str]) -> int:
         return sum("session_journal_entries" in statement.lower() for statement in statements)
 
+    def largest_in_clause(statements: list[str]) -> int:
+        return max(
+            (
+                match.group(1).count("?")
+                for statement in statements
+                for match in re.finditer(r"\bIN\s*\(([^()]*)\)", statement, re.IGNORECASE)
+            ),
+            default=0,
+        )
+
     url = f"/v1/workflows/{workflow['id']}/runs/{root_plan.id}/descendant_runs"
     params = {"session_id": root}
     with recorded_statements(db_uri) as off_statements:
@@ -986,14 +998,18 @@ async def test_large_workflow_family_queries_require_the_live_opt_in(
     assert off_response.status_code == 200, off_response.text
     assert len(off_response.json()["data"]) == 20
     off_journal_statements = journal_statements(off_statements)
+    off_family_keys = largest_in_clause(off_statements)
+    assert off_family_keys <= 100
 
     app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "workflows,large_session_family_workflow_traversal"}
+        {"OMNIGENT_FEATURES": "workflows,large_session_families"}
     )
     with recorded_statements(db_uri) as on_statements:
         on_response = await client.get(url, params=params, headers=_headers())
     assert on_response.status_code == 200, on_response.text
     assert len(on_response.json()["data"]) == 20
+    on_family_keys = largest_in_clause(on_statements)
+    assert 100 < on_family_keys <= 500
     # The extra 100th-to-101st descendant batch adds one first-run lookup and
     # one next-run boundary lookup. Removing the gate makes the off count match.
     assert journal_statements(on_statements) == off_journal_statements + 2

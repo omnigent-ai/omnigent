@@ -2542,7 +2542,7 @@ its discoverability.
   Siblings start private even if the source has readers. Edit-shared sources
   cannot create siblings. Shared viewers see flat rows.
 - New family admission defaults to 100 retained members, including archived
-  members; the server can configure `max_session_family_members` up to 1000
+  members; the server can configure `max_session_family_members` up to 500
   (see [session orchestration](session-orchestration.md)). Lowering the cap does
   not remove members from an existing family. Use the row chevron to **Collapse
   session family** or **Expand session family**.

@@ -39,7 +39,7 @@ from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
-    large_session_family_workflow_traversal_enabled,
+    large_session_families_enabled,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import is_proactive_task
@@ -88,6 +88,7 @@ from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SESSION_FAMILY_MEMBERS_CEILING,
 )
 from omnigent.stores.permission_store import MAX_SHARED_WORKFLOWS_PAGE_SIZE, PermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -695,8 +696,14 @@ def create_workflows_router(
         them, and a creator label records which session started each one.
         """
         sessions = conversation_store.get_conversations(list(session_ids))
+        family_member_limit = (
+            SESSION_FAMILY_MEMBERS_CEILING
+            if large_session_families_enabled()
+            else MAX_SESSION_FAMILY_MEMBERS
+        )
         families = conversation_store.get_session_families(
-            list(dict.fromkeys(s.family_id for s in sessions.values() if s.family_id))
+            list(dict.fromkeys(s.family_id for s in sessions.values() if s.family_id)),
+            max_members_per_family=family_member_limit,
         )
         known = {member.id: member for family in families.values() for member in family}
         known.update(sessions)
@@ -728,7 +735,7 @@ def create_workflows_router(
             each such session's first plan, by session ID.
         """
         family_cap = conversation_store.max_session_family_members
-        if not large_session_family_workflow_traversal_enabled():
+        if not large_session_families_enabled():
             family_cap = min(family_cap, MAX_SESSION_FAMILY_MEMBERS)
 
         ends = journal.next_run_starts(plans)

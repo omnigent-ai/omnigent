@@ -801,36 +801,35 @@ Both keys are served on the unauthenticated `GET /v1/info`.
 
 The sessions an agent starts join its sidebar family. A family admits 100
 sessions by default; once it is full, the oldest archived workers leave to make
-room, and a family with no archived member to drop refuses new workers with
-"Session family full: 100 sessions". Automations that start many workers can
-raise the cap in the same server config (`omnigent server -c config.yaml`,
-`OMNIGENT_CONFIG`, or `<data_dir>/config.yaml`). The new value takes effect on
-the next server start.
+room, and a family with no archived member to drop refuses new workers. The
+server config `max_session_family_members` accepts an integer from 2 to 500;
+the new value takes effect on the next server start.
 
 ```yaml
-max_session_family_members: 300  # integer from 2 to 1000; default 100
+max_session_family_members: 300  # integer from 2 to 500; default 100
 ```
 
-The server refuses to start with any other value. A larger family makes each
-sidebar listing that expands it read more sessions. Lowering the cap keeps
-larger existing families readable: they admit new members again only once enough
-archived members have left or the family is below the cap. The independent
-family-read ceiling remains 1000, so lowering the admission cap does not prevent
-existing larger families from being read.
+The independent family-read ceiling is 500. Lowering the admission cap does not
+remove members from an existing family, and sessions and workflows on this
+release can continue to read larger existing families. With
+`large_session_families` off (the default), sibling admission and workflow
+family discovery remain bounded at 100 even if the configured cap is higher.
+The flag is evaluated live on each sibling admission and workflow run or
+descendant-run request. When enabled, those paths can use the configured cap;
+each additional workflow traversal batch of up to 100 visited descendants can
+add two batched journal statements.
 
-Workflow run and descendant-run requests traverse at most 100 sessions per family
-by default, even when this setting is higher. To opt in to the larger traversal,
-add `large_session_family_workflow_traversal` to `OMNIGENT_FEATURES`; it is off by
-default and is checked for each request. Each additional batch of up to 100
-visited descendants can add two batched journal statements: one to find the first
-workflow run for each session, and one to find its next-run boundary. The
-configured cap remains an upper bound, up to 1000.
+Upgrade every replica to a release with the 500-member family-read ceiling
+before enabling `large_session_families`. A replica running an older release
+still refuses to read a family with more than 100 members, including when an
+owner's session-list page contains one. Before rolling back to such a release,
+turn the flag off and shrink all families to 100 members or fewer; admission on
+this release removes archived workers as new siblings arrive, while families
+without enough archived workers must be reduced explicitly.
 
-Set the same value on every server replica, and raise it above 100 only after
-every replica runs a version that reads this key. Older servers fail to list a
-family with more than 100 members, so shrink such families below 101 before
-rolling back to one.
-
+Set the same `max_session_family_members` value on every replica. With the
+flag off, a replica on this release still admits at most 100 members, which
+keeps a mixed-version rolling upgrade within older replicas' read ceiling.
 An agent can also start workers outside its family. With
 `OMNIGENT_FEATURES=-sibling_sessions`, every worker an agent starts is a
 standalone session. A worker filed in a different project from its creator is

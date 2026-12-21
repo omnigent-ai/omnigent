@@ -2723,7 +2723,7 @@ def test_server_rejects_invalid_session_family_cap(monkeypatch, tmp_path):
     )
     assert result.exit_code == 1
     assert result.output.strip().splitlines() == [
-        "Error: max_session_family_members must be an integer from 2 to 1000"
+        "Error: max_session_family_members must be an integer from 2 to 500"
     ]
     assert "Traceback" not in result.output
     assert "crash report" not in result.output.lower()

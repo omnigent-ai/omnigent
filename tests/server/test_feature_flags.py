@@ -684,9 +684,7 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
-        Feature.LARGE_SESSION_FAMILY_WORKFLOW_TRAVERSAL: (
-            feature_flags.large_session_family_workflow_traversal_enabled
-        ),
+        Feature.LARGE_SESSION_FAMILIES: (feature_flags.large_session_families_enabled),
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:
