@@ -5880,7 +5880,7 @@ def _publish_status(
         return
     native_actor = _native_turn_actor(session_id)
     if native_actor is not None and status in {"idle", "failed"}:
-        native_actor.pending = None
+        native_actor.candidates.clear()
         native_actor.response_id = native_actor.author = native_actor.input_id = None
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a

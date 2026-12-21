@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import delete
 from starlette.datastructures import Headers
 
@@ -903,7 +904,7 @@ async def test_native_status_with_a_different_response_always_publishes(
     session_id = case.conversation.id
     await case.forward(SessionEventInput(**_message("Open the first turn")), ALICE)
     state = _session_native_turn_actors[session_id]
-    assert state.pending is not None
+    assert state.candidates
     await _deliver_runner_events(
         case.store,
         session_id,
@@ -912,7 +913,7 @@ async def test_native_status_with_a_different_response_always_publishes(
                 "type": "session.status",
                 "status": "running",
                 "response_id": "response-first",
-                **({"opened_by_input_id": state.pending.input_id} if opening_tag else {}),
+                **({"opened_by_input_id": next(iter(state.candidates))} if opening_tag else {}),
             }
         ],
     )
@@ -943,7 +944,7 @@ async def test_native_status_with_a_different_response_always_publishes(
         assert snapshot.json()["active_response_id"] == expected_response
         event = await asyncio.wait_for(published, timeout=2)
         assert (event["status"], event["response_id"]) == (next_status, "response-next")
-        assert state.author is None and state.pending is None
+        assert state.author is None and not state.candidates
         if next_status == "running":
             failed, ticket = await _call(
                 case.client, case.agent, "ticket_create", title="Later turn write"
@@ -962,18 +963,22 @@ async def test_native_status_with_a_different_response_always_publishes(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_session", ["claude-native"], indirect=True)
-@pytest.mark.parametrize("hole", ["stale-pending", "untied-turn"])
+@pytest.mark.parametrize("hole", ["stale-pending", "untied-turn", "evicted-pending"])
 async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> None:
     case = turn_session
     session_id = case.conversation.id
     await case.forward(SessionEventInput(**_message("Person dispatch")), BOB)
     state = _session_native_turn_actors[session_id]
-    pending = state.pending
-    assert pending is not None
+    pending = next(iter(state.candidates.values()))
     if hole == "stale-pending":
-        state.pending = replace(
+        state.candidates[pending.input_id] = replace(
             pending, created_at=pending.created_at - _NATIVE_PENDING_ACTOR_TTL_S - 1
         )
+    elif hole == "evicted-pending":
+        for index in range(8):
+            state.add_candidate(f"later-input-{index}", BOB)
+        assert len(state.candidates) == 8
+        assert pending.input_id not in state.candidates
     await case.forward(
         SessionEventInput(**_message("Notification starts a turn")), ALICE, person=False
     )
@@ -986,7 +991,7 @@ async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> No
                 "type": "session.status",
                 "status": "running",
                 "response_id": "unbound_turn",
-                **({"opened_by_input_id": pending.input_id} if hole == "stale-pending" else {}),
+                **({"opened_by_input_id": pending.input_id} if hole != "untied-turn" else {}),
             }
         ],
     )
@@ -997,7 +1002,79 @@ async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> No
     failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     assert events["data"][0]["user_id"] == ALICE
-    assert state.pending is None and state.author is None
+    assert state.author is None
+    assert (pending.input_id in state.candidates) is (hole == "untied-turn")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_session", ["claude-native"], indirect=True)
+@pytest.mark.parametrize("ordering", ["both-accepted", "second-rejected", "late-tag"])
+async def test_idle_native_dispatches_keep_the_matching_candidate(turn_session, ordering):
+    case = turn_session
+    session_id = case.conversation.id
+    first = SessionEventInput(**_message("First person's input"))
+    first.data["stable_id"] = uuid.uuid4().hex
+    second = SessionEventInput(**_message("Second person's input"))
+    second.data["stable_id"] = uuid.uuid4().hex
+    await case.forward(first, ALICE)
+    if ordering == "second-rejected":
+        original_runner = case.runner
+        async with httpx.AsyncClient(
+            base_url="http://runner.example.com",
+            transport=httpx.MockTransport(lambda request: httpx.Response(422, text="Rejected")),
+        ) as rejected:
+            case.runner = rejected
+            try:
+                with pytest.raises(HTTPException) as failure:
+                    await case.forward(second, BOB)
+                assert failure.value.status_code == 502
+            finally:
+                case.runner = original_runner
+    else:
+        await case.forward(second, BOB)
+    assert case.store.get_conversation(session_id).labels["omnigent.turn_actor"] == BOB
+    if ordering == "late-tag":
+        await _deliver_runner_events(
+            case.store,
+            session_id,
+            [{"type": "session.status", "status": "running", "response_id": "first-response"}],
+        )
+    await _deliver_runner_events(
+        case.store,
+        session_id,
+        [
+            {
+                "type": "session.status",
+                "status": "running",
+                "response_id": "first-response",
+                "opened_by_input_id": first.data["stable_id"],
+            }
+        ],
+    )
+    failed, ticket = await _call(
+        case.client, case.agent, "ticket_create", title="First input's write"
+    )
+    assert not failed, ticket
+    failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
+    assert not failed, events
+    assert events["data"][0]["user_id"] == ALICE
+    state = _session_native_turn_actors[session_id]
+    assert not state.candidates
+    # Even a matching later candidate cannot replace this turn's established author.
+    state.add_candidate(second.data["stable_id"], BOB)
+    await _deliver_runner_events(
+        case.store,
+        session_id,
+        [
+            {
+                "type": "session.status",
+                "status": "running",
+                "response_id": "first-response",
+                "opened_by_input_id": second.data["stable_id"],
+            }
+        ],
+    )
+    assert state.author == ALICE
 
 
 @pytest.mark.asyncio

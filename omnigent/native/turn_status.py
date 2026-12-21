@@ -45,9 +45,7 @@ def forget(session_id: str) -> None:
     _deliveries.pop(session_id, None)
 
 
-def status_fields(
-    session_id: str, status: str, response_id: str | None = None, *, pane: bool = False
-) -> dict[str, str]:
+def status_fields(session_id: str, status: str, response_id: str | None = None) -> dict[str, str]:
     state = _deliveries.get(session_id)
     if state is None:
         return {}
@@ -65,8 +63,8 @@ def status_fields(
         if state.input_id is not None and (
             state.accepted_response_id == response_id
             or (
-                state.accepted_response_id is None
-                and (not state.codex or not pane)
+                not state.codex
+                and state.accepted_response_id is None
                 and response_id != state.response_id
             )
         ):
@@ -74,9 +72,10 @@ def status_fields(
             state.input_id = None
         state.response_id, state.active = response_id, True
         return fields
-    response_id = response_id or state.accepted_response_id or state.response_id
+    if response_id is None:
+        response_id = state.response_id if state.active else None
     if response_id in {state.response_id, state.accepted_response_id}:
         state.response_id, state.active = response_id, False
     if state.accepted_response_id in {None, response_id}:
         state.input_id = state.accepted_response_id = None
-    return {"response_id": response_id} if response_id else {}
+    return {"response_id": response_id} if response_id is not None else {}

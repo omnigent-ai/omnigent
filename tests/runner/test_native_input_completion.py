@@ -65,11 +65,11 @@ async def test_codex_receipt_keeps_the_cap_until_its_exact_native_end(status):
             receipts = _drain_session_event_queue(queue_map.get(session_id))
             assert any(event.get("type") == "response.completed" for event in receipts)
             assert all(event.get("type") != NATIVE_INPUT_END for event in receipts)
-            assert turn_status.status_fields(session_id, "running", pane=True) == {
+            assert turn_status.status_fields(session_id, "running") == {
                 "response_id": acceptance.response_id,
                 "opened_by_input_id": input_id,
             }
-            assert turn_status.status_fields(session_id, "waiting", pane=True) == {
+            assert turn_status.status_fields(session_id, "waiting") == {
                 "response_id": acceptance.response_id,
             }
             # Neither a different turn nor an unconfirmed status can release it.
@@ -269,16 +269,26 @@ async def test_an_armed_claude_runner_confirms_only_its_exact_receipt(tmp_path, 
         queue_map.pop(sid, None)
 
 
-@pytest.mark.parametrize("codex", [False, True], ids=["claude", "codex"])
-def test_native_delivery_tags_are_one_shot_and_session_local(codex):
+@pytest.mark.parametrize(
+    "scenario", ["claude", "codex-before-acceptance", "codex-completed-system-error"]
+)
+def test_native_delivery_tags_are_one_shot_and_session_local(scenario):
+    codex = scenario != "claude"
     session_id = uuid4().hex
     try:
         delivery = turn_status.begin_delivery(session_id, "person", codex=codex)
         if codex:
             # Pane activity before the submit acceptance cannot identify a Codex turn.
-            assert turn_status.status_fields(session_id, "running", pane=True) == {}
+            assert turn_status.status_fields(session_id, "running") == {}
+            if scenario == "codex-before-acceptance":
+                assert turn_status.status_fields(session_id, "running", "other-response") == {
+                    "response_id": "other-response"
+                }
+                assert turn_status.status_fields(session_id, "running", "response-a") == {
+                    "response_id": "response-a"
+                }
             turn_status.accept_delivery(session_id, delivery, "response-a")
-        fields = turn_status.status_fields(session_id, "running", pane=True)
+        fields = turn_status.status_fields(session_id, "running")
         assert fields["opened_by_input_id"] == "person"
         response_id = fields["response_id"]
         assert turn_status.status_fields("other-session", "running", response_id) == {}
@@ -306,7 +316,14 @@ def test_native_delivery_tags_are_one_shot_and_session_local(codex):
         # A turn that ends before its running edge cannot lend its tag to the next one.
         ended = turn_status.begin_delivery(session_id, "ended", codex=codex)
         turn_status.accept_delivery(session_id, ended, "response-d")
-        turn_status.status_fields(session_id, "idle", "response-d")
+        assert turn_status.status_fields(session_id, "idle", "response-d") == {
+            "response_id": "response-d"
+        }
+        if scenario == "codex-completed-system-error":
+            assert turn_status.status_fields(session_id, "failed") == {}
+            assert turn_status.status_fields(session_id, "failed", "explicit-response") == {
+                "response_id": "explicit-response"
+            }
         assert "opened_by_input_id" not in turn_status.status_fields(
             session_id, "running", "terminal-turn"
         )

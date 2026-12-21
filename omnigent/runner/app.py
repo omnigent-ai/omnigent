@@ -2682,7 +2682,7 @@ def create_runner_app(
                 background_agents = resource_registry.session_background_agents(session_id)
         event: dict[str, object] = {"type": "session.status", "status": wire_status}
         if not inferred:
-            event.update(native_turn_status.status_fields(session_id, status, pane=True))
+            event.update(native_turn_status.status_fields(session_id, status))
         if background_agents:
             event["background_agents"] = background_agents
         if status == "failed":

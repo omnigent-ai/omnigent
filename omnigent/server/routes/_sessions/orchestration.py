@@ -283,7 +283,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _NativeTurnActor,
     _next_status_intake,
     _pending_policy_ask_writes,
-    _PendingNativeActor,
     _PendingPolicyAskWrites,
     _policy_evaluation_locks,
     _pushed_model_options_cache,
@@ -10833,9 +10832,7 @@ async def _dispatch_session_event_to_runner_impl(
                         native_actor_input_id = (
                             stable_input_id if isinstance(stable_input_id, str) else pending_id
                         )
-                        state.pending = _PendingNativeActor(
-                            native_actor_input_id, created_by, time.monotonic()
-                        )
+                        state.add_candidate(native_actor_input_id, created_by)
                     native_actor_options = {
                         "factory_turn": True,
                         "opened_by_input_id": native_actor_input_id,
