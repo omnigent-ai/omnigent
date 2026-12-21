@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
-import { childSessionsQueryKey } from "@/hooks/useChildSessions";
+import { invalidateAgentCosts } from "@/hooks/useAgentCosts";
+import { childSessionsQueryKey, refreshChildSessions } from "@/hooks/useChildSessions";
 import { useChatStore } from "@/store/chatStore";
 import { SessionOverviewSubagents } from "./SessionOverviewSubagents";
 
@@ -20,6 +21,12 @@ function route(children: Response, costs: unknown) {
       ? children
       : new Response(JSON.stringify({ data: costs, has_more: false })),
   );
+}
+
+function costReads() {
+  return vi
+    .mocked(authenticatedFetch)
+    .mock.calls.filter(([url]) => String(url).includes("/agent_costs"));
 }
 
 function renderSection() {
@@ -74,7 +81,7 @@ describe("SessionOverviewSubagents", () => {
     expect(screen.getByTestId("session-overview-subagent-conv_c")).toHaveTextContent("scan~$0.25");
   });
 
-  it("stays hidden without sub-agents", async () => {
+  it("stays hidden and skips cost refreshes until the first sub-agent arrives", async () => {
     route(new Response('{"data":[]}'), []);
     const { client, container } = renderSection();
 
@@ -82,6 +89,29 @@ describe("SessionOverviewSubagents", () => {
       expect(client.getQueryState(childSessionsQueryKey("conv_root"))?.status).toBe("success"),
     );
     expect(container).toBeEmptyDOMElement();
+
+    // Space total changes beyond the two-second coalescing window.
+    vi.useFakeTimers();
+    try {
+      for (let change = 0; change < 5; change++) {
+        setTimeout(() => invalidateAgentCosts(client), change * 3_000);
+      }
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(costReads()).toHaveLength(0);
+
+    route(Response.json({ data: [child("conv_a", "codex:review")] }), [
+      { id: "conv_a", cost_usd: 0.5 },
+    ]);
+    refreshChildSessions(client, "conv_root");
+    await waitFor(() =>
+      expect(screen.getByTestId("session-overview-subagent-conv_a")).toHaveTextContent(
+        "review$0.50",
+      ),
+    );
+    expect(costReads()).toHaveLength(1);
   });
 
   it("shows a failed sub-agent list as unavailable rather than none", async () => {
@@ -91,5 +121,6 @@ describe("SessionOverviewSubagents", () => {
     expect(await screen.findByRole("region", { name: "Sub-agents" })).toHaveTextContent(
       "Unavailable",
     );
+    expect(costReads()).toHaveLength(0);
   });
 });

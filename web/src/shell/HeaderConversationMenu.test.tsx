@@ -20,10 +20,13 @@ import { toast } from "sonner";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { resetDesktopCommandsForTests } from "@/lib/desktopCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import { useRecentSessionSwitchStore } from "@/hooks/useRecentSessionSwitch";
 import { HeaderConversationMenu } from "./HeaderConversationMenu";
+import { resetArchiveNavigationForTests } from "./sessionCommands/archiveNavigation";
 
 const mocks = vi.hoisted(() => ({
   isMobile: false,
+  factoryAvailable: false,
   projects: [{ id: "project-1", name: "Sprint 42" }] as {
     id: string | null;
     name: string;
@@ -134,6 +137,7 @@ function menuTree(
         info={{
           ...FALLBACK_SERVER_INFO,
           archive_worktree_cleanup: true,
+          factory_available: mocks.factoryAvailable,
           ...(capability === "missing" ? {} : { sibling_sessions: capability }),
         }}
       >
@@ -167,9 +171,43 @@ function openMenu() {
   });
 }
 
+it.each([false, true])("keeps a Factory role's project fixed on mobile=%s", (mobile) => {
+  mocks.isMobile = mobile;
+  mocks.factoryAvailable = true;
+  renderMenu({
+    conversation: { ...CONVERSATION, labels: { "omnigent.project_identity_id": "reviewer-role" } },
+    currentProject: "Sprint 42",
+  });
+  openMenu();
+  expect(screen.queryByTestId("header-move-to-project")).not.toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: /^Rename/ })).toBeInTheDocument();
+  expect(
+    screen.queryByRole("textbox", { name: "Search or create project" }),
+  ).not.toBeInTheDocument();
+});
+
+it("restores a labelled session's project action when Factory turns off live", () => {
+  const overrides = {
+    conversation: { ...CONVERSATION, labels: { "omnigent.project_identity_id": "reviewer-role" } },
+    currentProject: "Sprint 42",
+  };
+  const client = new QueryClient();
+  mocks.factoryAvailable = true;
+  const view = render(menuTree(overrides, true, client));
+  openMenu();
+  expect(screen.queryByTestId("header-move-to-project")).not.toBeInTheDocument();
+  mocks.factoryAvailable = false;
+  view.rerender(menuTree(overrides, true, client));
+  expect(screen.getByTestId("header-move-to-project")).toBeInTheDocument();
+  mocks.factoryAvailable = true;
+  view.rerender(menuTree(overrides, true, client));
+  expect(screen.queryByTestId("header-move-to-project")).not.toBeInTheDocument();
+});
+
 beforeEach(() => {
   setOmnigentHostConfig({});
   mocks.isMobile = false;
+  mocks.factoryAvailable = false;
   mocks.projects = [{ id: "project-1", name: "Sprint 42" }];
   vi.clearAllMocks();
 });
@@ -511,6 +549,40 @@ describe("HeaderConversationMenu", () => {
       expect(mocks.rename).toHaveBeenCalledWith({ id: "conv-1", title: "Roadmap planning" });
       runCommand("Delete session");
       expect(screen.getByRole("dialog", { name: "Delete session?" })).toBeVisible();
+    });
+
+    describe("Archive session", () => {
+      afterEach(() => {
+        resetArchiveNavigationForTests();
+        useRecentSessionSwitchStore.setState({ history: [], readLiveSessionIds: null });
+      });
+
+      it("opens the session visited before it once the recent sessions are live", () => {
+        // As quick_pick_palette's recent-session host records them.
+        useRecentSessionSwitchStore.setState({
+          history: ["conv-1", "conv-0"],
+          readLiveSessionIds: () => new Set(["conv-0", "conv-1"]),
+          sessionsKnown: true,
+          sessionsFailed: false,
+        });
+        renderMenu();
+        runCommand("Archive session");
+        fireEvent.click(screen.getByRole("button", { name: "No, archive only" }));
+        expect(mocks.archive).toHaveBeenCalledWith(
+          expect.objectContaining({ id: "conv-1", archived: true }),
+        );
+        expect(screen.getByTestId("location")).toHaveTextContent("/c/conv-0");
+      });
+
+      it("goes home without them, as before", () => {
+        renderMenu();
+        runCommand("Archive session");
+        fireEvent.click(screen.getByRole("button", { name: "No, archive only" }));
+        expect(mocks.archive).toHaveBeenCalledWith(
+          expect.objectContaining({ id: "conv-1", archived: true }),
+        );
+        expect(screen.getByTestId("location").textContent).toBe("/");
+      });
     });
 
     it("drops a row built for the previous session once another is shown", () => {

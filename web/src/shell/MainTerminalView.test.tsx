@@ -26,6 +26,7 @@ vi.mock("@/components/blocks/TerminalView", () => ({
     terminalId,
     readOnly,
     active,
+    shown,
     directAttachUrl,
     onResume,
     resumeTarget,
@@ -36,6 +37,7 @@ vi.mock("@/components/blocks/TerminalView", () => ({
     terminalId: string;
     readOnly?: boolean;
     active?: boolean;
+    shown?: boolean;
     directAttachUrl?: string;
     onResume?: () => void | Promise<void>;
     resumeTarget?: string;
@@ -54,6 +56,7 @@ vi.mock("@/components/blocks/TerminalView", () => ({
         data-terminal-id={terminalId}
         data-read-only={String(readOnly ?? false)}
         data-active={String(active ?? true)}
+        data-shown={String(shown ?? active ?? true)}
         data-instance={String(instance.current)}
         data-direct-attach-url={directAttachUrl ?? ""}
         data-resume-pending={String(resumePending ?? false)}
@@ -1079,6 +1082,9 @@ describe("MainTerminalView — split panes", () => {
     expect(agentPane).toHaveAttribute("data-terminal-id", "terminal_tui_main");
     expect(agentPane).toHaveAttribute("data-active", "false");
     expect(bashPane).toHaveAttribute("data-active", "true");
+    // Both panes are on screen, so either takes a drop; only the focused one has the keyboard.
+    expect(agentPane).toHaveAttribute("data-shown", "true");
+    expect(bashPane).toHaveAttribute("data-shown", "true");
     expect(screen.getByRole("separator", { name: "Resize terminal panes" })).toBeInTheDocument();
   });
 

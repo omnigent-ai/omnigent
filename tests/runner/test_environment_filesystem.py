@@ -427,6 +427,32 @@ async def test_write_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"{not json", "Request body must be a JSON object: "),
+        (b"[1, 2]", "Request body must be a JSON object."),
+    ],
+    ids=["not_json", "not_an_object"],
+)
+async def test_write_file_refuses_a_body_that_is_not_a_json_object(
+    client: httpx.AsyncClient, workspace: Path, body: bytes, message: str
+) -> None:
+    """A server forwards a large write unparsed, so the runner answers a bad one with a 400."""
+    resp = await client.put(
+        f"/v1/sessions/conv_test/resources/environments"
+        f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/bad.txt",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 400, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "invalid_input"
+    assert error["message"].startswith(message)
+    assert not (workspace / "bad.txt").exists()
+
+
+@pytest.mark.asyncio
 async def test_edit_file(
     client: httpx.AsyncClient,
     workspace: Path,
@@ -1798,7 +1824,7 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "not_found"
 
-    (workspace / "broken" / ".git").mkdir(parents=True)
+    _corrupt_repository(workspace / "broken")
     response = await client.get(f"{base}/changes")
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "git_status_failed"
@@ -1815,6 +1841,12 @@ def _changed_repository(root: Path) -> None:
     for argv in (["init"], ["add", "."], ["commit", "-m", "initial"]):
         subprocess.run(["git", *argv], cwd=root, env=_git_env(), check=True, capture_output=True)
     (root / "same.txt").write_text("changed\n")
+
+
+def _corrupt_repository(root: Path) -> None:
+    """Create a repository at *root* whose index git can no longer read."""
+    _changed_repository(root)
+    (root / ".git" / "index").write_bytes(b"not an index")
 
 
 def _observe_listing_arrivals(monkeypatch: pytest.MonkeyPatch) -> list[object]:
@@ -1947,7 +1979,7 @@ async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listin
     try:
         await poll_until_async(status_started.is_set, timeout_s=budget(5))
         # Breaks the next scan; the running one already chose its repositories.
-        (workspace / "broken" / ".git").mkdir(parents=True)
+        _corrupt_repository(workspace / "broken")
         late = [asyncio.create_task(client.get(path)) for _ in range(3)]
         await poll_until_async(lambda: len(arrivals) == 4, timeout_s=budget(5))
     finally:
@@ -2479,6 +2511,25 @@ def test_split_glob_list_matches_the_web_client(case: dict[str, Any]) -> None:
     from omnigent.runner.environment_filesystem import split_glob_list
 
     assert split_glob_list(case["raw"]) == case["patterns"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    json.loads(
+        (
+            Path(__file__).resolve().parents[2] / "web/src/lib/__fixtures__/globMatches.json"
+        ).read_text(encoding="utf-8")
+    )["cases"],
+    ids=lambda case: f"{case['pattern']} {case['path']}",
+)
+def test_glob_to_regex_matches_the_web_client(case: dict[str, Any]) -> None:
+    """The web Files tree reads a glob alone as this search does with a name."""
+    import re
+
+    from omnigent.runner.environment_filesystem import _glob_to_regex
+
+    regex = re.compile(_glob_to_regex(case["pattern"]), re.IGNORECASE)
+    assert bool(regex.match(case["path"])) is case["matches"]
 
 
 # The web panel's Whole word cases, shared with its unit test, run through real ripgrep.
@@ -4023,3 +4074,61 @@ async def test_runner_listing_matches_the_host_reader(
     assert runner.status_code == 200, runner.text
     assert runner.json()["data"] == host.data
     assert runner.json()["has_more"] is host.has_more
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["src/main.py", "latest.py"])
+async def test_download_resolves_workspace_files(workspace: Path, path: str) -> None:
+    from unittest.mock import AsyncMock
+
+    (workspace / "latest.py").symlink_to("src/main.py")
+    target = (workspace / "src" / "main.py").stat()
+    fs = CallerProcessFilesystem(SimpleNamespace(cwd=str(workspace), sandbox=None))  # type: ignore[arg-type]
+    fs._helper_stat = AsyncMock(
+        return_value={"r": True, "dev": target.st_dev, "ino": target.st_ino}
+    )
+    handle, _, size = await fs.open_download(path)
+    with handle:
+        assert handle.read() == b"print('hi')"
+    assert size == len(b"print('hi')")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_open", [False, True])
+async def test_download_checks_path_components(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_open: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner import environment_filesystem
+
+    if not environment_filesystem._BENEATH_SUPPORTED:
+        pytest.skip("requires directory-relative opens")
+    if path_open:
+        monkeypatch.setenv("OMNIGENT_DOWNLOAD_PATH_OPEN", "1")
+    else:
+        monkeypatch.delenv("OMNIGENT_DOWNLOAD_PATH_OPEN", raising=False)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.py").write_text("external")
+    target = (outside / "main.py").stat()
+    fs = CallerProcessFilesystem(SimpleNamespace(cwd=str(workspace), sandbox=None))  # type: ignore[arg-type]
+    fs._helper_stat = AsyncMock(
+        return_value={"r": True, "dev": target.st_dev, "ino": target.st_ino}
+    )
+    original = fs._resolve
+
+    def resolve_then_replace(path: str, *, need_write: bool = False) -> Path:
+        resolved = original(path, need_write=need_write)
+        (workspace / "src").rename(workspace / "src-original")
+        (workspace / "src").symlink_to(outside, target_is_directory=True)
+        return resolved
+
+    monkeypatch.setattr(fs, "_resolve", resolve_then_replace)
+    if path_open:
+        handle, _, _ = await fs.open_download("src/main.py")
+        with handle:
+            assert handle.read() == b"external"
+    else:
+        with pytest.raises(FilesystemPathNotFound):
+            await fs.open_download("src/main.py")
