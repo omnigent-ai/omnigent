@@ -360,9 +360,7 @@ class AntigravityNativeExecutor(Executor):
             status = await asyncio.to_thread(self._read_agy_run_status)
             now = time.monotonic()
             if status is None:
-                completed_turn = await asyncio.to_thread(
-                    read_completed_agy_turn, self._bridge_dir
-                )
+                completed_turn = await asyncio.to_thread(read_completed_agy_turn, self._bridge_dir)
                 if completed_turn is not None:
                     completed_input_at = _parse_activity_timestamp(completed_turn[1])
                     if completed_input_at is not None and completed_input_at >= typed_at:
