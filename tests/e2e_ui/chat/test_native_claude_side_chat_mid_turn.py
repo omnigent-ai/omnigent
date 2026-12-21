@@ -18,6 +18,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+from tests._helpers.mock_llm import find_captured_tool_result
 from tests.e2e.conftest import release_mock_gate
 from tests.e2e_ui.chat.test_side_chat_entrypoints import _ASSISTANT, _start_side_chat
 from tests.e2e_ui.conftest import (
@@ -61,6 +62,7 @@ def test_native_claude_side_chat_opened_mid_turn_fences_the_parent_partial_conte
     progress = "Main task progress: the shell check passed on every service."
     question = f"side-question-{nonce}-{nonce}: which dashboard shows weekly users?"
     side_reply = "The usage dashboard shows weekly active users."
+    call_id = f"toolu_check_{nonce}"
     reset_mock_llm(mock_llm_server_url)
     set_fallback_mock_llm(mock_llm_server_url, "_policy_llm_", '{"action":"allow","reason":""}')
     configure_mock_llm(
@@ -69,7 +71,7 @@ def test_native_claude_side_chat_opened_mid_turn_fences_the_parent_partial_conte
             {
                 "tool_calls": [
                     {
-                        "call_id": f"toolu_check_{nonce}",
+                        "call_id": call_id,
                         "name": "Bash",
                         "arguments": json.dumps({"command": "echo scanning services"}),
                     }
@@ -123,7 +125,21 @@ def test_native_claude_side_chat_opened_mid_turn_fences_the_parent_partial_conte
         )
         assert len(boundaries) == 1, f"expected one reference-only boundary, got {boundaries}"
         (task_index,) = positions(lambda message: task in _message_text(message))
-        tool_results = positions(lambda message: "scanning services" in _message_text(message))
+        tool_output = find_captured_tool_result([side_body], call_id)
+        assert tool_output is not None and "scanning services" in tool_output, tool_output
+        tool_results = positions(
+            lambda message: (
+                message.get("role") == "user"
+                and isinstance(message.get("content"), list)
+                and any(
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_result"
+                    and block.get("tool_use_id") == call_id
+                    for block in message["content"]
+                )
+            )
+        )
+        assert tool_results, "the parent's tool result is missing from the side request"
         (question_index,) = positions(lambda message: question in _message_text(message))
         assert task_index < tool_results[-1] < boundaries[0] < question_index
 
