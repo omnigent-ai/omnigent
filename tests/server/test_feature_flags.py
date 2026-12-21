@@ -95,6 +95,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "comparison_patch_diffs": True,
         "github_read_budget": True,
         "inbox_subagent_read_only": False,
+        "runner_owned_turn_status": False,
     }
 
 

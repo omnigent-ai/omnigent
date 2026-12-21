@@ -1,5 +1,7 @@
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useLoadedConversation } from "@/hooks/useSidebarData";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 
 /**
  * Activity for task progress, including the sidebar's child/background rollup and,
@@ -16,6 +18,9 @@ export function useSessionWorking(sessionId: string | null, fallbackWorking = fa
   );
   // Only this session's row, so other sessions' turn edges skip the caller.
   const row = useLoadedConversation(sessionId);
+  const unreachable =
+    isFeatureEnabled(useServerInfo(), "runner_owned_turn_status") && row?.runner_online === false;
+  if (unreachable) return false;
   // Live list updates arrive between run-list refreshes. An older snapshot
   // must not keep work spinning after the sidebar settles.
   const listedWorking = row

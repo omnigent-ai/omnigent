@@ -12,6 +12,8 @@ import { useRenderWhenGraceEnds } from "@/hooks/useSessionLiveness";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { type SessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useConversationReadState } from "@/hooks/useUnseenConversations";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useHasSessionDraft } from "@/lib/sessionDrafts";
 import { isConversationMuted, showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import { useChatStore } from "@/store/chatStore";
@@ -83,6 +85,13 @@ export function useSessionIndicatorState(
     (badgeState?.kind !== "running" || badgeState.background)
   ) {
     sessionState = { kind: "starting" };
+  }
+  if (
+    isFeatureEnabled(useServerInfo(), "runner_owned_turn_status") &&
+    conversation.runner_online === false &&
+    sessionState?.kind === "running"
+  ) {
+    sessionState = null;
   }
   // Share one clock sample so crossing the deadline cannot lose the expiry update.
   const hasDraft = useHasSessionDraft(conversation.id);
