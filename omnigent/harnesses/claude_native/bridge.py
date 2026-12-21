@@ -106,6 +106,7 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.tmux_input import leave_pane_mode_before_send_keys
 
 if TYPE_CHECKING:
     import httpx
@@ -7276,10 +7277,9 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
     """
     Invoke ``tmux -S <socket_path> <args...>`` and raise on failure.
 
-    A ``send-keys`` first leaves any pane mode (``copy-mode -q``, tmux
-    3.1a+), so keys reach the application instead of the copy mode a
-    scrolled-back pane is in. Both run in one tmux invocation, so the pane
-    cannot enter a mode between the exit and the send.
+    A ``send-keys`` first leaves any pane mode, so keys reach the application
+    instead of the copy mode a scrolled-back or selecting pane is in (see
+    :func:`~omnigent.util.tmux_input.leave_pane_mode_before_send_keys`).
 
     :param socket_path: Absolute path to the tmux socket the terminal
         was launched on, e.g. ``"/tmp/.../tmux.sock"``.
@@ -7295,10 +7295,7 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
 
     _check_injection_cancelled()
     operation = args[0] if args else ""
-    if operation == "send-keys" and "-t" in args:
-        target = args[args.index("-t") + 1]
-        args = ("copy-mode", "-q", "-t", target, ";", *args)
-    cmd = ["tmux", "-S", socket_path, *args]
+    cmd = ["tmux", "-S", socket_path, *leave_pane_mode_before_send_keys(args)]
     try:
         proc = subprocess.run(
             cmd,

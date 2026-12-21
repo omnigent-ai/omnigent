@@ -42,6 +42,7 @@ from typing import TypeAlias
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.hermes_native.credentials import with_hermes_ci_request_tags
 from omnigent.native.input_ready import PaneSettledProbe
+from omnigent.util.tmux_input import leave_pane_mode_before_send_keys
 
 _logger = logging.getLogger(__name__)
 
@@ -585,7 +586,7 @@ def _run_tmux(socket_path: str, *args: str) -> None:
     """Invoke ``tmux -S <socket> <args...>`` and raise on failure."""
     try:
         proc = subprocess.run(
-            ["tmux", "-S", socket_path, *args],
+            ["tmux", "-S", socket_path, *leave_pane_mode_before_send_keys(args)],
             check=False,
             capture_output=True,
             text=True,

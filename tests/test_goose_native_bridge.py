@@ -20,6 +20,7 @@ from omnigent.harnesses.goose_native import bridge
 
 _SOCK = "/tmp/goose.sock"
 _TARGET = "omnigent:0"
+_LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", _TARGET, ";"]
 # Goose idle at its input prompt; guarded injection pastes only into this.
 _PROMPT = "> "
 
@@ -42,6 +43,11 @@ class _Clock:
         self.now += seconds
 
 
+def _command(argv: list[str]) -> list[str]:
+    """Return the tmux command an invocation runs after any ``copy-mode -q`` prefix."""
+    return argv[argv.index(";") + 1 :] if ";" in argv else argv[3:]
+
+
 class _Tmux:
     """Scripted ``subprocess.run`` for tmux invocations."""
 
@@ -54,16 +60,16 @@ class _Tmux:
     def __call__(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert argv[:3] == ["tmux", "-S", _SOCK]
         self.calls.append(argv)
-        handler = self.handlers.get(argv[3])
+        handler = self.handlers.get(_command(argv)[0])
         if handler is not None:
             return handler(argv)
         return subprocess.CompletedProcess(argv, self.default_rc, stdout="", stderr="")
 
     def subcommands(self) -> list[str]:
-        return [argv[3] for argv in self.calls]
+        return [_command(argv)[0] for argv in self.calls]
 
     def send_keys(self) -> list[str]:
-        return [argv[-1] for argv in self.calls if argv[3] == "send-keys"]
+        return [argv[-1] for argv in self.calls if _command(argv)[0] == "send-keys"]
 
 
 @pytest.fixture()
@@ -214,7 +220,9 @@ def test_wait_for_tmux_info_times_out(tmp_path: Path, clock: _Clock) -> None:
 def test_run_tmux_passes_socket_and_args(tmux: _Tmux) -> None:
     bridge._run_tmux(_SOCK, "send-keys", "-t", _TARGET, "Enter")
 
-    assert tmux.calls == [["tmux", "-S", _SOCK, "send-keys", "-t", _TARGET, "Enter"]]
+    assert tmux.calls == [
+        ["tmux", "-S", _SOCK, *_LEAVE_COPY_MODE, "send-keys", "-t", _TARGET, "Enter"]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -476,7 +484,9 @@ def test_inject_interrupt_sends_escape(tmp_path: Path, tmux: _Tmux, clock: _Cloc
 
     bridge.inject_interrupt(tmp_path)
 
-    assert tmux.calls == [["tmux", "-S", _SOCK, "send-keys", "-t", _TARGET, "Escape"]]
+    assert tmux.calls == [
+        ["tmux", "-S", _SOCK, *_LEAVE_COPY_MODE, "send-keys", "-t", _TARGET, "Escape"]
+    ]
 
 
 def test_kill_session_kills_the_tmux_session(tmp_path: Path, tmux: _Tmux, clock: _Clock) -> None:
@@ -519,7 +529,9 @@ def test_send_goose_pane_keys_forwards_each_key(tmp_path: Path, tmux: _Tmux) -> 
 
     bridge.send_goose_pane_keys(tmp_path, "Down", "Enter")
 
-    assert tmux.calls == [["tmux", "-S", _SOCK, "send-keys", "-t", _TARGET, "Down", "Enter"]]
+    assert tmux.calls == [
+        ["tmux", "-S", _SOCK, *_LEAVE_COPY_MODE, "send-keys", "-t", _TARGET, "Down", "Enter"]
+    ]
 
 
 def test_send_goose_pane_keys_requires_an_advertised_target(tmp_path: Path, tmux: _Tmux) -> None:

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, cast
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.util.tmux_input import leave_pane_mode_before_send_keys
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
@@ -1472,7 +1473,7 @@ def _run_tmux(socket_path: str, *args: str) -> None:
     """
     try:
         proc = subprocess.run(
-            ["tmux", "-S", socket_path, *args],
+            ["tmux", "-S", socket_path, *leave_pane_mode_before_send_keys(args)],
             check=False,
             capture_output=True,
             text=True,

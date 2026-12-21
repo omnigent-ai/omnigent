@@ -3248,6 +3248,75 @@ async def test_launch_binds_page_up_scrollback_entry_point(
 
 
 @pytest.mark.asyncio
+async def test_launch_keeps_mouse_selection_until_dismissed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Managed terminals keep a copy-mode mouse selection after the button is released.
+
+    ``mouse on`` routes a plain drag on a non-tracking pane through tmux copy
+    mode, whose default release binding cancels the selection it just made.
+    The managed server must copy without clearing on release and hold the
+    selection in a client key table until the next action. A click or
+    ``Escape`` dismisses it (leaving copy mode at the live bottom, keeping the
+    scrolled position in history); other keys leave copy mode and are passed
+    on; the wheel keeps scrolling with the selection shown.
+
+    :param tmp_path: Temporary directory for the fake tmux socket.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    cmd = await _capture_launch_argv(tmp_path, monkeypatch, keep_alive_after_exit=False)
+    kept = "omnigent-selection"
+    dismiss = [
+        "if-shell",
+        "-F",
+        "#{scroll_position}",
+        "send-keys -X clear-selection",
+        "copy-mode -q",
+    ]
+    for table in ("copy-mode", "copy-mode-vi"):
+        assert contains_subsequence(
+            cmd,
+            [
+                "bind-key",
+                "-T",
+                table,
+                "MouseDragEnd1Pane",
+                "send-keys",
+                "-X",
+                "copy-pipe-no-clear",
+                "\\;",
+                "switch-client",
+                "-T",
+                kept,
+            ],
+        )
+        assert contains_subsequence(cmd, ["bind-key", "-T", table, "MouseDown1Pane", *dismiss])
+    assert contains_subsequence(cmd, ["bind-key", "-T", kept, "Escape", *dismiss])
+    assert contains_subsequence(cmd, ["bind-key", "-T", kept, "MouseDown1Pane", *dismiss])
+    any_binding = cmd.index("Any") - 3
+    assert cmd[any_binding : any_binding + 6] == ["bind-key", "-T", kept, "Any", "if-shell", "-F"]
+    assert cmd[any_binding + 7 : any_binding + 9] == [
+        f"switch-client -T {kept}",
+        "copy-mode -q ; send-keys",
+    ]
+    assert contains_subsequence(
+        cmd,
+        [
+            "bind-key",
+            "-T",
+            kept,
+            "WheelUpPane",
+            "if-shell",
+            "-F",
+            "#{pane_in_mode}",
+            f"send-keys -X -N 5 scroll-up ; switch-client -T {kept}",
+        ],
+    )
+
+
+@pytest.mark.asyncio
 async def test_launch_enables_csi_u_extended_keys_quietly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

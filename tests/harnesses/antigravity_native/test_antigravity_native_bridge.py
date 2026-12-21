@@ -825,6 +825,9 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
 
 
+_LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", "main", ";"]
+
+
 def test_inject_user_message_via_tui_happy_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -891,7 +894,16 @@ def test_inject_user_message_via_tui_happy_path(
         "-t",
         "main",
     ]
-    assert submit == ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Enter"]
+    assert submit == [
+        "tmux",
+        "-S",
+        "/tmp/ex/tmux.sock",
+        *_LEAVE_COPY_MODE,
+        "send-keys",
+        "-t",
+        "main",
+        "Enter",
+    ]
 
 
 def test_inject_user_message_via_tui_resends_enter_when_coalesced(
@@ -2936,7 +2948,17 @@ def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
     send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
 
     assert captured == [
-        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "1", "Enter"]
+        [
+            "tmux",
+            "-S",
+            "/tmp/ex/tmux.sock",
+            *_LEAVE_COPY_MODE,
+            "send-keys",
+            "-t",
+            "main",
+            "1",
+            "Enter",
+        ]
     ]
 
 
@@ -2960,7 +2982,17 @@ def test_send_interaction_keys_via_tui_reject_sequence(
     send_interaction_keys_via_tui(bridge_dir, "4", "Enter")
 
     assert captured == [
-        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "4", "Enter"]
+        [
+            "tmux",
+            "-S",
+            "/tmp/ex/tmux.sock",
+            *_LEAVE_COPY_MODE,
+            "send-keys",
+            "-t",
+            "main",
+            "4",
+            "Enter",
+        ]
     ]
 
 
