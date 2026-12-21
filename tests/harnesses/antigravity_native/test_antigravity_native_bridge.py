@@ -1590,23 +1590,48 @@ def test_draft_left_in_agy_input_box_is_never_pasted_onto(
 
 
 @pytest.mark.parametrize(
-    "screen",
+    ("screen", "error"),
     [
-        f"{'─' * 60}\n  half-written draft\n{'─' * 60}\n? for shortcuts",
-        f"{'─' * 60}\n❯ half-written draft\n{'─' * 60}\n? for shortcuts",
-        "earlier answer\n\n? for shortcuts",
+        (
+            f"{'─' * 60}\n  half-written draft\n{'─' * 60}\n? for shortcuts",
+            "input box is not showing",
+        ),
+        (
+            f"{'─' * 60}\n❯ half-written draft\n{'─' * 60}\n? for shortcuts",
+            "input box is not showing",
+        ),
+        ("earlier answer\n\n? for shortcuts", "input box is off screen"),
+        # agy not redrawn after a resize: transcript rows run into the idle footer.
+        (
+            "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
+            f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high",
+            "input box is off screen",
+        ),
     ],
-    ids=["draft-rows-without-a-glyph", "another-prompt-glyph", "footer-only"],
+    ids=[
+        "draft-rows-without-a-glyph",
+        "another-prompt-glyph",
+        "footer-only",
+        "stale-after-resize",
+    ],
 )
 def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, screen: str
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    screen: str,
+    error: str,
 ) -> None:
-    """Without agy's prompt row the bridge cannot tell an empty box from a half-written draft."""
+    """
+    Without agy's prompt row the bridge cannot tell an empty box from a half-written draft.
+
+    With no rule either, agy's screen is likely stale, so the error says how to redraw it.
+    """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = screen
 
-    with pytest.raises(AgyMessageNotSentError, match="input box is not showing"):
+    with pytest.raises(AgyMessageNotSentError, match=error):
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert agy_pane.typed == []
