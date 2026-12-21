@@ -12663,19 +12663,20 @@ describe("Config contents", () => {
 
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
+      server.saved = { ...template, approvals: [{ ...template.approvals[0], enabled: false }] };
       renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-      fireEvent.click(section.getByRole("switch", { name: "Enabled" }));
+      expect(section.queryByRole("switch", { name: "Enabled" })).toBeNull();
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-      fireEvent.click(section.getByRole("switch", { name: "Enabled" }));
-      fireEvent.click(section.getByText("Save"));
-      expect(await section.findByText(/Paused/)).toBeVisible();
+      fireEvent.click(section.getByText("Save and activate"));
+      await section.findByRole("button", { name: "Edit Technical review" });
+      expect(section.queryByText(/Paused/)).toBeNull();
       expect(writes()[0]).toMatchObject({
-        work_rules: { approvals: [{ key: "approved", enabled: false }] },
+        work_rules: { approvals: [{ key: "approved", enabled: true }] },
       });
       fireEvent.click(section.getByText("Add approval"));
       fireEvent.change(section.getByLabelText("Approval name"), {
@@ -12708,7 +12709,7 @@ describe("Config contents", () => {
         work_rules: {
           format: 2,
           approvals: [
-            { key: "approved", enabled: false },
+            { key: "approved", enabled: true },
             {
               key: "",
               name: "Legal",
@@ -12727,7 +12728,7 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Delete approval"));
       fireEvent.click(await section.findByRole("button", { name: "Delete Technical review" }));
       expect(writes()[3]).toMatchObject({
-        work_rules: { approvals: [{ key: "approved", enabled: false }] },
+        work_rules: { approvals: [{ key: "approved", enabled: true }] },
       });
       fireEvent.click(section.getByText("Delete approval"));
       expect(await section.findByText("No approvals configured.")).toBeVisible();
@@ -12865,67 +12866,76 @@ describe("Config contents", () => {
       return { server, writes, preconditions };
     }
 
+    const productApproval = {
+      ...template.approvals[0],
+      key: "product-ok",
+      name: "Product approval",
+      when: [{ kinds: ["feature"], requester: "non_owner" as const, risk: null }],
+    };
+
     it("starts empty and previews a software template before applying it", async () => {
-      const { server, writes } = serveWorkRules();
+      const { server, writes } = serveWorkRules(false, {
+        ...template,
+        approvals: [...template.approvals, productApproval],
+      });
       server.saved = { format: 2, kinds: [], approvals: [] };
       const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(
         section.getByRole("button", { name: "Preview software development template" }),
       );
-      expect(section.getByLabelText("Feature")).toBeChecked();
-      fireEvent.click(section.getByLabelText("Bug"));
+      expect(section.getByText("Ticket kinds to create").parentElement).toHaveTextContent(
+        "Feature",
+      );
+      expect(section.queryByText("Bug")).toBeNull();
+      expect(section.getByText(/Feature · Requested by someone else/)).toBeVisible();
+      expect(section.getByText(/Ask before completing · Owner or Manager/)).toBeVisible();
+      fireEvent.click(section.getByRole("checkbox", { name: "Product approval" }));
+      expect(section.queryByText("Ticket kinds to create")).toBeNull();
+      fireEvent.click(section.getByRole("checkbox", { name: "Technical review" }));
+      expect(section.getByText("Apply template")).toBeDisabled();
       server.revision++;
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
       expect(await section.findByRole("alert")).toHaveTextContent("Settings changed");
-      expect(section.getByText("Apply template")).toBeDisabled();
-      fireEvent.click(section.getByText("Close preview"));
+      expect(section.queryByText("Apply template")).toBeNull();
+      fireEvent.click(section.getByText("Cancel"));
       fireEvent.click(
         section.getByRole("button", { name: "Preview software development template" }),
       );
-      fireEvent.click(section.getByLabelText("Bug"));
+      fireEvent.click(section.getByRole("checkbox", { name: "Product approval" }));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByText("Apply template"));
-      await waitFor(() =>
-        expect(writes()).toEqual([{ work_rules: { ...template, kinds: [feature] } }]),
-      );
+      await waitFor(() => expect(writes()).toEqual([{ work_rules: { ...template, kinds: [] } }]));
       expect(await section.findByRole("button", { name: "Edit Technical review" })).toBeVisible();
       expect(section.queryByRole("button", { name: /Preview software/ })).toBeNull();
     });
 
-    it.each(["kind-generated", "bug"])(
+    it.each(["kind-generated", "bug", null])(
       "resolves the template Feature name against %s",
       async (id) => {
         const { server, writes } = serveWorkRules(false, {
           ...template,
-          approvals: [
-            {
-              ...template.approvals[0],
-              key: "product-ok",
-              name: "Product approval",
-              when: [{ kinds: ["feature"], requester: "non_owner", risk: null }],
-            },
-          ],
+          approvals: [productApproval],
         });
-        const existing = { id, name: "FEATURE" };
-        server.saved = { format: 2, kinds: [existing], approvals: [] };
+        const existing = id ? [{ id, name: "FEATURE", start: { instructions: "Keep this" } }] : [];
+        server.saved = { format: 2, kinds: existing, approvals: [] };
         renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
         const section = within(await screen.findByRole("region", { name: "Approvals" }));
         fireEvent.click(
           section.getByRole("button", { name: "Preview software development template" }),
         );
         if (id === "bug") {
-          expect(section.getByText(/Rename the conflicting kinds/)).toBeVisible();
+          expect(section.getByText(/Rename the conflicting ticket kind/)).toBeVisible();
           expect(section.getByText("Apply template")).toBeDisabled();
           return;
         }
-        expect(await section.findByText(/FEATURE · Requested by someone else/)).toBeVisible();
+        if (id) expect(section.queryByText("Ticket kinds to create")).toBeNull();
         fireEvent.click(section.getByText("Apply template"));
         await waitFor(() =>
           expect(writes()[0]).toMatchObject({
             work_rules: {
-              kinds: [existing, bug],
-              approvals: [{ when: [{ kinds: [existing.id] }] }],
+              kinds: id ? existing : [feature],
+              approvals: [{ when: [{ kinds: [id ?? "feature"] }] }],
             },
           }),
         );
