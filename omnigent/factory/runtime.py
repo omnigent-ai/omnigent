@@ -446,6 +446,7 @@ class FactoryRuntime:
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
         ticket_numbers_ready: Callable[[], bool] | None = None,
+        approval_delegation_enabled: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
         ticket_writes: TicketWrites | None = None,
@@ -457,6 +458,7 @@ class FactoryRuntime:
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._ticket_numbers_ready = ticket_numbers_ready or self.tables_ready
+        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
@@ -817,6 +819,10 @@ class FactoryRuntime:
         return project is not None and self.project_active(project)
 
     # ── Beta gate ───────────────────────────────────────────────────────────
+
+    def approval_delegation_enabled(self) -> bool:
+        """Delegation requires deployment opt-in and transactional SQL sharing."""
+        return self._approval_delegation_enabled() and self.uses_sql_sharing()
 
     def owner_handoffs_enabled(self) -> bool:
         """Whether deployment has opted in after upgrading every owner-preserving writer."""
@@ -2055,7 +2061,9 @@ class FactoryRuntime:
         return self._store(
             "settings",
             lambda: SqlAlchemyFactorySettingsStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                approval_delegation_enabled=self.approval_delegation_enabled,
             ),
         )
 

@@ -148,12 +148,13 @@ def given_sign_offs(
     """
     old, new = label_values(before), label_values(after)
     given = [key for key in SIGN_OFFS if key in new and new[key] != old.get(key)]
-    if given and APPROVAL_MEMBERSHIP in caller.project.config:
+    if given:
         from omnigent.factory.project_settings import factory_settings
 
         rules = project_work_rules(factory_settings(caller.project.config))
-        if not isinstance(rules, WorkRules) or any(
-            rule.approvers and rule.key in given for rule in rules.approvals
+        if (not isinstance(rules, WorkRules) and APPROVAL_MEMBERSHIP in caller.project.config) or (
+            isinstance(rules, WorkRules)
+            and any(rule.approvers and rule.key in given for rule in rules.approvals)
         ):
             raise _forbidden("Use the ticket approval action instead of adding a sign-off label")
     person = caller.source_session_id is None

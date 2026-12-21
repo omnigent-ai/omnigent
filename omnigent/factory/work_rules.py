@@ -191,12 +191,6 @@ class WorkRules(_Rule):
         """The canonical JSON document used by settings storage and API reads."""
         return self.model_dump(mode="json")
 
-    def delegates_approvals(self) -> bool:
-        return any(
-            rule.approvers and (rule.approvers.members or set(rule.approvers.roles) - {"owner"})
-            for rule in self.approvals
-        )
-
     def approval_rules(self) -> list[ApprovalRule]:
         return self.approvals
 

@@ -357,12 +357,28 @@ def _checked(key: str, value: object, project_id: str) -> object:
     return value
 
 
+def _member_levels(session: Session, project_id: str, members: set[str]) -> dict[str, int]:
+    return {
+        user: level
+        for user, level in session.execute(
+            select(SqlProjectShare.user_id, SqlProjectShare.level).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+                SqlProjectShare.user_id.in_(members),
+                SqlProjectShare.level.in_([LEVEL_EDIT, LEVEL_MANAGE]),
+            )
+        )
+        if user in members
+    }
+
+
 def _check_approvers(
     session: Session,
     row: SqlProject,
     config: dict[str, Any],
     settings: dict[str, Any],
     previous: dict[str, Any],
+    enabled: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
@@ -377,20 +393,15 @@ def _check_approvers(
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
+    if not enabled():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     old = selections(previous)
     revision = config.get(APPROVAL_MEMBERSHIP)
     if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
         config[APPROVAL_MEMBERSHIP] = uuid4().hex
     added = {user for key, users in selected.items() for user in users - old.get(key, set())}
     if added:
-        eligible = session.scalars(
-            select(SqlProjectShare.user_id).where(
-                SqlProjectShare.workspace_id == current_workspace_id(),
-                SqlProjectShare.project_id == row.id,
-                SqlProjectShare.user_id.in_(added),
-                SqlProjectShare.level.in_([LEVEL_EDIT, LEVEL_MANAGE]),
-            )
-        )
+        eligible = _member_levels(session, row.id, added)
         if row.user_id in added or added - set(eligible):
             raise _invalid("Choose project members with Editor or Manager access")
 
@@ -502,8 +513,13 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(
-        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+        self,
+        storage_location: str,
+        *,
+        session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        approval_delegation_enabled: Callable[[], bool] | None = None,
     ) -> None:
+        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -517,6 +533,15 @@ class SqlAlchemyFactorySettingsStore:
             get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
         )
+
+    def approver_levels(
+        self, project_id: str, members: set[str], session: Session | None
+    ) -> dict[str, int]:
+        """Recheck at most one signer per rule, including changes by older writers."""
+        if session is not None:
+            return _member_levels(session, project_id, members)
+        with self._read_session("approval_signers") as reader:
+            return _member_levels(reader, project_id, members)
 
     def lead_exists(self, project_id: str) -> bool:
         """Whether the project has its Lead. Opens no Factory settings."""
@@ -703,7 +728,14 @@ class SqlAlchemyFactorySettingsStore:
                         )
                     store_work_rules(settings, value, owner=row.user_id == actor_user_id)
                     if not isinstance(value, KindEdit):
-                        _check_approvers(session, row, config, settings, unchanged)
+                        _check_approvers(
+                            session,
+                            row,
+                            config,
+                            settings,
+                            unchanged,
+                            self._approval_delegation_enabled,
+                        )
                     continue
                 if value is None:
                     settings.pop(key, None)

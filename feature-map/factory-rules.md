@@ -74,7 +74,14 @@ Only project owners can edit **Approvals**.
   kinds and their instructions are preserved. Previously paused approvals stay paused
   until the owner explicitly chooses **Save and activate**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Delegation is staged off by default. Only deployments enforcing compatible
+  readers and membership writers (including rollback targets) may supply
+  `app.state.factory_approval_writers_ready`. With that guarantee and built-in sharing,
+  owners select **Approvers** by exact role or named Editor or Manager. Any selected
+  person can sign. Commit rules require the full reviewed SHA. The signer or owner
+  can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
+  rule and membership changes reset all configured decisions. Unconfigured custom
+  approvals remain owner-only.
   Landing guidance does not block Done or confer permission to merge.
 - Owners and Managers can add kinds by name, edit a kind inline or choose **Delete**
   after clearing its approval references. When **Ticket kinds** is empty, preview the
@@ -160,4 +167,4 @@ shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
 `spaces` are enabled) sits beside Board and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside Config.
+and ownership transfer remain outside Config.

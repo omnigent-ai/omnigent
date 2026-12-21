@@ -285,7 +285,7 @@ function ApproverSelector({
   };
   const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
   if (!people.supported)
-    return <p>Approvers · {signer(rule)}. Delegation requires built-in Factory sharing.</p>;
+    return <p>Approvers · {signer(rule)}. Approval delegation is unavailable.</p>;
   const options = [...new Set([...members, ...people.members])];
   return (
     <div className="space-y-1.5">
@@ -549,7 +549,9 @@ export function FactoryApprovalRules({
             onClick={() =>
               open("add", {
                 key: "",
-                approvers: { roles: ["owner"], members: [] },
+                ...(people.supported
+                  ? { approvers: { roles: ["owner" as const], members: [] } }
+                  : {}),
                 name: "",
                 enabled: true,
                 required: false,

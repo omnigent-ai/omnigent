@@ -80,13 +80,11 @@ def _rules(factory: FactoryRuntime, project: Project) -> WorkRules:
     rules = project_work_rules(settings)
     if not isinstance(rules, WorkRules):
         raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
-    if rules.delegates_approvals() and not factory.uses_sql_sharing():
-        raise OmnigentError(
-            "Delegation requires built-in Factory sharing", code=ErrorCode.CONFLICT
-        )
-    if any(rule.approvers for rule in rules.approvals) and not re.fullmatch(
-        "[0-9a-f]{32}", str(project.config.get(APPROVAL_MEMBERSHIP, ""))
-    ):
+    if not any(rule.approvers for rule in rules.approvals):
+        return rules
+    if not factory.approval_delegation_enabled():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
+    if not re.fullmatch("[0-9a-f]{32}", str(project.config.get(APPROVAL_MEMBERSHIP, ""))):
         raise OmnigentError("Approval membership unavailable", code=ErrorCode.CONFLICT)
     return rules
 
@@ -104,6 +102,16 @@ def _grants(
     if not event:
         return _Grants()
     payload = event.payload
+    decisions = current_decisions(rules, project.config.get(APPROVAL_MEMBERSHIP), payload)
+    members = {item["by"] for item in decisions.values() if item["by"] != project.user_id}
+    if members:
+        levels = factory.settings.approver_levels(project.id, members, session)
+        decisions = {
+            key: item
+            for key, item in decisions.items()
+            if item["by"] == project.user_id
+            or (item["by"] in levels and levels[item["by"]] == item.get("level"))
+        }
     return _Grants(
         legacy={
             rule.key
@@ -112,7 +120,7 @@ def _grants(
             and rule.key not in APPROVAL_NAMES
             and rule.key in payload["granted"]
         },
-        decisions=current_decisions(rules, project.config.get(APPROVAL_MEMBERSHIP), payload),
+        decisions=decisions,
     )
 
 
@@ -191,6 +199,7 @@ def _view(
         )
     return {
         "snapshot": _snapshot(caller, ticket),
+        "membership": caller.project.config.get(APPROVAL_MEMBERSHIP),
         "last_position": ticket.next_event_position - 1,
         "approvals": rows,
         "pending": sorted(
@@ -277,6 +286,7 @@ def approve_sign_off(
                     grants.decisions[key] = {
                         "revision": row["approvers"]["revision"],
                         "by": current.user_id,
+                        "level": current.level,
                         "sha": sha,
                     }
             elif withdraw:

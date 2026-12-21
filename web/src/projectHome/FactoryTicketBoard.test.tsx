@@ -12752,6 +12752,7 @@ describe("Config contents", () => {
 
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
       server.saved = { ...template, approvals: [{ ...template.approvals[0], enabled: false }] };
       renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
@@ -12883,6 +12884,7 @@ describe("Config contents", () => {
       expect(saved).toHaveLength(21);
       expect(saved?.[0]).toMatchObject(confirmation);
       expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
+      expect(saved?.[20]).not.toHaveProperty("approvers");
       expect(section.getByText("Add approval")).toBeDisabled();
       fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
       fireEvent.click(section.getByText("Delete approval"));
@@ -12896,6 +12898,7 @@ describe("Config contents", () => {
     }
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
+        delegation: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
@@ -12906,6 +12909,7 @@ describe("Config contents", () => {
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
+          approval_delegation: server.delegation,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -12946,6 +12950,12 @@ describe("Config contents", () => {
                     kinds: { name: string; start: { instructions: string } }[];
                   };
             };
+            if (
+              !server.delegation &&
+              "approvals" in work_rules &&
+              work_rules.approvals?.some((rule) => "approvers" in rule)
+            )
+              return [422, { detail: "Unknown approvers" }];
             const current = server.saved ?? (unified ? template : defaults);
             server.saved =
               "action" in work_rules
@@ -12974,6 +12984,7 @@ describe("Config contents", () => {
                 permission_level: LEVEL_MANAGE,
                 stages: { stages: [] },
                 mandate: "",
+                approval_delegation: server.delegation,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,

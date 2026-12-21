@@ -31,6 +31,7 @@ def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
+        approval_delegation_enabled=lambda: True,
         access_provider=SqlProjectShareProvider(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),

@@ -265,7 +265,7 @@ export function FactoryRulesOverview({
               work={work}
               rules={approvals}
               people={{
-                supported: settings.approval_delegation !== false,
+                supported: settings.approval_delegation === true,
                 members:
                   refused || sharesRefusal.data || shares.isError
                     ? []

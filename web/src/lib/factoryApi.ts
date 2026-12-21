@@ -1113,6 +1113,7 @@ export function listTicketSessionNames(
 }
 
 export interface TicketSignOffs {
+  membership?: string | null;
   approvals?: {
     key: string;
     name: string;
