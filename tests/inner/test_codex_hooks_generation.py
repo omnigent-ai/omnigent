@@ -333,6 +333,7 @@ def test_minimal_config_routing_session_omits_user_hooks(
     if minimal_source == "runner_env":
         monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "true")
     else:
+        monkeypatch.delenv("HARNESS_CODEX_MINIMAL_CONFIG", raising=False)
         signer_factory = _ReadySigner
         monkeypatch.setattr(
             codex_executor,

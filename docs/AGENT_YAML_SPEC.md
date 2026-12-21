@@ -183,12 +183,12 @@ executor:
 skills: none
 ```
 
-The private home then keeps only the Codex login and the provider-routing
-settings (`model_provider`, `model_providers` and `profiles`). An explicitly
-selected Codex profile still applies in full, including its MCP servers and
-`developer_instructions`. Omnigent's own tools, the spec's MCP servers and
-Omnigent's policy hook are unaffected. Pair the option with `skills: none` to
-hide host skills as well.
+The private home then keeps only the Codex login, Codex's memories database
+(`memories_1.sqlite`) and the provider-routing settings (`model_provider`,
+`model_providers` and `profiles`). An explicitly selected Codex profile still
+applies in full, including its MCP servers and `developer_instructions`.
+Omnigent's own tools, the spec's MCP servers and Omnigent's policy hook are
+unaffected. Pair the option with `skills: none` to hide host skills as well.
 
 The value must be a YAML boolean; omitting it or setting it to `null` keeps the
 default. `minimal_config: false` does not undo a runner operator's
