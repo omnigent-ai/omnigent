@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation, ScheduledTask
@@ -342,22 +342,14 @@ def source_permission_mode(source: Conversation) -> str | None:
     return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 
-def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
-    """Whether *session* may change scheduled tasks without Omnigent's review.
+def scheduled_task_review(
+    session: Conversation, harness: str | None
+) -> Literal["ask", "check", "check_updates"]:
+    """Select the built-in review from the launch settings of a session a person started.
 
-    A session a person started may when its harness doesn't ask a person either: in a
-    mode that skips approval, in an automatic mode, where the harness's own reviewer
-    decides (Claude Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or
-    in a harness with no tool approval of its own, such as Pi. A session that another
-    session or an automation started keeps the review, since the agent that started it
-    picked its mode. The mode comes from the launch settings, which only the owner or
-    runner set, and where a confirmed switch is pinned. A reported mode, which editors
-    can write too, can only keep the review: one that keeps approval wins over stale
-    launch flags, as :func:`session_permission_mode` reads it.
-
-    :param session: The calling session, freshly read.
-    :param harness: The harness it runs, e.g. ``"claude-native"``.
-    :returns: Whether the scheduled-task review gives way to its check.
+    Editor-writable labels may restore review after a mode switch, never waive it.
+    A harness with no reviewer or a mode that denies requests without asking keeps
+    the existing create and reminder exceptions, but still reviews updates.
     """
     started_by_an_agent = session.parent_conversation_id is not None or any(
         key in session.labels
@@ -369,16 +361,25 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     )
     harness = canonicalize_harness(harness)
     if started_by_an_agent or harness is None:
-        return False
+        return "ask"
     if harness in _HARNESSES_WITHOUT_APPROVAL:
-        return True
+        return "check"
     mode = _launch_permission_mode(session, harness)
-    if mode is None or session_permission_mode(session, harness) != mode:
-        return False
-    return (
-        mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
-    )
+    reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    if mode is None or (reported is not None and reported != mode):
+        return "ask"
+    if (
+        mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+        and PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) != "automatic"
+    ):
+        return "ask"
+    # Other adapters recognize flags by presence, without parsing conflicts or option values.
+    if mode == "dontAsk" or (
+        harness not in _INHERITED_MODE_HARNESSES
+        and session.terminal_launch_args != PERMISSION_LAUNCH_ARGS[harness][mode]
+    ):
+        return "check"
+    return "check_updates"
 
 
 def creator_session_launch_options(

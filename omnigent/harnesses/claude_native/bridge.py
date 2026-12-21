@@ -3129,7 +3129,7 @@ def build_hook_settings(
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
     # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
     allow_rules.append("mcp__omnigent__sys_session_compact")
-    # Omnigent reviews the full change and requires human approval server-side.
+    # Omnigent validates the change and decides whether human review is required.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(
         (

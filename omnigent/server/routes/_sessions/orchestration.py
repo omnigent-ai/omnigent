@@ -16572,6 +16572,42 @@ def _mcp_ok_text_json_response(
     return Response(content=body, media_type="application/json")
 
 
+_TASK_REVIEW_POLICIES = frozenset(
+    {"__ask_on_scheduled_task_change", "__check_scheduled_task_change"}
+)
+
+
+async def _can_guard_task_update(
+    request: Request, arguments: dict[str, Any], session_id: str, user_id: str | None
+) -> bool:
+    """An owned task may qualify for a guarded PATCH. Dispatch rechecks the actual write."""
+    from omnigent.policies.builtins.safety import routine_task_update
+    from omnigent.server.agent_session_scope import require_automation_scope
+    from omnigent.server.proactive_agent import is_proactive_task
+    from omnigent.server.routes.scheduled_task_permissions import owns_scheduled_task
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    task_id = canonical_scheduled_task_id(arguments.get("scheduled_task_id"))
+    store = getattr(request.app.state, "scheduled_task_store", None)
+    if store is None or task_id is None:
+        return False
+    owner = None if user_id == RESERVED_USER_LOCAL else user_id
+
+    def owned_task():
+        task = store.get(task_id)
+        return (
+            task
+            if task and not is_proactive_task(task) and owns_scheduled_task(task, owner)
+            else None
+        )
+
+    task = await asyncio.to_thread(owned_task)
+    if task is None:
+        return False
+    await require_automation_scope(request, task.session_id, task.project_id, rrule=task.rrule)
+    return routine_task_update(task, arguments, session_id)
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -16691,6 +16727,14 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
+    # Only the runner dispatch below can recheck the task under its row lock.
+    guarded_update = (
+        namespaced_name == "sys_scheduled_task_update"
+        and execute_tool is None
+        and request is not None
+        and isinstance(arguments, dict)
+        and await _can_guard_task_update(request, arguments, session_id, credential_user)
+    )
     if is_retry:
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
@@ -16755,6 +16799,7 @@ async def _handle_mcp_tools_call(
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_update=guarded_update,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16782,6 +16827,16 @@ async def _handle_mcp_tools_call(
         # Recheck after policy evaluation yields: another retry may have consumed it.
         if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        # A person may have approved a different target or a more permissive mode.
+        # An unrelated policy's approval still needs the locked target check.
+        if namespaced_name == "sys_scheduled_task_update" and (
+            _TASK_REVIEW_POLICIES.intersection(retry_result.deciding_policies or ())
+        ):
+            if not pending.reviewed_task_update:
+                return _mcp_error_response(
+                    rpc_id, -32000, "The task or its policy changed. Retry for review."
+                )
+            guarded_update = False
         # Approval never overrides transforms required by the current policy.
         if retry_result.data is not None:
             arguments = cast("dict[str, object]", retry_result.data)
@@ -16800,6 +16855,7 @@ async def _handle_mcp_tools_call(
         # ── First call: evaluate TOOL_CALL policy ────────────────────
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_update=guarded_update,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16841,6 +16897,8 @@ async def _handle_mcp_tools_call(
                 state_updates=call_result.state_updates,
                 set_labels=call_result.set_labels,
                 from_mcp=True,
+                reviewed_task_update=namespaced_name == "sys_scheduled_task_update"
+                and bool(_TASK_REVIEW_POLICIES.intersection(call_result.deciding_policies or ())),
                 reviewed_arguments=arguments,
                 transformed_arguments=cast("dict[str, object] | None", call_result.data),
                 mcp_call_identity=(
@@ -16930,6 +16988,9 @@ async def _handle_mcp_tools_call(
             exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
             if namespaced_name == "sys_watch_set":
                 exec_params["watchApprovalChecked"] = True
+            if guarded_update:
+                # A runner that predates the locked check sees no task id and cannot write.
+                exec_params["guardedTaskUpdate"] = exec_params.pop("arguments")
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(

@@ -236,6 +236,7 @@ class EventContext(TypedDict, total=False):
     # RESPONSE policies skip only explicit False for completion actions;
     # None preserves callers that do not distinguish segments.
     turn_final: bool | None
+    guarded_task_update: bool
 
 
 class PolicyEvent(TypedDict, total=False):

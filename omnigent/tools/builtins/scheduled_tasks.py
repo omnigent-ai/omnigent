@@ -29,6 +29,18 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.tools.base import Tool
 
+_SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+# IDs a deployment allocates in another form, limited to characters safe in one path segment.
+_SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def canonical_scheduled_task_id(task_id: object) -> str | None:
+    """The task id shared by policy lookup and runner dispatch."""
+    if not isinstance(task_id, str) or not _SCHEDULED_TASK_ID_RE.fullmatch(task_id):
+        return None
+    return task_id.lower() if _SCHEDULED_TASK_UUID_RE.fullmatch(task_id) else task_id
+
+
 # Shorter waits belong to sys_timer_set. Rounding up to the minute can add up to
 # another minute.
 MIN_REMINDER_DELAY = timedelta(minutes=15)
@@ -365,9 +377,9 @@ class SysScheduledTaskUpdateTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Update a scheduled task's mutable fields. Only the fields you pass "
-            "change, except prompt and permission_mode: first get the task with "
-            "sys_scheduled_task_list and its scheduled_task_id, and resend those complete "
-            "review fields even when they are unchanged. "
+            "change. For changes requiring review, get the task with "
+            "sys_scheduled_task_list and its scheduled_task_id, and resend its full "
+            "prompt and permission_mode even when unchanged. "
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
@@ -532,7 +544,7 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                     },
-                    "required": ["scheduled_task_id", "prompt", "permission_mode"],
+                    "required": ["scheduled_task_id"],
                     "additionalProperties": False,
                 },
             },

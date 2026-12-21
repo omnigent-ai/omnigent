@@ -243,6 +243,8 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    # Only the MCP proxy can require a locked check of omitted task settings.
+    guarded_task_update: bool = False
 
 
 @dataclass(frozen=True)

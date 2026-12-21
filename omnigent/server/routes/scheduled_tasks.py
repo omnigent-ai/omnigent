@@ -3042,6 +3042,24 @@ def create_scheduled_tasks_router(
         body: UpdateScheduledTaskRequest,
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
+        return await _update_task(request, scheduled_task_id, body, guarded=False)
+
+    @router.patch("/scheduled-tasks/{scheduled_task_id}/guarded", include_in_schema=False)
+    async def guarded_task_update(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+    ) -> dict[str, Any]:
+        """Runner-only PATCH with an extra condition for an edit without a human review."""
+        return await _update_task(request, scheduled_task_id, body, guarded=True)
+
+    async def _update_task(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+        *,
+        guarded: bool,
+    ) -> dict[str, Any]:
         owner = _owner(request)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
@@ -3051,6 +3069,7 @@ def create_scheduled_tasks_router(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            required=guarded,
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
@@ -3070,6 +3089,26 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
+
+        # Keep the original PATCH for the locked check. Derived fields can depend on
+        # the snapshot (for example, a fresh run clears the previous continuation).
+        requested = fields.copy() if guarded else {}
+        if guarded and "policies" in body.model_fields_set:
+            raise OmnigentError("Policy changes require review.", code=ErrorCode.FORBIDDEN)
+
+        def check_target(task: ScheduledTask) -> None:
+            if not guarded:
+                return
+            from omnigent.policies.builtins.safety import routine_task_update
+
+            if agent_source_id is None or not routine_task_update(
+                task, requested, agent_source_id
+            ):
+                raise OmnigentError(
+                    "The task or its permission mode changed. Retry the edit for review.",
+                    code=ErrorCode.CONFLICT,
+                )
+
         if body.policies is not None:
             fields["policies"] = await _validated_policies(request, body.policies)
         _require_retry_support(request, fields.get("max_retries", 0))
@@ -3340,6 +3379,7 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
+        check_target(existing)
         picked = None
         if fields.get("session_id") is not None:
             picked = await _require_continuable(request, continuing)
@@ -3380,6 +3420,7 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
+            check_target(locked)
             if manager_guard is not None:
                 manager_guard(locked)
             if agent_scope_enabled(request):

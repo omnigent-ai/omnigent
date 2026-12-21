@@ -234,6 +234,11 @@ def register_mcp_routes(
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
             watch_approval_checked = params.get("watchApprovalChecked") is True
+            guarded_update = (
+                tool_name == "sys_scheduled_task_update" and "guardedTaskUpdate" in params
+            )
+            if guarded_update:
+                arguments = cast(_JsonObject, params["guardedTaskUpdate"])
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -399,6 +404,7 @@ def register_mcp_routes(
                         wake_on_async_result=wake_on_async_result,
                         request_compaction=request_origin_compaction,
                         watch_approval_checked=watch_approval_checked,
+                        guarded_task_update=guarded_update,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

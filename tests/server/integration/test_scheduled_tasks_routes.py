@@ -787,6 +787,97 @@ async def test_a_cancelled_create_after_its_commit_still_arms_the_task(
     assert auth_app.state.scheduled_task_scheduler.next_run_at(task_id) is not None
 
 
+@pytest.mark.parametrize("target", ["new", "caller", "other", "skip", "race"])
+async def test_guarded_partial_update_checks_the_stored_target(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """An omitted target is checked under the same lock that commits the PATCH."""
+    from omnigent.server.routes import sessions
+    from omnigent.spec.types import AgentSpec
+    from tests.runner.test_mcp_routes import Harness
+
+    source = _owned_session(
+        db_uri,
+        harness_override="claude-native",
+        terminal_launch_args=["--permission-mode", "auto"],
+    )
+    token = "scheduled-update-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    other = _owned_session(db_uri)
+    initial = _create_body(
+        session_mode="new" if target in {"new", "skip"} else "continue",
+        session_id={"caller": source, "other": other}.get(target),
+        permission_mode="bypassPermissions" if target == "skip" else None,
+    )
+    created = await auth_client.post("/v1/scheduled-tasks", json=initial, headers=_headers())
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
+    unbound = await auth_client.patch(
+        url + "/guarded", json={"state": "paused"}, headers=_headers()
+    )
+    assert unbound.status_code == 403
+    if target == "race":
+        # Another writer picks a continuation between validation and the row lock.
+        store = auth_app.state.scheduled_task_store
+        update = store.update
+
+        def redirect_then_update(*args, **kwargs):
+            update(task_id, session_id=other)
+            return update(*args, **kwargs)
+
+        monkeypatch.setattr(store, "update", redirect_then_update)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token},
+    ) as server:
+        runner = Harness(server_client=server)
+        runner.spec_cache[source] = AgentSpec(spec_version=1, name="triage")
+        async with runner.client() as tunnel:
+            monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=tunnel))
+            response = await auth_client.post(
+                f"/v1/sessions/{source}/mcp",
+                headers=_headers(),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sys_scheduled_task_update",
+                        "arguments": {
+                            "scheduled_task_id": task_id,
+                            "prompt": "Summarize the queue.",
+                        },
+                    },
+                },
+            )
+            assert response.status_code == 200, response.text
+            reply = response.json()
+            if target in {"other", "skip"}:
+                assert "requestState" in reply.get("result", {}), reply
+                assert "__check_scheduled_task_change" in str(reply["result"])
+                result = {}
+            else:
+                assert "content" in reply.get("result", {}), reply
+                result = json.loads(reply["result"]["content"][0]["text"])
+    saved = (await auth_client.get(url, headers=_headers())).json()
+    if target in {"new", "caller"}:
+        assert "error" not in result, result
+        assert saved["prompt"] == "Summarize the queue."
+    else:
+        if target == "race":
+            assert result["error"] == "server returned 409", result
+        assert saved["prompt"] == initial["prompt"]
+    assert saved["state"] == "active"
+    assert saved["permission_mode"] == initial["permission_mode"]
+    assert saved["session_id"] == (other if target == "race" else initial["session_id"])
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_status"),
     [

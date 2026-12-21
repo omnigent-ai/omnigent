@@ -119,6 +119,7 @@ class Harness:
         mcp_manager: _FakeMcpManager | None = None,
         process_manager: _FakeProcessManager | None = None,
         spec_resolver: object | None = None,
+        server_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.app = FastAPI()
         self.mcp_manager = mcp_manager
@@ -179,7 +180,7 @@ class Harness:
             process_manager=process_manager,  # type: ignore[arg-type]
             resource_registry=SessionResourceRegistry(),
             runner_workspace=Path("/tmp/runner-workspace"),
-            server_client=httpx.AsyncClient(base_url="http://server"),
+            server_client=server_client or httpx.AsyncClient(base_url="http://server"),
             spec_resolver=spec_resolver,  # type: ignore[arg-type]
             terminal_registry=None,
             wake_on_async_result=None,
