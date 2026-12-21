@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { createPortal } from "react-dom";
 import { useTheme } from "next-themes";
@@ -300,21 +300,89 @@ describe("scopeCss highlight selectors", () => {
     return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
   }
 
-  it("leaves every highlight rule in index.css unscoped", () => {
-    // A highlight added to index.css without updating the allowlist would be scoped again.
-    const highlights = new Set<string>();
+  function highlightSelectors(pseudo: string): string[] {
+    const found = new Set<string>();
     css.walkRules((rule) => {
-      for (const selector of rule.selectors)
-        if (selector.includes("::highlight(")) highlights.add(selector);
+      for (const selector of rule.selectors) if (selector.includes(pseudo)) found.add(selector);
     });
-    expect([...highlights].sort()).toEqual([
-      "::highlight(diff-review-find-current)",
-      "::highlight(md-preview-comment)",
-      "::highlight(md-preview-comment-active)",
-      "::highlight(md-preview-comment-pending)",
-      "::highlight(md-preview-search)",
-      "::highlight(md-preview-search-current)",
+    return [...found].sort();
+  }
+
+  // The theme roots plus the per-element rule for engines without highlight inheritance.
+  function themeRootForms(pseudo: string): string[] {
+    return [
+      `.omnigent-app${pseudo}`,
+      `.omnigent-app .dark${pseudo}`,
+      `.omnigent-app[data-no-highlight-inheritance] ${pseudo}`,
+    ];
+  }
+
+  it("styles the app's highlights and ::selection on the theme roots", () => {
+    const names = [
+      "diff-review-find-current",
+      "md-preview-comment",
+      "md-preview-comment-active",
+      "md-preview-comment-pending",
+      "md-preview-search",
+      "md-preview-search-current",
+    ];
+    expect(highlightSelectors("::highlight(")).toEqual(
+      names.flatMap((name) => themeRootForms(`::highlight(${name})`)).sort(),
+    );
+    expect(highlightSelectors("::selection")).toEqual(themeRootForms("::selection").sort());
+  });
+
+  it("declares the tokens those rules read only on the theme roots", () => {
+    // Descendants inherit highlight styles resolved on the theme roots, so a token
+    // redeclared anywhere else would paint that subtree with the root's value.
+    const tokens = new Set<string>();
+    css.walkRules((rule) => {
+      if (
+        !rule.selectors.some((selector) =>
+          /^\.omnigent-app(?: \.dark)?::(?:highlight|selection)/.test(selector),
+        )
+      )
+        return;
+      rule.walkDecls((declaration) => {
+        for (const [, token] of declaration.value.matchAll(/var\((--[\w-]+)/g)) tokens.add(token);
+      });
+    });
+    expect([...tokens].sort()).toEqual([
+      "--primary",
+      "--selection-background",
+      "--selection-foreground",
+      "--warning",
     ]);
+
+    const isThemeRoot = (selector: string) =>
+      /^(?::root|html|\.dark)(?![\w-])/.test(selector) &&
+      !/[\s>+~]/.test(selector.replace(/\([^)]*\)|\[[^\]]*\]/g, ""));
+    const misplaced: string[] = [];
+    for (const file of readdirSync("src", { recursive: true, encoding: "utf8" })) {
+      if (!file.endsWith(".css")) continue;
+      parse(readFileSync(`src/${file}`, "utf8")).walkDecls((declaration) => {
+        if (!tokens.has(declaration.prop)) return;
+        const rule = declaration.parent as Rule;
+        for (const selector of rule.selectors ?? [])
+          if (!isThemeRoot(selector))
+            misplaced.push(`${file}: ${selector} { ${declaration.prop} }`);
+      });
+    }
+    expect(misplaced).toEqual([]);
+  });
+
+  it("marks the scope root where highlight inheritance is missing", () => {
+    // jsdom has no highlight inheritance, so the scope root opts into the per-element rules.
+    const { container } = render(
+      <MemoryRouter>
+        <OmnigentApp fetcher={fetcher} />
+      </MemoryRouter>,
+    );
+    expect(container.querySelector(".omnigent-app")).toHaveAttribute(
+      "data-no-highlight-inheritance",
+      "true",
+    );
+    expect(document.documentElement).not.toHaveAttribute("data-no-highlight-inheritance");
   });
 
   it("keeps other highlight names and ::selection scoped to the embed", () => {
