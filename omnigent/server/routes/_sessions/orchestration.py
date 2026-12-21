@@ -16843,7 +16843,7 @@ async def _can_guard_task_change(
 
 def _unguarded_call_message(tool_name: str) -> str:
     """
-    Why an ask-only call was refused: the session's engine has no Pi ``ask`` guard.
+    Why an ask-only call was refused: the session's engine lacks a guard it needs.
 
     :param tool_name: The namespaced tool name, e.g. ``"sys_terminal_launch"``.
     :returns: The refusal the caller shows in place of the tool's result.
@@ -16869,7 +16869,7 @@ async def _handle_mcp_tools_call(
     credential_user: str | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
     authorized_caller: str | None = None,
-    required_policy: str | None = None,
+    required_policies: tuple[str, ...] = (),
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -16912,8 +16912,8 @@ async def _handle_mcp_tools_call(
         independent of the initiating policy actor.
     :param ancestry: Conversation rows already loaded by this request's access checks.
     :param authorized_caller: Caller whose Edit access was checked for this request.
-    :param required_policy: A policy the evaluating engine must hold, as on the Pi
-        ``ask`` path; without it the call is refused before it runs.
+    :param required_policies: Policies the evaluating engine must hold, as on the Pi
+        ``ask`` path; without one the call is refused before it runs.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -17097,7 +17097,7 @@ async def _handle_mcp_tools_call(
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
             session_id, spec, conversation_store, conv, retry_ctx
         )
-        if required_policy is not None and engine.spec_for(required_policy) is None:
+        if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
 
         _logger.debug(
@@ -17157,7 +17157,7 @@ async def _handle_mcp_tools_call(
         engine, call_result = await _evaluate_policy_with_fresh_engine(
             session_id, spec, conversation_store, conv, call_ctx
         )
-        if required_policy is not None and engine.spec_for(required_policy) is None:
+        if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
 
         _logger.debug(

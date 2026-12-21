@@ -17,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -151,77 +152,62 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
     assert expected_preview in result["reason"]
 
 
-# ── ask_before_pi_changes: a Pi session's ask mode ──────────────────────────
+# ── Pi's ask-mode guards ─────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
-    ("tool", "args", "reason"),
+    ("guard", "tool", "args", "reason"),
     [
-        ("bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
-        ("web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
-    ],
-)
-def test_ask_before_pi_changes_asks_for_tools_that_arent_reads(
-    tool: str, args: dict[str, str], reason: str
-) -> None:
-    # Every shell command asks, a read-only one too, like Claude Code's default mode.
-    assert ask_before_pi_changes(tc(tool, args)) == {"result": "ASK", "reason": reason}
-
-
-def test_ask_before_pi_changes_lets_reads_the_task_list_and_other_events_run() -> None:
-    for tool in ("read", "manage_todo_list"):
-        assert ask_before_pi_changes(tc(tool, {"path": "."}))["result"] == "ALLOW", tool
-    assert ask_before_pi_changes({"type": "request", "data": {}})["result"] == "ALLOW"
-
-
-@pytest.mark.parametrize(
-    ("tool", "args", "reason"),
-    [
+        # Every shell command asks, a read-only one too, like Claude Code's default mode.
+        (ask_before_pi_changes, "bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
+        (ask_before_pi_changes, "web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
+        (ask_before_pi_changes, "read", {"path": "."}, None),
+        (ask_before_pi_changes, "manage_todo_list", {}, None),
         (
+            ask_before_pi_bridged_changes,
             "_omnigent_factory__project_ticket_file",
             {"project_id": "p2", "title": "Fix"},
             "Pi wants to file a ticket on another board, project 'p2'. Approve?",
         ),
         # Terminal commands ask like Pi's own bash, with the OS-tool card's preview.
         (
+            ask_before_pi_bridged_changes,
             "sys_terminal_launch",
             {"terminal": "bash", "session": "s1"},
-            "Agent wants to call sys_terminal_launch('bash/s1'). Approve?",
+            "Pi wants to run sys_terminal_launch('bash/s1'). Approve?",
         ),
         (
+            ask_before_pi_bridged_changes,
             "sys_terminal_send",
             {"terminal": "bash", "session": "s1", "text": "make"},
-            "Agent wants to call sys_terminal_send("
-            "\"bash/s1 text='make' keys='Enter'\"). Approve?",
+            "Pi wants to run sys_terminal_send(\"bash/s1 text='make' keys='Enter'\"). Approve?",
         ),
         # A new session doesn't take Pi's mode, so it would run unasked.
         (
+            ask_before_pi_bridged_changes,
             "sys_session_create",
             {"agent_id": "pi"},
             "Pi wants to start a session of 'pi'. Approve?",
         ),
-        ("sys_session_create", {}, "Pi wants to start a session of the default agent. Approve?"),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {},
+            "Pi wants to start a session of the default agent. Approve?",
+        ),
+        # Board work, a foreign read and a terminal read follow Omnigent policy only, and
+        # a watcher gets the scheduled-task review alone.
+        (ask_before_pi_bridged_changes, "_omnigent_factory__ticket_comment", {}, None),
+        (ask_before_pi_bridged_changes, "_omnigent_factory__project_board_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_terminal_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_watch_set", {"command": "git status"}, None),
     ],
 )
-def test_ask_before_pi_bridged_changes_asks_before_what_runs_unasked_or_off_board(
-    tool: str, args: dict[str, str], reason: str
+def test_pi_ask_guards_ask_before_changes_and_let_the_rest_follow_policy(
+    guard: Callable[[PolicyEvent], object], tool: str, args: dict[str, str], reason: str | None
 ) -> None:
-    assert ask_before_pi_bridged_changes(tc(tool, args)) == {"result": "ASK", "reason": reason}
-
-
-@pytest.mark.parametrize(
-    "tool",
-    [
-        # Board work and a foreign read follow Omnigent policy only.
-        "_omnigent_factory__ticket_comment",
-        "_omnigent_factory__project_board_read",
-        # Reading or closing a terminal runs no command.
-        "sys_terminal_read",
-        "sys_terminal_close",
-    ],
-)
-def test_ask_before_pi_bridged_changes_lets_other_bridged_tools_follow_policy(tool: str) -> None:
-    assert ask_before_pi_bridged_changes(tc(tool, {"project_id": "p2"}))["result"] == "ALLOW"
+    expected = {"result": "ASK", "reason": reason} if reason else {"result": "ALLOW"}
+    assert guard(tc(tool, args)) == expected
 
 
 # ── ask_on_os_tools: Goose native tools (developer__ namespace) ───────────────

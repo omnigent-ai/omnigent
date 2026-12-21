@@ -35,8 +35,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.policies.registry import load_registry
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies.builder import PolicyBuild
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -1089,6 +1091,85 @@ async def test_a_pi_ask_session_asks_before_a_change_and_confirms_it_asked(
             if not task.done():
                 task.cancel()
         await asyncio.gather(drain, parked, return_exceptions=True)
+
+
+async def test_a_policy_added_while_a_pi_ask_edit_waits_applies_to_it(
+    policy_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session DENY added while a second Pi edit waits for the first's card denies it.
+
+    Both edits first take the guard-only build, so the waiting one's rebuild under the
+    ASK gate must check again for policies instead of approving on a second card.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes.sessions import routes_hooks
+
+    agent = await create_test_agent(policy_client)
+    session_id = await _create_session(policy_client, agent["id"])
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    # Allow the test-only fixed-action handler, as an operator's policy_modules entry would.
+    load_registry(extra_modules=["omnigent._e2e_policy_callables"])
+    builds: list[PolicyBuild] = []
+    real_check = routes_hooks.policy_build_needed
+
+    def recording_check(**kwargs: Any) -> PolicyBuild:
+        builds.append(build := real_check(**kwargs))
+        return build
+
+    monkeypatch.setattr(routes_hooks, "policy_build_needed", recording_check)
+
+    def edit() -> Any:
+        return policy_client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request("edit", {"path": "a.txt"}),
+        )
+
+    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    await asyncio.sleep(0.05)
+    first = asyncio.create_task(edit())
+    second: asyncio.Task[Any] | None = None
+    try:
+        elicitation_id = await asyncio.wait_for(drain, timeout=5)
+        second = asyncio.create_task(edit())
+        async with asyncio.timeout(5):
+            while len(builds) < 2:
+                await asyncio.sleep(0.01)
+        assert builds == [PolicyBuild.GUARDS, PolicyBuild.GUARDS]
+        response = await policy_client.post(
+            f"/v1/sessions/{session_id}/policies",
+            json={
+                "name": "no_edits",
+                "type": "python",
+                "handler": "omnigent.policies.function.make_fixed_action_callable",
+                "factory_params": {"action": "deny", "reason": "No edits now."},
+            },
+        )
+        assert response.status_code == 200, response.text
+        response = await policy_client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept"},
+        )
+        assert response.status_code == 202, response.text
+        assert (await asyncio.wait_for(first, timeout=5)).json()["result"] == (
+            "POLICY_ACTION_ALLOW"
+        )
+        # A second card would park the call instead.
+        body = (await asyncio.wait_for(second, timeout=5)).json()
+        assert body["result"] == "POLICY_ACTION_DENY", body
+        assert "No edits now." in body["reason"]
+    finally:
+        tasks = [task for task in (drain, first, second) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        load_registry()
 
 
 @pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])

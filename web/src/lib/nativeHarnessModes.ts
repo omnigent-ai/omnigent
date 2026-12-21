@@ -207,7 +207,7 @@ export const PI_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
     value: "ask",
     label: "Ask before Pi’s changes",
     description:
-      "Asks before Pi’s tools that change things, every shell command, new sessions and filing on another board; other Factory tools follow Omnigent policy",
+      "Asks before Pi’s tools that change things, every shell command, new sessions and filing on another board; other tools follow Omnigent policy",
     args: ["--omnigent-approval=ask"],
   },
 ];

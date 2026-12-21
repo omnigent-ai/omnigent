@@ -1419,20 +1419,23 @@ def register_hooks_routes(
         # expires. The caches expire every 30 s and start empty after a restart,
         # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
-        build_needed = await asyncio.to_thread(
-            policy_build_needed,
-            spec=loaded.spec,
-            conversation_id=session_id,
-            default_policies=_caps.default_policies,
-            policy_store=policy_store,
-            phase=phase,
-            tool_name=data.get("name") if isinstance(data, dict) else None,
-            # A sub-agent conversation's own guardrails live on the CHILD
-            # spec inside this bundle; without the row the check would
-            # fast-path skip a bundle whose only policies are child-declared.
-            conversation=conv,
-            native_tool_hook=True,
-        )
+
+        def _classify() -> PolicyBuild:
+            return policy_build_needed(
+                spec=loaded.spec,
+                conversation_id=session_id,
+                default_policies=_caps.default_policies,
+                policy_store=policy_store,
+                phase=phase,
+                tool_name=data.get("name") if isinstance(data, dict) else None,
+                # A sub-agent conversation's own guardrails live on the CHILD
+                # spec inside this bundle; without the row the check would
+                # fast-path skip a bundle whose only policies are child-declared.
+                conversation=conv,
+                native_tool_hook=True,
+            )
+
+        build_needed = await asyncio.to_thread(_classify)
         if build_needed is PolicyBuild.NONE:
             return Response(
                 content=json.dumps(
@@ -1467,6 +1470,12 @@ def register_hooks_routes(
             :returns: A :class:`PolicyEngine` seeded with the latest
                 persisted state for ``session_id``.
             """
+            nonlocal build_needed, _host_conn
+            if preloaded_conv is None and build_needed is PolicyBuild.GUARDS:
+                # A rebuild under the ASK gate must apply a policy added while it waited.
+                build_needed = _classify()
+                if build_needed is not PolicyBuild.GUARDS and _caps.policy_llm_connection_factory:
+                    _host_conn = _caps.policy_llm_connection_factory()
             if build_needed is PolicyBuild.GUARDS:
                 # Only the Pi ``ask`` guard applies: one fresh row read, no spawn tree.
                 return build_guard_policy_engine(

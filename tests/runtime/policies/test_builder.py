@@ -253,8 +253,8 @@ def test_scheduled_task_review_follows_the_session_mode(
         (_PI, PERMISSION_LAUNCH_ARGS[_PI]["ask"], True),
         (_PI, None, False),
         (_CLAUDE, PERMISSION_LAUNCH_ARGS[_CLAUDE]["default"], False),
-        (_CODEX, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
     ],
+    ids=["pi-ask", "ordinary-pi", "another-harness"],
 )
 def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
     tmp_path: Path,

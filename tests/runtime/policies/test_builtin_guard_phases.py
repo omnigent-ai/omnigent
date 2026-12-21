@@ -131,6 +131,8 @@ async def test_guard_decides_the_same_on_every_phase(
         expected = {"sys_add_policy"}
     elif spec is _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC:
         expected = set(PI_NATIVE_ASK_BRIDGED_TOOLS)
+        # Only these: a scheduled-task change gets the review's card alone.
+        assert gated_tools == expected, sorted(gated_tools)
     else:
         expected = set(SCHEDULED_TASK_APPROVAL_TOOLS)
     assert expected <= gated_tools, (spec.name, sorted(expected - gated_tools))

@@ -62,7 +62,7 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
     },
     # Omnigent's Pi extension registers this flag. In it the server asks before
     # terminal commands, new sessions, filing on another board, and Pi's own tools but
-    # reads; other Factory tools follow Omnigent policy. Without it, Pi never asks.
+    # reads; other tools follow Omnigent policy. Without it, Pi never asks.
     "pi-native": {"ask": ["--omnigent-approval=ask"]},
 }
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.policies.builtins.safety import (
-    PI_NATIVE_ASK_BRIDGED_TOOLS,
+    PI_NATIVE_ASK_ONLY_PATH_TOOLS,
     PI_NATIVE_NO_ASK_TOOLS,
 )
 
@@ -2011,6 +2011,10 @@ const askTools = [
   "sys_terminal_launch",
   "sys_terminal_send",
   "sys_session_create",
+  "sys_scheduled_task_create",
+  "sys_scheduled_task_update",
+  "sys_reminder_set",
+  "sys_watch_set",
 ];
 
 fs.mkdirSync(inboxDir, { recursive: true });
@@ -3854,7 +3858,7 @@ def test_ask_mode_needs_the_server_to_confirm_it_asked(tmp_path: Path) -> None:
     ("js_name", "server_tools"),
     [
         ("PI_NO_ASK_TOOLS", PI_NATIVE_NO_ASK_TOOLS),
-        ("PI_ASK_BRIDGED_TOOLS", PI_NATIVE_ASK_BRIDGED_TOOLS),
+        ("PI_ASK_ONLY_TOOLS", PI_NATIVE_ASK_ONLY_PATH_TOOLS),
     ],
 )
 def test_ask_mode_tool_sets_match_the_server(js_name: str, server_tools: frozenset[str]) -> None:

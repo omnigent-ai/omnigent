@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Header, Request, Response
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.policies.builtins.safety import PI_NATIVE_ASK_BRIDGED_TOOLS
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
-from omnigent.runtime.policies.builder import ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY
+from omnigent.runtime.policies.builder import pi_ask_path_required_policies
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
 from omnigent.server.mcp_registry import McpUpstreamError
@@ -82,14 +82,15 @@ def create_mcp_gateway_router(
                 return error
             if not pi_ask:
                 return await adapter.call_tool(request, context, rpc_id, params)
-            if f"{service_id}__{params['name']}" not in PI_NATIVE_ASK_BRIDGED_TOOLS:
+            tool_name = f"{service_id}__{params['name']}"
+            if tool_name not in PI_NATIVE_ASK_BRIDGED_TOOLS:
                 return _mcp_error_response(rpc_id, -32602, "Pi's ask mode doesn't ask here")
             return await adapter.call_tool(
                 request,
                 context,
                 rpc_id,
                 params,
-                required_policy=ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY,
+                required_policies=pi_ask_path_required_policies(tool_name),
             )
         return _mcp_error_response(rpc_id, -32601, "Method not found")
 

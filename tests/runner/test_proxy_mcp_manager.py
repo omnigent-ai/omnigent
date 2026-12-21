@@ -25,6 +25,7 @@ import httpx
 import pytest
 
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
 from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
@@ -1193,6 +1194,7 @@ async def test_reattach_uses_new_connection_without_disrupting_shared_requests()
 
 
 _PI_ASK_SESSION_PATH = "/v1/sessions/conv_test/mcp/pi-ask"
+_PI_ASK_FACTORY_PATH = "/v1/factory/mcp/pi-ask"
 
 
 @pytest.mark.asyncio
@@ -1200,10 +1202,11 @@ _PI_ASK_SESSION_PATH = "/v1/sessions/conv_test/mcp/pi-ask"
 @pytest.mark.parametrize(
     ("tool", "path"),
     [
-        ("sys_terminal_launch", _PI_ASK_SESSION_PATH),
-        ("sys_terminal_send", _PI_ASK_SESSION_PATH),
-        ("sys_session_create", _PI_ASK_SESSION_PATH),
-        (f"{FACTORY_MCP_SERVICE}__project_ticket_file", "/v1/factory/mcp/pi-ask"),
+        (
+            tool,
+            _PI_ASK_FACTORY_PATH if tool.startswith(FACTORY_MCP_SERVICE) else _PI_ASK_SESSION_PATH,
+        )
+        for tool in sorted(PI_NATIVE_ASK_ONLY_PATH_TOOLS)
     ],
 )
 async def test_a_pi_ask_relay_call_runs_only_where_the_server_asks(

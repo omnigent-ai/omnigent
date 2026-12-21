@@ -43,7 +43,7 @@ from omnigent.memory_availability import (
     MEMORY_SEARCH_HEADER,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
-from omnigent.policies.builtins.safety import PI_NATIVE_ASK_BRIDGED_TOOLS
+from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import (
     AGENT_DOWNLOAD_TOOL_HEADER,
@@ -54,7 +54,7 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.runtime.policies.builder import ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY
+from omnigent.runtime.policies.builder import pi_ask_path_required_policies
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -802,7 +802,7 @@ def register_agent_routes(
         :param session_id: Session whose agent's MCP servers to proxy, e.g. ``"conv_abc123"``.
         :param request: The incoming FastAPI request.
         :param pi_ask: Whether this is Pi's ask-only path, which runs only the bridged
-            tools Pi's ask mode asks before, and only once the engine holds its guard.
+            tools Pi's ask mode asks before, and only once the engine holds their guards.
         :returns: A ``application/json`` JSON-RPC 2.0 response.
         """
         if runner_router is None:
@@ -836,7 +836,7 @@ def register_agent_routes(
         method: str = body.get("method") or ""
         params: dict[str, Any] = body.get("params") or {}
         if pi_ask and (
-            method != "tools/call" or params.get("name") not in PI_NATIVE_ASK_BRIDGED_TOOLS
+            method != "tools/call" or params.get("name") not in PI_NATIVE_ASK_ONLY_PATH_TOOLS
         ):
             return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
 
@@ -927,7 +927,7 @@ def register_agent_routes(
                 request=request,
                 ancestry=ancestry,
                 authorized_caller=user_id,
-                required_policy=ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY if pi_ask else None,
+                required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

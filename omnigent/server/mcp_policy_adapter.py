@@ -241,7 +241,7 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
         *,
-        required_policy: str | None = None,
+        required_policies: tuple[str, ...] = (),
     ) -> Response:
         tool_error = context.tool_error
         if (
@@ -394,5 +394,5 @@ class McpPolicyAdapter:
             execute_tool=execute,
             ancestry=context.ancestry,
             authorized_caller=context.authorized_caller,
-            required_policy=required_policy,
+            required_policies=required_policies,
         )

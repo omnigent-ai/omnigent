@@ -222,15 +222,59 @@ async def test_mcp_nonexistent_session_returns_error(
 
 # ── Tests: Pi's ask-only path ─────────────────────────────
 
+_VALID_TASK = {
+    "name": "nightly triage",
+    "prompt": "Triage new issues.",
+    "permission_mode": None,
+    "rrule": "FREQ=DAILY;BYHOUR=9",
+}
+
 
 @pytest.mark.parametrize("ask_mode", [True, False], ids=["pi-ask", "ordinary-pi"])
+@pytest.mark.parametrize(
+    ("launch", "card"),
+    [
+        (
+            {"name": "sys_terminal_launch", "arguments": {"terminal": "bash", "session": "s1"}},
+            "Pi wants to run sys_terminal_launch('bash/s1'). Approve?",
+        ),
+        (
+            {"name": "sys_watch_set", "arguments": {"command": "git status"}},
+            "Agent wants to attach a background watcher to this session",
+        ),
+        (
+            {
+                "name": "sys_reminder_set",
+                "arguments": {"message": "deploy", "delay_seconds": 1800},
+            },
+            "Agent wants to set a reminder for this session",
+        ),
+        (
+            {"name": "sys_scheduled_task_create", "arguments": _VALID_TASK},
+            "Agent wants to create scheduled task 'nightly triage'",
+        ),
+        (
+            {
+                "name": "sys_scheduled_task_update",
+                "arguments": {**_VALID_TASK, "scheduled_task_id": "sched_0123456789abcdef"},
+            },
+            "Agent wants to update scheduled task sched_0123456789abcdef",
+        ),
+    ],
+    ids=["terminal", "watch", "reminder", "task-create", "task-update"],
+)
 async def test_the_pi_ask_path_runs_a_bridged_tool_only_after_its_guard_asks(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, ask_mode: bool
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    ask_mode: bool,
+    launch: dict[str, Any],
+    card: str,
 ) -> None:
-    """Pi's ask-only path asks once before a terminal command, and runs it on approval.
+    """Pi's ask-only path asks once before a terminal command or task change, then runs it.
 
     It takes only a ``tools/call`` of a tool Pi's ask mode asks before, and refuses
-    one in a session whose engine holds no Pi guard, so no call runs unasked.
+    one in a session whose engine holds no Pi guard, so no call runs unasked. A
+    scheduled-task change gets only the scheduled-task review's card.
     """
     session_id = (await create_test_session(client, name="pi-ask"))["id"]
     await asyncio.to_thread(
@@ -246,7 +290,6 @@ async def test_the_pi_ask_path_runs_a_bridged_tool_only_after_its_guard_asks(
         return httpx.Response(200, json={"result": {"output": "launched"}})
 
     path = f"/v1/sessions/{session_id}/mcp/pi-ask"
-    launch = {"name": "sys_terminal_launch", "arguments": {"terminal": "bash", "session": "s1"}}
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(runner), base_url="http://runner.test"
     ) as runner_client:
@@ -264,8 +307,11 @@ async def test_the_pi_ask_path_runs_a_bridged_tool_only_after_its_guard_asks(
             return
         result = first["result"]
         assert result["resultType"] == "input_required", result
-        [(elicitation_id, card)] = result["inputRequests"].items()
-        assert "Agent wants to call sys_terminal_launch" in card["params"]["message"]
+        [(elicitation_id, card_request)] = result["inputRequests"].items()
+        # One guard asked: merged ASKs would join their reasons into this card.
+        message = card_request["params"]["message"]
+        assert card in message
+        assert message.count("Approve?") == 1, message
         assert executions == []
         retry = {
             **launch,
@@ -277,4 +323,48 @@ async def test_the_pi_ask_path_runs_a_bridged_tool_only_after_its_guard_asks(
         finally:
             _pending_policy_ask_writes.pop(elicitation_id, None)
     assert retried["result"]["content"] == [{"type": "text", "text": "launched"}], retried
-    assert len(executions) == 1
+    [execution] = executions
+    assert execution["params"].get("watchApprovalChecked", False) is (
+        launch["name"] == "sys_watch_set"
+    )
+
+
+async def test_the_pi_ask_path_runs_a_scheduled_task_change_only_where_the_review_asks(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the scheduled-task review in its engine, a Pi ``ask`` session's watcher doesn't run.
+
+    The Pi guard lets the change through for the review to ask, so it alone isn't enough.
+    """
+    from omnigent.server.scheduled import harness_settings
+
+    session_id = (await create_test_session(client, name="pi-ask"))["id"]
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    monkeypatch.setattr(
+        harness_settings, "session_skips_scheduled_task_review", lambda *_args: True
+    )
+    executions: list[httpx.Request] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(request)
+        return httpx.Response(200, json={"result": {"output": "watching"}})
+
+    watch = {"name": "sys_watch_set", "arguments": {"command": "git status"}}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        monkeypatch.setattr(
+            sessions_routes, "_get_runner_client", AsyncMock(return_value=runner_client)
+        )
+        refused = (
+            await client.post(
+                f"/v1/sessions/{session_id}/mcp/pi-ask", json=_jsonrpc("tools/call", params=watch)
+            )
+        ).json()
+    assert "sys_watch_set wasn't run" in refused.get("error", {}).get("message", ""), refused
+    assert executions == []

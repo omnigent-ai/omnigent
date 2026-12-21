@@ -104,8 +104,9 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 # Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS, except in a
 # session whose harness doesn't ask a person (see _required_approval_specs).
 # Listing and deleting tasks stay ungated.
+ASK_ON_SCHEDULED_TASK_CHANGE_POLICY = "__ask_on_scheduled_task_change"
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
-    name="__ask_on_scheduled_task_change",
+    name=ASK_ON_SCHEDULED_TASK_CHANGE_POLICY,
     # Its callable allows every event but a tool call.
     on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
@@ -136,7 +137,7 @@ _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC = replace(
 
 # Native Claude Code and Codex run a valid reminder without the review, like their timers.
 _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
-    name="__ask_on_scheduled_task_change",
+    name=ASK_ON_SCHEDULED_TASK_CHANGE_POLICY,
     # Its callable allows every event but a tool call.
     on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
@@ -168,6 +169,22 @@ _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC = FunctionPolicySpec(
         arguments=None,
     ),
 )
+
+
+def pi_ask_path_required_policies(tool_name: str) -> tuple[str, ...]:
+    """
+    The guards an engine must hold to run *tool_name* on Pi's ask-only path.
+
+    Each call needs the Pi guard, which only a Pi ``ask`` session's engine holds. A
+    scheduled-task change also needs the review, which asks before it instead.
+
+    :param tool_name: The namespaced tool name, e.g. ``"sys_watch_set"``.
+    :returns: The policy names, each of which the engine must hold.
+    """
+    if tool_name in SCHEDULED_TASK_APPROVAL_TOOLS:
+        return (ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY, ASK_ON_SCHEDULED_TASK_CHANGE_POLICY)
+    return (ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY,)
+
 
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (

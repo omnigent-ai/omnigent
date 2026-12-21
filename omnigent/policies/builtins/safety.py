@@ -396,6 +396,21 @@ def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
 # ── OS tool approval ────────────────────────────────────────────────────────
 
 
+def _terminal_call_preview(tool: str | None, args: object) -> str:
+    """Name a terminal call's instance, e.g. ``bash/s1``, then its overrides or typed text.
+
+    Like the tool, a send with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
+    """
+    terminal_args = args if isinstance(args, dict) else {}
+    parts = [f"{terminal_args.get('terminal', '')}/{terminal_args.get('session', '')}"]
+    for key in ("cwd", "sandbox", "text"):
+        if key in terminal_args:
+            parts.append(f"{key}={terminal_args[key]!r}")
+    if tool == "sys_terminal_send":
+        parts.append(f"keys={terminal_args.get('keys', 'Enter')!r}")
+    return " ".join(parts)
+
+
 def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     """ASK for user approval before any file or shell tool call.
 
@@ -467,17 +482,7 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             code = args.get("code") if isinstance(args, dict) else None
             preview = code[:80] if isinstance(code, str) else ""
         elif tool in _SYS_TERMINAL_TOOLS:
-            # Name the target instance, e.g. ``bash/s1``, then the launch
-            # overrides or the typed text and keys. Like the tool, a send
-            # with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
-            terminal_args = args if isinstance(args, dict) else {}
-            parts = [f"{terminal_args.get('terminal', '')}/{terminal_args.get('session', '')}"]
-            for key in ("cwd", "sandbox", "text"):
-                if key in terminal_args:
-                    parts.append(f"{key}={terminal_args[key]!r}")
-            if tool == "sys_terminal_send":
-                parts.append(f"keys={terminal_args.get('keys', 'Enter')!r}")
-            preview = " ".join(parts)
+            preview = _terminal_call_preview(tool, args)
         else:
             # Omnigent tools use ``path``; Claude native tools use ``file_path``,
             # except NotebookEdit which uses ``notebook_path``.
@@ -553,9 +558,10 @@ def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
     tool = data.get("name") if isinstance(data, dict) else None
     if tool not in PI_NATIVE_ASK_BRIDGED_TOOLS:
         return _ALLOW
-    if tool in _PI_TERMINAL_COMMAND_TOOLS:
-        return ask_on_os_tools(event)
     args = data.get("arguments") if isinstance(data, dict) else None
+    if tool in _PI_TERMINAL_COMMAND_TOOLS:
+        preview = _terminal_call_preview(tool, args)
+        return {"result": "ASK", "reason": f"Pi wants to run {tool}({preview!r}). Approve?"}
     args = args if isinstance(args, dict) else {}
     if tool == _PI_SESSION_CREATE_TOOL:
         agent = args.get("agent_id") or args.get("config_path")
@@ -610,6 +616,13 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
 # the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
     {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set", "sys_watch_set"}
+)
+
+# Bridged tools a Pi session in ``ask`` mode sends only to the server's ask-only path, so
+# an older server can't run them unasked. Keep aligned with ``PI_ASK_ONLY_TOOLS`` in
+# omnigent_pi_native_extension.js.
+PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
+    PI_NATIVE_ASK_BRIDGED_TOOLS | SCHEDULED_TASK_APPROVAL_TOOLS
 )
 
 
