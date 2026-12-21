@@ -15,11 +15,6 @@ export interface StartSideChatOptions {
   /** The draft tab's id (a `pending:` id), which also keys its composer. */
   draftKey: string;
   text: string;
-  /**
-   * Draft tabs waiting for a natively forked child, oldest first. Codex's child
-   * arrives later with no id to pair on, so it fills the oldest waiting draft.
-   */
-  awaitingDrafts: { current: string[] };
   /** The child exists: point the draft's tab at it. */
   onCreated: (childId: string) => void;
 }
@@ -35,7 +30,6 @@ export function startSideChat({
   parentAgentId,
   draftKey,
   text,
-  awaitingDrafts,
   onCreated,
 }: StartSideChatOptions): Promise<void> {
   if (usesNativeSideChatFork(harness)) {
@@ -43,7 +37,7 @@ export function startSideChat({
     // `send` resolves after its internal catch, so a failure (e.g. the host is too
     // old to fork) has set `sendFailed` by the time the await returns; reject then
     // and drop the queued draft so it never waits for a child that isn't coming.
-    awaitingDrafts.current.push(draftKey);
+    useChatStore.getState().queueAwaitingSideChatDraft(conversationId, draftKey);
     let sendFailed = false;
     return useChatStore
       .getState()
@@ -51,7 +45,7 @@ export function startSideChat({
         pinnedConversationId: conversationId,
         onError: (message) => {
           sendFailed = true;
-          awaitingDrafts.current = awaitingDrafts.current.filter((id) => id !== draftKey);
+          useChatStore.getState().dropAwaitingSideChatDraft(draftKey);
           toast.error(message);
         },
       })

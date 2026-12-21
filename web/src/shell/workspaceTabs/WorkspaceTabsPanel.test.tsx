@@ -49,6 +49,7 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -191,6 +192,26 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
 vi.mock("@/components/blocks/TerminalView", () => ({
   TerminalView: ({ terminalId }: { terminalId: string }) => (
     <div data-testid="terminal-view-stub" data-terminal={terminalId} />
+  ),
+}));
+
+// A side chat's pane has its own suite; this stub only sends a draft's first message.
+vi.mock("@/components/chat/SideChatPane", () => ({
+  SideChatPane: ({
+    childId,
+    onStart,
+  }: {
+    childId: string;
+    onStart?: (text: string) => Promise<void>;
+  }) => (
+    <div data-testid="side-chat-pane-stub">
+      {childId}
+      {childId.startsWith("pending:") && onStart && (
+        <button type="button" onClick={() => void onStart("question")}>
+          Start side chat
+        </button>
+      )}
+    </div>
   ),
 }));
 
@@ -3503,5 +3524,46 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+});
+
+describe("a draft side chat on a native fork", () => {
+  it("still takes its fork when the sidebar remounts during the fork", async () => {
+    const before = useChatStore.getState();
+    const send = vi.fn(() => Promise.resolve());
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send,
+      awaitingSideChatDrafts: [],
+    });
+    try {
+      renderPanels([{ conversationId: "s-side-chat" }]);
+      act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", "s-side-chat"));
+      fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
+      await waitFor(() => expect(send).toHaveBeenCalled());
+      cleanup();
+      renderPanels([{ conversationId: "s-side-chat" }]);
+
+      act(() => {
+        useChatStore.setState({
+          sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
+        });
+      });
+
+      const chats = workspaceTabsSession("s-side-chat")
+        .store.tabs()
+        .filter((tab) => "place" in tab && tab.place.kind === "chat");
+      expect(chats).toHaveLength(1);
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+    } finally {
+      useChatStore.setState({
+        sessionHarness: before.sessionHarness,
+        boundAgentId: before.boundAgentId,
+        send: before.send,
+        sideChatToOpen: null,
+        awaitingSideChatDrafts: [],
+      });
+    }
   });
 });

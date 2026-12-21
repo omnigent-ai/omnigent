@@ -1422,6 +1422,14 @@ export interface AppChatState {
    */
   sideChatComposers: Record<string, SideChatComposerDraft>;
   /**
+   * Draft side chat tabs waiting for a natively forked child, oldest first. Codex's
+   * child arrives later as a `session_created` with no id to pair on, so it fills the
+   * oldest draft waiting on that parent. Kept here, not in the rail, so a rail that
+   * remounts while Codex forks still rekeys the draft instead of opening the child as
+   * a second tab and leaving the draft on Working. In-memory only.
+   */
+  awaitingSideChatDrafts: { parentId: string; draftKey: string }[];
+  /**
    * Messages submitted while the agent is busy, held client-side (not yet
    * POSTed) and shown in the composer's queue strip. The head is flushed
    * FIFO — one per turn — when the session goes idle. In-memory only.
@@ -1475,6 +1483,12 @@ export interface ChatActions {
   requestSideChatFocus: (childSessionId: string) => void;
   /** Drop a side chat's unsent composer state (sent, or the tab was closed). */
   clearSideChatComposer: (childSessionId: string) => void;
+  /** Queue a draft side chat tab to take `parentId`'s next natively forked child. */
+  queueAwaitingSideChatDraft: (parentId: string, draftKey: string) => void;
+  /** Remove and return the oldest draft waiting on `parentId`'s native fork. */
+  takeAwaitingSideChatDraft: (parentId: string) => string | undefined;
+  /** Stop a draft waiting for a native fork that isn't coming. */
+  dropAwaitingSideChatDraft: (draftKey: string) => void;
   /**
    * Queue a message client-side instead of POSTing it now, for a send made
    * while the agent is busy. The head is flushed automatically (FIFO, one per
@@ -2795,6 +2809,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sideChatSelectionTarget: null,
   sideChatDrafts: {},
   sideChatComposers: {},
+  awaitingSideChatDrafts: [],
   subAgentName: null,
   contextWindow: null,
   tokensUsed: null,
@@ -3331,6 +3346,25 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ),
       };
     });
+  },
+  queueAwaitingSideChatDraft: (parentId, draftKey) => {
+    useChatStore.setState((s) => ({
+      awaitingSideChatDrafts: [...s.awaitingSideChatDrafts, { parentId, draftKey }],
+    }));
+  },
+  takeAwaitingSideChatDraft: (parentId) => {
+    const waiting = get().awaitingSideChatDrafts;
+    const index = waiting.findIndex((entry) => entry.parentId === parentId);
+    if (index === -1) return undefined;
+    useChatStore.setState({ awaitingSideChatDrafts: waiting.filter((_, i) => i !== index) });
+    return waiting[index].draftKey;
+  },
+  dropAwaitingSideChatDraft: (draftKey) => {
+    useChatStore.setState((s) => ({
+      awaitingSideChatDrafts: s.awaitingSideChatDrafts.filter(
+        (entry) => entry.draftKey !== draftKey,
+      ),
+    }));
   },
   clearSideChatDraft: (childSessionId) => {
     useChatStore.setState((s) => {

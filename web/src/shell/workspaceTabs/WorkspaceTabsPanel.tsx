@@ -881,7 +881,6 @@ function WorkspaceTabsPanelImpl({
   // A side chat the server created, or "Ask in side chat", announces itself here.
   const sideChatToOpen = useChatStore((state) => state.sideChatToOpen);
   const clearSideChatToOpen = useChatStore((state) => state.clearSideChatToOpen);
-  const awaitingDrafts = useRef<string[]>([]);
   useEffect(() => {
     if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
     const { childId } = sideChatToOpen;
@@ -891,7 +890,7 @@ function WorkspaceTabsPanelImpl({
     } else if (childId.startsWith("pending:")) {
       void store.open({ place: { kind: "chat" } }, { opener: "user", draftKey: childId });
     } else {
-      const awaiting = awaitingDrafts.current.shift();
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       const draft =
         awaiting === undefined
           ? undefined
@@ -1660,7 +1659,6 @@ function WorkspaceTabsPanelImpl({
                 parentAgentId,
                 draftKey: binding.draftKey,
                 text,
-                awaitingDrafts,
                 onCreated: (createdId) => {
                   store.completeDraftChat(tab.id, createdId);
                 },
