@@ -33,6 +33,7 @@ import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { useProjects } from "@/hooks/useConversations";
 import {
   type FactoryProjectPlacement,
+  FactoryProjectSettingsError,
   FactoryRuntimeConfigError,
   FactorySetupError,
   useCreateFactoryProject,
@@ -563,6 +564,8 @@ export const NewProjectButton = memo(function NewProjectButton({
       setRepositorySubmitting(false);
       if (error instanceof FactoryRuntimeConfigError) {
         setRuntimeIssue(error.issue);
+      } else if (error instanceof FactoryProjectSettingsError) {
+        setSubmitError(error.message);
       } else if (checkoutPath !== null) {
         setSubmitError(
           `${friendlyProjectError(error)} The repository is already checked out at ${checkoutPath}.`,

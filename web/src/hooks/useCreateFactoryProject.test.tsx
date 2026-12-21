@@ -173,6 +173,72 @@ describe("useCreateFactoryProject", () => {
     expect(client.getQueryData(factoryKeys.optIn(PROJECT_ID))).toEqual({ enabled: true });
   });
 
+  it("creates a plain project when Factory is off for it", async () => {
+    const { result } = renderCreate();
+    let created: CreatedFactoryProject | null = null;
+    await act(async () => {
+      created = await result.current.create({
+        name: "Garden",
+        config: placement,
+        launch,
+        factory: false,
+      });
+    });
+
+    expect(mocks.createProject).toHaveBeenCalledExactlyOnceWith(
+      "Garden",
+      expect.objectContaining({ permission_mode: "plan" }),
+      false,
+      { retryRateLimited: true },
+    );
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+    expect(created).toEqual({
+      project: expect.objectContaining({ id: PROJECT_ID }),
+      factory: false,
+    });
+  });
+
+  it("settles without Factory setup when the caller unmounts mid-create", async () => {
+    let finishCreate!: (project: unknown) => void;
+    mocks.createProject.mockReturnValue(
+      new Promise((resolve) => {
+        finishCreate = resolve;
+      }),
+    );
+    let mounted = true;
+    const { result, unmount } = renderCreate();
+    let pending!: Promise<CreatedFactoryProject | null>;
+    act(() => {
+      pending = result.current.create(
+        { name: "Garden", config: placement, launch },
+        { isCurrent: () => mounted },
+      );
+    });
+    unmount();
+    mounted = false;
+    finishCreate({ id: PROJECT_ID, name: "Garden", config: {} });
+
+    await expect(pending).resolves.toBeNull();
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+  });
+
+  it("reports a setup error when another Factory setup is still running", async () => {
+    mocks.setFactoryEnabled.mockReturnValueOnce(new Promise(() => {}));
+    const { result } = renderCreate();
+    act(() => {
+      void result.current.enableFactory({ id: "f".repeat(32), name: "Orchard", config: {} });
+    });
+    let failure: unknown;
+    await act(async () => {
+      failure = await result.current
+        .create({ name: "Garden", config: placement, launch })
+        .catch((error: unknown) => error);
+    });
+
+    expect(failure).toBeInstanceOf(FactorySetupError);
+    expect((failure as FactorySetupError).project.id).toBe(PROJECT_ID);
+  });
+
   it("keeps the created project when opt-in fails, and retries only the setup", async () => {
     mocks.setFactoryEnabled.mockResolvedValueOnce({ enabled: false });
     const { result } = renderCreate();

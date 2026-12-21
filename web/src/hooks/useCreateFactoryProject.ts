@@ -2,7 +2,7 @@
 // launch settings as the project's session defaults.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCreateProject } from "@/hooks/useConversations";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -98,7 +98,8 @@ export function factoryProjectConfig(
   launch: FactoryProjectLaunchSettings = {},
 ): ProjectConfig {
   const saved: ProjectConfig = { ...config };
-  if (launch.agentId) saved.agent_id = launch.agentId;
+  const agentId = launch.agentId?.trim();
+  if (agentId) saved.agent_id = agentId;
   const model = launch.model?.trim();
   if (model) saved.model = model;
   const effort = launch.effort?.trim();
@@ -126,8 +127,7 @@ const always = () => true;
 
 /**
  * Creates a project and, unless Factory is off, turns Factory on and starts its Lead.
- * One create runs at a time: a second `create` before the first settles leaves the
- * first unresolved.
+ * A create resolves `null` once a later create replaces it or the hook unmounts.
  */
 export function useCreateFactoryProject() {
   const queryClient = useQueryClient();
@@ -136,6 +136,9 @@ export function useCreateFactoryProject() {
   const serverInfo = useServerInfo();
   const [factoryPending, setFactoryPending] = useState(false);
   const factoryInFlight = useRef(false);
+  // React Query drops a replaced or unmounted `mutate` call's callbacks; this settles its promise.
+  const dropPendingCreate = useRef<(() => void) | null>(null);
+  useEffect(() => () => dropPendingCreate.current?.(), []);
   // Read when each step runs, so a flag turned off mid-create stops at the next step.
   const factoryAvailable = useStableCallback(() => isFeatureEnabled(serverInfo, "factory"));
   const runtimeValidation = useStableCallback(
@@ -185,6 +188,12 @@ export function useCreateFactoryProject() {
         const config = factoryProjectConfig(input.config ?? {}, input.launch);
         const issue = factory ? factoryRuntimeConfigIssue(config) : null;
         if (issue) throw new FactoryRuntimeConfigError(issue);
+        dropPendingCreate.current?.();
+        const drop = () => resolve(null);
+        dropPendingCreate.current = drop;
+        const settled = () => {
+          if (dropPendingCreate.current === drop) dropPendingCreate.current = null;
+        };
         steps.onProgress?.("creating-project");
         createProject.mutate(
           {
@@ -194,14 +203,24 @@ export function useCreateFactoryProject() {
           },
           {
             onSuccess: (project) => {
+              settled();
               if (!isCurrent()) return resolve(null);
               const setUp = factory && factoryAvailable();
               steps.onCreated?.(project, setUp);
               if (!setUp) return resolve({ project, factory: false });
               // Starts the opt-in request before returning, as the save settles.
-              enableFactory(project, steps).then(resolve, reject);
+              enableFactory(project, steps).then((created) => {
+                if (created === null && isCurrent()) {
+                  const running = new Error("Another Factory setup is still running.");
+                  reject(new FactorySetupError(project, running));
+                } else resolve(created);
+              }, reject);
             },
-            onError: (error) => (isCurrent() ? reject(error) : resolve(null)),
+            onError: (error) => {
+              settled();
+              if (isCurrent()) reject(error);
+              else resolve(null);
+            },
           },
         );
       }),
