@@ -12865,7 +12865,9 @@ describe("Config contents", () => {
       server.saved = { format: 2, kinds: [], approvals: [] };
       const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
-      fireEvent.click(section.getByText("Preview Software development template"));
+      fireEvent.click(
+        section.getByRole("button", { name: "Preview software development template" }),
+      );
       expect(section.getByLabelText("Feature")).toBeChecked();
       fireEvent.click(section.getByLabelText("Bug"));
       server.revision++;
@@ -12873,13 +12875,17 @@ describe("Config contents", () => {
       expect(await section.findByRole("alert")).toHaveTextContent("Settings changed");
       expect(section.getByText("Apply template")).toBeDisabled();
       fireEvent.click(section.getByText("Close preview"));
-      fireEvent.click(section.getByText("Preview Software development template"));
+      fireEvent.click(
+        section.getByRole("button", { name: "Preview software development template" }),
+      );
       fireEvent.click(section.getByLabelText("Bug"));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByText("Apply template"));
       await waitFor(() =>
         expect(writes()).toEqual([{ work_rules: { ...template, kinds: [feature] } }]),
       );
+      expect(await section.findByRole("button", { name: "Edit Technical review" })).toBeVisible();
+      expect(section.queryByRole("button", { name: /Preview software/ })).toBeNull();
     });
 
     it.each(["kind-generated", "bug"])(
@@ -12900,7 +12906,9 @@ describe("Config contents", () => {
         server.saved = { format: 2, kinds: [existing], approvals: [] };
         renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
         const section = within(await screen.findByRole("region", { name: "Approvals" }));
-        fireEvent.click(section.getByText("Preview Software development template"));
+        fireEvent.click(
+          section.getByRole("button", { name: "Preview software development template" }),
+        );
         if (id === "bug") {
           expect(section.getByText(/Rename the conflicting kinds/)).toBeVisible();
           expect(section.getByText("Apply template")).toBeDisabled();

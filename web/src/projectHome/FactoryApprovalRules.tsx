@@ -278,7 +278,8 @@ export function FactoryApprovalRules({
   fingerprint?: string;
 }) {
   const client = useQueryClient();
-  const [preview, setPreview] = useState<string | null>(null);
+  const [previewRevision, setPreview] = useState<string | null>(null);
+  const preview = rules.length === 0 && template && fingerprint ? previewRevision : null;
   const [search] = useSearchParams();
   const [draft, setDraft] = useState<{
     mode: "add" | "edit" | "delete";
@@ -387,6 +388,20 @@ export function FactoryApprovalRules({
           Choose which tickets need review and when agents should ask. Pending approvals never block
           Done.
         </p>
+        {template && fingerprint && rules.length === 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            aria-expanded={!!preview}
+            onClick={() => {
+              save.reset();
+              setPreview(preview ? null : fingerprint);
+            }}
+            disabled={save.isPending}
+          >
+            {preview ? "Close preview" : "Preview software development template"}
+          </Button>
+        )}
         {fingerprint && !preview && (
           <Button
             size="sm"
@@ -399,7 +414,7 @@ export function FactoryApprovalRules({
           </Button>
         )}
       </div>
-      {rules.length === 0 && <p>No approvals configured.</p>}
+      {rules.length === 0 && !preview && <p>No approvals configured.</p>}
       {rules.map((rule) => (
         <div
           key={rule.key}
@@ -413,7 +428,7 @@ export function FactoryApprovalRules({
               {timing[action(rule)]} · {signer(rule.key)}
             </p>
           </div>
-          {fingerprint && !preview && (
+          {fingerprint && (
             <div className="flex gap-1">
               <Button
                 size="sm"
@@ -425,7 +440,7 @@ export function FactoryApprovalRules({
               </Button>
               <Button
                 size="sm"
-                variant="ghost"
+                variant="outline"
                 className="text-destructive"
                 aria-label={`Delete ${rule.name}`}
                 onClick={() => open("delete", rule)}
@@ -444,35 +459,21 @@ export function FactoryApprovalRules({
           Create a ticket kind
         </Link>
       )}
-      {template && fingerprint && (
+      {preview && template && (
         <div className="space-y-3 border-t pt-3">
-          <Button
-            variant="link"
-            size="sm"
-            className="px-0"
-            onClick={() => {
-              save.reset();
-              setPreview(preview ? null : fingerprint);
-            }}
-            disabled={save.isPending}
-          >
-            {preview ? "Close preview" : "Preview Software development template"}
-          </Button>
-          {preview && preview !== fingerprint && (
+          {preview !== fingerprint && (
             <p role="alert">Settings changed. Close and reopen the preview to review additions.</p>
           )}
-          {preview && (
-            <div hidden={preview !== fingerprint}>
-              <SoftwareTemplate
-                work={work}
-                template={template}
-                remaining={remaining}
-                busy={save.isPending || preview !== fingerprint}
-                apply={(next) => save.mutate({ next, revision: preview })}
-              />
-              {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
-            </div>
-          )}
+          <div hidden={preview !== fingerprint}>
+            <SoftwareTemplate
+              work={work}
+              template={template}
+              remaining={remaining}
+              busy={save.isPending || preview !== fingerprint}
+              apply={(next) => save.mutate({ next, revision: preview })}
+            />
+            {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
+          </div>
         </div>
       )}
     </>

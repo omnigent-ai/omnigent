@@ -69,7 +69,7 @@ Only project owners can edit **Approvals**.
   to show it only or ask before starting or completing. All filters in a group
   must match. Any matching group is sufficient. **Save** writes one change and
   **Cancel** discards it. **Delete** requires confirmation and retains history.
-  The optional software development template has a separate preview.
+  Owners can preview the software development template when no approvals are configured.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
   Custom approvals belong to the project owner and survive edits until withdrawn.
   Landing guidance does not block Done or confer permission to merge.
