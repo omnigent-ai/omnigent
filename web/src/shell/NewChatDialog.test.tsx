@@ -15307,6 +15307,10 @@ describe("starter card project mode", () => {
       },
       expect.objectContaining({ isCurrent: expect.any(Function) }),
     );
+    // Mode and harness reach the helper only as launch settings, where it checks them.
+    const [{ config }] = factoryProject.create.mock.calls[0];
+    expect(config).not.toHaveProperty("permission_mode");
+    expect(config).not.toHaveProperty("harness");
     await act(async () => finish({ project: CREATED, factory: true, leadSessionId: "lead_1" }));
     expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
       leadSessionId: "lead_1",
