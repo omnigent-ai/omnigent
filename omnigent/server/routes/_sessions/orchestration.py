@@ -7075,7 +7075,10 @@ async def ensure_runner_connected(
     * host online, pinned runner still booting → wait the connect grace
       (``_HOST_BOUND_RUNNER_CONNECT_GRACE_S``, racing a ``host.runner_status``
       query) before treating it as dead, so a booting runner isn't orphaned
-      by an eager relaunch;
+      by an eager relaunch. While the host still reports it ``alive``, keep
+      waiting up to the acknowledged-relaunch budget (the same total as
+      message dispatch); a dead/unknown status or an exit report ends the
+      wait early;
     * host online, runner truly dead → ``_launch_runner_on_host`` + connect wait;
     * host tunnel gone but managed/resumable → ``_maybe_relaunch_managed_sandbox``
       / ``_maybe_wake_stale_resumable_managed_sandbox``.
