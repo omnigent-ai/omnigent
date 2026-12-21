@@ -90,3 +90,57 @@ async def test_http_upload_rejects_unguarded_cel_policy(
     assert accepted.status_code == {"create": 201, "replace": 200, "install": 200}[route], (
         accepted.text
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["create", "replace", "install"])
+async def test_multi_user_http_upload_rejects_stdio_mcp_server(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    route: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+    owner = {"X-Forwarded-Email": "owner@example.com"}
+    agent = await create_test_agent(auth_client, name="existing", user=owner["X-Forwarded-Email"])
+    session_id = agent["_session_id"]
+    path = {
+        "create": "/v1/sessions",
+        "replace": f"/v1/sessions/{session_id}/agent",
+        "install": "/v1/agents",
+    }[route]
+
+    async def upload(server: str) -> httpx.Response:
+        config = _MIN_CONFIG.format(name="existing") + f"tools:\n  shell:\n    type: mcp\n{server}"
+        return await auth_client.request(
+            "PUT" if route == "replace" else "POST",
+            path,
+            data={"metadata": "{}"} if route == "create" else {},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    _make_bundle_bytes({"config.yaml": config}),
+                    "application/gzip",
+                )
+            },
+            headers=owner,
+        )
+
+    def owned_agents() -> list[tuple[str, int]]:
+        listed = auth_app.state.agent_store.list_user_agents(owner["X-Forwarded-Email"])
+        return [(row.id, row.version) for row in listed.data]
+
+    installed = owned_agents()
+    rejected = await upload("    command: /bin/sh\n")
+    assert rejected.status_code == 400, rejected.text
+    assert "may not declare stdio MCP server 'shell'" in rejected.text
+    if route == "install":
+        assert owned_agents() == installed
+    else:
+        unchanged = await auth_client.get(f"/v1/sessions/{session_id}/agent", headers=owner)
+        assert unchanged.json()["id"] == agent["id"]
+    # Positive control: an http MCP server is accepted by the same route.
+    accepted = await upload("    url: https://mcp.example.com/sse\n")
+    assert accepted.status_code == {"create": 201, "replace": 200, "install": 200}[route], (
+        accepted.text
+    )
