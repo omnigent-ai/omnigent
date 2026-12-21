@@ -4464,7 +4464,7 @@ async def _settle_input_only_failure(
         }
     )
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [error_item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [error_item])
     except Exception:  # noqa: BLE001 — the input's message, if any, is already recorded
         _logger.exception(
             "Relay: could not persist an input-only failure for session=%s",
@@ -4660,7 +4660,7 @@ async def _settle_undelivered_native_input(
         replaces_pending_id=drained.stable_id,
     )
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [item])
     except Exception:  # noqa: BLE001 — the error item that follows still records the failure
         _logger.exception(
             "Relay: could not persist the undelivered native message for session=%s",
@@ -4732,7 +4732,7 @@ async def _commit_undelivered_input_content(
         )
         return
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [item])
     except Exception:  # noqa: BLE001 — the error item that follows still records the failure
         _logger.exception(
             "Relay: could not persist the undelivered native message for session=%s",
@@ -8422,7 +8422,8 @@ async def _persist_native_terminal_failure(
     """
     turn_id = generate_task_id()
     user_item = _build_new_item(body, turn_id, created_by=created_by)
-    persisted_items = await asyncio.to_thread(
+    # Joined: a cancelled send must not release its dispatch turn mid-write.
+    persisted_items = await to_thread_joined(
         conversation_store.append,
         session_id,
         [user_item],
@@ -8911,7 +8912,7 @@ async def _persist_session_event(
 
     turn_id = f"turn_{uuid.uuid4().hex}"
     item = _build_new_item(body, turn_id)
-    persisted_items = await asyncio.to_thread(
+    persisted_items = await to_thread_joined(
         conversation_store.append,
         session_id,
         [item],
@@ -9396,7 +9397,8 @@ async def _record_turn_actor(
 ) -> None:
     """Record the trusted author before forwarding; system inputs leave it alone."""
     if created_by is not None:
-        await asyncio.to_thread(
+        # Joined: a cancelled send must not release its dispatch turn mid-write.
+        await to_thread_joined(
             conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
         )
 
@@ -9459,7 +9461,8 @@ async def _forward_event_to_runner(
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
 
     async def persist_input() -> list[ConversationItem]:
-        persisted = await asyncio.to_thread(
+        # Joined: a cancelled send must not release its dispatch turn mid-write.
+        persisted = await to_thread_joined(
             conversation_store.append,
             session_id,
             [item],
@@ -9471,7 +9474,7 @@ async def _forward_event_to_runner(
         ):
             # An edited restored draft reusing a stable ID is a new message.
             replacement = _build_new_item(body, turn_id, created_by=created_by)
-            persisted = await asyncio.to_thread(
+            persisted = await to_thread_joined(
                 conversation_store.append, session_id, [replacement]
             )
         return persisted
