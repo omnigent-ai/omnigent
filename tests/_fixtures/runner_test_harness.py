@@ -16,13 +16,15 @@ each event as SSE, terminate on response.completed or response.failed.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from omnigent.llms.client import Client
 
@@ -106,16 +108,65 @@ async def _run_turn(
         )
 
 
+def _last_input_text(value: object) -> str:
+    """Find the last input text in the runner's flattened or nested history."""
+    if isinstance(value, dict):
+        if value.get("type") == "input_text":
+            return str(value.get("text", ""))
+        return _last_input_text(value.get("content"))
+    if isinstance(value, list):
+        return next((text for item in reversed(value) if (text := _last_input_text(item))), "")
+    return ""
+
+
 def create_app() -> FastAPI:
     """Harness FastAPI app — the entrypoint HarnessProcessManager spawns."""
     app = FastAPI(title="omnigent-runner-test-harness")
     llm_client = Client()
+    injections: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+
+    async def opener_events(body: dict[str, Any], conversation_id: str) -> AsyncIterator[bytes]:
+        response = {"id": f"resp_{uuid.uuid4().hex}", "model": "test", "status": "in_progress"}
+        yield _encode_sse("response.created", {"type": "response.created", "response": response})
+        yield _encode_sse(
+            "response.in_progress", {"type": "response.in_progress", "response": response}
+        )
+        if _last_input_text(body.get("content")) == "opening":
+            injection = await asyncio.wait_for(
+                injections.setdefault(conversation_id, asyncio.Queue()).get(),
+                timeout=15,
+            )
+            if _last_input_text(injection.get("content")) == "merged":
+                yield _encode_sse(
+                    "injection.consumed",
+                    {
+                        "type": "injection.consumed",
+                        "injection_id": injection["injection_id"],
+                    },
+                )
+            yield _encode_sse(
+                "response.in_progress", {"type": "response.in_progress", "response": response}
+            )
+        yield _encode_sse(
+            "response.completed",
+            {
+                "type": "response.completed",
+                "response": {**response, "status": "completed"},
+            },
+        )
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    def _start_turn(body: dict[str, Any]) -> Any:
+    def _start_turn(body: dict[str, Any], conversation_id: str) -> Any:
+        if body.get("model") == "test/turn-opener":
+            if body.get("injection_id"):
+                injections.setdefault(conversation_id, asyncio.Queue()).put_nowait(body)
+                return Response(status_code=204)
+            return StreamingResponse(
+                opener_events(body, conversation_id), media_type="text/event-stream"
+            )
         # Body shape comes from ``POST /v1/sessions/{id}/events``: the
         # runner wraps the synthesized request body as a
         # ``MessageEvent``, exposing ``content`` (and historically
@@ -150,6 +201,6 @@ def create_app() -> FastAPI:
 
     @app.post("/v1/sessions/{conversation_id}/events")
     async def post_session_events(conversation_id: str, request: Request) -> Any:
-        return _start_turn(await request.json())
+        return _start_turn(await request.json(), conversation_id)
 
     return app

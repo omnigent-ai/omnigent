@@ -7,6 +7,7 @@ import type { RefObject } from "react";
 interface Options {
   content: string;
   path: string;
+  conversationId?: string;
   /** True when the file query has settled (isSuccess). Used to defer the
    *  path-change remount until real content is available, avoiding an empty flash. */
   isSettled: boolean;
@@ -66,6 +67,7 @@ interface Result {
 export function useMarkdownEditorSync({
   content,
   path,
+  conversationId,
   isSettled,
   onDirtyChange,
   setContentRef,
@@ -89,6 +91,7 @@ export function useMarkdownEditorSync({
 
   const prevContentRef = useRef(content);
   const prevPathRef = useRef(path);
+  const prevConversationIdRef = useRef(conversationId);
   // Counts server content the query delivered, so a pre-write check can tell
   // whether a refresh landed while its GET was in flight.
   const serverVersionRef = useRef(0);
@@ -104,18 +107,21 @@ export function useMarkdownEditorSync({
     [onDirtyChange],
   );
 
-  // Path change → reset state and mark a pending remount.
-  // Don't remount immediately: content may still be "" while the new file loads.
+  // Path or session change → reset state. A path change within a session defers its remount
+  // (content may still be "" while the file loads); a session change already remounts by key.
   useEffect(() => {
-    if (prevPathRef.current === path) return;
+    const pathChanged = prevPathRef.current !== path;
+    const sessionChanged = prevConversationIdRef.current !== conversationId;
+    if (!pathChanged && !sessionChanged) return;
     prevPathRef.current = path;
+    prevConversationIdRef.current = conversationId;
     prevContentRef.current = content; // suppress the content-change effect below
     pendingContentRef.current = null;
     lastSavedRef.current = null;
     setHasExternalUpdate(false);
     setDirty(false);
-    pendingRemountRef.current = true;
-  }, [path, content, setDirty]);
+    pendingRemountRef.current = pathChanged && !sessionChanged;
+  }, [path, conversationId, content, setDirty]);
 
   // Execute the pending remount once the new file's query is settled.
   // Including `path` in deps ensures this fires on the same commit as the

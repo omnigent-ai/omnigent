@@ -3,6 +3,8 @@
 // app are kept as they are, and a store written by a newer version is never
 // overwritten.
 
+import { type ComparisonChoice, isWorkingCopyBaseIntent } from "@/lib/comparisonChoice";
+
 import type {
   ExplicitRange,
   LineRange,
@@ -11,6 +13,8 @@ import type {
   Visit,
   WorkspacePlace,
 } from "./workspacePlace";
+import { linkPathOrNull } from "./workspaceLink";
+import { type AppliedTabSettings, parseAppliedTabSettings } from "./workspaceTabSettings";
 import type {
   ClosedTab,
   TabBinding,
@@ -34,6 +38,8 @@ export interface WorkspaceTabsSessionState {
   timeline: Visit[];
   cursor: number;
   closed: ClosedTab[];
+  /** The Workspace settings the strip last took; missing on strips that never took them. */
+  tabSettings?: AppliedTabSettings;
 }
 
 interface StoredSession {
@@ -74,12 +80,33 @@ function parseRange(value: unknown): ExplicitRange | undefined {
   return nonEmptyString(value.head) ? { base: value.base, head: value.head } : { base: value.base };
 }
 
+function parseComparison(value: unknown): ComparisonChoice | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.kind === "saved") {
+    return typeof value.intent === "string" && isWorkingCopyBaseIntent(value.intent)
+      ? { kind: "saved", intent: value.intent }
+      : undefined;
+  }
+  if (value.kind !== "typed" || !nonEmptyString(value.base)) return undefined;
+  return {
+    kind: "typed",
+    base: value.base,
+    head: typeof value.head === "string" ? value.head : "",
+  };
+}
+
 const PULL_REQUEST_VIEWS: readonly PullRequestView[] = [
   "summary",
   "comments",
   "commits",
   "changes",
 ];
+
+/** A saved compared folder as its link reads it: absolute, or undefined when a link refuses it. */
+function savedComparisonRoot(value: unknown): string | undefined {
+  if (!nonEmptyString(value) || !value.startsWith("/")) return undefined;
+  return linkPathOrNull(value) ?? undefined;
+}
 
 /** The place in `value`, null for a malformed one, or "unknown" for a kind this app lacks. */
 export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
@@ -98,17 +125,23 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
         ...(path === undefined ? {} : optional("comment", comment)),
       };
-    case "changes":
+    case "changes": {
+      const comparison = parseComparison(value.comparison);
+      // A folder means nothing without the comparison its review showed.
+      const comparisonRoot = comparison ? savedComparisonRoot(value.comparisonRoot) : undefined;
       return {
         kind: "changes",
         ...optional("path", path),
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
         ...(path === undefined ? {} : optional("comment", comment)),
         ...optional("range", parseRange(value.range)),
+        ...optional("comparison", comparison),
+        ...optional("comparisonRoot", comparisonRoot),
         ...(path !== undefined && value.fileTab === true ? { fileTab: true as const } : {}),
       };
+    }
     case "pulls":
-      return { kind: "pulls" };
+      return value.chosen === true ? { kind: "pulls", chosen: true } : { kind: "pulls" };
     case "pull": {
       if (!nonEmptyString(value.url)) return null;
       const view = PULL_REQUEST_VIEWS.find((candidate) => candidate === value.view) ?? "summary";
@@ -120,6 +153,8 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         ...optional("commit", nonEmptyString(value.commit) ? value.commit : undefined),
         ...optional("path", path),
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
+        ...(value.list === true ? { list: true as const } : {}),
+        ...(value.app === true ? { app: true as const } : {}),
       };
     }
     case "terminal":
@@ -138,6 +173,8 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -159,6 +196,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.id)
         ? { kind: "chat", id: value.id, draftKey: value.draftKey }
         : { kind: "chat", draftKey: value.draftKey };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -173,6 +212,12 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
   const binding = value.binding === undefined ? undefined : parseBinding(value.binding);
   if (place === "unknown" || binding === "unknown") return { id: value.id, unknown: value };
   if (place === null || binding === null) return null;
+  // A space tab is bound to its space for life; one that isn't was saved wrong.
+  if (
+    (place.kind === "space" || binding?.kind === "space") &&
+    !(place.kind === "space" && binding?.kind === "space" && binding.id === place.id)
+  )
+    return null;
   const tab: WorkspaceTab = {
     id: value.id,
     place,
@@ -252,6 +297,8 @@ export function parseSessionState(value: unknown): WorkspaceTabsSessionState | n
     cursor,
     closed,
   };
+  const tabSettings = parseAppliedTabSettings(value.tabSettings);
+  if (tabSettings) state.tabSettings = tabSettings;
   return state;
 }
 
@@ -302,6 +349,7 @@ export function serializeSessionState(state: WorkspaceTabsSessionState): Record<
     timeline: state.timeline,
     cursor: state.cursor,
     closed: state.closed,
+    ...(state.tabSettings ? { tabSettings: state.tabSettings } : {}),
   };
 }
 

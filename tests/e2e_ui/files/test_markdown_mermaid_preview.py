@@ -18,7 +18,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_previewable_files_in_preview
+from tests.e2e_ui.conftest import switch_markdown_view_mode
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,11 +62,12 @@ def test_mermaid_fence_renders_as_preview_diagram(
 ) -> None:
     """Preview turns Mermaid fences into SVGs and preserves other code fences."""
     base_url, session_id = seeded_mermaid_markdown_session
-    open_previewable_files_in_preview(page)
     page.goto(f"{base_url}/c/{session_id}?file={_MARKDOWN_FILE_PATH}")
 
     file_viewer = page.locator('[data-testid="file-viewer"]:visible')
     expect(file_viewer).to_be_visible()
+    # Markdown opens in the rich editor on every visit; Preview is picked per visit.
+    switch_markdown_view_mode(page, file_viewer, "Preview")
 
     mermaid_preview = file_viewer.get_by_test_id("mermaid-preview")
     expect(mermaid_preview).to_be_visible(timeout=10_000)

@@ -111,7 +111,7 @@ def record_restore_observation(*, pane: str, surface: str | None) -> None:
 
 @_best_effort
 def record_restore_action(
-    action: Literal["escape", "shell_stash", "transcript_toggle"],
+    action: Literal["escape", "shell_stash", "scrolled_box_stash", "transcript_toggle"],
 ) -> None:
     trace = _prompt_delivery_trace.get()
     if trace is not None:
@@ -361,7 +361,12 @@ def start_attempt() -> None:
 
 @_best_effort
 def record_composer_not_cleared(
-    *, pane: str, rows: list[str] | None, framed: bool, rule_count: int
+    *,
+    pane: str,
+    rows: list[str] | None,
+    framed: bool,
+    rule_count: int,
+    frame_reader: Callable[[str], dict[str, int]],
 ) -> None:
     """Record the input box's shape when a leftover draft could not be cleared, without text."""
     lines = pane.splitlines()
@@ -378,6 +383,7 @@ def record_composer_not_cleared(
         composer_pane_rows=len(lines),
         composer_pane_max_columns=max((len(line) for line in lines), default=0),
     )
+    record_details(**frame_reader(pane))
 
 
 @_best_effort

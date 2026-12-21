@@ -14,11 +14,14 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 import pytest_asyncio
+import yaml
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.utils import builtin_agent_id
+from omnigent.planes.routes import iter_effective_routes, original_route
+from omnigent.runner.policy import RunnerToolPolicyGate
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import proactive_agent
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
@@ -43,6 +46,8 @@ from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxIte
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher
 
 _BUNDLE = Path(proactive_agent.__file__).parent.parent / "resources" / "proactive" / "bundle"
@@ -77,6 +82,21 @@ def test_request_timezone_keeps_a_valid_name() -> None:
     assert request_timezone("America/Los_Angeles") == "America/Los_Angeles"
 
 
+# The tool groups runners released before the spaces and files groups accept. The bundle is
+# served to those runners too, and they refuse a config naming any other group.
+_GROUPS_RELEASED_RUNNERS_ACCEPT = {
+    "user_inbox",
+    "browser",
+    "scheduled_tasks",
+    "comments",
+    "policies",
+    "agent_discovery",
+    "projects",
+    "journal",
+    "memory",
+}
+
+
 def test_bundle_opts_into_the_inbox_tools_only() -> None:
     spec = load(_BUNDLE)
 
@@ -84,7 +104,40 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     groups = dataclasses.asdict(spec.tool_groups)
     # A new framework group defaults to on, so the bundle must turn it off explicitly.
     assert groups.pop("user_inbox") is True
+    # Spaces stay on as a group for older runners' sake; a policy denies their tools instead.
+    assert groups.pop("spaces") is True
     assert not any(groups.values()), groups
+    raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
+    assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
+
+
+@pytest.mark.parametrize("tool", sorted(SPACE_TOOL_NAMES))
+@pytest.mark.asyncio
+async def test_bundle_denies_every_space_tool(tool: str) -> None:
+    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
+
+    verdict = await gate.evaluate_tool_call(tool, {})
+
+    assert verdict.action == "deny", verdict
+
+
+@pytest.mark.parametrize(
+    ("tool", "action"),
+    [
+        ("sys_files_upload", "deny"),
+        ("sys_files_list", "deny"),
+        ("sys_files_download", "deny"),
+        ("sys_session_list", "allow"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bundle_denies_the_session_file_tools(tool: str, action: str) -> None:
+    """The bundle's policies refuse the session file tools and nothing else here."""
+    gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
+
+    verdict = await gate.evaluate_tool_call(tool, {})
+
+    assert verdict.action == action, verdict
 
 
 def test_seeded_outside_the_seeded_agents_allowlist(
@@ -311,6 +364,9 @@ async def test_users_cannot_move_a_task_onto_the_proactive_agent(
 # Bodies that pass validation, so these routes reach their task lookup.
 _PROBE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}"): {"name": "renamed"},
+    ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription"): {
+        "mute_session_ids": ["a" * 32]
+    },
     ("PUT", "/v1/scheduled-tasks/{scheduled_task_id}/permissions"): {
         "user_id": "someone@example.com",
         "level": 1,
@@ -380,8 +436,9 @@ async def test_no_scheduled_task_route_reveals_the_proactive_task(
 
     routes = [
         route
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/v1/scheduled-tasks")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and route.path.startswith("/v1/scheduled-tasks")
     ]
     # Delete last, so a regression there cannot hide the other routes' results.
     probes = sorted(
@@ -468,10 +525,12 @@ async def test_slow_provisioning_does_not_hold_the_create(
 ) -> None:
     store: Any = client.app.state.scheduled_task_store  # type: ignore[attr-defined]
     release = threading.Event()
+    lookup_entered = threading.Event()
     real_get = store.get
 
     def slow_get(task_id: str) -> Any:
-        release.wait(timeout=10)
+        lookup_entered.set()
+        release.wait(timeout=budget(30))
         return real_get(task_id)
 
     monkeypatch.setattr(proactive_agent, "_PROVISION_TIMEOUT_S", 0.05)
@@ -480,18 +539,20 @@ async def test_slow_provisioning_does_not_hold_the_create(
     try:
         # Bounded well below the blocked lookup, so a create that waited on it fails here.
         resp = await asyncio.wait_for(
-            client.post("/v1/sessions", json={"agent_id": "f" * 32}), timeout=3
+            client.post("/v1/sessions", json={"agent_id": "f" * 32}), timeout=budget(10)
         )
         assert not release.is_set()
+    except TimeoutError:
+        pytest.fail("Session create did not return while provisioning was blocked")
     finally:
         release.set()
 
     # The create's own response is returned while provisioning still runs.
     assert resp.status_code == 404
-    for _ in range(100):
-        if real_get(proactive_task_id(None)) is not None:
-            break
-        await asyncio.sleep(0.02)
+    async with asyncio.timeout(budget(10)):
+        while real_get(proactive_task_id(None)) is None:
+            await asyncio.sleep(0.02)
+    assert lookup_entered.is_set()
     assert real_get(proactive_task_id(None)) is not None
 
 
