@@ -119,18 +119,40 @@ describe("HarnessLoginsSettingsGroup", () => {
       target: { value: "claude-access" },
     });
     // Claude expiresAt pasted as-is: epoch milliseconds.
-    fireEvent.change(expiry, { target: { value: "1797584400000" } });
+    fireEvent.change(expiry, { target: { value: "1893456000000" } });
     fireEvent.click(screen.getByTestId("harness-login-claude-connect"));
     await waitFor(() =>
       expect(api.connect).toHaveBeenCalledWith("claude", {
         access_token: "claude-access",
-        expires_at: 1797584400,
+        expires_at: 1893456000,
       }),
     );
     // ISO text parses too; garbage shows an inline error and blocks submit.
-    expect(parsePastedExpiry("2026-12-18T09:00:00Z")).toBe(1797584400);
+    expect(parsePastedExpiry("2030-01-01T00:00:00Z")).toBe(1893456000);
     expect(parsePastedExpiry("2026-12-18 09:00:00")).not.toBeNull();
     expect(parsePastedExpiry("next Tuesday-ish")).toBeNull();
+  });
+
+  it("shows expiring and revoked states from connection_status", async () => {
+    api.statuses = {
+      claude: status({
+        connected: true,
+        status: "connected",
+        connection_status: "expiring",
+        expires_at: Date.now() / 1000 + 600,
+      }),
+      copilot: status({
+        connected: true,
+        status: "revoked",
+        connection_status: "revoked",
+        status_reason: "revoked",
+      }),
+    };
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByText(/Expiring soon/)).toBeTruthy();
+    expect(screen.getByText(/Revoked — reconnect/)).toBeTruthy();
+    expect(screen.getByTestId("harness-login-claude-connect")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-copilot-connect")).toBeTruthy();
   });
 
   it("shows needs-relogin for an expired connection and disconnects", async () => {
@@ -216,6 +238,16 @@ describe("HarnessLoginsSettingsGroup", () => {
     expect(screen.getByTestId("harness-login-codex-access_token")).toBeTruthy();
     fireEvent.click(toggle);
     expect(screen.queryByTestId("harness-login-codex-access_token")).toBeNull();
+  });
+
+  it("shows manual fields plus operator hint when broker is unavailable", async () => {
+    api.statuses = { copilot: status({ provider: "copilot" }) };
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByTestId("harness-login-copilot-access_token")).toBeTruthy();
+    expect(screen.queryByTestId("harness-login-copilot-signin")).toBeNull();
+    expect(screen.queryByTestId("harness-login-copilot-manual-toggle")).toBeNull();
+    const hint = screen.getByTestId("harness-login-copilot-broker-hint");
+    expect(hint.textContent).toContain("OMNIGENT_HARNESS_LOGIN_BROKER");
   });
 
   it("device flow shows prominent code with copy button and cancel works", async () => {

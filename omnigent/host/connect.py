@@ -1054,6 +1054,9 @@ _BASE_HARNESS_CREDENTIAL_ENV_VARS: frozenset[str] = frozenset(
         "AWS_BEARER_TOKEN_BEDROCK",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CODEX_ACCESS_TOKEN",
+        # Per-user Copilot login materialized by the host broker wiring;
+        # COPILOT_GITHUB_TOKEN only, never GH_TOKEN/GITHUB_TOKEN.
+        "COPILOT_GITHUB_TOKEN",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "GEMINI_API_KEY",

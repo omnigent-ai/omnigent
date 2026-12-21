@@ -9,22 +9,41 @@ launch token the server injected (:data:`HOST_TOKEN_ENV_VAR`). A person's
 own host has no launch token, so this is a no-op there and local CLI logins
 are untouched (the server stores nothing for them).
 
-This core ships the harness-agnostic machinery: fetching the owner's
-access token from the generic host credential broker
-(:mod:`omnigent.server.routes.host_credentials`, ``provider=<cli>``) with
-retry/definitive-failure distinction, the broker-coordinates sidecar,
-family-routing/lock checks against the rendered host config, atomic
-writes, and the background re-vend loop. Per-harness installers register
-in :data:`HARNESS_LOGIN_CLIS` / :data:`_CLI_FAMILY` and in
-:func:`configure_host_harness_logins`; with none registered this is a
-no-op. A harness is materialized only when the host config's family
-default does not route that family elsewhere.
+For each harness the owner connected in Settings, the access token is
+fetched from the generic host credential broker
+(:mod:`omnigent.server.routes.host_credentials`, ``provider=<cli>``) and
+materialized in the form that harness reads:
+
+- **Codex**: ``CODEX_ACCESS_TOKEN`` in the host environment only (forwarded
+  to runners by the harness-credential allowlist).
+- **Copilot**: ``COPILOT_GITHUB_TOKEN`` in the host environment only —
+  never ``GH_TOKEN`` / ``GITHUB_TOKEN``, which unrelated tools would pick
+  up as a general GitHub credential.
+- **Antigravity**: an access-token-only
+  ``~/.gemini/antigravity-cli/antigravity-oauth-token`` (0600). The broker
+  never vends a refresh token, so none is written; a background re-vend
+  rewrites the file before expiry.
+- **Claude Code**: no token at rest. A broker-backed ``apiKeyHelper`` is
+  merged into the user ``settings.json``; Claude Code re-runs it per its
+  helper TTL and the helper fetches a fresh access token from the broker
+  on demand (the same shape as the Databricks gateway helper). The
+  file-descriptor variant (``CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR``)
+  is not used: nothing in the launch chain holds a pipe open across the
+  host → runner → Claude spawn, so there is no fd to hand over.
+
+A harness is materialized only when the host config's family default does
+not route that family elsewhere: when the rendered per-owner config locks
+a family to the deployment provider (or defaults it to a gateway), the
+owner's login for that family is left unmaterialized so it cannot hijack
+the locked route. Copilot serves no family and always materializes.
 
 Best-effort throughout: a broker fault, an unconnected harness, or an
 unwritable home leaves ambient configuration untouched and never blocks
-host startup. Environment variables are only ever set, never cleared,
-because an ambient deployment token is the operator's fallback, not ours
-to remove.
+host startup. A definitive "not connected" (disconnect) removes material
+this module previously installed (Claude helper, agy token file) so
+vending stops at the next host launch; environment variables are only
+ever set, never cleared, because an ambient deployment token is the
+operator's fallback, not ours to remove.
 """
 
 from __future__ import annotations
@@ -55,13 +74,14 @@ from omnigent.telemetry.request_headers import client_identity_headers
 _logger = logging.getLogger(__name__)
 
 #: Harness CLIs with per-user logins, in materialization order.
-HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex", "claude", "antigravity")
+HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex", "claude", "antigravity", "copilot")
 
 #: Model family each CLI serves; Copilot serves none (never a default).
 _CLI_FAMILY: dict[str, str | None] = {
     "codex": "openai",
     "claude": "anthropic",
     "antigravity": "gemini",
+    "copilot": None,
 }
 
 _TIMEOUT_S = 15.0
@@ -382,6 +402,10 @@ def configure_host_harness_logins(
         if cli == "codex":
             env["CODEX_ACCESS_TOKEN"] = token
             installed = True
+        elif cli == "copilot":
+            # COPILOT_GITHUB_TOKEN only — never GH_TOKEN/GITHUB_TOKEN.
+            env["COPILOT_GITHUB_TOKEN"] = token
+            installed = True
         elif cli == "antigravity":
             fingerprint = _install_agy_token(resolved_home, token, expires_at)
             if fingerprint is not None:
@@ -423,11 +447,12 @@ def start_host_harness_login_refresh(
 ) -> threading.Thread | None:
     """Keep materialized logins fresh over a long-lived host.
 
-    Re-runs :func:`configure_host_harness_logins` before the earliest
-    materialized token expires, so runners spawned later inherit a
-    current token (already-running harnesses keep the token they started
-    with). No-op without a launch token or when the interval override is
-    non-positive.
+    Claude re-vends itself through the apiKeyHelper; this thread covers
+    the static forms — the agy token file is rewritten before expiry and
+    the Codex/Copilot env vars are refreshed in the host environment so
+    runners spawned later inherit a current token (already-running
+    harnesses keep the token they started with). No-op without a launch
+    token or when the interval override is non-positive.
 
     :returns: The started daemon thread, or ``None`` when disabled.
     """
@@ -461,9 +486,9 @@ def main(argv: list[str] | None = None) -> int:
     """Print the owner's current access token for one harness, via the broker.
 
     Invoked as ``python3 -m omnigent.host.harness_login_credential token
-    <cli> --coords <sidecar>`` by a harness helper that re-fetches on
-    demand. Prints nothing (auth fails cleanly) when the sidecar is absent
-    or the broker declines — e.g. after disconnect.
+    claude --coords <sidecar>`` by Claude Code's ``apiKeyHelper``. Prints
+    nothing (auth fails cleanly) when the sidecar is absent or the broker
+    declines — e.g. after disconnect.
     """
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("operation", nargs="?", default="token")

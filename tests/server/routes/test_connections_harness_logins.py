@@ -231,6 +231,21 @@ def test_antigravity_and_copilot_shapes(db_uri: str) -> None:
     assert vend.json()["token"] == "agy-access"
     assert "agy-refresh" not in vend.text
 
+    copilot_config = HarnessLoginConfig(cli="copilot")
+    client2, _store2 = _app(db_uri, copilot_config)
+    ok = client2.post(
+        "/v1/connections/copilot/connect",
+        json={"credential": {"access_token": "github_pat_example"}},
+        headers=_ALICE,
+    )
+    assert ok.status_code == 200
+    broad = client2.post(
+        "/v1/connections/copilot/connect",
+        json={"credential": {"access_token": "ghp_example"}},
+        headers=_ALICE,
+    )
+    assert broad.status_code == 422
+
 
 def test_flat_field_connect_claude_and_antigravity(db_uri: str) -> None:
     """Settings form shape: only necessary fields, no JSON blob."""
@@ -401,6 +416,16 @@ def _harness_cases() -> list[_HarnessCase]:
                 "token": {**agy_token, "expiry": _iso(-3600)},
                 "auth_method": "gcp",
             },
+        ),
+        _HarnessCase(
+            cli="copilot",
+            allowlists={"allowed_organizations": ("example-org",)},
+            attested_tenant={"organization": "example-org"},
+            access_token="github_pat_example",
+            secret_material="github_pat_example",
+            good_credential={"access_token": "github_pat_example"},
+            personal_credential={"access_token": "ghp_broad_classic_token"},
+            expired_credential=None,
         ),
     ]
 

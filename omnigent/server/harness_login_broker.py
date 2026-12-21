@@ -1,48 +1,65 @@
-"""Privilege-separated login broker for per-user harness logins (core).
+"""Privilege-separated login broker for per-user harness logins.
 
 The broker runs the vendor login flows a shared server cannot run in its
-own process and returns the harvested credential to the server, which
-encrypts and stores it; the broker itself holds **no database
-credentials, no KMS decrypt rights, and no server secrets**. In deployment
-it runs as its own process (``python -m
-omnigent.server.harness_login_broker worker``, spawned by
-:class:`SubprocessBrokerClient` with a scrubbed environment, or as a
-separate container speaking the same JSON-lines protocol), so a broker
-compromise exposes only in-flight attempts, never stored logins. Own-host
-local logins are untouched; this is generic shared-server machinery, not
-sandbox-specific.
+own process: ``agy login --no-browser`` and ``claude auth login --sso``
+(paste-code), Codex device-code via ``codex app-server``, and the GitHub
+device flow for Copilot (operator GitHub App user tokens, ``ghu_…``).
+It returns the harvested credential to the server, which encrypts and
+stores it; the broker itself holds **no database credentials, no KMS
+decrypt rights, and no server secrets**. In deployment it runs as its own
+process (``python -m omnigent.server.harness_login_broker worker``,
+spawned by :class:`SubprocessBrokerClient` with a scrubbed environment,
+or as a separate container speaking the same JSON-lines protocol), so a
+broker compromise exposes only in-flight attempts, never stored logins.
+Own-host local logins are untouched; this is generic shared-server
+machinery, not sandbox-specific.
 
-This core ships the harness-agnostic machinery only: pinned-CLI
-verification, the CONNECT-only egress allowlist proxy, the subprocess /
-bubblewrap runner, the attempt lifecycle (TTL, one active attempt per
-user, rate-limited starts, code accepted exactly once, isolated HOME
-wiped on every terminal path), identity checking, redaction, and the
-worker/client protocol. Per-harness flows register in
-:data:`FLOW_KINDS` / :data:`EGRESS_HOSTS` / :data:`_CLI_ARGV` /
-:data:`_CREDENTIAL_FILES` and in the start/harvest/materialize dispatch;
-with none registered, no flow is offered. Refresh-by-CLI
-(:meth:`LoginBroker.refresh`) is the seam the server-side refresher plugs
-into under its per-connection lease: materialize into a fresh isolated
-HOME, run the official CLI command that triggers refresh, harvest, wipe
-— the broker never implements vendor OAuth itself and never extracts
-client secrets embedded in vendor binaries. Failure raises
-:class:`BrokerError` (needs-relogin); it never returns a partial
-credential.
+Per attempt:
+
+- Pinned, checksum-verified CLI binary (operator config; unpinned CLIs
+  are not offered, a checksum mismatch fails closed). Auto-update off.
+- Isolated tmpfs HOME (0700, wiped on every terminal path). On Linux the
+  CLI runs under bubblewrap (reusing
+  :class:`omnigent.inner.bwrap_sandbox.BwrapSandboxBackend`): mount/PID
+  namespaces, read-only system view, no host HOME, ``--unshare-net``.
+- Egress only to the vendor's auth hosts, via a CONNECT-only allowlist
+  proxy (TLS stays end-to-end to the vendor; no MITM). Inside bwrap a
+  relay bridges loopback to the proxy's Unix socket; without bwrap the
+  proxy is loopback TCP and enforcement is soft (the pinned CLI could
+  dial directly) — ``isolation="none"`` is a dev/non-Linux mode.
+- 5-minute TTL, one active attempt per user, rate-limited starts, the
+  authorization code is accepted exactly once, and the harvested
+  identity is attested (see
+  :mod:`omnigent.server.harness_login_verifiers`) and checked against
+  the expected Omnigent user before anything is returned. Mismatch =
+  reject and wipe. CLI output is never logged verbatim; anything logged
+  passes through :func:`redact_sensitive`.
+
+Refresh seam for the server-side refresher (lease/fencing lives there,
+not here): :meth:`LoginBroker.refresh` /
+:meth:`SubprocessBrokerClient.refresh` take the stored credential payload
+and return the possibly-rotated payload plus attested tenant, by
+materializing the credential into a fresh isolated HOME and running the
+official CLI command that triggers refresh — the broker never implements
+vendor OAuth itself and never extracts client secrets embedded in vendor
+binaries. Failure raises :class:`BrokerError` (needs-relogin); it never
+returns a partial credential.
 
 Configuration (environment):
 
 - ``OMNIGENT_HARNESS_LOGIN_BROKER=1`` enables broker flows.
-- ``OMNIGENT_HARNESS_LOGIN_BROKER_CLIS`` JSON pinning CLIs by path +
-  checksum; unpinned CLIs are not offered, a checksum mismatch fails
-  closed.
+- ``OMNIGENT_HARNESS_LOGIN_BROKER_CLIS`` JSON pinning CLIs, e.g.
+  ``{"claude": {"path": "/opt/clis/claude", "sha256": "…", "version": "…"},
+  "antigravity": {"path": "/opt/clis/agy", "sha512": "…"}}``.
 - ``OMNIGENT_HARNESS_LOGIN_BROKER_ISOLATION=bwrap|none`` (default:
-  ``bwrap`` on Linux, ``none`` elsewhere). Without bwrap the egress proxy
-  is loopback TCP and enforcement is soft — ``isolation="none"`` is a
-  dev/non-Linux mode.
+  ``bwrap`` on Linux, ``none`` elsewhere).
+- Copilot device flow uses ``OMNIGENT_COPILOT_GITHUB_CLIENT_ID``, falling
+  back to the operator GitHub App's ``OMNIGENT_GITHUB_APP_CLIENT_ID``.
+  No client secret is needed for the device flow.
 - ``OMNIGENT_HARNESS_LOGIN_BROKER_UPSTREAM_PROXY`` optionally chains the
-  egress allowlist proxy through a corporate HTTP proxy for deployments
-  without direct egress. The allowlist still applies; only the dial path
-  changes.
+  egress allowlist proxy through a corporate HTTP proxy
+  (``http://user:pass@proxy:3128``) for deployments without direct
+  egress. The allowlist still applies; only the dial path changes.
 """
 
 from __future__ import annotations
@@ -90,6 +107,7 @@ FLOW_KINDS: dict[str, str] = {
     "antigravity": "paste_code",
     "claude": "paste_code",
     "codex": "device",
+    "copilot": "device",
 }
 
 #: The only hosts a login CLI may reach (port 443, CONNECT only).
@@ -103,6 +121,7 @@ EGRESS_HOSTS: dict[str, tuple[str, ...]] = {
     ),
     "claude": ("claude.ai", "platform.claude.com", "api.anthropic.com"),
     "codex": ("auth.openai.com", "chatgpt.com", "api.openai.com"),
+    "copilot": ("github.com", "api.github.com"),
 }
 
 _CLI_ARGV: dict[str, tuple[str, ...]] = {
@@ -181,6 +200,7 @@ class BrokerConfig:
 
     pins: Mapping[str, CliPin] = field(default_factory=dict)
     isolation: str = "bwrap"  # "bwrap" | "none"
+    copilot_client_id: str | None = None
     upstream_proxy: str | None = None  # corporate proxy URL for egress chaining
     attempt_ttl_s: float = ATTEMPT_TTL_S
     rate_limit_starts: int = _RATE_LIMIT_STARTS
@@ -219,12 +239,18 @@ class BrokerConfig:
         isolation = env.get("OMNIGENT_HARNESS_LOGIN_BROKER_ISOLATION", "").strip().lower()
         if isolation not in {"bwrap", "none"}:
             isolation = "bwrap" if sys.platform.startswith("linux") else "none"
+        client_id = (
+            env.get("OMNIGENT_COPILOT_GITHUB_CLIENT_ID", "").strip()
+            or env.get("OMNIGENT_GITHUB_APP_CLIENT_ID", "").strip()
+            or None
+        )
         upstream_proxy = (
             env.get("OMNIGENT_HARNESS_LOGIN_BROKER_UPSTREAM_PROXY", "").strip() or None
         )
         return cls(
             pins=pins,
             isolation=isolation,
+            copilot_client_id=client_id,
             upstream_proxy=upstream_proxy,
         )
 
@@ -236,11 +262,14 @@ class BrokerConfig:
         button will work, not merely that a pin was configured.
         (Checksum verification still happens per attempt, fail-closed.)
         """
-        return {
+        flows = {
             cli: FLOW_KINDS[cli]
             for cli, pin in self.pins.items()
             if cli in FLOW_KINDS and os.access(pin.path, os.X_OK) and Path(pin.path).is_file()
         }
+        if self.copilot_client_id:
+            flows["copilot"] = FLOW_KINDS["copilot"]
+        return flows
 
 
 def scrubbed_worker_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -252,12 +281,18 @@ def scrubbed_worker_env(environ: Mapping[str, str] | None = None) -> dict[str, s
     """
     env = os.environ if environ is None else environ
     allowed_exact = {"PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "TZ"}
-    allowed_prefixes = ("OMNIGENT_HARNESS_LOGIN_BROKER",)
+    allowed_prefixes = ("OMNIGENT_HARNESS_LOGIN_BROKER", "OMNIGENT_COPILOT_GITHUB_CLIENT_ID")
     scrubbed = {
         key: value
         for key, value in env.items()
         if key in allowed_exact or key.startswith(allowed_prefixes)
     }
+    # The worker resolves the Copilot client id itself; pass the GitHub
+    # App client id (an identifier, not a secret) when it is the source.
+    if "OMNIGENT_COPILOT_GITHUB_CLIENT_ID" not in scrubbed and env.get(
+        "OMNIGENT_GITHUB_APP_CLIENT_ID"
+    ):
+        scrubbed["OMNIGENT_COPILOT_GITHUB_CLIENT_ID"] = env["OMNIGENT_GITHUB_APP_CLIENT_ID"]
     scrubbed.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     return scrubbed
 
@@ -785,11 +820,11 @@ class LoginBroker:
     """Attempt engine. Runs in the worker process; tests drive it directly
     with a labelled fake runner / fake vendor transport.
 
-    :param config: Pins, isolation, limits.
+    :param config: Pins, isolation, Copilot client id, limits.
     :param runner: Process runner seam (default: real subprocesses).
     :param verifier: Tenant verifier (default: vendor-API verifier).
-    :param transport: Injectable httpx transport for verifier calls in
-        tests.
+    :param transport: Injectable httpx transport for Copilot device flow
+        and verifier calls in tests.
     :param clock: Monotonic clock, injectable for TTL/rate-limit tests.
     """
 
@@ -854,7 +889,9 @@ class LoginBroker:
         )
         self._attempts[attempt.attempt_id] = attempt
         try:
-            if cli == "codex":
+            if cli == "copilot":
+                await self._start_copilot(attempt)
+            elif cli == "codex":
                 await self._start_codex(attempt)
             else:
                 await self._start_paste_code(attempt)
@@ -935,6 +972,8 @@ class LoginBroker:
         )
         home.chmod(0o700)
         try:
+            if cli == "copilot":
+                return await self._refresh_copilot(credential)
             pin = self._verified_pin(cli)
             self._materialize(cli, home, credential)
             env = _cli_env(cli, home, pin)
@@ -1031,6 +1070,37 @@ class LoginBroker:
             self._complete_codex_attempt(attempt, rpc, str(login_id))
         )
 
+    async def _start_copilot(self, attempt: _Attempt) -> None:
+        client_id = self._config.copilot_client_id
+        if not client_id:
+            raise BrokerError("no GitHub App client id configured for Copilot login")
+        async with httpx.AsyncClient(timeout=15, transport=self._transport) as client:
+            response = await client.post(
+                "https://github.com/login/device/code",
+                data={"client_id": client_id},
+                headers={"Accept": "application/json"},
+            )
+        if response.status_code != 200:
+            raise BrokerError("GitHub device flow could not be started")
+        payload = response.json()
+        device_code = payload.get("device_code")
+        user_code = payload.get("user_code")
+        verification_url = payload.get("verification_uri") or "https://github.com/login/device"
+        if not isinstance(device_code, str) or not isinstance(user_code, str):
+            raise BrokerError("GitHub returned incomplete device login details")
+        interval = payload.get("interval")
+        attempt.verification_url = str(verification_url)
+        attempt.user_code = user_code
+        attempt.state = "awaiting_device"
+        attempt.task = asyncio.create_task(
+            self._complete_copilot_attempt(
+                attempt,
+                client_id=client_id,
+                device_code=device_code,
+                interval_s=float(interval) if isinstance(interval, (int, float)) else 5.0,
+            )
+        )
+
     # -- completion ---------------------------------------------------------
 
     async def _complete_cli_attempt(self, attempt: _Attempt) -> None:
@@ -1081,6 +1151,83 @@ class LoginBroker:
             if attempt.process is not None:
                 await attempt.process.terminate()
             _wipe_home(attempt.home)
+
+    async def _complete_copilot_attempt(
+        self, attempt: _Attempt, *, client_id: str, device_code: str, interval_s: float
+    ) -> None:
+        try:
+            deadline = self._clock() + _COMPLETION_TIMEOUT_S
+            interval = max(interval_s, 0.1)  # server-dictated; slow_down backs off
+            while self._clock() < deadline:
+                await asyncio.sleep(interval)
+                async with httpx.AsyncClient(timeout=15, transport=self._transport) as client:
+                    response = await client.post(
+                        "https://github.com/login/oauth/access_token",
+                        data={
+                            "client_id": client_id,
+                            "device_code": device_code,
+                            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                        },
+                        headers={"Accept": "application/json"},
+                    )
+                payload = response.json() if response.status_code == 200 else {}
+                if isinstance(payload.get("access_token"), str):
+                    credential = self._copilot_credential(payload)
+                    tenant = await self._verifier("copilot", credential) or {}
+                    harvested = {
+                        "credential": credential,
+                        "tenant": tenant,
+                        "email": tenant.get("email"),
+                    }
+                    self._check_identity(attempt, harvested)
+                    attempt.result = harvested
+                    attempt.state = "completed"
+                    return
+                error = payload.get("error")
+                if error == "slow_down":
+                    interval += 5
+                elif error in {"access_denied", "expired_token", "incorrect_device_code"}:
+                    raise BrokerError("GitHub device login was denied or expired")
+                elif error != "authorization_pending":
+                    raise BrokerError("GitHub device login failed")
+            raise BrokerError("GitHub device login timed out")
+        except Exception as exc:  # noqa: BLE001
+            attempt.error = str(exc) if isinstance(exc, BrokerError) else "login failed; try again"
+            attempt.state = "failed"
+        finally:
+            _wipe_home(attempt.home)
+
+    @staticmethod
+    def _copilot_credential(payload: Mapping[str, Any]) -> dict[str, Any]:
+        credential: dict[str, Any] = {"access_token": payload["access_token"]}
+        if isinstance(payload.get("refresh_token"), str):
+            credential["refresh_token"] = payload["refresh_token"]
+        expires_in = payload.get("expires_in")
+        if isinstance(expires_in, (int, float)):
+            credential["expires_at"] = time.time() + float(expires_in)
+        return credential
+
+    async def _refresh_copilot(self, credential: Mapping[str, Any]) -> dict[str, Any]:
+        client_id = self._config.copilot_client_id
+        refresh_token = credential.get("refresh_token")
+        if not client_id or not isinstance(refresh_token, str) or not refresh_token:
+            raise BrokerError("copilot refresh requires a refresh token; reconnect required")
+        async with httpx.AsyncClient(timeout=15, transport=self._transport) as client:
+            response = await client.post(
+                "https://github.com/login/oauth/access_token",
+                data={
+                    "client_id": client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+                headers={"Accept": "application/json"},
+            )
+        payload = response.json() if response.status_code == 200 else {}
+        if not isinstance(payload.get("access_token"), str):
+            raise BrokerError("copilot refresh failed; reconnect required")
+        refreshed = self._copilot_credential(payload)
+        tenant = await self._verifier("copilot", refreshed) or {}
+        return {"credential": refreshed, "tenant": tenant, "email": tenant.get("email")}
 
     # -- harvest / identity ---------------------------------------------------
 

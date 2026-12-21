@@ -1,7 +1,7 @@
 # Per-user harness logins (operator guide)
 
 On a shared server, each user connects their own enterprise harness
-logins once in
+logins (Codex, Claude Code, Antigravity, GitHub Copilot) once in
 **Settings → Harnesses**. Logins are stored encrypted per user in the
 credential store (KMS or Vault Transit), refreshed server-side, and
 vended access-token-only to server-launched sessions (managed sandbox,
@@ -33,6 +33,10 @@ providers:
     cli: antigravity
     default: gemini
     allowed_domains: ["example.com"]
+  copilot-enterprise:
+    kind: subscription
+    cli: copilot
+    allowed_organizations: ["example-org"]
 ```
 
 The credential store needs an encryption key
@@ -53,7 +57,10 @@ manually in Settings → Harnesses.
 ## 2. Enable one-click sign-in (login broker)
 
 The login broker runs the vendor OAuth flows server-side so users just
-click **Sign in with …** instead of pasting credentials. It runs as a
+click **Sign in with …**: device-code flows for Codex and Copilot
+(enter a short code on the vendor page, nothing pasted back), and
+paste-code flows for Claude Code and Antigravity (sign in on the vendor
+page, paste the authorization code back). It runs as a
 privilege-separated worker with no database credentials, no KMS decrypt
 rights, and no server secrets; vendor CLIs run pinned and
 checksum-verified in an isolated HOME with egress only to vendor auth
@@ -63,15 +70,17 @@ Enable it in the server environment:
 
 ```sh
 OMNIGENT_HARNESS_LOGIN_BROKER=1
-# Pin the vendor CLIs the broker may run (path + checksum; per-harness
-# entries are added by each harness's section below). A harness whose pin
-# is missing, not executable, or fails checksum verification is not
-# offered for one-click sign-in.
+# Pin the vendor CLIs the broker may run (path + checksum). A harness
+# whose pin is missing, not executable, or fails checksum verification
+# is not offered for one-click sign-in.
 OMNIGENT_HARNESS_LOGIN_BROKER_CLIS='{
   "claude":      {"path": "/opt/clis/claude", "sha256": "<hex>"},
   "codex":       {"path": "/opt/clis/codex",  "sha256": "<hex>"},
   "antigravity": {"path": "/opt/clis/agy",    "sha512": "<hex>"}
 }'
+# Copilot needs no CLI: set your GitHub App client id for the device
+# flow (falls back to OMNIGENT_GITHUB_APP_CLIENT_ID).
+OMNIGENT_COPILOT_GITHUB_CLIENT_ID="<github-app-client-id>"
 # Optional: bwrap (default on Linux) or none (dev / non-Linux).
 OMNIGENT_HARNESS_LOGIN_BROKER_ISOLATION=bwrap
 # Optional: chain egress through a corporate proxy (no direct egress).

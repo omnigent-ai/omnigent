@@ -1,7 +1,6 @@
 /**
  * Client for per-user harness-login connections
- * (``/v1/connections/{cli}/*``; per-harness CLIs register below as their
- * layers land — the core registers none).
+ * (``/v1/connections/{cli}/*`` for codex/claude/antigravity/copilot).
  *
  * A user connects their enterprise harness login once; the server stores
  * it encrypted and vends access tokens to their managed sandboxes. The
@@ -12,9 +11,9 @@
 
 import { authenticatedFetch } from "./identity";
 
-export type HarnessLoginCli = "codex" | "claude" | "antigravity";
+export type HarnessLoginCli = "codex" | "claude" | "antigravity" | "copilot";
 
-export const HARNESS_LOGIN_CLIS: HarnessLoginCli[] = ["codex", "claude", "antigravity"];
+export const HARNESS_LOGIN_CLIS: HarnessLoginCli[] = ["codex", "claude", "antigravity", "copilot"];
 
 /** Shape of ``GET /v1/connections/{cli}/status``. */
 export interface HarnessLoginStatus {

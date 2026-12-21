@@ -1,4 +1,4 @@
-"""Tenant verifiers for per-user harness logins (core shell).
+"""Tenant verifiers for per-user harness logins.
 
 Plug into the ``verifier`` seam of
 :class:`~omnigent.server.harness_logins.HarnessLoginConfig`:
@@ -9,10 +9,34 @@ org, account email); it never logs or returns token material. Any vendor
 error, unexpected shape, or missing identity returns ``None`` so the
 enterprise allowlist check fails closed.
 
-This core ships the dispatch shell only: no per-harness verifier is
-registered yet, so every call returns ``None`` (fail closed). Each harness
-layer adds its vendor-shape parser and ``_verify_*`` method here, with the
-shape-honesty notes for that vendor.
+Vendor-shape honesty (no enterprise accounts were available to verify
+against live tenants; shapes below are documented or observed in this
+repo, and every parser is tolerant of extra/missing fields):
+
+- Claude: ``claude auth status --json`` (observed in
+  ``omnigent/onboarding/harness_accounts.py``: ``loggedIn``, ``authMethod``,
+  ``email``, ``organization``/``org``, ``subscriptionType``). The status
+  payload may carry an organization *name* rather than the UUID an
+  ``allowed_organization_ids`` allowlist names; only id-shaped fields
+  (``organizationId``/``orgId``/nested ``id``/``uuid``) attest
+  ``organization_id``. The paste/import path instead calls the OAuth
+  profile endpoint the CLI itself uses
+  (``GET https://api.anthropic.com/api/oauth/profile``); that shape
+  (``account.email``, ``organization.uuid``) is community-observed, not
+  vendor-documented, so failures fail closed.
+- Antigravity: Google ``tokeninfo`` (documented: ``email``, ``hd``,
+  ``scope``, ``expires_in``) plus ``loadCodeAssist`` on
+  ``cloudcode-pa.googleapis.com`` (shape observed in Gemini CLI:
+  ``cloudaicompanionProject``, ``currentTier.id``). ``hd`` is present only
+  for Workspace accounts, which is exactly the enterprise signal.
+- Copilot: ``GET https://api.github.com/copilot_internal/user`` is the
+  undocumented endpoint editor integrations use; it reports
+  ``copilot_plan`` and the seat-assigning organizations
+  (``organization_login_list``). Shape may drift; when no organization is
+  attested the allowlist check fails closed rather than guessing.
+- Codex: tenant identity is already in the access-token JWT claims (see
+  ``harness_logins._parse_codex``); the verifier only adds the email claim
+  when present.
 """
 
 from __future__ import annotations
@@ -32,6 +56,8 @@ _HTTP_TIMEOUT_S = 15.0
 _CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 _GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 _LOAD_CODE_ASSIST_URL = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+_GITHUB_COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
+_GITHUB_USER_URL = "https://api.github.com/user"
 
 #: Claude plans that are personal, mirroring the payload-level check.
 _CLAUDE_PERSONAL_PLANS = frozenset({"free", "pro", "max"})
@@ -149,6 +175,35 @@ def parse_load_code_assist(payload: Mapping[str, Any]) -> dict[str, Any]:
     return tenant
 
 
+def parse_copilot_user(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Attest the seat-assigning org from ``copilot_internal/user``.
+
+    ``organization`` (the allowlist key) is set only when exactly the
+    seat-assigning organizations are reported; with several, the first is
+    recorded and the full list kept in ``organizations`` so the route
+    layer can accept any allowed seat org. Personal plans
+    (``individual``/``pro``) attest no organization.
+    """
+    tenant: dict[str, Any] = {}
+    plan = _first_string(payload, ("copilot_plan", "plan"))
+    if plan:
+        tenant["plan_type"] = plan
+    organizations: list[str] = []
+    for key in ("organization_login_list", "organization_list", "organizations"):
+        raw = payload.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                login = _string(item)
+                if login is None and isinstance(item, dict):
+                    login = _first_string(item, ("login", "name"))
+                if login and login not in organizations:
+                    organizations.append(login)
+    if organizations:
+        tenant["organization"] = organizations[0]
+        tenant["organizations"] = organizations
+    return tenant or None
+
+
 def parse_codex_claims(access_token: str) -> dict[str, Any] | None:
     """Attest Codex workspace/plan/email from access-token JWT claims."""
     claims = _jwt_claims(access_token)
@@ -206,6 +261,8 @@ class HarnessTenantVerifier:
                 return await self._verify_claude(access_token)
             if cli == "antigravity":
                 return await self._verify_antigravity(access_token)
+            if cli == "copilot":
+                return await self._verify_copilot(access_token)
         except Exception:  # noqa: BLE001 — verification failure must fail closed, not 500
             _logger.warning("harness login tenant verification failed: provider=%s", cli)
             return None
@@ -248,6 +305,29 @@ class HarnessTenantVerifier:
                     tenant.update(parse_load_code_assist(assist.json()))
             except Exception:  # noqa: BLE001 — best-effort enrichment only
                 _logger.warning("loadCodeAssist lookup failed during agy verification")
+            return tenant
+
+    async def _verify_copilot(self, access_token: str) -> dict[str, Any] | None:
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+        }
+        async with self._client() as client:
+            response = await client.get(_GITHUB_COPILOT_USER_URL, headers=headers)
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+            tenant = parse_copilot_user(payload) if isinstance(payload, dict) else None
+            if tenant is None:
+                return None
+            user = await client.get(_GITHUB_USER_URL, headers=headers)
+            if user.status_code == 200 and isinstance(user.json(), dict):
+                login = _first_string(user.json(), ("login",))
+                email = _first_string(user.json(), ("email",))
+                if login:
+                    tenant["login"] = login
+                if email:
+                    tenant["email"] = email
             return tenant
 
 

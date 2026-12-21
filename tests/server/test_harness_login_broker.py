@@ -39,6 +39,7 @@ from omnigent.server.harness_login_broker import (
 from omnigent.server.harness_login_verifiers import (
     HarnessTenantVerifier,
     parse_claude_auth_status,
+    parse_copilot_user,
     parse_google_tokeninfo,
 )
 
@@ -300,9 +301,11 @@ def test_worker_env_scrub_drops_secrets() -> None:
         "OMNIGENT_DATABASE_URI": "postgres://secret",
         "ANTHROPIC_API_KEY": "sk-ant-secret",
         "OMNIGENT_GITHUB_APP_CLIENT_SECRET": "secret",
+        "OMNIGENT_GITHUB_APP_CLIENT_ID": "client-id",
     }
     scrubbed = scrubbed_worker_env(env)
     assert scrubbed["OMNIGENT_HARNESS_LOGIN_BROKER"] == "1"
+    assert scrubbed["OMNIGENT_COPILOT_GITHUB_CLIENT_ID"] == "client-id"
     assert not any("secret" in value or "kms" in value for value in scrubbed.values())
 
 
@@ -432,6 +435,56 @@ async def test_codex_device_flow(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_copilot_device_flow_and_seat_org(tmp_path: Path) -> None:
+    polls = {"count": 0}
+
+    def vendor(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/login/device/code"):
+            return httpx.Response(
+                200,
+                json={
+                    "device_code": "device-1",
+                    "user_code": "WXYZ-9876",
+                    "verification_uri": "https://github.com/login/device",
+                    "interval": 0,
+                },
+            )
+        if url.endswith("/login/oauth/access_token"):
+            polls["count"] += 1
+            if polls["count"] == 1:
+                return httpx.Response(200, json={"error": "authorization_pending"})
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "ghu_example",
+                    "refresh_token": "ghr_example",
+                    "expires_in": 28800,
+                },
+            )
+        if "copilot_internal" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "copilot_plan": "business",
+                    "organization_login_list": ["other-org", "example-org"],
+                },
+            )
+        return httpx.Response(200, json={"login": "alice", "email": "alice@example.com"})
+
+    config = BrokerConfig(isolation="none", copilot_client_id="client-id", home_base=str(tmp_path))
+    broker = LoginBroker(config, runner=FakeRunner(), transport=httpx.MockTransport(vendor))
+    attempt = await broker.start(
+        user_id="alice@example.com", cli="copilot", expected_email="alice@example.com"
+    )
+    assert attempt["user_code"] == "WXYZ-9876"
+    result = await _poll_until_terminal(broker, "alice@example.com", attempt["attempt_id"])
+    assert result["state"] == "completed"
+    assert result["result"]["credential"]["access_token"] == "ghu_example"
+    assert result["result"]["tenant"]["organizations"] == ["other-org", "example-org"]
+
+
+@pytest.mark.asyncio
 async def test_refresh_by_cli_seam(tmp_path: Path) -> None:
     runner = FakeRunner()
     _script_claude(runner)
@@ -458,6 +511,8 @@ def test_verifier_parsers() -> None:
     consumer = parse_google_tokeninfo({"email": "a@gmail.com"})
     assert consumer is not None and "domain" not in consumer
     assert consumer["auth_method"] == "consumer"
+    personal = parse_copilot_user({"copilot_plan": "individual"})
+    assert personal == {"plan_type": "individual"}
 
 
 @pytest.mark.asyncio
@@ -468,6 +523,7 @@ async def test_verifier_fails_closed_on_vendor_error() -> None:
     verifier = HarnessTenantVerifier(transport=httpx.MockTransport(vendor))
     assert await verifier("claude", {"access_token": "x"}) is None
     assert await verifier("antigravity", {"access_token": "x"}) is None
+    assert await verifier("copilot", {"access_token": "x"}) is None
 
 
 # -- egress proxy --------------------------------------------------------------
@@ -690,8 +746,9 @@ def test_available_flows_requires_executable_pin(tmp_path: Path) -> None:
     configured = BrokerConfig(
         pins={"claude": CliPin(path=str(present))},
         isolation="none",
+        copilot_client_id="client-example",
     )
-    assert configured.available_flows() == {"claude": "paste_code"}
+    assert configured.available_flows() == {"claude": "paste_code", "copilot": "device"}
 
 
 @pytest.mark.asyncio

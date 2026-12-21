@@ -9,6 +9,7 @@ is not — materialization must not be sandbox-gated. A person's own host
 from __future__ import annotations
 
 import json
+import os
 import stat
 import time
 from pathlib import Path
@@ -67,17 +68,20 @@ def test_materializes_every_harness_on_generic_managed_host(
             "codex": {"token": "codex-tok", "expires_at": expiry},
             "claude": {"token": "claude-tok", "expires_at": expiry},
             "antigravity": {"token": "agy-tok", "expires_at": expiry},
+            "copilot": {"token": "github_pat_example"},
         },
     )
     result = hl.configure_host_harness_logins(
         "https://omni.example/", "host-1", home=home, environ=env
     )
-    assert result.materialized == ("codex", "claude", "antigravity")
+    assert result.materialized == ("codex", "claude", "antigravity", "copilot")
     assert {url.rsplit("/", 1)[-1] for url in seen} == set(hl.HARNESS_LOGIN_CLIS)
     assert all("/v1/hosts/host-1/credentials/" in url for url in seen)
 
-    # Codex: runner env only.
+    # Codex/Copilot: runner env only; Copilot never leaks into GH vars.
     assert env["CODEX_ACCESS_TOKEN"] == "codex-tok"
+    assert env["COPILOT_GITHUB_TOKEN"] == "github_pat_example"
+    assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
 
     # Antigravity: access-only token file, 0600, no refresh token anywhere.
     agy_path = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
@@ -252,3 +256,27 @@ def test_refresh_thread_disabled_without_launch_token(monkeypatch: pytest.Monkey
     monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
     monkeypatch.setenv(hl._REFRESH_INTERVAL_ENV_VAR, "0")
     assert hl.start_host_harness_login_refresh("https://omni.example", "h") is None
+
+
+def test_runner_env_forwards_copilot_token_but_not_gh_vars() -> None:
+    from omnigent.host.connect import HARNESS_CREDENTIAL_ENV_VARS, _build_runner_env
+
+    assert "COPILOT_GITHUB_TOKEN" in HARNESS_CREDENTIAL_ENV_VARS
+    env = _build_runner_env(
+        {
+            "COPILOT_GITHUB_TOKEN": "github_pat_example",
+            "CODEX_ACCESS_TOKEN": "codex-tok",
+            "GH_TOKEN": "ambient-gh",
+            "GITHUB_TOKEN": "ambient-github",
+            "PATH": os.environ.get("PATH", "/usr/bin"),
+        },
+        server_url="https://omni.example",
+        runner_id="runner_1",
+        binding_token="bind",
+        workspace="/tmp",
+        parent_pid=1,
+        initial_auth_token=None,
+    )
+    assert env["COPILOT_GITHUB_TOKEN"] == "github_pat_example"
+    assert env["CODEX_ACCESS_TOKEN"] == "codex-tok"
+    assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env

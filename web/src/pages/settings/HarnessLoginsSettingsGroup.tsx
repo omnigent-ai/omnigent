@@ -138,6 +138,23 @@ const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {
       },
     ],
   },
+  copilot: {
+    name: "GitHub Copilot",
+    hint: "A fine-grained personal access token with only the Copilot Requests permission.",
+    fields: [
+      {
+        key: "access_token",
+        label: "Fine-grained PAT",
+        type: "password",
+        required: true,
+        placeholder: "github_pat_…",
+        validate: (value) =>
+          value.trim().startsWith("github_pat_")
+            ? null
+            : "Must be a fine-grained PAT starting with github_pat_.",
+      },
+    ],
+  },
 };
 
 type CardState = HarnessLoginStatus | null | "loading" | "unavailable";
@@ -147,6 +164,7 @@ type ConnectionState = "connected" | "expiring" | "needs_relogin" | "revoked" | 
 /** Sign-in flow per CLI; the server's broker_flow wins when present. */
 const FLOW_KIND: Record<HarnessLoginCli, "paste_code" | "device"> = {
   codex: "device",
+  copilot: "device",
   claude: "paste_code",
   antigravity: "paste_code",
 };

@@ -1,30 +1,35 @@
-"""Per-user harness-login connections (core plumbing).
+"""Per-user harness-login connections (Codex, Claude, Antigravity, Copilot).
 
 A user connects an enterprise harness login once; the secret is stored
 encrypted in the per-user credential store and vended to server-launched
 sessions through the host credential broker, refreshed server-side under a
 per-connection DB lease (see :func:`refresh_harness_login`). The login
 broker (:mod:`omnigent.server.harness_login_broker`) runs the vendor
-flows and submits the same payloads paste/import accepts.
+flows and submits the same payloads paste/import accepts:
 
-This module is the harness-agnostic core: operator config and enterprise
-allowlists, connect validation dispatch, the status machine, leased
-refresh with fencing, the background sweep, broker vending, and per-owner
-host-config rendering. Per-harness connect parsers register in
-:data:`_PARSERS` and personal-plan markers in
-:func:`_reject_personal_plan`; a CLI with no registered parser fails
-closed at connect. The whole feature sits behind the default-off
-``harness_logins`` flag.
+- Codex: a pasted personal access token (JWT; tenant claims read from it).
+- Claude Code: the harvested ``~/.claude/.credentials.json`` object.
+- Antigravity: the harvested ``antigravity-oauth-token`` JSON object.
+- Copilot: a pasted fine-grained PAT (``github_pat_…``) or a GitHub App
+  user token (``ghu_…``) from the broker device flow.
 
 Enterprise-only allowlists come from the operator's subscription provider
 entries (``providers:`` in deployment config, ``kind: subscription`` with
 inline ``allowed_*`` fields). When an allowlist is configured, connecting a
 personal or mismatched-tenant login is rejected and nothing is stored, and
-vending re-checks the stored tenant metadata (fail closed). When a payload
-does not carry tenant identity, connect requires a ``verifier`` (vendor-API
-check in :mod:`omnigent.server.harness_login_verifiers`, or the login
-broker's post-harvest attestation) to attest the tenant; without one it
-fails closed rather than trusting user-typed identity.
+vending re-checks the stored tenant metadata (fail closed).
+
+Tenant verification honesty: only Codex carries tenant identity inside the
+credential itself (signed JWT claims; signature is not verified here — a
+forged token simply will not work at the vendor, and the allowlist check
+only gates which *real* workspace a token belongs to). The other payloads
+do not reliably carry tenant identity, so when an allowlist is configured
+for them, connect requires a ``verifier`` (vendor-API check in
+:mod:`omnigent.server.harness_login_verifiers`, or the login broker's
+post-harvest attestation) to attest the tenant; without one it fails
+closed rather than trusting user-typed identity. Personal-plan markers that *are* in the
+payload (Claude ``subscriptionType``, agy ``auth_method: consumer``) are
+rejected whenever an allowlist is configured.
 
 Refresh tokens are stored server-side only and never vended: the broker
 payload is access-token-only for every harness.
@@ -325,12 +330,33 @@ def _parse_antigravity(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict
     return secret, metadata
 
 
-#: Per-harness connect parsers, registered by the harness layers that
-#: land after this core. Empty here: every connect fails closed.
+def _parse_copilot(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    token = _require_string(payload, "access_token", label="Copilot token")
+    # Fine-grained PAT (paste fallback) or operator GitHub App user token
+    # from the broker device flow. Classic/broad OAuth tokens (gho_…) are
+    # general GitHub credentials, not Copilot-scoped: never accepted.
+    if not token.startswith(("github_pat_", "ghu_")):
+        raise HarnessLoginError(
+            "Copilot connect accepts a fine-grained PAT (github_pat_…) with the "
+            "Copilot Requests permission, or a GitHub App user token from the "
+            "login flow; classic and broad OAuth tokens are not accepted"
+        )
+    secret = {"access_token": token}
+    refresh_token = payload.get("refresh_token")
+    if isinstance(refresh_token, str) and refresh_token:
+        secret["refresh_token"] = refresh_token
+    return secret, {
+        "expires_at": _parse_expiry_field(payload.get("expires_at")),
+        "status": "connected",
+        _TENANT_METADATA_KEY: {},
+    }
+
+
 _PARSERS = {
     "codex": _parse_codex,
     "claude": _parse_claude,
     "antigravity": _parse_antigravity,
+    "copilot": _parse_copilot,
 }
 
 #: Which tenant-metadata key each allowlist field is checked against.
@@ -376,10 +402,7 @@ def check_tenant_allowlist(config: HarnessLoginConfig, tenant: Mapping[str, Any]
 
 
 def _reject_personal_plan(config: HarnessLoginConfig, tenant: Mapping[str, Any]) -> None:
-    """Reject known personal-plan markers when an allowlist is configured.
-
-    Per-harness markers land with each harness layer; the core has none.
-    """
+    """Reject known personal-plan markers when an allowlist is configured."""
     if not config.restricted:
         return
     if config.cli == "claude" and tenant.get("subscription_type") in _CLAUDE_PERSONAL_PLANS:
@@ -389,6 +412,10 @@ def _reject_personal_plan(config: HarnessLoginConfig, tenant: Mapping[str, Any])
     if config.cli == "antigravity" and tenant.get("auth_method") == "consumer":
         raise HarnessLoginError(
             "Antigravity login is a consumer account; enterprise-only allowlist is configured"
+        )
+    if config.cli == "copilot" and tenant.get("plan_type") in {"individual", "pro"}:
+        raise HarnessLoginError(
+            "Copilot login is a personal plan; enterprise-only allowlist is configured"
         )
     if config.cli == "codex" and tenant.get("plan_type") in {"free", "plus", "pro"}:
         raise HarnessLoginError(
