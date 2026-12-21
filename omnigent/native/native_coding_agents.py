@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from omnigent._platform import installed_interactive_shells
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_plugins import (
     ANTIGRAVITY_NATIVE_CODING_AGENT,
@@ -96,8 +97,28 @@ def native_coding_agent_for_terminal_name(name: str | None) -> NativeCodingAgent
     return _BY_TERMINAL_NAME.get(name or "")
 
 
+def declares_user_shells(spec: object | None) -> bool:
+    """Whether *spec*'s ``terminals:`` is the :func:`native_shell_terminal_spec` block.
+
+    Native wrappers and the ACP picker agents the server seeds (``grok`` on
+    ``grok``, ``devin`` on ``acp:devin``) declare the user's shells, so a
+    host-bound session swaps them for that host's shell inventory.
+
+    :param spec: A loaded agent spec, or ``None``.
+    :returns: ``True`` when the spec's terminals are the generated shell block.
+    """
+    name = getattr(spec, "name", None)
+    if not name:
+        return False
+    if native_coding_agent_for_agent_name(name) is not None:
+        return True
+    executor = getattr(spec, "executor", None)
+    harness = executor.harness_kind if executor is not None else None
+    return harness == f"acp:{name}" or (harness == name and name in ACP_CLI_HARNESSES)
+
+
 def native_shell_terminal_spec() -> dict[str, dict[str, object]]:
-    """The user-shell terminals every native wrapper declares.
+    """The user-shell terminals every native wrapper and ACP picker agent declares.
 
     Native sessions expose the web UI's "+ New shell" affordance, which lets a
     user open an interactive shell. We declare one terminal per installed shell

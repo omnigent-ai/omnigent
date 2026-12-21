@@ -53,7 +53,7 @@ from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.native.native_coding_agents import (
-    native_coding_agent_for_agent_name,
+    declares_user_shells,
     native_coding_agent_for_terminal_name,
 )
 from omnigent.planes.image_admission import image_admission_gate
@@ -2494,7 +2494,7 @@ def register_resources_routes(
                 spec is not None
                 and conv.host_id is not None
                 and host_registry is not None
-                and native_coding_agent_for_agent_name(spec.name) is not None
+                and declares_user_shells(spec)
             ):
                 # A host on another replica is detected from the host store, a DB read.
                 reported = await asyncio.to_thread(

@@ -16,6 +16,8 @@ from omnigent._wrapper_labels import (
 )
 from omnigent.harness_plugins import KIRO_NATIVE_CODING_AGENT, PI_NATIVE_CODING_AGENT
 from omnigent.native.native_coding_agents import (
+    CLAUDE_NATIVE_AGENT_NAME,
+    declares_user_shells,
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
     native_shell_terminal_spec,
@@ -199,3 +201,26 @@ def test_native_shell_terminal_specs_preserves_login_shell_path(
     assert spec["fish"].command == str(fish)
     assert spec["bash"].command == "bash"
     assert getpwuid.call_count == (1 if source == "account" else 0)
+
+
+@pytest.mark.parametrize(
+    ("name", "harness", "expected"),
+    [
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", True),
+        ("grok", "grok", True),
+        ("devin", "acp:devin", True),
+        ("researcher", "grok", False),
+        ("researcher", "acp:devin", False),
+        ("researcher", "claude-sdk", False),
+        ("", "acp:", False),
+    ],
+)
+def test_declares_user_shells_matches_native_and_acp_picker_specs(
+    name: str, harness: str, expected: bool
+) -> None:
+    """Only specs carrying the generated shell block take the host's shells."""
+    from types import SimpleNamespace
+
+    spec = SimpleNamespace(name=name, executor=SimpleNamespace(harness_kind=harness))
+    assert declares_user_shells(spec) is expected
+    assert declares_user_shells(None) is False
