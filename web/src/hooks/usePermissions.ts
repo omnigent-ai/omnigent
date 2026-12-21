@@ -1,3 +1,4 @@
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 /**
  * TanStack Query hooks for session, automation and workflow permissions CRUD.
@@ -164,9 +165,11 @@ export function useRevokePermission(target: ShareTarget) {
  * `null` permission level (single-user mode) is treated as unrestricted.
  */
 export function useCanEdit(conversationId: string): boolean {
+  const projectFile = useProjectFileScope(conversationId);
   const { data: conversationsData } = useLoadedConversations();
   const { session: activeSession, isLoading: sessionLoading } = useSession(conversationId);
   return useMemo(() => {
+    if (projectFile) return projectFile.level >= 2;
     const conversations = conversationsData?.pages.flatMap((p) => p.data);
     const activeConv = conversations?.find((c) => c.id === conversationId) ?? null;
     const permissionLevel = derivePermissionLevel(
@@ -177,7 +180,7 @@ export function useCanEdit(conversationId: string): boolean {
       conversationsData !== undefined,
     );
     return permissionLevel == null || permissionLevel >= 2;
-  }, [conversationsData, conversationId, activeSession, sessionLoading]);
+  }, [projectFile, conversationsData, conversationId, activeSession, sessionLoading]);
 }
 
 /**

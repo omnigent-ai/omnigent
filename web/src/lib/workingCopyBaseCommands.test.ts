@@ -41,13 +41,13 @@ function commands({
 }
 
 describe("workingCopyBaseCommands", () => {
-  it("names the choices the way each surface writes them", () => {
-    expect(commands().list.map(({ label, name }) => [label, name])).toEqual([
-      ["Automatic", "Automatic"],
-      ["Uncommitted Changes", "Uncommitted changes"],
-      ["All Branch Changes", "All branch changes"],
-      ["Last Commit", "Last commit"],
-      ["Refresh Changes", "Refresh changes"],
+  it("names the choices in sentence case, as the menu, ⌘K and the quick choices show them", () => {
+    expect(commands().list.map(({ label }) => label)).toEqual([
+      "Automatic",
+      "Uncommitted changes",
+      "All branch changes",
+      "Last commit",
+      "Refresh changes",
     ]);
   });
 

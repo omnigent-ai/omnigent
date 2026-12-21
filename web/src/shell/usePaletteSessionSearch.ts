@@ -44,7 +44,7 @@ export interface PaletteSession {
   project: string | null;
   /** The session's list row, which its actions read their facts from. */
   conversation: Conversation;
-  /** Where a match on loaded sessions hit the label; absent for the server's matches. */
+  /** Where the session matcher hit the label; absent for server matches it didn't rank. */
   labelRanges?: readonly MatchRange[];
 }
 
@@ -53,7 +53,7 @@ export interface PaletteSession {
     `updated_at`, because pushed updates reorder sessions without a refetch. */
 function paletteSessions(
   pages: readonly ConversationsPage[],
-  options: Parameters<typeof paletteRows>[1] = {},
+  options: Parameters<typeof paletteRows>[1],
 ): PaletteSession[] {
   return paletteRows(
     pages.flatMap((page) => page.data),
@@ -78,15 +78,15 @@ function paletteRows(
     includeArchived = false,
     excludeIds = new Set(),
     newestFirst = false,
-    projects = EMPTY_PROJECTS,
+    projectNamesById,
     parentTitles,
   }: {
     includeArchived?: boolean;
     excludeIds?: ReadonlySet<string>;
     newestFirst?: boolean;
-    projects?: readonly ProjectSummary[];
+    projectNamesById: ReadonlyMap<string, string>;
     parentTitles?: ReadonlyMap<string, string | null>;
-  } = {},
+  },
 ): PaletteSession[] {
   const seen = new Set(excludeIds);
   const out: PaletteSession[] = [];
@@ -110,7 +110,7 @@ function paletteRows(
             "Session group")
           : null,
       project:
-        projects.find((project) => project.id !== null && project.id === c.project_id)?.name ??
+        (c.project_id != null ? projectNamesById.get(c.project_id) : undefined) ??
         c.labels?.[PROJECT_LABEL_KEY] ??
         null,
       conversation: c,
@@ -133,12 +133,20 @@ export function usePaletteSessionSearch({
    */
   includeArchived?: boolean;
   /**
-   * Match the loaded sessions as the user types, ahead of the server's title matches, and
-   * look up a pasted `#123` or pull request link among them instead of searching.
+   * Match the loaded sessions as the user types, ranking the server's title matches with them
+   * once it answers, and look up a pasted `#123` or pull request link among them instead.
    */
   matchLoaded?: boolean;
 }) {
   const { data: projects = EMPTY_PROJECTS } = useProjects({ enabled: open });
+  // The switcher can match several pages on each keystroke. Keep the first name per id.
+  const projectNamesById = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const { id, name } of projects) {
+      if (id !== null && !names.has(id)) names.set(id, name);
+    }
+    return names;
+  }, [projects]);
   // The sidebar's loaded rows, read only while open, so other sessions' row updates
   // (a background turn edge) skip the closed palette.
   const sidebarRows = useLoadedConversationsSelector((loaded) => (open ? loaded.rows : undefined));
@@ -268,7 +276,7 @@ export function usePaletteSessionSearch({
     const serverMatches = showingServerMatches
       ? paletteSessions(titleSearch.data?.pages ?? [], {
           includeArchived: searchIncludesArchived,
-          projects,
+          projectNamesById,
           parentTitles,
         })
       : [];
@@ -283,11 +291,21 @@ export function usePaletteSessionSearch({
       // A server group's page, so a short query doesn't list every loaded session; the
       // session switcher keeps its own bound, applied below.
       const allMatches = matchSessions(loaded, query);
-      const matches = sessionsOnly ? allMatches : allMatches.slice(0, SEARCH_GROUP_PAGE_SIZE);
+      const loadedMatches = sessionsOnly ? allMatches : allMatches.slice(0, SEARCH_GROUP_PAGE_SIZE);
+      // The server's first page ranks with them by match quality, so an unloaded title match isn't
+      // listed after looser ones; later pages follow in the server's order, below the rows shown.
+      const firstTitlePage = showingServerMatches ? (titleSearch.data?.pages[0]?.data ?? []) : [];
+      const matches =
+        firstTitlePage.length > 0
+          ? matchSessions(
+              uniqueRows([...loadedMatches.map((match) => match.session), ...firstTitlePage]),
+              query,
+            )
+          : loadedMatches;
       const rangesById = new Map(matches.map((match) => [match.session.id, match.labelRanges]));
       const local = paletteRows(
         matches.map((match) => match.session),
-        { includeArchived: searchIncludesArchived, projects, parentTitles },
+        { includeArchived: searchIncludesArchived, projectNamesById, parentTitles },
       ).map((session) => ({
         ...session,
         labelRanges: rangesById.get(session.id),
@@ -301,7 +319,7 @@ export function usePaletteSessionSearch({
     const out = paletteSessions(recentPages, {
       includeArchived: recentIncludesArchived,
       newestFirst: true,
-      projects,
+      projectNamesById,
       parentTitles,
     });
     if (sessionsOnly) {
@@ -323,7 +341,7 @@ export function usePaletteSessionSearch({
     matchingLoaded,
     sessionsOnly,
     searchIncludesArchived,
-    projects,
+    projectNamesById,
     parentTitles,
     messageSnippets,
   ]);
@@ -334,7 +352,7 @@ export function usePaletteSessionSearch({
       showingServerMatches
         ? paletteSessions(contentSearch.data?.pages ?? [], {
             includeArchived: searchIncludesArchived,
-            projects,
+            projectNamesById,
             parentTitles,
             excludeIds: new Set(sessions.map((s) => s.id)),
           })
@@ -344,7 +362,7 @@ export function usePaletteSessionSearch({
       showingServerMatches,
       searchIncludesArchived,
       sessions,
-      projects,
+      projectNamesById,
       parentTitles,
     ],
   );

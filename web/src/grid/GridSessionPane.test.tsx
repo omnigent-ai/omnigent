@@ -39,6 +39,7 @@ import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 
 const queryClient = new QueryClient();
 const LINKED_PR = "https://github.com/example/app/pull/42";
@@ -821,6 +822,53 @@ it("keeps cell views, input, permissions and shortcut targets independent", asyn
   expect(
     within(screen.getByRole("region", { name: "second" })).getByLabelText("Message"),
   ).toBeVisible();
+});
+
+it("moves a Claude Code cell's draft into its terminal input and back to chat", () => {
+  fixture.labels = { "omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui" };
+  const rule = "─".repeat(40);
+  let rows = [rule, "❯", rule];
+  let screenWritten = () => {};
+  const pasted: string[] = [];
+  const sent: string[] = [];
+  onTestFinished(
+    registerClaudeDraftTerminal("first", {
+      readScreen: () => ({ rows, typedRows: rows }),
+      pasteCommand: (text, onResult) => {
+        pasted.push(text);
+        onResult(null);
+        return () => {};
+      },
+      sendInput: (data) => {
+        sent.push(data);
+        return true;
+      },
+      onScreenWrite: (listener) => {
+        screenWritten = listener;
+        return () => {};
+      },
+      lastActivity: () => ({ inputAt: 0, outputAt: 0 }),
+    }),
+  );
+  onTestFinished(clearSessionDrafts);
+  render(twoCellGrid());
+  const first = within(screen.getByRole("region", { name: "first (active)" }));
+  const composerKey = gridCellComposerKey("first");
+  const composerText = () => useChatStore.getState().sideChatComposers[composerKey]?.text ?? "";
+  act(() =>
+    useChatStore.getState().updateSideChatComposer(composerKey, () => ({
+      text: "Grid draft",
+      files: [],
+    })),
+  );
+  fireEvent.click(first.getByRole("button", { name: "Terminal view" }));
+  expect(pasted).toEqual(["Grid draft"]);
+  rows = [rule, "❯ Grid draft", rule];
+  act(() => screenWritten());
+  expect(composerText()).toBe("");
+  fireEvent.click(first.getByRole("button", { name: "Chat view" }));
+  expect(sent).toHaveLength(1);
+  expect(composerText()).toBe("Grid draft");
 });
 
 it.each(["chat", "terminal"])(
