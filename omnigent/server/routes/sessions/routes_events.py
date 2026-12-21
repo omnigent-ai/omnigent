@@ -1999,6 +1999,9 @@ def register_events_routes(
                 or body.type == _SLASH_COMMAND_TYPE
             )
         )
+        user_authored = human_input or (
+            isinstance(request, StartupInputContext) and request.user_authored
+        )
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2512,6 +2515,7 @@ def register_events_routes(
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
+                user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
             )
@@ -5041,6 +5045,7 @@ def register_events_routes(
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
+                user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
             )
@@ -5049,6 +5054,17 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        runner_created_by = _has_runner_created_by_authority(request, conv)
+        factory = getattr(request.app.state, "factory", None)
+        factory_project = (
+            await asyncio.to_thread(factory.session_events_project, conv.project_id)
+            if not runner_created_by
+            and factory is not None
+            and conv.project_id is not None
+            and factory.may_be_enabled()
+            else None
+        )
+        factory_live = None if runner_created_by else factory_project is not None
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5061,6 +5077,7 @@ def register_events_routes(
             has_mcp_servers=_has_mcp_servers,
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
+            user_authored=user_authored,
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
             agent_revision=mcp_selection_revision(_agent.bundle_location, conv.labels)
@@ -5075,10 +5092,11 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
-            factory=getattr(request.app.state, "factory", None),
+            factory=factory,
+            factory_live=factory_live,
+            factory_project=factory_project,
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
-            sender_context=not _has_runner_created_by_authority(request, conv)
-            and await session_sender_context(request.app, conv),
+            sender_context=bool(factory_live),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

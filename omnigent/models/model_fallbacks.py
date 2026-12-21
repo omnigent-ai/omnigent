@@ -75,6 +75,22 @@ PI_ANTHROPIC_BUDGET_THINKING = StaticModelFallback(
 )
 
 
+# ── Antigravity-native gateway ──────────────────────────────────────────────
+
+# agy runs its tool loop only for Google model ids it knows, and Google still
+# names these versions with a ``-preview`` suffix that served endpoints drop.
+AGY_GOOGLE_PREVIEW_MODELS = StaticModelFallback(
+    model_ids=(
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.1-pro-preview",
+    ),
+    owner="Antigravity-native gateway (omnigent.harnesses.antigravity_native.gateway)",
+    provenance="Google Antigravity CLI 1.5.25 model ids for the served Gemini versions",
+    discovery_gap="Databricks model listings carry no Google preview-name alias",
+)
+
+
 # ── Smart Routing ───────────────────────────────────────────────────────────
 #
 # The router's static tables. A live per-session catalog wins wherever one is

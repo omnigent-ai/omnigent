@@ -241,7 +241,9 @@ it.each([
         .toEqual({ body: "Review this selection", selection: false });
     }
     if (!oversized && !reopen) {
-      expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2);
+      await waitFor(() =>
+        expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2),
+      );
       state.content = new Uint8Array([37, 80, 68, 71]);
       await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
       await waitFor(() => expect(dialog.querySelector(".pdf-comment")).toBeNull());

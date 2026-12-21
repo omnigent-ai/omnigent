@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
   DndContext,
@@ -20,6 +21,8 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import {
+  type InfiniteData,
+  type UseInfiniteQueryResult,
   skipToken,
   useInfiniteQuery,
   useMutation,
@@ -27,7 +30,6 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
-  AlignLeftIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
@@ -37,6 +39,7 @@ import {
   ScrollTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
@@ -104,14 +107,15 @@ import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
+  useSetupCommandQueued,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
@@ -284,6 +288,15 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const replaceSearchParams = useReplaceSearchParams();
+  // @deprecated Old Summary links open the Board without their Summary-only parameters.
+  // Remove this redirect in 0.29.0.
+  useEffect(() => {
+    if (searchParams.get("tab") !== "summary") return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("tab");
+    next.delete("section");
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
@@ -402,17 +415,12 @@ function FactoryProjectHome({
     homeSpaceId !== null &&
     searchParams.get("tab") === "home" &&
     !composerOpen;
-  const summaryOpen =
-    sessionPanelId === null &&
-    settings.data?.beta_available === true &&
-    searchParams.get("tab") === "summary" &&
-    !composerOpen;
   const rulesOpen =
     sessionPanelId === null &&
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
@@ -466,7 +474,7 @@ function FactoryProjectHome({
   const mainAreaVisible =
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -540,7 +548,7 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
-  function viewHref(view: "home" | "board" | "summary" | "rules") {
+  function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -725,6 +733,10 @@ function FactoryProjectHome({
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
+  // Only while the sender below is mounted, so a send or a failure always ends it.
+  const setupQueued =
+    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+    setupEligible;
 
   if (settings.isPending) {
     return (
@@ -887,8 +899,7 @@ function FactoryProjectHome({
                       [
                         ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
-                        ["summary", "Summary", AlignLeftIcon],
-                        ["rules", "Rules", ScrollTextIcon],
+                        ["rules", "Config", ScrollTextIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
                       <Link
@@ -921,7 +932,6 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              summaryOpen={summaryOpen}
               rulesOpen={rulesOpen}
               rulesView={
                 settings.data.beta_available === true ? (
@@ -937,16 +947,6 @@ function FactoryProjectHome({
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
-                  />
-                ) : null
-              }
-              summaryView={
-                settings.data.beta_available === true ? (
-                  <FactoryProjectSummary
-                    key={projectId}
-                    projectId={projectId}
-                    permissionLevel={level}
-                    active={summaryOpen && mainAreaVisible}
                   />
                 ) : null
               }
@@ -984,6 +984,7 @@ function FactoryProjectHome({
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
+            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
             onClose={closeSessionPanel}
           />
         </aside>
@@ -1024,6 +1025,7 @@ function FactoryProjectHome({
           >
             {ticketId === FACTORY_NEW_TICKET ? (
               <FactoryNewTicketPanel
+                kinds={settings.data.work_rules?.kinds ?? []}
                 projectId={projectId}
                 canEdit={canEditBoard(level)}
                 level={level}
@@ -1035,6 +1037,7 @@ function FactoryProjectHome({
             ) : (
               <FactoryTicketPanel
                 key={ticketId}
+                kinds={settings.data.work_rules?.kinds}
                 projectId={projectId}
                 ticketId={ticketId}
                 stages={stages}
@@ -1154,8 +1157,6 @@ export function FactoryTicketBoard({
   viewNavigation,
   homeOpen = false,
   homeView = null,
-  summaryOpen,
-  summaryView,
   rulesOpen,
   rulesView,
   projectId,
@@ -1194,8 +1195,6 @@ export function FactoryTicketBoard({
   viewNavigation: ReactNode;
   homeOpen?: boolean;
   homeView?: ReactNode;
-  summaryOpen: boolean;
-  summaryView: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
   searchQuery: string;
@@ -1542,7 +1541,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || summaryOpen || rulesOpen;
+  const tabOpen = homeOpen || rulesOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -1668,12 +1667,6 @@ export function FactoryTicketBoard({
       </div>
       <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {homeView}
-      </div>
-      <div
-        hidden={!summaryOpen}
-        className={summaryOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}
-      >
-        {summaryView}
       </div>
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}
@@ -1951,8 +1944,9 @@ function TicketLane({
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
+  const laneKey = [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id];
   const lane = useInfiniteQuery({
-    queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
+    queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
@@ -2026,33 +2020,204 @@ function TicketLane({
       scrollReady={lane.data !== undefined}
       overlayClearance={overlayClearance}
     >
-      {content}
-      {lane.isError && lane.data !== undefined && (
+      {(scrollRoot) => (
+        <>
+          {content}
+          <LanePageLoader key={JSON.stringify(laneKey)} query={lane} scrollRoot={scrollRoot} />
+        </>
+      )}
+    </LaneShell>
+  );
+}
+
+function LanePageLoader({
+  query,
+  scrollRoot,
+}: {
+  query: UseInfiniteQueryResult<InfiniteData<LanePage>>;
+  scrollRoot: RefObject<HTMLDivElement | null>;
+}) {
+  // Each user scroll toward the end permits one page, even if the sentinel stays visible.
+  const budget = useRef<AutoLoadBudget>({ scope: "lane", count: 0 });
+  const [scrollEpoch, setScrollEpoch] = useState(0);
+  const [controlFocused, setControlFocused] = useState(false);
+  const [continuationFailed, setContinuationFailed] = useState(false);
+  const [retryRequested, setRetryRequested] = useState(false);
+  const [resizeEpoch, setResizeEpoch] = useState(0);
+  const [scrollMeasurement, setScrollMeasurement] = useState<{
+    data: typeof query.data;
+    updatedAt: number;
+    canScroll: boolean;
+    atBottom: boolean;
+  } | null>(null);
+  // Measure the new page before the fallback can add its own height to the scroll box.
+  const canScroll =
+    scrollMeasurement === null ||
+    scrollMeasurement.data !== query.data ||
+    scrollMeasurement.updatedAt !== query.dataUpdatedAt ||
+    scrollMeasurement.canScroll;
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (root && !query.isFetching) {
+      setScrollMeasurement({
+        data: query.data,
+        updatedAt: query.dataUpdatedAt,
+        canScroll: root.scrollHeight > root.clientHeight,
+        atBottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 1,
+      });
+    }
+  }, [scrollRoot, query.data, query.dataUpdatedAt, query.isFetching, resizeEpoch]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    let previousHeight: number | undefined;
+    const observer = new ResizeObserver((entries) => {
+      const height = entries[0]?.contentRect.height;
+      // A scrollbar can change the width when the fallback becomes visible.
+      if (height === undefined || height === previousHeight) return;
+      previousHeight = height;
+      // Hide the fallback before measuring so its own height cannot create overflow.
+      setScrollMeasurement(null);
+      setResizeEpoch((value) => value + 1);
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [scrollRoot]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage) return;
+    let frame: number | null = null;
+    const measureBottom = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
+        setScrollMeasurement((measurement) =>
+          measurement === null || measurement.atBottom === atBottom
+            ? measurement
+            : { ...measurement, atBottom },
+        );
+      });
+    };
+    root.addEventListener("scroll", measureBottom, { passive: true });
+    return () => {
+      root.removeEventListener("scroll", measureBottom);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [scrollRoot, query.hasNextPage]);
+  const fetchNextPage = query.fetchNextPage;
+  const fetchMore = useCallback(async () => {
+    try {
+      const result = await fetchNextPage();
+      if (result.isError) setContinuationFailed(true);
+      return result;
+    } catch (error) {
+      setContinuationFailed(true);
+      throw error;
+    }
+  }, [fetchNextPage]);
+  const paused = query.isError || continuationFailed;
+  const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
+    hasMore: query.hasNextPage,
+    isFetching: query.isFetching,
+    fetchMore,
+    scrollRoot,
+    budget,
+    limit: 1,
+    scopeKey: String(scrollEpoch),
+    paused,
+  });
+  useEffect(() => {
+    if (!retryRequested || query.isFetching) return;
+    setRetryRequested(false);
+    budget.current.count = 1;
+    setContinuationFailed(false);
+    load(false);
+  }, [retryRequested, query.isFetching, load]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage || paused) return;
+    let previousScrollTop = root.scrollTop;
+    let userInputAt: number | null = null;
+    const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    const recordUserInput = () => {
+      userInputAt = performance.now();
+    };
+    const resumeLoading = () => {
+      const movedTowardEnd = root.scrollTop > previousScrollTop;
+      previousScrollTop = root.scrollTop;
+      const followsUserInput = userInputAt !== null && performance.now() - userInputAt < 1000;
+      userInputAt = null;
+      if (
+        !movedTowardEnd ||
+        !followsUserInput ||
+        query.isFetchingNextPage ||
+        budget.current.count === 0
+      )
+        return;
+      budget.current.count = 0;
+      setScrollEpoch((value) => value + 1);
+    };
+    for (const event of inputEvents) {
+      root.addEventListener(event, recordUserInput, { passive: true });
+    }
+    root.addEventListener("scroll", resumeLoading, { passive: true });
+    return () => {
+      for (const event of inputEvents) root.removeEventListener(event, recordUserInput);
+      root.removeEventListener("scroll", resumeLoading);
+    };
+  }, [scrollRoot, query.hasNextPage, paused, query.isFetchingNextPage]);
+  const actionAvailable = query.hasNextPage && !query.isFetching && !paused;
+  const atBottom =
+    scrollMeasurement?.data === query.data &&
+    scrollMeasurement?.updatedAt === query.dataUpdatedAt &&
+    scrollMeasurement?.atBottom;
+  const visibleFallback = (!canScroll || atBottom) && actionAvailable && budget.current.count > 0;
+  return (
+    <>
+      {paused && query.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
-          {lane.isFetchNextPageError
+          {continuationFailed || query.isFetchNextPageError
             ? "Couldn’t load more tickets."
             : "Couldn’t refresh these tickets."}
           <Button
             variant="ghost"
             size="xs"
-            onClick={() => void (lane.isFetchNextPageError ? lane.fetchNextPage() : lane.refetch())}
+            onClick={() => {
+              if (continuationFailed || query.isFetchNextPageError) setRetryRequested(true);
+              else void query.refetch();
+            }}
           >
             Try again
           </Button>
         </div>
       )}
-      {lane.hasNextPage && (
-        <Button
-          variant="ghost"
-          size="xs"
-          className="mt-1 self-start text-muted-foreground"
-          disabled={lane.isFetchingNextPage}
-          onClick={() => void lane.fetchNextPage()}
-        >
-          {lane.isFetchingNextPage ? "Loading…" : "Load more"}
-        </Button>
+      {query.isFetchingNextPage && (
+        <p role="status" className="px-1.5 text-sm text-muted-foreground">
+          Loading more tickets…
+        </p>
       )}
-    </LaneShell>
+      {query.hasNextPage && !paused && (
+        <div ref={sentinelRef} aria-hidden="true" className="h-px shrink-0" />
+      )}
+      {(query.hasNextPage || controlFocused) && (
+        <button
+          type="button"
+          className={`${visibleFallback ? "mt-1 underline underline-offset-2 " : "sr-only "}self-start rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          aria-disabled={!actionAvailable}
+          aria-busy={query.isFetching}
+          onFocus={() => setControlFocused(true)}
+          onBlur={() => setControlFocused(false)}
+          onClick={() => {
+            if (!actionAvailable) return;
+            budget.current.count = 1;
+            load(false);
+          }}
+        >
+          {query.hasNextPage ? "Show more tickets" : "All tickets shown"}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -2086,7 +2251,7 @@ function LaneShell({
   inTab?: boolean;
   scrollKey?: string | null;
   scrollReady?: boolean;
-  children: ReactNode;
+  children: ReactNode | ((scrollRoot: RefObject<HTMLDivElement | null>) => ReactNode);
   overlayClearance?: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -2196,7 +2361,7 @@ function LaneShell({
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
-        {children}
+        {typeof children === "function" ? children(scrollRef) : children}
       </div>
     </section>
   );

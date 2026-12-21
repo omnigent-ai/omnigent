@@ -80,7 +80,9 @@ function Attention({
 
 it.each([
   [question, "Question for you", true],
-  [{ ...question, responders: [OTHER] }, "Question · Waiting on a person", false],
+  [{ ...question, responders: [] }, "Response needed", false],
+  [{ ...question, reason: "risk-ok", responders: [] }, "Sign-off needed", false],
+  [{ ...question, responders: [OTHER] }, "Response needed", false],
   [
     { ...question, responders: [OTHER], raised_by_user_id: null },
     "Question · Waiting on Pat",
@@ -473,7 +475,7 @@ it.each([
 it("does not identify an unknown viewer or an ask's author as its responder", () => {
   expect(askAttentionText(question, null)).toBe("Question · Waiting on Viewer");
   expect(askAttentionText({ ...question, raised_by_user_id: VIEWER }, VIEWER)).toBe(
-    "Question · Waiting on a person",
+    "Response needed",
   );
 });
 
@@ -510,7 +512,7 @@ it("names nobody on a question that waits on no one", () => {
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  const detail = screen.getByRole("region", { name: "Question · Waiting on a person" });
+  const detail = screen.getByRole("region", { name: "Response needed" });
   expect(detail).not.toHaveTextContent(/\bfor\b/);
 });
 

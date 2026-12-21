@@ -961,14 +961,9 @@ describe("macChrome — sign-in window", () => {
     assert.equal(owner.signingIn, false);
   });
 
-  it("opens only https sign-in pages", async () => {
+  it("opens only http(s) sign-in pages", async () => {
     const owner = makeOwner(fakeChrome());
-    for (const url of [
-      "http://example.com/",
-      "file:///etc/passwd",
-      "javascript:alert(1)",
-      "nope",
-    ]) {
+    for (const url of ["file:///etc/passwd", "javascript:alert(1)", "nope"]) {
       // oxlint-disable-next-line no-await-in-loop -- one refusal per case
       await assert.rejects(owner.signInHeaded(url), { reason: "invalid_url" }, url);
     }

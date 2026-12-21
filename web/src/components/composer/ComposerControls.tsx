@@ -249,7 +249,8 @@ export function ComposerPermissionPicker({
   value: string;
   harness?: string | null;
   selectedValue?: string | null;
-  options: readonly { value: string; label: string }[];
+  /** A disabled option is greyed out, with its description shown as the reason. */
+  options: readonly { value: string; label: string; disabled?: boolean; description?: string }[];
   disabled?: boolean;
   /** Hover text explaining why the picker is disabled. */
   disabledReason?: string;
@@ -331,9 +332,17 @@ export function ComposerPermissionPicker({
               value={option.value}
               data-testid={`${testIdPrefix}-permission-option-${option.value}`}
               data-permission-concept={permissionModeConcept(harness, option.value)}
+              disabled={option.disabled}
               className="mobile-touch-target whitespace-normal break-words"
             >
-              {option.label}
+              {option.disabled && option.description ? (
+                <span className="flex flex-col">
+                  <span>{option.label}</span>
+                  <span className="text-xs text-muted-foreground">{option.description}</span>
+                </span>
+              ) : (
+                option.label
+              )}
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>

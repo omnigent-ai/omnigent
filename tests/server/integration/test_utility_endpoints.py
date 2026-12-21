@@ -104,6 +104,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,
@@ -126,6 +127,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "pull_requests_v2": False,
         # Off: it follows pull_requests_v2 while no deployment names it.
         "pull_request_open_in_omnigent": False,
+        "pull_request_metadata_sdk": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,

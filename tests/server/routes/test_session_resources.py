@@ -830,6 +830,9 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
     assert re.fullmatch(r"[0-9a-f]{32}", forwarded["delivery_attempt_id"])
     assert isinstance(forwarded["input_enqueued_at_ms"], int)
     assert forwarded["input_enqueued_at_ms"] > 0
+    user_authored = forwarded.pop("user_authored")
+    if stable_id is None:
+        assert user_authored is False
     assert fake_runner.post_json_calls == [
         (
             "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
@@ -7274,6 +7277,7 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
         file_store=None,
         artifact_store=None,
         created_by="alice@example.com",
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -7348,6 +7352,7 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
 
         assert result.item_id is None
@@ -7383,6 +7388,7 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
         assert repeated.pending_id == result.pending_id
         assert len([call for call in client.post_json_calls if call[0].endswith("/events")]) == 1
@@ -7437,6 +7443,7 @@ async def test_codex_side_dispatch_forwards_without_pending_input_diagnostics(
                 agent_name="codex-native-ui",
                 file_store=None,
                 artifact_store=None,
+                factory=None,
             )
 
         assert result.item_id is None
@@ -7503,6 +7510,7 @@ async def test_kiro_native_dispatch_clears_pending_when_injection_fails(
                 file_store=None,
                 artifact_store=None,
                 created_by="alice@example.com",
+                factory=None,
             )
 
         assert [call[0] for call in client.post_json_calls] == [
@@ -8870,6 +8878,7 @@ async def test_native_dispatch_reports_malformed_runner_error_body(
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -8932,6 +8941,7 @@ async def test_native_dispatch_transport_error_does_not_fallback_to_forwarding()
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -8985,6 +8995,7 @@ async def test_native_dispatch_tunnel_close_is_definitive_ensure_error() -> None
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -9093,6 +9104,7 @@ async def test_native_dispatch_tunnel_drop_retries_ensure_after_runner_reconnect
             artifact_store=None,
             created_by=None,
             runner_router=router,  # type: ignore[arg-type]
+            factory=None,
         )
 
         assert router.waits == [
@@ -9141,6 +9153,7 @@ async def test_native_dispatch_tunnel_drop_fails_when_runner_stays_gone() -> Non
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
     assert len(router.waits) == 1
@@ -9189,6 +9202,7 @@ async def test_native_dispatch_unrelated_transport_error_fails_without_waiting()
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
     assert router.waits == []
@@ -9238,6 +9252,7 @@ async def test_native_dispatch_tunnel_drop_retry_failure_is_durable_after_one_at
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
     # One wait, two ensure attempts, no third; the message is not forwarded.
@@ -9312,6 +9327,7 @@ async def _send_native_message(
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
 
@@ -9663,6 +9679,7 @@ async def test_native_dispatch_persists_error_for_each_user_retry() -> None:
             file_store=None,
             artifact_store=None,
             created_by=None,
+            factory=None,
         )
         assert result.pending_id is None
 
@@ -9726,6 +9743,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
     store.append(
         "64a784c3aa907d1774f44313546947c6",
@@ -9755,6 +9773,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     errors = [i for i in store.appended_items if i.type == "error"]
@@ -13293,6 +13312,7 @@ async def test_claude_native_btw_message_is_forwarded_without_a_queued_entry(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
 
         assert result.pending_id is None
@@ -13358,6 +13378,7 @@ async def test_native_message_that_is_not_a_claude_btw_is_still_queued(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
 
         assert result.pending_id is not None
