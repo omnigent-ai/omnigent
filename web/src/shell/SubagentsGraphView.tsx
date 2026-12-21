@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NodeTypes, NodeProps, Node } from "@xyflow/react";
-import { ReactFlow, Background, Position, Handle, useReactFlow } from "@xyflow/react";
+import { ReactFlow, Background, Position, Handle } from "@xyflow/react";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { RunningDot } from "@/components/RunningDot";
 import { Badge } from "@/components/ui/badge";
-import { ZoomInIcon, ZoomOutIcon, Maximize2Icon } from "lucide-react";
-import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { GraphZoomControls } from "@/components/GraphZoomControls";
+import {
+  MAX_TREE_DEPTH,
+  treePollMs,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
+import type { SubAgentParents } from "@/hooks/useSessionDescendants";
 import { useSession } from "@/hooks/useSession";
 import { cn } from "@/lib/utils";
 import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
@@ -94,52 +100,25 @@ function AgentNodeComponent({ data }: NodeProps<Node<AgentNodeData>>) {
   );
 }
 
-function ZoomControls() {
-  const { zoomIn, zoomOut, fitView } = useReactFlow();
-  const btnClass =
-    "flex items-center justify-center size-7 rounded-md border bg-card text-muted-foreground shadow-sm hover:bg-accent hover:text-accent-foreground transition-colors";
-  return (
-    <div className="absolute bottom-3 right-3 z-10 flex flex-col gap-1">
-      <button
-        type="button"
-        className={btnClass}
-        onClick={() => zoomIn({ duration: 200 })}
-        aria-label="Zoom in"
-      >
-        <ZoomInIcon className="size-4" />
-      </button>
-      <button
-        type="button"
-        className={btnClass}
-        onClick={() => zoomOut({ duration: 200 })}
-        aria-label="Zoom out"
-      >
-        <ZoomOutIcon className="size-4" />
-      </button>
-      <button
-        type="button"
-        className={btnClass}
-        onClick={() => fitView({ duration: 200, padding: 0.3 })}
-        aria-label="Fit view"
-      >
-        <Maximize2Icon className="size-4" />
-      </button>
-    </div>
-  );
-}
-
 const nodeTypes: NodeTypes = { agent: AgentNodeComponent };
 
 function ChildCollector({
   parentId,
   depth,
+  subAgentParents,
   onCollected,
 }: {
   parentId: string;
   depth: number;
+  /** The rows the tree listing shows with sub-agents of their own. */
+  subAgentParents: SubAgentParents;
   onCollected: (parentId: string, children: ChildSessionInfo[]) => void;
 }) {
-  const { children } = useChildSessions(depth < MAX_TREE_DEPTH ? parentId : null);
+  // Requested only for a node the tree listing shows with sub-agents, not once per node.
+  // An incomplete listing can't say, so every node asks, as there is no viewport to follow.
+  const { children } = useChildSessions(depth < MAX_TREE_DEPTH ? parentId : null, treePollMs(), {
+    fetchWhenEmpty: subAgentParents.incomplete || subAgentParents.ids.has(parentId),
+  });
 
   useEffect(() => {
     onCollected(parentId, children);
@@ -153,6 +132,7 @@ function ChildCollector({
           key={child.id}
           parentId={child.id}
           depth={depth + 1}
+          subAgentParents={subAgentParents}
           onCollected={onCollected}
         />
       ))}
@@ -163,6 +143,8 @@ function ChildCollector({
 interface SubagentsGraphViewProps {
   conversationId: string;
   rootSessionId: string;
+  /** The rows the tree listing shows with sub-agents of their own. */
+  subAgentParents: SubAgentParents;
   /** Display costs by session id, when loaded. */
   costs?: AgentCosts;
 }
@@ -170,6 +152,7 @@ interface SubagentsGraphViewProps {
 export function SubagentsGraphView({
   conversationId,
   rootSessionId,
+  subAgentParents,
   costs,
 }: SubagentsGraphViewProps) {
   const { session } = useSession(rootSessionId);
@@ -271,7 +254,7 @@ export function SubagentsGraphView({
           maxZoom={3}
         >
           <Background bgColor="var(--card)" />
-          <ZoomControls />
+          <GraphZoomControls />
         </ReactFlow>
       </div>
       {rootChildren.map((child) => (
@@ -279,6 +262,7 @@ export function SubagentsGraphView({
           key={child.id}
           parentId={child.id}
           depth={1}
+          subAgentParents={subAgentParents}
           onCollected={handleCollected}
         />
       ))}

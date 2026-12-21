@@ -7,7 +7,9 @@ import { SessionOverview } from "./SessionOverview";
 const useSessionWorktreesMock = vi.fn();
 const useWorkspaceChangedFilesMock = vi.fn();
 
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: { hostId: "host-1", workspace: "/repo" } }),
 }));
 vi.mock("@/hooks/useSessionWorktrees", () => ({
@@ -48,6 +50,9 @@ function file(
 const tracked = file("edited.py", "modified", 2, 1);
 const deleted = file("gone.py", "deleted", 0, 3);
 const untracked = file("new.py", "created", null, null);
+const countedUntracked = { ...untracked, untracked_lines: 5 };
+// A tracked zero must win over any untracked count.
+const trackedZero = { ...file("mode.sh", "modified", 0, 0), untracked_lines: 9 };
 
 function rowText(label: string): string | null {
   return screen.queryByText(label)?.parentElement?.textContent ?? null;
@@ -56,6 +61,13 @@ function rowText(label: string): string | null {
 describe("SessionOverviewChanges", () => {
   it.each([
     ["sums tracked lines", GIT, [tracked, deleted, untracked], "Files changed3", "Lines+2 −4"],
+    [
+      "adds counted untracked lines",
+      GIT,
+      [tracked, countedUntracked, trackedZero],
+      "Files changed3",
+      "Lines+7 −1",
+    ],
     ["hides unknown lines", GIT, [untracked], "Files changed1", null],
     ["hides a clean git workspace", GIT, [], null, null],
     ["hides a non-git workspace", { status: "not_git" }, [tracked], null, null],

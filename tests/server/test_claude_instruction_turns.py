@@ -1,0 +1,336 @@
+"""Guards hidden Claude updates across delivery failures, restarts, rotation and relaunch."""
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.harnesses.claude_native import bridge, hook
+from omnigent.runner import create_runner_app
+from omnigent.runner import session_instructions as instructions
+from omnigent.runner.resource_registry import SessionResourceRegistry
+from omnigent.runner.session_instructions_refresh import refresh_only
+from omnigent.runtime.project_instructions_notice import (
+    PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+    compose_project_instructions_update,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.terminals import TerminalRegistry
+from tests._helpers.native_bridge import isolate_native_bridge_roots
+from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
+from tests.runner.helpers import make_test_terminal_instance
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "edit",
+        "undelivered",
+        "restart",
+        "clear",
+        "relaunch",
+        "revert",
+        "revert-after-consumed",
+        "revert-failed-repair",
+        "cancel-failed-repair",
+        "replace",
+        "cancel-delivery",
+        "write-failure",
+        "startup-write-failure",
+    ],
+)
+async def test_hidden_update_lifecycle(
+    app: Any, db_uri: str, tmp_path: Any, monkeypatch: Any, capsys: Any, mode: str
+) -> None:
+    isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
+    monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(instructions, state, {})
+    old_text = "Old mandate. 日本語"
+    new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation(agent_id="a" * 32).id
+    bridge_id = session_id
+    bridge_dir = bridge.prepare_bridge_dir(session_id, workspace=tmp_path)
+    terminal = _ScriptedHarnessClient([])
+    registry = SessionResourceRegistry(terminal_registry=TerminalRegistry())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server.example.com"
+    ) as server:
+        runner = create_runner_app(
+            process_manager=_FakeProcessManager(terminal),
+            server_client=server,
+            resource_registry=registry,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=refresh_only(runner)),
+            base_url="http://runner.example.com",
+        ) as client:
+
+            def context(phase: str) -> str:
+                monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+                capsys.readouterr()
+                assert hook.main([phase, "--bridge-dir", str(bridge_dir)]) == 0
+                output = capsys.readouterr().out
+                return output and json.loads(output)["hookSpecificOutput"]["additionalContext"]
+
+            async def refresh(text: str) -> None:
+                response = await client.post(
+                    f"/v1/sessions/{session_id}/instructions", json={"session_instructions": text}
+                )
+                assert response.status_code == 200
+
+            person_content = [{"type": "input_text", "text": "Continue."}]
+
+            async def turn(failed: bool = False, cancelled: bool = False) -> None:
+                outcome = "failed" if failed else "cancelled" if cancelled else "completed"
+                response = {"id": "response", "status": outcome}
+                if failed:
+                    response["error"] = {"message": "Not submitted.", "undelivered": True}
+                terminal._sse_frames = [
+                    _sse({"type": "response.created", "response": {"id": "response"}}),
+                    _sse({"type": f"response.{outcome}", "response": response}),
+                ]
+                result = await client.post(
+                    f"/v1/sessions/{session_id}/events?stream=true",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "harness": "claude-native",
+                        "harness_override": "claude-native",
+                        "content": person_content,
+                    },
+                )
+                assert result.status_code == 200 and f"response.{outcome}" in result.text
+                assert terminal.posted_bodies[-1]["content"] == person_content
+
+            instructions.remember_session_instructions(session_id, old_text)
+            instructions.remember_given_instructions(session_id, old_text)
+            if mode == "clear":
+                registry.terminal_registry._by_conversation[session_id] = {
+                    ("claude", "main"): make_test_terminal_instance("claude", "main", tmp_path)
+                }
+                registry._terminal_roles[(session_id, "terminal_claude_main")] = "claude-native"
+                target = store.create_conversation(
+                    agent_id="a" * 32, labels={bridge.BRIDGE_ID_LABEL_KEY: bridge_id}
+                ).id
+                moved = await client.post(
+                    f"/v1/sessions/{session_id}/resources/terminals/terminal_claude_main/transfer",
+                    json={"target_session_id": target},
+                )
+                assert moved.status_code == 200
+                session_id = target
+                bridge.write_active_session_id(bridge_dir, target)
+                await turn()
+                assert context("instructions-update") == context("startup-context") == ""
+            await refresh(new_text)
+            if mode in {"cancel-delivery", "write-failure", "startup-write-failure"}:
+                written, cancel_sent, release_write = (threading.Event() for _ in range(3))
+                loop = asyncio.get_running_loop()
+                replace = os.replace
+
+                def intercept_write(source: Any, target: Any) -> None:
+                    if (
+                        mode == "startup-write-failure"
+                        and Path(target).name == bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE
+                    ):
+                        # Only the persistent copy fails; delivery must stay pending.
+                        raise OSError("Startup copy write failed.")
+                    if Path(target).name == bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE:
+                        if mode == "write-failure":
+                            raise OSError("Context write failed.")
+                        if mode == "cancel-delivery":
+                            loop.call_soon_threadsafe(task.cancel)
+                            cancel_sent.set()
+                            release_write.wait(timeout=10)
+                    replace(source, target)
+                    if Path(target).name == bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE:
+                        written.set()
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(os, "replace", intercept_write)
+                    task = asyncio.create_task(turn())
+                    if mode == "cancel-delivery":
+                        # The cancelled turn keeps its slot while its writer is still running.
+                        assert await asyncio.to_thread(cancel_sent.wait, 10)
+                        for _ in range(20):
+                            await asyncio.sleep(0)
+                        assert not task.done()
+                        release_write.set()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                    assert task.cancelled() == (mode == "cancel-delivery")
+                    if mode == "cancel-delivery":
+                        assert await asyncio.to_thread(written.wait, 10)
+                        assert not terminal.posted_bodies
+                assert session_id not in runner.state.active_turns
+            if mode in {"restart", "relaunch"}:
+                if mode == "restart":
+                    instructions._given.clear()
+                    await turn()
+                    assert context("instructions-update") == ""
+                    assert session_id not in instructions._given
+                else:
+                    await turn(failed=True)
+                bridge.prepare_bridge_dir(session_id, bridge_id=bridge_id, workspace=tmp_path)
+                instructions.remember_given_instructions(
+                    session_id, instructions.latest_session_instructions(session_id)
+                )
+                assert context("instructions-update") == context("startup-context") == ""
+                await refresh("Newest mandate.")
+            if mode in {
+                "revert",
+                "revert-after-consumed",
+                "revert-failed-repair",
+                "cancel-failed-repair",
+                "cancel-delivery",
+            }:
+                if mode in {
+                    "revert-after-consumed",
+                    "revert-failed-repair",
+                    "cancel-failed-repair",
+                }:
+                    stream = terminal.stream
+                    current_update = compose_project_instructions_update(new_text)
+
+                    def consume_before_cancel(*args: Any, **kwargs: Any) -> Any:
+                        assert context("instructions-update") == current_update
+                        return stream(*args, **kwargs)
+
+                    with monkeypatch.context() as cancelled_turn:
+                        cancelled_turn.setattr(terminal, "stream", consume_before_cancel)
+                        await turn(cancelled=True)
+                elif mode == "revert":
+                    await turn(failed=True)
+                assert instructions._given[session_id] == old_text
+                await refresh(old_text)
+                if mode in {"revert-failed-repair", "cancel-failed-repair"}:
+                    # The repair's write fails once; the next turn must still restore the text.
+                    replace = os.replace
+                    loop = asyncio.get_running_loop()
+
+                    def fail_repair(source: Any, target: Any) -> None:
+                        if Path(target).name == bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE:
+                            if mode == "cancel-failed-repair":
+                                loop.call_soon_threadsafe(task.cancel)
+                            raise OSError("Repair write failed.")
+                        replace(source, target)
+
+                    with monkeypatch.context() as failing:
+                        failing.setattr(os, "replace", fail_repair)
+                        if mode == "cancel-failed-repair":
+                            task = asyncio.create_task(turn())
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await task
+                        else:
+                            await turn()
+                await turn()
+                notice = context("instructions-update")
+                assert notice == compose_project_instructions_update(old_text)
+                assert session_id not in instructions._pending
+                assert context("instructions-update") == ""
+                startup = context("startup-context")
+                assert startup == PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + old_text
+                return
+            if mode == "undelivered":
+                await turn(failed=True)
+                assert instructions.session_instructions_update(session_id) is not None
+            await turn()
+            expected = "Newest mandate." if mode in {"restart", "relaunch"} else new_text
+            if mode == "replace":
+                read_text = Path.read_text
+
+                def replace_after_read(path: Path, *args: Any, **kwargs: Any) -> str:
+                    text = read_text(path, *args, **kwargs)
+                    if path.name.startswith(bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE):
+                        bridge.write_instructions_update(bridge_dir, "Replacement guidance.")
+                    return text
+
+                with monkeypatch.context() as race:
+                    race.setattr(Path, "read_text", replace_after_read)
+                    assert expected in context("instructions-update")
+                assert "Replacement guidance." in context("instructions-update")
+            else:
+                notice = context("instructions-update")
+                assert notice == compose_project_instructions_update(expected)
+                if mode == "edit":
+                    preview = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE.rsplit(". ", 1)[-1].strip()
+                    assert preview in notice
+            assert context("instructions-update") == ""
+            assert expected in context("startup-context")
+            assert instructions.session_instructions_update(session_id) is None
+            await turn()
+            assert context("instructions-update") == ""
+            deleted = await client.delete(f"/v1/sessions/{session_id}")
+            assert deleted.status_code == 200
+            assert session_id not in instructions._given
+            assert instructions.latest_session_instructions(session_id) is None
+
+
+def test_a_stale_write_to_a_shared_bridge_never_lands_last(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # After a /clear, the old session's delayed write of B finishes after the new one wrote C.
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    shared = bridge.bridge_dir_for_bridge_id("conv_shared")
+    shared.mkdir(parents=True)
+    older, newer = (
+        instructions.claim_instructions_publication(),
+        instructions.claim_instructions_publication(),
+    )
+    instructions.deliver_in_claim_order(shared, "C", publication=newer)
+    instructions.deliver_in_claim_order(shared, "B", publication=older)
+    for name in (
+        bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+        bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+    ):
+        assert (shared / name).read_text().endswith("C")
+
+    # A newer write whose prompt file lands but whose startup write fails must still fence
+    # an older write that resumes afterwards, and the failed newer write stays retryable.
+    delayed, failing = (
+        instructions.claim_instructions_publication(),
+        instructions.claim_instructions_publication(),
+    )
+    startup_fails = True
+    real_startup_write = bridge.write_startup_instructions_update
+
+    def write_startup_unless_failing(bridge_dir: Path, text: str) -> None:
+        if startup_fails and text.endswith("D"):
+            raise OSError("startup write failed")
+        real_startup_write(bridge_dir, text)
+
+    monkeypatch.setattr(bridge, "write_startup_instructions_update", write_startup_unless_failing)
+    with pytest.raises(OSError):
+        instructions.deliver_in_claim_order(shared, "D", publication=failing)
+    instructions.deliver_in_claim_order(shared, "E", publication=delayed)
+    assert (shared / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("D")
+    assert not (shared / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("E")
+    startup_fails = False
+    instructions.deliver_in_claim_order(shared, "D", publication=failing)
+    assert (shared / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("D")
+
+
+def test_a_relaunch_barrier_skips_an_older_write_but_not_a_newer_one(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    # A stalled write claimed before a relaunch must not land after the relaunch's reset.
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    shared = bridge.bridge_dir_for_bridge_id("conv_relaunch")
+    shared.mkdir(parents=True)
+    older = instructions.claim_instructions_publication()
+    relaunch = instructions.claim_instructions_publication()
+    instructions.advance_publication_barrier(shared, publication=relaunch)
+    instructions.deliver_in_claim_order(shared, "B", publication=older)
+    assert not (shared / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).exists()
+    newest = instructions.claim_instructions_publication()
+    instructions.deliver_in_claim_order(shared, "D", publication=newest)
+    assert (shared / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE).read_text().endswith("D")
