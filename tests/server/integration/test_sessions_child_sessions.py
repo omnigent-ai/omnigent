@@ -3561,6 +3561,9 @@ async def _fork_with_native_source(
         # The fork launches its copied override, not the agent's harness.
         ("claude-native", "hermes-native", True, False),
         ("hermes-native", "claude-native", True, True),
+        # An SDK-bound agent gets no carry-history label, so its native
+        # override can't rebuild from items and must keep its clone.
+        ("claude-sdk", "claude-native", True, False),
     ],
 )
 async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_children(
@@ -3579,7 +3582,10 @@ async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_
     with nothing to note keeps the faithful clone, and so does Hermes, which
     carries fork history only by cloning and has no rebuild from items.
     """
-    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        FORK_CARRY_HISTORY_LABEL_KEY,
+        FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+    )
 
     _source_id, fork_id, child, conv_store = await _fork_with_native_source(
         client,
@@ -3595,6 +3601,8 @@ async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_
     assert len(notes) == (1 if child_running else 0)
     if drops_directive:
         assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels
+        # Dropping the clone is only safe when the runner will rebuild from items.
+        assert fork.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
     else:
         assert fork.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY) == "native-source-session"
 

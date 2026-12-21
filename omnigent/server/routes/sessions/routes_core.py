@@ -349,6 +349,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    FORK_CARRY_HISTORY_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -7245,7 +7246,13 @@ def register_core_routes(
                         source_id,
                         noted_children,
                         conversation_store,
-                        rebuild_native_transcript=fork_harness in _NOTE_REBUILD_NATIVE_HARNESSES,
+                        # Only a fork the runner will rebuild from items may lose
+                        # its clone directive; without the carry-history flag a
+                        # native launch would start with no history at all.
+                        rebuild_native_transcript=(
+                            fork_harness in _NOTE_REBUILD_NATIVE_HARNESSES
+                            and new_conv.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+                        ),
                     )
             except Exception:
                 _logger.warning(
