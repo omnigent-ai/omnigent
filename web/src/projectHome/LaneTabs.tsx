@@ -1,4 +1,4 @@
-// A board on a phone: one lane at a time, picked from underline tabs with counts.
+// A board on a phone: one lane at a time, picked from highlighted tabs with counts.
 
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -56,18 +56,16 @@ export function LaneTabs({
         className="no-scrollbar shrink-0 overflow-x-auto overflow-y-hidden border-b border-border"
       >
         <TabsList
-          variant="line"
           aria-label="Lanes"
-          className="h-10 w-max min-w-full justify-start gap-5 rounded-none px-4 py-0"
+          className="h-10 w-max min-w-full justify-start gap-5 rounded-none px-4 py-1"
         >
           {lanes.map((lane) => (
-            // The scrolling strip would spill the shared underline (drawn below the tab) and
-            // clip a focus ring, so the active or focused tab draws its own bottom border.
             <TabsTrigger
               key={lane.id}
               value={lane.id}
+              data-active={value === lane.id ? "" : undefined}
               data-testid={`${testIdPrefix}${lane.id}`}
-              className="h-full flex-none rounded-none border-0 border-b-2 border-transparent px-0 after:hidden focus-visible:border-foreground focus-visible:ring-0 focus-visible:outline-none data-[state=active]:border-foreground data-[state=active]:text-foreground dark:data-[state=active]:text-foreground"
+              className="flex-none px-3 after:hidden"
             >
               {lane.label}
               {lane.count !== undefined && (
