@@ -747,6 +747,7 @@ branding:
     main: logo.png               # branding-assets/logo.png
     loading: loading.webp        # working indicator (falls back to main)
     favicon: favicon.png         # browser-tab icon
+    sidebar: sidebar.png         # sidebar brand mark (replaces the app name text)
   powered_by: true               # "Powered by Omnigent" credit; false to hide
 ```
 

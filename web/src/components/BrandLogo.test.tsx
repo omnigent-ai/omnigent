@@ -39,6 +39,25 @@ function serverInfo(path: string): ServerInfo {
   } as ServerInfo;
 }
 
+function sidebarInfo(path: string): ServerInfo {
+  return {
+    branding: {
+      app_name: "Acme Agent",
+      heading: null,
+      logos: { main: null, loading: null, favicon: null, sidebar: path },
+      powered_by: true,
+    },
+  } as ServerInfo;
+}
+
+function sidebarTree(info: ServerInfo) {
+  return (
+    <CapabilitiesContext.Provider value={info}>
+      <BrandLogo variant="sidebar" fallback={<span data-testid="sidebar-fallback" />} />
+    </CapabilitiesContext.Provider>
+  );
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -72,6 +91,34 @@ function logoTree(info: ServerInfo) {
 }
 
 describe("BrandLogo", () => {
+  it("loads the sidebar logo through the host transport in embedded deployments", async () => {
+    getOmnigentHostConfig.mockReturnValue({ fetcher: () => {} });
+    authenticatedFetch.mockResolvedValue({
+      ok: true,
+      blob: () => Promise.resolve(new Blob(["logo"])),
+    });
+
+    render(sidebarTree(sidebarInfo("/v1/branding/logo/sidebar")));
+
+    expect(screen.getByTestId("sidebar-fallback")).toBeInTheDocument();
+    expect(await screen.findByRole("img", { name: "Acme Agent" })).toHaveAttribute(
+      "src",
+      "blob:brand-logo",
+    );
+    expect(authenticatedFetch).toHaveBeenCalledWith("/v1/branding/logo/sidebar");
+  });
+
+  it("shows the sidebar fallback when no sidebar logo is set or it fails to load", () => {
+    getOmnigentHostConfig.mockReturnValue({ fetcher: undefined });
+    const view = render(sidebarTree(serverInfo("/v1/branding/logo/main")));
+    expect(screen.getByTestId("sidebar-fallback")).toBeInTheDocument();
+    view.unmount();
+
+    render(sidebarTree(sidebarInfo("/v1/branding/logo/sidebar")));
+    fireEvent.error(screen.getByRole("img", { name: "Acme Agent" }));
+    expect(screen.getByTestId("sidebar-fallback")).toBeInTheDocument();
+  });
+
   it("uses the direct route in standalone deployments", () => {
     getOmnigentHostConfig.mockReturnValue({ fetcher: undefined });
 

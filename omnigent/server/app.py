@@ -322,6 +322,7 @@ class BrandingLogosInfo(BaseModel):
     main: str | None
     loading: str | None
     favicon: str | None
+    sidebar: str | None
 
 
 class BrandingInfo(BaseModel):
