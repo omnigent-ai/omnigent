@@ -31,10 +31,11 @@ const droppedAt = new Map<string, number>();
 /** Fields that hold one value, where early text replaces the saved draft instead of joining it. */
 const SINGLE_VALUE_FIELDS: ReadonlySet<string> = new Set([
   "pullRequestUrl",
+  "kind",
 ] satisfies FactoryDraftField[]);
 
-/** A ticket's comment or PR URL, or a new ticket's title or description. */
-export type FactoryDraftField = "comment" | "title" | "description" | "pullRequestUrl";
+/** A ticket's comment or PR URL, or a new ticket's title, description or kind. */
+export type FactoryDraftField = "comment" | "title" | "description" | "kind" | "pullRequestUrl";
 
 /** Whose draft it is, and for what: a project, a ticket (or the new-ticket form) and a field. */
 type DraftScope = [owner: string, projectId: string, ticket: string, field: string];
@@ -457,7 +458,7 @@ export function useFactoryDraftValue(
   projectId: string,
   ticketId: string | null,
   field: FactoryDraftField,
-): [string | null, (next: string | null) => void] {
+): [string | null, (next: string | null | ((current: string | null) => string | null)) => void] {
   const owner = useWorkspaceDraftOwner();
   const known = useSyncExternalStore(subscribeIdentity, signInKnown, () => false);
   const key = keyOf(owner, projectId, ticketId, field);
@@ -471,11 +472,33 @@ export function useFactoryDraftValue(
     if (known) settleEarlyText();
   }, [known, owner]);
   const update = useCallback(
-    (next: string | null) => {
+    (next: string | null | ((current: string | null) => string | null)) => {
       const target = targetOf({ key, known, since });
-      if (target) saveValue(target.key, next, target.known);
+      if (target)
+        saveValue(
+          target.key,
+          typeof next === "function" ? next(valueOf(target.key, target.known)) : next,
+          target.known,
+        );
     },
     [key, known, since],
   );
   return [value, update];
+}
+
+/** A refusal starts a fresh media queue as well as dropping the text draft. */
+export function factoryDraftRevision(projectId: string, ticketId: string | null, owner: string) {
+  return Math.max(
+    droppedAt.get(JSON.stringify([owner, projectId])) ?? 0,
+    droppedAt.get(JSON.stringify([owner, projectId, ticketId ?? NEW_TICKET])) ?? 0,
+  );
+}
+
+export function useFactoryDraftRevision(projectId: string, ticketId: string | null) {
+  const owner = useWorkspaceDraftOwner();
+  return useSyncExternalStore(
+    subscribeDrafts,
+    () => factoryDraftRevision(projectId, ticketId, owner),
+    noDrops,
+  );
 }

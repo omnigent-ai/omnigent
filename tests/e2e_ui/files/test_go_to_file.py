@@ -62,10 +62,10 @@ def test_go_to_file_opens_a_match_from_every_entry_point_and_lists_it_next_time(
     query.press("Escape")
     expect(query).to_be_hidden()
 
-    # Hidden, the page offers Go to file, which opens the finder on its query.
-    sidebar.get_by_role("button", name="Hide Files tree").click()
+    # With room beside the tree, the page offers Go to file, which opens the finder on its query.
+    page.get_by_role("button", name="Full screen", exact=True).click()
     expect(sidebar.get_by_text("Open a file")).to_be_visible()
-    button = sidebar.get_by_role("button", name=re.compile(r"^Go to file"))
+    button = sidebar.get_by_role("button", name=re.compile(r"^Go to file(?! in workspace)"))
     expect(button).to_be_enabled(timeout=30_000)
     button.click()
     expect(query).to_be_focused()

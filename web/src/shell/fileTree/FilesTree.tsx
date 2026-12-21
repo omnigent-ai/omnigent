@@ -23,6 +23,7 @@ import {
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
 import { useTreeRowTooltip } from "@/components/file-tree/treeRowTooltip";
 import {
+  folderListingRefusal,
   type WorkspaceFile,
   listingCutOff,
   useWorkspaceDirectories,
@@ -477,7 +478,10 @@ function FilesTreeRows(props: FilesTreeProps) {
   );
   const cutOffListing = cutOffListings.find(({ folder }) => folder === shownCutOffFolder);
   const status = treeStatus({
-    failed,
+    failed:
+      failed === undefined
+        ? undefined
+        : { folder: failed, refusal: folderListingRefusal(directories.get(failed)?.error) },
     pending,
     cutOff: cutOffListing && {
       count: cutOffListing.entries.length,
@@ -548,11 +552,15 @@ function treeStatus({
   pending,
   cutOff,
 }: {
-  failed?: string;
+  failed?: { folder: string; refusal: string | null };
   pending?: string;
   cutOff?: { count: number; name: string };
 }): string | null {
-  if (failed !== undefined) return `Couldn’t load ${failed.split("/").at(-1)}.`;
+  if (failed !== undefined) {
+    const name = failed.folder.split("/").at(-1);
+    // The server's reason, e.g. that the folder is outside what the session can open.
+    return failed.refusal ? `Couldn’t load ${name}: ${failed.refusal}` : `Couldn’t load ${name}.`;
+  }
   if (pending !== undefined) return `Loading ${pending.split("/").at(-1)}…`;
   if (cutOff)
     return `Showing the first ${cutOff.count.toLocaleString("en-US")} entries of ${cutOff.name}.`;
