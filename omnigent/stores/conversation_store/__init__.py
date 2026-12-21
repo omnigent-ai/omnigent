@@ -9,6 +9,9 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+from omnigent.chrome_browser_desktop_binding import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+)
 from omnigent.entities import (
     Agent,
     Conversation,
@@ -41,6 +44,10 @@ class DailyCostDelta:
     delta_usd: float
 
 
+class StartupAttemptSuperseded(Exception):
+    """The failed launch no longer owns the session's startup."""
+
+
 class ConcurrentLabelInsert(Exception):
     """A concurrent writer created the label after the input transaction read its absence."""
 
@@ -55,17 +62,41 @@ class LabelChange:
 
 @dataclass(frozen=True)
 class DeliveryClaim:
-    """Complete a pinned receipt atomically with its destination input."""
+    """Validate a pinned receipt and optionally complete it with its destination input."""
 
     conversation_id: str
     label_key: str
     expected: str
     completed: str
+    complete: bool = True
+
+
+@dataclass(frozen=True)
+class BoundedSessionOwner:
+    """Owner resolution from a bounded grant scan."""
+
+    user_id: str | None
+    complete: bool
 
 
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# The move claim a startup was withdrawn or failed under. A move settles while
+# it still holds the session, so a message held for it can be saved after; this
+# tells that message the startup is settled, while a later move's claim, held
+# before that move marks its own startup pending, isn't taken for it.
+STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
+# A withdrawn launch no longer accepts queued inputs.
+STARTUP_WITHDRAWN = "withdrawn"
+STARTUP_FAILURE_LABEL_PREFIX = "omnigent.startup.failure."
+# Failure detail uses four bounded chunks and the claim that settled them.
+STARTUP_FAILURE_LABEL_KEYS = tuple(f"{STARTUP_FAILURE_LABEL_PREFIX}{index}" for index in range(4))
+STARTUP_FAILURE_SETTLED_BY_LABEL = f"{STARTUP_FAILURE_LABEL_PREFIX}settled_by"
+STARTUP_FAILURE_DETAIL_LABEL_KEYS = (
+    *STARTUP_FAILURE_LABEL_KEYS,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
+)
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
@@ -73,6 +104,8 @@ SPAWN_TREE_READ_CAP = 2000
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.session_import.errors import LocalImportError
+    from omnigent.stores.host_store import Host
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -189,6 +222,12 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+# The parent response a side chat was forked from: the fork's ``up_to_response_id``
+# when it has one, else the last response in the parent's transcript at fork time.
+# Lets the parent's transcript show a link under that response. Absent on side chats
+# created before it existed and on parents without a response yet.
+SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
@@ -251,6 +290,8 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 # ``updated_at`` when it is absent. Seconds, not the pin key's epoch-ms, to
 # match that fallback's unit.
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
+# A role restart can withdraw a create even when a concurrent attach already failed.
+ROLE_LAUNCH_WITHDRAWN_LABEL_KEY = "omnigent.sandbox.role_launch_withdrawn"
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
@@ -282,6 +323,11 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned: the automation that keeps policies on the session, by task id, so
+# a run brings them up to date even once the automation has none, and a session
+# launched from it is given them. SCHEDULED_TASK_POLICIES_CLEARED once they are gone.
+SCHEDULED_TASK_POLICIES_LABEL_KEY = "omnigent.scheduled_task_policies"
+SCHEDULED_TASK_POLICIES_CLEARED = "none"
 # Server-owned: epoch seconds when a host or runner disconnect interrupted this
 # session's turn, ``""`` once the run continues. It survives the runner's passive
 # reconnect so the Inbox can ask the user to resume a turn that never did.
@@ -297,6 +343,15 @@ STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
 def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
     """Only a stored running, unarchived session can have an active stuck-call label."""
     return conversation.live_status == "running" and not conversation.archived
+
+
+def failed_unbound_startup(conversation: Conversation) -> bool:
+    """A failed initial launch that never attached a host, excluding failed moves."""
+    return (
+        conversation.host_id is None
+        and conversation.labels.get(STARTUP_LABEL) == "failed"
+        and STARTUP_SETTLED_BY_LABEL not in conversation.labels
+    )
 
 
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
@@ -396,10 +451,12 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.codex_native.bridge_id",
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
-        "omnigent.startup",
+        STARTUP_LABEL,
+        STARTUP_SETTLED_BY_LABEL,
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     }
 )
+_INSTANCE_SCOPED_LABEL_PREFIXES = (STARTUP_FAILURE_LABEL_PREFIX,)
 
 # Source identity belongs only to the original imported session, and a fork is
 # born unarchived so it must not inherit its parent's archive time. The sandbox
@@ -430,10 +487,15 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    # A fork is a new session; its owner binds it to a device separately.
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    # Nor does the automation keep policies on a fork, or on what a fork launches.
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
@@ -441,6 +503,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # The human who started the source's current turn; a fork's own turns stamp their actor.
@@ -581,6 +644,10 @@ class SessionActivity:
         doesn't report it.
     :param current_run_id: The scheduled run the session is attributed to now,
         e.g. ``"run_abc"``; ``None`` when unset or not reported.
+    :param blocked_on: Why the agent is parked on a terminal prompt, e.g.
+        ``"permission prompt"``; ``None`` when it isn't or the store doesn't report it.
+    :param runner_last_seen: Epoch seconds the bound runner was last seen live, for
+        :func:`runner_seen_is_fresh`; ``None`` when never seen or not reported.
     """
 
     updated_at: int
@@ -590,6 +657,8 @@ class SessionActivity:
     runner_id: str | None = None
     archived: bool | None = None
     current_run_id: str | None = None
+    blocked_on: str | None = None
+    runner_last_seen: int | None = None
 
 
 # Freshness window for ``omnigent_conversation_metadata.runner_last_seen``. The tunnel
@@ -733,9 +802,16 @@ class ConversationStore(ABC):
     """
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
-        """Find saved inputs among at most 200 sessions in the current workspace."""
-        del session_ids
-        return []
+        """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
+        # Callers skip sessions this omits, so the default reads each session's queue.
+        return [
+            session_id
+            for session_id in session_ids
+            if any(
+                item.status in ("in_progress", "incomplete")
+                for item in self.list_pending_inputs(session_id)
+            )
+        ]
 
     def list_pending_inputs_page(
         self,
@@ -802,8 +878,9 @@ class ConversationStore(ABC):
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Atomically settle the startup label against current pending rows.
 
-        With *cancel*, delete unsent inputs and retain cancellation for submitted
-        inputs. Serialize with input claims, appends, and other settlement calls.
+        Cancelling a failed launch preserves its failure and marks unsent inputs
+        failed. Other cancellations delete unsent inputs and cancel submitted ones.
+        Serialize with input claims, appends, and other settlement calls.
         Return the submitted input IDs that remain after settlement.
         """
         raise NotImplementedError
@@ -1048,6 +1125,10 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Refresh the authorized parent's inference snapshot with its agent when available."""
+        return parent, None
+
     @abstractmethod
     def find_conversation_by_external_session_id(
         self,
@@ -1063,6 +1144,19 @@ class ConversationStore(ABC):
         :returns: The matching conversation, or ``None``.
         """
         ...
+
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """
+        Return which of these external (harness) session ids a conversation still records.
+
+        A bounded probe per id, so a caller can check a remembered id set against
+        persistence before trusting it. A backend that does not override this
+        raises ``NotImplementedError``, and the caller then trusts nothing.
+
+        :param external_session_ids: Source harness session ids, e.g. ``["ses_abc"]``.
+        :returns: The subset that some conversation records.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
@@ -1279,6 +1373,32 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        offline_before: int,
+        within_budget: Callable[[], bool] | None = None,
+    ) -> Any | None:
+        """
+        Tombstone a managed sandbox host that is offline, and unbind its run's session.
+
+        Retires only when the host, read under its row lock, is not live and its heartbeat is
+        at or before *offline_before*. Refuses while the session or a satellite has a pending
+        elicitation or pending input, or a satellite has its own satellite. Honors each
+        database's lock order when the conversation database is separate.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read.
+        :param conversation_id: The run's session, or ``None``.
+        :param offline_before: Epoch seconds; a heartbeat at or after this keeps the host.
+        :param within_budget: Checked immediately before commit; false writes nothing.
+        :returns: The tombstone, or ``None``.
+        """
+
+    @abstractmethod
     def list_side_chat_ids(
         self,
         parent_id: str,
@@ -1300,19 +1420,29 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
+    def get_item(
+        self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
+    ) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
 
-        A bounded point lookup on the item's key, never a scan. Lets the native
-        mirror path recognise a forwarder retry of an item it has already
-        persisted before it touches the pending-input queue.
+        Lets the native mirror path recognise a forwarder retry before it
+        touches the pending-input queue.
 
         :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
         :param item_id: The item id, e.g. a source-derived ``stable_id``.
+        :param reject_ambiguous: Read at most two candidates in primary-key order,
+            returning ``None`` unless exactly one matches.
         :returns: The item, or ``None``.
         """
         ...
+
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        """Server-only receipt evidence for a Factory input that no longer has an item."""
+        del conversation_id, item_id, candidate
+        return False
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         """The exclusive transcript position after an observed item, or None if absent."""
@@ -1395,6 +1525,7 @@ class ConversationStore(ABC):
         *,
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
+        startup_failure_claim: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1418,8 +1549,11 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
-        :param delivery_claim: When provided, conditionally complete this receipt in
-            the same transaction as the input save. A lost claim raises CONFLICT
+        :param startup_failure_claim: Append a failure note only if this launch
+            is still failed under the conversation lock. An empty string identifies
+            a claimless launch. Return no items if recovery has superseded it.
+        :param delivery_claim: Validate this receipt in the input save transaction,
+            completing it only when complete is True. A lost claim raises CONFLICT
             without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
@@ -1696,12 +1830,15 @@ class ConversationStore(ABC):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> Conversation | None:
         """Archive only while the observed runner/host binding still matches.
 
         The comparison and archive commit share the runner-binding lock. Return
         None on a changed or missing session; callers must not schedule teardown
-        then. A matching already archived session is an idempotent success.
+        then. A matching already archived session is an idempotent success
+        except when a role restart requests withdrawal of its pending launch.
+        Withdrawal must commit with the archive and leave a prior archive alone.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
         """
@@ -1820,6 +1957,8 @@ class ConversationStore(ABC):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -1836,8 +1975,13 @@ class ConversationStore(ABC):
         Callers that need "insert only if missing" semantics
         (initial-value seeding — POLICIES.md §10) should check
         ``conversation.labels`` first and filter the updates
-        to keys not already present; this method always
-        overwrites.
+        to keys not already present.
+
+        With pending startup, an explicit empty STARTUP_SETTLED_BY_LABEL
+        clears the previous claim. Omitting it preserves the current owner.
+        A superseded launch raises StartupAttemptSuperseded when writing
+        failed state. Deferred details are ignored unless the same attempt
+        is still failed.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``. If the conversation does
@@ -1856,8 +2000,29 @@ class ConversationStore(ABC):
             audit trails aligned with the enforcement site
             rather than wall-clock drift between evaluate()
             and the actual DB write.
+        :param require_conversation: Raise :class:`ConversationNotFoundError`, writing
+            nothing, when the conversation is gone, as of the write itself, so a write
+            racing a delete leaves no label behind.
         """
         ...
+
+    def settle_launch_failure(self, conversation_id: str, labels: dict[str, str]) -> bool:
+        """Atomically record a launch failure and fail its in-progress inputs.
+
+        Raise StartupAttemptSuperseded if the launch lost ownership. Return
+        whether any input changed, so only its owner reports undelivered input.
+        """
+        raise NotImplementedError
+
+    def restore_startup_failure(
+        self, conversation_id: str, labels: dict[str, str], *, expected_runner_id: str
+    ) -> bool:
+        """Restore saved startup labels only while the move still holds its claim.
+
+        Replace the startup state, settlement identity and failure details together.
+        Return false without writing if another runner has taken the session.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def delete_label(
@@ -2304,6 +2469,11 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        """Return the explicit owner and whether the bounded grant scan was complete."""
+        ...
+
+    @abstractmethod
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
     ) -> "AccountAuthority | None":
@@ -2540,6 +2710,27 @@ class ConversationStore(ABC):
         """
         ...
 
+    def has_runner_dependents(self, session_id: str) -> bool:
+        """Side chats and children can use the runner without a host binding."""
+        return bool(
+            self.list_side_chat_ids(session_id, limit=1)
+            or self.list_child_conversation_ids_page(session_id, limit=1)
+        )
+
+    def handoff_archived_host(
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: "Host",
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
+    ) -> bool:
+        """Move an exclusive host to the successor or detach it after another host bound."""
+        del previous, successor, host, reuse, to_stored, locally_busy
+        return False
+
     @abstractmethod
     def clear_host_binding(
         self,
@@ -2550,7 +2741,8 @@ class ConversationStore(ABC):
         expected_runner_id: str | None = None,
         keep_runner: bool = False,
         clear_profile: bool = False,
-    ) -> Conversation:
+        return_conversation: bool = True,
+    ) -> Conversation | None:
         """
         Revert a session to fully unbound: NULL ``host_id``,
         ``workspace``, ``git_branch``, and ``runner_id`` together.
@@ -2580,7 +2772,8 @@ class ConversationStore(ABC):
             host fields, e.g. so a move keeps its claim while it detaches.
         :param clear_profile: Allow detaching a profiled session from a live host.
             When false, that binding is left unchanged. Accepted profile labels are retained.
-        :returns: The current :class:`Conversation` after the conditional clear.
+        :param return_conversation: Set to false to skip loading the result and its labels.
+        :returns: The current :class:`Conversation` if requested, otherwise ``None``.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.
         """
@@ -2811,6 +3004,22 @@ class ConversationStore(ABC):
         """
         return None
 
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """
+        Return the distinct host ids of the sessions bound to *runner_id*.
+
+        Stores should override this with a metadata-only read; the default
+        loads the bound sessions without labels.
+
+        :param runner_id: Runner identifier, e.g. ``"runner_token_a1b2c3d4..."``.
+        :returns: Host ids, e.g. ``{"host_a1b2c3d4..."}``; empty when none is bound.
+        """
+        return {
+            conversation.host_id
+            for conversation in self.list_conversations_by_runner_id(runner_id, label_keys=())
+            if conversation.host_id
+        }
+
     @abstractmethod
     def list_conversations_by_runner_id(
         self,
@@ -3034,6 +3243,7 @@ class ConversationStore(ABC):
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -3176,6 +3386,13 @@ class ConversationStore(ABC):
             metadata. Its copied items get ids starting with the fork's first
             ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` id characters, so the side chat can
             hide them.
+        :param forked_by_owner: Whether the forking user owns the source's tree,
+            decided by the caller while Mac Chrome provenance is tracked. ``False``
+            gives the fork the foreign-input mark, since its history is another
+            person's input; ``True`` marks it only when the source's root is
+            marked. Either way the fork is tracked when the source's root is.
+            ``None`` (tracking off) reads nothing beyond the source's own labels,
+            so only a fork of a root keeps its tracked stamp.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
@@ -3272,3 +3489,22 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+    def classify_import_error(
+        self,
+        exc: BaseException,  # noqa: ARG002 - the default hook; backends override it
+    ) -> "LocalImportError | None":
+        """
+        Classify a storage failure raised while persisting one imported session.
+
+        The import routes call this for any non-``OmnigentError`` exception
+        from create/append/label writes, so a backend can turn its own errors
+        (e.g. a gRPC ``RESOURCE_EXHAUSTED`` for an oversized item) into an
+        actionable per-session failure instead of a generic internal error.
+
+        :param exc: The exception the store raised.
+        :returns: A :class:`~omnigent.session_import.errors.LocalImportError`
+            carrying the import code and user message, or ``None`` when the
+            backend doesn't recognize the error (reported as ``internal``).
+        """
+        return None

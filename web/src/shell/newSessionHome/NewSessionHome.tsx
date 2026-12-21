@@ -2,11 +2,8 @@ import { Suspense } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { retryingChunk } from "@/components/BrowserPane/designTools/retryingChunk";
 import { BrandLogo } from "@/components/BrandLogo";
+import type { FactoryHomeIdeasProps } from "./FactoryHomeIdeas";
 import "./newSessionHome.css";
-
-interface FactoryHomeIdeasProps {
-  onChooseIdea: (prompt: string) => void;
-}
 
 const factoryHomeIdeas = retryingChunk<FactoryHomeIdeasProps>(() =>
   import("./FactoryHomeIdeas").then((module) => module.default),
@@ -34,12 +31,12 @@ export function NewSessionGreeting({
   );
 }
 
-export function NewSessionFactory({ onChooseIdea }: FactoryHomeIdeasProps) {
+export function NewSessionFactory(props: FactoryHomeIdeasProps) {
   const FactoryHomeIdeas = factoryHomeIdeas.useComponent();
   return (
     <RenderErrorBoundary name="Factory ideas" fallback={null}>
       <Suspense fallback={<div className="home-factory-loading" aria-hidden="true" />}>
-        <FactoryHomeIdeas onChooseIdea={onChooseIdea} />
+        <FactoryHomeIdeas {...props} />
       </Suspense>
     </RenderErrorBoundary>
   );

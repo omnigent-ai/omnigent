@@ -48,10 +48,12 @@ def factory_sharing_mode(state: Any) -> SharingMode:
         return SharingMode.OFF
 
 
-def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
-    """Refuse a new project share or Slack link unless the deployment's pilot hook allows
-    *owner_id*. With no hook set, everyone is allowed; a hook that raises or doesn't return
-    ``True`` refuses.
+def require_factory_sharing_allowed(
+    state: Any, owner_id: str | None, *, actor: str | None = None
+) -> None:
+    """Gate Editor/Manager grants and new Slack links on the owner's pilot, not Viewer grants.
+    With no hook set, everyone is allowed; a hook that raises or doesn't return
+    ``True`` refuses. The message speaks to *actor* as "you" when they are the owner.
 
     :raises OmnigentError: ``FORBIDDEN`` when the owner is not allowed.
     """
@@ -66,9 +68,15 @@ def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
         )
         allowed = False
     if not allowed:
-        raise OmnigentError(
-            "Sharing isn't turned on for this project's owner", code=ErrorCode.FORBIDDEN
+        message = (
+            "Sharing isn't available for your projects yet. You aren't in the sharing pilot."
+            if actor is not None and actor == owner_id
+            else (
+                "Sharing isn't available for this project yet. "
+                "Its owner isn't in the sharing pilot."
+            )
         )
+        raise OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
 def _capped(level: int, allowed: Iterable[int]) -> int | None:
@@ -120,20 +128,26 @@ class SharingPolicyProvider:
             return _capped(level, session_sharing.READ_ONLY_MODE_LEVELS)
         return level
 
-    def level(self, project: Project, user_id: str | None) -> int | None:
-        level = self.inner.level(project, user_id)
+    def _apply_level_policy(
+        self, project: Project, user_id: str | None, level: int | None
+    ) -> int | None:
         if project.user_id == user_id:
             # The owner is never capped on their own project.
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        return self._apply_level_policy(project, user_id, self.inner.level(project, user_id))
+
+    def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
+        """Keep the live sharing policy when the caller already checked activity."""
+        reader = getattr(self.inner, "level_for_active_project", self.inner.level)
+        return self._apply_level_policy(project, user_id, reader(project, user_id))
+
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
         reader = getattr(self.inner, "cleanup_level", self.inner.level)
-        level = reader(project, user_id)
-        if project.user_id == user_id:
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+        return self._apply_level_policy(project, user_id, reader(project, user_id))
 
     def level_in_transaction(
         self, project: Project, user_id: str | None, *, session: Session
@@ -145,9 +159,7 @@ class SharingPolicyProvider:
             if reader is not None
             else self.inner.level(project, user_id)
         )
-        if project.user_id == user_id:
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+        return self._apply_level_policy(project, user_id, level)
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
@@ -168,7 +180,8 @@ class SharingPolicyProvider:
         return self.inner.grants(project, after=after, limit=limit)
 
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
-        require_factory_sharing_allowed(self._state, project.user_id)
+        if level != LEVEL_READ:
+            require_factory_sharing_allowed(self._state, project.user_id, actor=actor)
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.

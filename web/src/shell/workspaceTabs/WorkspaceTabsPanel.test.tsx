@@ -49,6 +49,7 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -156,7 +157,8 @@ vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequest
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<typeof PullRequestPageRouteModule>()),
   // As the real hook, a view with no session asks for no route.
-  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
+  usePullRequestNewPage: (sessionId: string) =>
+    pullRequestPage.route === "loading" ? "loading" : !!sessionId && pullRequestPage.route !== null,
 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
@@ -190,6 +192,26 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
 vi.mock("@/components/blocks/TerminalView", () => ({
   TerminalView: ({ terminalId }: { terminalId: string }) => (
     <div data-testid="terminal-view-stub" data-terminal={terminalId} />
+  ),
+}));
+
+// A side chat's pane has its own suite; this stub only sends a draft's first message.
+vi.mock("@/components/chat/SideChatPane", () => ({
+  SideChatPane: ({
+    childId,
+    onStart,
+  }: {
+    childId: string;
+    onStart?: (text: string) => Promise<void>;
+  }) => (
+    <div data-testid="side-chat-pane-stub">
+      {childId}
+      {childId.startsWith("pending:") && onStart && (
+        <button type="button" onClick={() => void onStart("question")}>
+          Start side chat
+        </button>
+      )}
+    </div>
   ),
 }));
 
@@ -3502,5 +3524,60 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+});
+
+describe("a draft side chat on a native fork", () => {
+  let restore: Pick<
+    ReturnType<typeof useChatStore.getState>,
+    "sessionHarness" | "boundAgentId" | "send"
+  >;
+  beforeEach(() => {
+    const { sessionHarness, boundAgentId, send } = useChatStore.getState();
+    restore = { sessionHarness, boundAgentId, send };
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send: vi.fn(() => Promise.resolve()),
+      awaitingSideChatDrafts: [],
+    });
+  });
+  afterEach(() => {
+    useChatStore.setState({ ...restore, sideChatToOpen: null, awaitingSideChatDrafts: [] });
+  });
+
+  /** Open a draft side chat and send its first message, which then waits for Codex's fork. */
+  async function sendFromDraft(sessionId: string) {
+    renderPanels([{ conversationId: sessionId }]);
+    act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", sessionId));
+    fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
+    await waitFor(() => expect(useChatStore.getState().send).toHaveBeenCalled());
+  }
+
+  it("still takes its fork when the sidebar remounts during the fork", async () => {
+    await sendFromDraft("s-side-chat");
+    cleanup();
+    renderPanels([{ conversationId: "s-side-chat" }]);
+
+    act(() => {
+      useChatStore.setState({
+        sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
+      });
+    });
+
+    const chats = workspaceTabsSession("s-side-chat")
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chat");
+    expect(chats).toHaveLength(1);
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+  });
+
+  it("stops waiting for its fork once its tab closes", async () => {
+    await sendFromDraft("s-side-chat-closed");
+    expect(useChatStore.getState().awaitingSideChatDrafts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close .*side chat$/i }));
+
+    await waitFor(() => expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]));
   });
 });
