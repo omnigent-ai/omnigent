@@ -237,7 +237,7 @@ def test_retain_routes_survives_the_marker_candidate_cache(
 
     if not has_iter_route_contexts:
         # fastapi 0.137.0 and 0.137.1 add include markers but lack this helper.
-        monkeypatch.delattr("fastapi.routing.iter_route_contexts")
+        monkeypatch.delattr("fastapi.routing.iter_route_contexts", raising=False)
 
     nested = APIRouter()
 

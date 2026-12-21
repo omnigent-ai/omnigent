@@ -177,7 +177,7 @@ async def test_route_templates_keep_path_converters_on_included_routes(
 
     if not has_iter_route_contexts:
         # fastapi 0.137.0 and 0.137.1 add include markers but lack this helper.
-        monkeypatch.delattr("fastapi.routing.iter_route_contexts")
+        monkeypatch.delattr("fastapi.routing.iter_route_contexts", raising=False)
 
     template_inside_request: str | None = None
     files = APIRouter()
