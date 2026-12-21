@@ -1327,12 +1327,12 @@ Request body matches `SessionForkRequest`:
     listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
     only for the owner of the source's root session (403 otherwise).
     The fork records the source response it branched from in the
-    `omnigent.side_chat.source_response_id` label: `up_to_response_id`
-    when given (a side chat from that response, copying history only up
-    to it), otherwise the source's newest response when it has one. The
-    list endpoint returns it as `source_response_id` on each entry (null
-    for side chats created before this was recorded), so clients can link
-    a response to its side chats. Only the owner gets any entries.
+    `omnigent.side_chat.source_response_id` label only when
+    `up_to_response_id` is given (a side chat from that response, copying
+    history only up to it). The list endpoint returns it as
+    `source_response_id` on each entry (null when the side chat was not
+    started from a response), so clients can link a response to its side
+    chats. Only the owner gets any entries.
 
   host_type (string, "external" | "managed", default "external")
     How the fork's host is obtained. `"external"` (the default, and

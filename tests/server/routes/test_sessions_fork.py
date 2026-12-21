@@ -25,7 +25,6 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
-    ResourceEventData,
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
@@ -762,59 +761,40 @@ def test_side_chat_from_a_response_is_truncated_and_anchored_to_it() -> None:
 
 
 @pytest.mark.asyncio
-async def test_side_chat_without_a_response_is_anchored_to_the_last_assistant_reply(
+async def test_side_chat_without_a_response_has_no_anchor(
     client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """The default anchor skips user turns and journal markers, which render no reply."""
+    """Only a named response anchors a side chat; otherwise the whole history is copied."""
     store = SqlAlchemyConversationStore(db_uri)
-    agent = await create_test_agent(client, name="side-chat-default-anchor")
+    agent = await create_test_agent(client, name="side-chat-no-default-anchor")
     parent = store.create_conversation(agent_id=agent["id"])
-
-    def append(response_id: str, role: str | None, text: str = "") -> None:
-        data: Any = (
-            MessageData(
-                role=role,
-                agent="assistant" if role == "assistant" else None,
-                content=[
-                    {"type": "output_text" if role == "assistant" else "input_text", "text": text}
-                ],
-            )
-            if role
-            else ResourceEventData(
-                event_type="session.resource.created",
-                resource_id="journal_marker",
-                resource_type="journal",
-            )
-        )
+    for response_id, role in (("turn_1", "user"), ("resp_1", "assistant"), ("turn_2", "user")):
         store.append(
             parent.id,
             [
                 NewConversationItem(
-                    type="message" if role else "resource_event",
+                    type="message",
                     response_id=response_id,
-                    data=data,
+                    data=MessageData(
+                        role=role,
+                        agent="assistant" if role == "assistant" else None,
+                        content=[
+                            {
+                                "type": "output_text" if role == "assistant" else "input_text",
+                                "text": response_id,
+                            }
+                        ],
+                    ),
                     status="completed",
                 )
             ],
         )
 
-    async def side_chat() -> dict[str, Any]:
-        response = await client.post(f"/v1/sessions/{parent.id}/fork", json={"side_chat": True})
-        assert response.status_code == 201, response.text
-        return response.json()
+    response = await client.post(f"/v1/sessions/{parent.id}/fork", json={"side_chat": True})
 
-    # Nothing to link under yet: an empty parent, then one still answering its first question.
-    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
-    append("turn_1", "user", "First question")
-    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
-
-    append("resp_1", "assistant", "First answer")
-    append("journal_1", None)
-    append("turn_2", "user", "A newer question, still being answered")
-    started = await side_chat()
-
-    assert started["labels"][SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_1"
-    # The whole transcript is still copied.
+    assert response.status_code == 201, response.text
+    started = response.json()
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in started["labels"]
     copied = [item["response_id"] for item in started["items"]]
     assert "turn_2" in copied and "resp_1" in copied
 
@@ -863,7 +843,7 @@ async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
 
     earlier = await side_chat({"up_to_response_id": "resp_first"})
     latest = await side_chat({})
-    # A side chat stored before the anchor existed has no label.
+    # A side chat stored before the anchor existed, or started without a response, has no label.
     legacy = store.create_conversation(
         agent_id=agent["id"],
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: parent.id},
@@ -873,7 +853,7 @@ async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
     listed = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=headers[owner])
     assert listed.status_code == 200, listed.text
     anchors = {row["id"]: row["source_response_id"] for row in listed.json()["data"]}
-    assert anchors == {earlier: "resp_first", latest: "resp_second", legacy.id: None}
+    assert anchors == {earlier: "resp_first", latest: None, legacy.id: None}
     for viewer in (headers[reader], {}):
         hidden = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=viewer)
         assert hidden.status_code == 200, hidden.text

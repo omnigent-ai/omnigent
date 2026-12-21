@@ -6816,10 +6816,9 @@ def register_core_routes(
         if body.side_chat:
             extra_labels[SIDE_CHAT_LABEL_KEY] = "1"
             extra_labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
-            # The anchor for the parent's "N side chats" link. An unknown
-            # `up_to_response_id` is rejected by the fork itself, so it is
-            # recorded as given. Without one, the store anchors to the last
-            # assistant response in the history it copies.
+            # The anchor for the parent's "N side chats" link, recorded only when the
+            # caller names a response. An unknown `up_to_response_id` is rejected by
+            # the fork itself, so it is recorded as given.
             if body.up_to_response_id is not None:
                 extra_labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] = body.up_to_response_id
 

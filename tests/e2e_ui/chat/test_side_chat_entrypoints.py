@@ -334,20 +334,12 @@ def test_side_chat_sends_with_stale_branch_metadata(
     child.raise_for_status()
     assert child.json()["runner_id"] == runner_id
     expect(pane.get_by_text(parent_reply, exact=True)).to_have_count(0)
-    # Whatever the entry point, the side chat is anchored to the parent's last reply
-    # and linked under it.
-    [*_, reply_id] = [
-        str(item["response_id"])
-        for item in parent_items
-        if str(item["response_id"]).startswith("resp_")
-    ]
+    # Only "Side chat from here" anchors a side chat; these entry points copy the whole
+    # history and leave no link under the parent's reply.
     listed = httpx.get(f"{base_url}/v1/sessions/{session_id}/side_chats", timeout=10.0)
     listed.raise_for_status()
-    assert [row["source_response_id"] for row in listed.json()["data"]] == [reply_id]
-    reply_bubble = page.locator(
-        f'main [data-testid="message-bubble"][data-message-id="{reply_id}"]'
-    ).first
-    expect(reply_bubble.get_by_test_id("side-chat-link")).to_have_text("1 side chat")
+    assert [row["source_response_id"] for row in listed.json()["data"]] == [None]
+    expect(page.locator('main [data-testid="side-chat-link"]')).to_have_count(0)
 
     expect(pane.get_by_role("button", name="Side chat model and effort")).to_have_count(0)
 

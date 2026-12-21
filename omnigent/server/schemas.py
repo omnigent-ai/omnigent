@@ -4441,7 +4441,7 @@ class SideChatSummary(BaseModel):
     :param title: The side chat's title, when available.
     :param source_response_id: The parent response the side chat was forked from, e.g.
         ``"resp_abc123"``; the parent's transcript links the side chat under it. ``None``
-        for side chats created before the server recorded it.
+        when the side chat was not started from a response.
     """
 
     id: str
