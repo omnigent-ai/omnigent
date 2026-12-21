@@ -177,7 +177,7 @@ def check_paths(paths: list[Path]) -> list[str]:
         if path.suffix not in {".py", ".sh"}:
             typescript.append(path)
             continue
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
         if "sessions" not in source:
             continue
         disabled = disabled_rules_by_line(source)
