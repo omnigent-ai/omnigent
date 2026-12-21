@@ -14,6 +14,7 @@ import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
+import { LEVEL_EDIT } from "@/lib/permissionsApi";
 import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
 import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useFilesTreePageCommands } from "@/shell/fileTree/useFilesTreePageCommands";
@@ -44,6 +45,7 @@ import {
 } from "../WorkspaceSidebarLayout";
 import type { LineRange, WorkspaceLink, WorkspacePlace } from "../workspacePlace";
 import {
+  changedFileEdited,
   changedFileViewed,
   changesComparisonShown,
   changesDefaultComparison,
@@ -445,6 +447,8 @@ function ChangesPlaceView({
   // A link's own request when there is one, so citing a line again reveals it again.
   const linePosition = usePosition(place.line);
   const revealPosition = position ?? linePosition;
+  // As the file viewer decides: no level, in single-user mode, edits.
+  const canEditFiles = files.permissionLevel == null || files.permissionLevel >= LEVEL_EDIT;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="workspace-changes-place">
       <Suspense fallback={null}>
@@ -469,6 +473,7 @@ function ChangesPlaceView({
           onShowDefaultComparison={() => run(changesDefaultComparison(place))}
           onCommentOnFile={onCommentOnFile}
           onOpenFileInNewTab={(path, options) => run(changesFileInNewTab(place, path, options))}
+          onEditFile={canEditFiles ? (path, line) => run(changedFileEdited(path, line)) : undefined}
         />
       </Suspense>
     </div>

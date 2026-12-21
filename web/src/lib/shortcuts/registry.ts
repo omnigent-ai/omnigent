@@ -153,6 +153,7 @@ const WORKSPACE_HISTORY = app("shell/workspaceCommands/useWorkspaceHistoryComman
 const WORKSPACE_TAB_STEPPING = app("shell/workspaceTabs/useWorkspaceTabStepping.ts");
 const WORKSPACE_TAB_STRIP = widget("shell/workspaceSidebar/useWorkspaceSidebarTabActions.ts");
 const FILE_EDITOR = widget("shell/codeMirror/CodeMirrorFileViewer.tsx");
+const DIFF_REVIEW = widget("components/diff-review/DiffReview.tsx");
 /** The editing commands' keymap, built from these bindings. */
 const EDITOR_COMMANDS = widget("shell/codeMirror/codeMirrorEditorCommands.ts");
 const DESKTOP_MENU = elsewhere("The desktop app's menu item, which hands the command to the page.");
@@ -1091,6 +1092,32 @@ const WORKSPACE_SIDEBAR_DEFINITIONS = {
     group: "workspace",
     label: "Previous in stack",
     chords: () => [{ shift: true, code: "KeyK" }],
+  },
+  // Stepping through a diff review's changes while it has focus. Text fields, menus and its
+  // changed-files tree keep these keys.
+  "diffReview.nextChange": {
+    handler: DIFF_REVIEW,
+    group: "workspace",
+    label: "Next change in the diff",
+    chords: () => [{ code: "KeyN" }],
+  },
+  "diffReview.previousChange": {
+    handler: DIFF_REVIEW,
+    group: "workspace",
+    label: "Previous change in the diff",
+    chords: () => [{ code: "KeyP" }],
+  },
+  "diffReview.nextFile": {
+    handler: DIFF_REVIEW,
+    group: "workspace",
+    label: "Next changed file",
+    chords: () => [{ shift: true, code: "KeyN" }],
+  },
+  "diffReview.previousFile": {
+    handler: DIFF_REVIEW,
+    group: "workspace",
+    label: "Previous changed file",
+    chords: () => [{ shift: true, code: "KeyP" }],
   },
 } satisfies Record<string, ShortcutBindingDefinition>;
 

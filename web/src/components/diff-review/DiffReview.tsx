@@ -12,6 +12,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { DIFF_PALETTE_CSS, DIFF_SYNTAX_THEME } from "@/lib/diffTheme";
@@ -40,6 +41,7 @@ import {
   CopyIcon,
   InfoIcon,
   MoreHorizontalIcon,
+  PencilIcon,
   RotateCwIcon,
   SquareMinusIcon,
   SquarePlusIcon,
@@ -65,6 +67,8 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { isTextEntry } from "@/lib/hotkeys";
+import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
 import { cn } from "@/lib/utils";
 import { useRememberedPaneWidth } from "@/hooks/useRememberedPaneWidth";
 import {
@@ -154,6 +158,13 @@ import {
   type AlignOutcome,
 } from "./fileScrollAnchor";
 import { FILE_HEADER_FLASH_CSS, flashFileHeader } from "./fileHeaderFlash";
+import {
+  adjacentChangeStop,
+  adjacentFile,
+  reviewChangeStops,
+  type ChangeStop,
+  type ReviewPosition,
+} from "./changeNavigation";
 import { containsAcrossShadowRoots, currentSideRow, revealColumn, sideRow } from "./renderedRows";
 import {
   currentLineForOldLine,
@@ -272,6 +283,31 @@ export interface DiffReviewSourceLayer<A> {
   footer?: ReactNode;
 }
 
+/** Editing a reviewed file where it changed; see `DiffReviewProps.editFile`. */
+export interface DiffReviewEditFile {
+  canEdit: (file: DiffReviewFile) => boolean;
+  open: (path: string, line: number | undefined) => void;
+}
+
+/** The review's stepping keys, and the direction and unit each steps by. */
+const STEP_SHORTCUTS: readonly { id: ShortcutId; unit: "change" | "file"; direction: 1 | -1 }[] = [
+  { id: "diffReview.nextChange", unit: "change", direction: 1 },
+  { id: "diffReview.previousChange", unit: "change", direction: -1 },
+  { id: "diffReview.nextFile", unit: "file", direction: 1 },
+  { id: "diffReview.previousFile", unit: "file", direction: -1 },
+];
+
+/** Focus that keeps plain letter keys: text, menus, lists, and the changed-files tree. */
+const LETTER_KEY_OWNERS =
+  '[role="menu"], [role="menuitem"], [role="listbox"], [role="option"], [role="tree"], ' +
+  '[role="treeitem"], [role="combobox"], [role="dialog"]';
+
+function ownsLetterKeys(event: ReactKeyboardEvent): boolean {
+  const origin = event.nativeEvent.composedPath()[0];
+  if (origin instanceof HTMLElement && isTextEntry(origin)) return true;
+  return event.target instanceof Element && event.target.closest(LETTER_KEY_OWNERS) !== null;
+}
+
 export interface DiffReviewProps<A = undefined> {
   /** Which review this is, for the desktop diagnostics log. */
   diagnosticsView: DiffReviewView;
@@ -331,6 +367,11 @@ export interface DiffReviewProps<A = undefined> {
   onOpenFileInNewTab?: (path: string, options: { background: boolean }) => void;
   /** A file the reader picked in the changed-files tree, after the review scrolls to it. */
   onTreeFileChosen?: (path: string) => void;
+  /**
+   * Opens a file to edit, at the current-version line being reviewed when there is one. Each file
+   * `canEdit` allows gets an Edit button in its header, and ⌘K offers it for the current file.
+   */
+  editFile?: DiffReviewEditFile;
   /** The source's own layer: annotations, line actions, and extra chrome. */
   source?: DiffReviewSourceLayer<A>;
   /**
@@ -428,6 +469,7 @@ export function DiffReview<A = undefined>({
   fileActionsInPalette = true,
   onOpenFileInNewTab,
   onTreeFileChosen,
+  editFile,
   source,
   reviewScope = "review",
   viewedMarks: viewedMarksOffered = true,
@@ -1895,6 +1937,124 @@ export function DiffReview<A = undefined>({
     const button = titleCopyButtons.current.get(path);
     return !!button?.isConnected && isShown(button);
   }, []);
+  // Next and previous change. A step starts from the last stop stepped to while it's still on
+  // screen, else from the reader's place at the view's top.
+  const headerOnlyPaths = useMemo(() => {
+    const paths = new Set(shownRich);
+    for (const item of items) if (item.collapsed) paths.add(pathFromReviewItemId(item.id));
+    return paths;
+  }, [items, shownRich]);
+  const changeStops = useMemo(
+    () => reviewChangeStops(listedFiles, contents, (path) => headerOnlyPaths.has(path)),
+    [listedFiles, contents, headerOnlyPaths],
+  );
+  const changeCursor = useRef<ChangeStop | null>(null);
+  const [stepAnnouncement, setStepAnnouncement] = useState("");
+  const stopOnScreen = useCallback((stop: ChangeStop) => {
+    const instance = viewer.current?.getInstance();
+    const container = instance?.getContainerElement();
+    const id = reviewItemId(stop.path);
+    const element = instance?.getRenderedItems().find((rendered) => rendered.id === id)?.element;
+    if (!container || !element) return false;
+    const root = element.shadowRoot;
+    const target =
+      stop.line !== undefined && stop.side
+        ? root
+          ? sideRow(root, stop.line, stop.side)
+          : undefined
+        : element;
+    if (!target) return false;
+    const view = container.getBoundingClientRect();
+    const bounds = target.getBoundingClientRect();
+    return bounds.bottom > view.top && bounds.top < view.bottom;
+  }, []);
+  const readerPosition = useCallback((): ReviewPosition | undefined => {
+    const cursor = changeCursor.current;
+    if (cursor && stopOnScreen(cursor)) return { path: cursor.path, line: cursor.currentLine };
+    const instance = viewer.current?.getInstance();
+    const container = instance?.getContainerElement();
+    if (!instance || !container) return undefined;
+    const anchor = readScrollAnchor(
+      container.getBoundingClientRect().top,
+      instance.getRenderedItems(),
+    );
+    return anchor && { path: anchor.path, line: anchor.line };
+  }, [stopOnScreen]);
+  const showStop = useCallback(
+    (stop: ChangeStop) => {
+      const previous = changeCursor.current;
+      changeCursor.current = stop;
+      const { line, side } = stop;
+      if (line === undefined || !side) {
+        scrollToFile(stop.path);
+        flashFileWhenRendered(stop.path);
+        return;
+      }
+      const id = reviewItemId(stop.path);
+      revealLineThen(
+        id,
+        line,
+        side,
+        () => {
+          viewer.current?.scrollTo({
+            type: "line",
+            id,
+            lineNumber: line,
+            side,
+            align: "center",
+            behavior: "instant",
+          });
+          if (previous?.path !== stop.path) flashFileWhenRendered(stop.path);
+        },
+        startPlacement(),
+      );
+    },
+    [scrollToFile, flashFileWhenRendered, revealLineThen, startPlacement],
+  );
+  const stepChange = useCallback(
+    (direction: 1 | -1) => {
+      const order = new Map(listedFiles.map((file, index) => [file.path, index]));
+      const step = adjacentChangeStop(changeStops, readerPosition(), direction, order);
+      if (!step) return;
+      showStop(step.stop);
+      const index = changeStops.indexOf(step.stop) + 1;
+      const where = step.stop.line === undefined ? "" : `, line ${step.stop.currentLine}`;
+      const wrapped = step.wrapped
+        ? direction === 1
+          ? "Back to the first change. "
+          : "Back to the last change. "
+        : "";
+      setStepAnnouncement(
+        `${wrapped}Change ${index} of ${changeStops.length}: ${step.stop.path}${where}`,
+      );
+    },
+    [listedFiles, changeStops, readerPosition, showStop],
+  );
+  // Where editing a file starts: the change stepped to or on screen in it, else the reader's
+  // line in it, else its first change.
+  const editLineFor = useCallback(
+    (path: string): number | undefined => {
+      const cursor = changeCursor.current;
+      if (cursor?.path === path && cursor.line !== undefined && stopOnScreen(cursor)) {
+        return cursor.currentLine;
+      }
+      const fileStops = changeStops.filter((stop) => stop.path === path && stop.line !== undefined);
+      const shown = fileStops.find(stopOnScreen);
+      if (shown) return shown.currentLine;
+      const position = readerPosition();
+      if (position?.path === path && position.line !== undefined) return position.line;
+      return fileStops[0]?.currentLine;
+    },
+    [changeStops, readerPosition, stopOnScreen],
+  );
+  const latestEditFile = useRef(editFile);
+  latestEditFile.current = editFile;
+  const canEditFile = editFile?.canEdit;
+  const openEditor = useCallback(
+    (path: string) => latestEditFile.current?.open(path, editLineFor(path)),
+    [editLineFor],
+  );
+
   const renderHeaderExtras = source?.renderHeaderExtras;
   // A file's menu: Open in new tab first, where the surface has tabs, then the source's actions.
   const latestOpenInNewTab = useRef(onOpenFileInNewTab);
@@ -1942,6 +2102,7 @@ export function DiffReview<A = undefined>({
             state={contextLoad?.state}
             onRetry={() => contextLoad && retryContextLoad(contextLoad.fileDiff)}
           />
+          {canEditFile?.(file) && <EditFileButton path={path} onEdit={() => openEditor(path)} />}
           {viewedMarksOffered && (
             <ViewedToggle
               path={path}
@@ -1973,6 +2134,8 @@ export function DiffReview<A = undefined>({
       toggleFileViewed,
       viewedMarksOffered,
       titleShowsCopy,
+      canEditFile,
+      openEditor,
     ],
   );
 
@@ -2071,6 +2234,47 @@ export function DiffReview<A = undefined>({
   const currentFile = useMemo(
     () => listedFileAt(currentPath, files, listedFiles),
     [currentPath, files, listedFiles],
+  );
+  const stepFile = useCallback(
+    (direction: 1 | -1) => {
+      const cursor = changeCursor.current;
+      const from = cursor && stopOnScreen(cursor) ? cursor.path : currentFile?.path;
+      const paths = listedFiles.map((file) => file.path);
+      const path = adjacentFile(paths, from, direction);
+      if (!path) return;
+      changeCursor.current = { path, currentLine: 0 };
+      navigateToFile(path);
+      setStepAnnouncement(`File ${paths.indexOf(path) + 1} of ${paths.length}: ${path}`);
+    },
+    [currentFile, listedFiles, navigateToFile, stopOnScreen],
+  );
+  const onReviewKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || listedFiles.length === 0) return;
+    const step = STEP_SHORTCUTS.find(({ id }) => matchesShortcut(event.nativeEvent, id));
+    if (!step || ownsLetterKeys(event)) return;
+    event.preventDefault();
+    if (step.unit === "change") stepChange(step.direction);
+    else stepFile(step.direction);
+  };
+  const editPaletteCommands = useMemo((): PaletteCommand[] => {
+    const file = currentFile;
+    if (!commandsActive || !file || !canEditFile?.(file)) return NO_COMMANDS;
+    const name = file.path.slice(file.path.lastIndexOf("/") + 1);
+    return [
+      {
+        id: "edit-file",
+        label: `Edit ${name}`,
+        icon: PencilIcon,
+        keywords: ["edit", "change", "fix", "write", "editor", "open", file.path],
+        leadsSources: false,
+        run: () => openEditor(file.path),
+      },
+    ];
+  }, [commandsActive, currentFile, canEditFile, openEditor]);
+  usePaletteCommands(
+    `diff-review-edit${paletteSource}:${currentFile?.path ?? ""}`,
+    commandHeading,
+    editPaletteCommands,
   );
   const viewedPaletteCommands = useMemo((): PaletteCommand[] => {
     const file = currentFile;
@@ -2291,6 +2495,8 @@ export function DiffReview<A = undefined>({
         },
         listedFileCount: listedFiles.length,
         openLanguageBreakdown: () => setLanguagesOpen(true),
+        stepChange,
+        stepFile,
         testFileView: filters.testFileView,
         setTestFileView: (value) => dispatchFilter({ type: "setTestFileView", value }),
         ownedFiles,
@@ -2359,6 +2565,8 @@ export function DiffReview<A = undefined>({
       allCollapsed,
       expandablePaths,
       toggleAllFiles,
+      stepChange,
+      stepFile,
     ],
   );
   const showHiddenCommand = commands.find((command) => command.id === "show-hidden-matches");
@@ -2521,9 +2729,15 @@ export function DiffReview<A = undefined>({
           ref={setShell}
           data-testid="diff-review"
           data-diff-workers={workers.kind}
-          className="flex h-full min-h-0 flex-col"
+          // Focusable, so a click in the diff gives the review its stepping keys.
+          tabIndex={-1}
+          onKeyDown={onReviewKeyDown}
+          className="flex h-full min-h-0 flex-col outline-none"
           style={fontStyle}
         >
+          <span aria-live="polite" className="sr-only" data-testid="diff-review-step-status">
+            {stepAnnouncement}
+          </span>
           {presentation?.toolbar ? (
             presentation.toolbar(toolbarProps)
           ) : (
@@ -2719,6 +2933,31 @@ function ViewedToggle({
         </Button>
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** A file header's Edit button, opening the file where it's being reviewed. */
+function EditFileButton({ path, onEdit }: { path: string; onEdit: () => void }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={`Edit ${path}`}
+          className="text-muted-foreground"
+          // The header toggles its file; editing shouldn't.
+          onClick={(event) => {
+            event.stopPropagation();
+            onEdit();
+          }}
+        >
+          <PencilIcon />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>Edit file</TooltipContent>
     </Tooltip>
   );
 }

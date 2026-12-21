@@ -16,6 +16,8 @@ function state(overrides: Partial<DiffReviewCommandState> = {}): DiffReviewComma
     openFilters: vi.fn(),
     listedFileCount: 2,
     openLanguageBreakdown: vi.fn(),
+    stepChange: vi.fn(),
+    stepFile: vi.fn(),
     testFileView: "all",
     setTestFileView: vi.fn(),
     layout: "unified",
@@ -43,6 +45,10 @@ describe("diffReviewCommands", () => {
       "search-files",
       "filter-files",
       "show-language-breakdown",
+      "next-change",
+      "previous-change",
+      "next-file",
+      "previous-file",
       "cycle-test-files",
       "toggle-layout",
       "toggle-whitespace",
@@ -50,6 +56,30 @@ describe("diffReviewCommands", () => {
       "sort-files",
       "toggle-collapse-all",
     ]);
+  });
+
+  it("steps through changes and files, with their keys, while files are listed", () => {
+    const listed = state();
+    const commands = diffReviewCommands(listed);
+    expect(byId(commands, "next-change")).toMatchObject({
+      label: "Next change",
+      shortcut: "diffReview.nextChange",
+      unavailableReason: undefined,
+    });
+    byId(commands, "next-change").run();
+    byId(commands, "previous-change").run();
+    expect(vi.mocked(listed.stepChange).mock.calls).toEqual([[1], [-1]]);
+    byId(commands, "next-file").run();
+    byId(commands, "previous-file").run();
+    expect(vi.mocked(listed.stepFile).mock.calls).toEqual([[1], [-1]]);
+
+    const palette = diffReviewPaletteCommands("scope", commands);
+    expect(
+      palette.find((command) => command.id === "scope-diff-review-previous-file"),
+    ).toMatchObject({ label: "Previous changed file", shortcut: "diffReview.previousFile" });
+
+    const none = diffReviewCommands(state({ listedFileCount: 0 }));
+    expect(byId(none, "next-change").unavailableReason).toBe("No changed files are listed.");
   });
 
   it("sorts files by size or path through one command, a ⌘K setting with both orders", () => {

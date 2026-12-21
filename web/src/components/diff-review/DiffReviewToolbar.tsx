@@ -19,9 +19,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { FilterChip } from "@/components/ui/filter-menu";
+import { CompactShortcutKeys } from "@/components/ui/kbd";
 import { PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { type DiffReviewBase, DiffReviewBaseMenu } from "./DiffReviewBaseMenu";
 import type { DiffReviewCommand, DiffReviewCommandId } from "./diffReviewCommands";
 import { DiffReviewOptions } from "./DiffReviewOptions";
@@ -135,6 +137,8 @@ export function DiffReviewToolbar({
   const leading = showsFilterMenu || testFiles !== undefined || leadingCollapseAll !== undefined;
   const layout = byId.get("toggle-layout");
   const whitespace = byId.get("toggle-whitespace");
+  const previousChange = byId.get("previous-change");
+  const nextChange = byId.get("next-change");
   const filterItems = (
     <FilterMenuItems
       filters={filters}
@@ -217,6 +221,8 @@ export function DiffReviewToolbar({
         />
       )}
       <span className="ml-auto flex items-center pr-1">{status}</span>
+      {previousChange && <ToolbarButton command={previousChange} />}
+      {nextChange && <ToolbarButton command={nextChange} />}
       {compact && !gatherIntoOptions && (
         <>
           <DiffReviewOptions
@@ -467,6 +473,7 @@ function TreeToggle({ command, popover }: { command: DiffReviewCommand; popover:
 }
 
 function ToolbarButton({ command }: { command: DiffReviewCommand }) {
+  const keys = command.shortcut ? shortcutKeys(command.shortcut) : [];
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -475,6 +482,7 @@ function ToolbarButton({ command }: { command: DiffReviewCommand }) {
           variant="ghost"
           size="icon-sm"
           aria-label={command.label}
+          aria-keyshortcuts={command.shortcut ? shortcutAriaKeys(command.shortcut) : undefined}
           aria-pressed={command.pressed}
           disabled={command.unavailableReason !== undefined}
           data-state={command.pressed ? "on" : "off"}
@@ -484,7 +492,10 @@ function ToolbarButton({ command }: { command: DiffReviewCommand }) {
           <command.icon />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{command.label}</TooltipContent>
+      <TooltipContent className="flex items-center gap-2">
+        {command.label}
+        {keys.length > 0 && <CompactShortcutKeys keys={keys} />}
+      </TooltipContent>
     </Tooltip>
   );
 }

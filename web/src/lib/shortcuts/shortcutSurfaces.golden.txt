@@ -112,6 +112,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -290,6 +294,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -468,6 +476,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -646,6 +658,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -824,6 +840,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -1002,6 +1022,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -1180,6 +1204,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -1358,6 +1386,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=⌘ ⌫ | aria=Meta+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -1536,6 +1568,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -1714,6 +1750,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -1892,6 +1932,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -2070,6 +2114,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -2248,6 +2296,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -2426,6 +2478,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -2604,6 +2660,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands
@@ -2782,6 +2842,10 @@ rows.openInNewTab | Open the focused row in a new tab (⇧ to switch to it) | gr
 pullRequests.removeSelected | Remove selected pull requests | group=workspace | chords=mod(either)+key:Backspace | keys=Ctrl ⌫ | aria=Control+Backspace | editor=Mod-Backspace | matches=true
 pullRequestStack.next | Next in stack | group=workspace | chords=shift+code:KeyJ | keys=⇧ J | aria=Shift+J | editor=Shift-j | matches=true
 pullRequestStack.previous | Previous in stack | group=workspace | chords=shift+code:KeyK | keys=⇧ K | aria=Shift+K | editor=Shift-k | matches=true
+diffReview.nextChange | Next change in the diff | group=workspace | chords=code:KeyN | keys=N | aria=N | editor=n | matches=true
+diffReview.previousChange | Previous change in the diff | group=workspace | chords=code:KeyP | keys=P | aria=P | editor=p | matches=true
+diffReview.nextFile | Next changed file | group=workspace | chords=shift+code:KeyN | keys=⇧ N | aria=Shift+N | editor=Shift-n | matches=true
+diffReview.previousFile | Previous changed file | group=workspace | chords=shift+code:KeyP | keys=⇧ P | aria=Shift+P | editor=Shift-p | matches=true
 session.new | search=session.new
 session.addSibling | search=session.addSibling
 palette.commands | search=palette.commands palette.commands

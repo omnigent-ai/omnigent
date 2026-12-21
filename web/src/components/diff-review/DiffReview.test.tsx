@@ -26,7 +26,7 @@ import {
   MARK_ALL_VIEWED_LOADING_REASON,
 } from "./DiffReview";
 import type { DiffReviewFileAction } from "./diffReviewFileAction";
-import { pathFromReviewItemId, reviewFile } from "./diffReviewModel";
+import { pathFromReviewItemId, reviewFile, reviewItemId } from "./diffReviewModel";
 import {
   clearOwnedFindHighlights,
   DIFF_FIND_HIGHLIGHTS,
@@ -90,6 +90,8 @@ const codeView = vi.hoisted(() => ({
   richGate: undefined as Promise<void> | undefined,
   // Whether each committed render showed a rich file.
   commits: [] as boolean[],
+  // The rows each rendered file shows, in place of a single context row.
+  rows: undefined as string | undefined,
 }));
 vi.mock("@pierre/diffs/react", () => ({
   WorkerPoolContextProvider: ({ children }: { children: ReactNode }) => children,
@@ -137,8 +139,9 @@ vi.mock("@pierre/diffs/react", () => ({
 function renderedHost(itemId = ""): HTMLElement {
   const host = document.createElement("div");
   host.dataset.reviewItem = itemId;
-  host.attachShadow({ mode: "open" }).innerHTML =
-    '<div data-content><div data-line="150" data-line-type="context">line 150</div></div>';
+  host.attachShadow({ mode: "open" }).innerHTML = `<div data-content>${
+    codeView.rows ?? '<div data-line="150" data-line-type="context">line 150</div>'
+  }</div>`;
   return host;
 }
 
@@ -230,6 +233,7 @@ afterEach(() => {
   codeView.items = [];
   codeView.props = undefined;
   codeView.richGate = undefined;
+  codeView.rows = undefined;
   device.mobile = false;
   presentation.held = false;
   presentation.queue = [];
@@ -718,6 +722,10 @@ describe("DiffReview toolbar", () => {
       "Search changed files",
       "Filter changed files",
       "Show changes by language",
+      "Next change",
+      "Previous change",
+      "Next changed file",
+      "Previous changed file",
       "Show hidden matches",
       "Viewed files",
       "Test files",
@@ -1689,6 +1697,178 @@ describe("the current file's actions in ⌘K", () => {
     expect(fileCommands()).toEqual([]);
     view.rerender(<DiffReview {...twoFiles({ commandsActive: false })} />);
     expect(fileCommands()).toEqual([]);
+  });
+});
+
+describe("stepping through changes and files", () => {
+  const FIRST = "src/a.ts";
+  const SECOND = "src/b.ts";
+  const lines = Array.from({ length: 300 }, (_, index) => `line ${index + 1}`).join("\n") + "\n";
+  // The first file changes at lines 10 and 200, the second at its only line.
+  const changed = (path: string, oldText: string, newText: string): DiffReviewContent => ({
+    status: "ready",
+    fileDiff: computeFileDiff({
+      path,
+      before: oldText,
+      after: newText,
+      ignoreWhitespace: false,
+      revision: "1",
+    }),
+  });
+  const twoChangedFiles = (overrides: Partial<DiffReviewProps> = {}) =>
+    props(ready, {
+      files: [
+        reviewFile(FIRST, "modified", { additions: 2, deletions: 2 }),
+        reviewFile(SECOND, "modified", { additions: 1, deletions: 1 }),
+      ],
+      contents: new Map([
+        [
+          FIRST,
+          changed(
+            FIRST,
+            lines,
+            lines.replace("line 10\n", "line 10 changed\n").replace("line 200\n", "edited\n"),
+          ),
+        ],
+        [SECOND, contentFor(SECOND)],
+      ]),
+      revealPath: FIRST,
+      ...overrides,
+    });
+  const press = (key: "n" | "p" | "N" | "P", target?: Element) =>
+    fireEvent.keyDown(target ?? screen.getByTestId("code-view"), {
+      key,
+      code: key.toLowerCase() === "n" ? "KeyN" : "KeyP",
+      shiftKey: key === "N" || key === "P",
+    });
+  const stepped = () =>
+    lineScrolls().map(
+      (target) =>
+        `${pathFromReviewItemId(target.id)}:${target.lineNumber}:${target.side}:${target.align}`,
+    );
+  const status = () => screen.getByTestId("diff-review-step-status").textContent;
+  // Every file and row is on screen, so each step starts from the change stepped to last.
+  const everythingOnScreen = () => {
+    codeView.rows = [1, 10, 200]
+      .map((line) => `<div data-line="${line}" data-line-type="change-deletion"></div>`)
+      .join("");
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 600,
+      x: 0,
+      y: 0,
+    } as DOMRect);
+  };
+
+  it("steps to each change in turn across files, and wraps at either end", async () => {
+    everythingOnScreen();
+    render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    const stepNext = async () => {
+      press("n");
+      await settle();
+    };
+    await stepNext();
+    await stepNext();
+    await stepNext();
+    await stepNext();
+    expect(stepped()).toEqual([
+      `${FIRST}:10:deletions:center`,
+      `${FIRST}:200:deletions:center`,
+      `${SECOND}:1:deletions:center`,
+      `${FIRST}:10:deletions:center`,
+    ]);
+    expect(status()).toBe(`Back to the first change. Change 1 of 3: ${FIRST}, line 10`);
+    press("p");
+    await settle();
+    expect(stepped().at(-1)).toBe(`${SECOND}:1:deletions:center`);
+    expect(status()).toBe(`Back to the last change. Change 3 of 3: ${SECOND}, line 1`);
+  });
+
+  it("steps from the toolbar's buttons and ⌘K, as the keys do", async () => {
+    render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Next change" }));
+    await settle();
+    expect(stepped()).toEqual([`${FIRST}:10:deletions:center`]);
+    fireEvent.click(screen.getByRole("button", { name: "Previous change" }));
+    await settle();
+    expect(stepped().at(-1)).toBe(`${SECOND}:1:deletions:center`);
+    expect(screen.getByRole("button", { name: "Next change" })).toHaveAttribute(
+      "aria-keyshortcuts",
+      "N",
+    );
+  });
+
+  it("steps through files with Shift, announcing each", async () => {
+    everythingOnScreen();
+    render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    press("N");
+    await settle();
+    expect(codeView.scrolls).toContainEqual(
+      expect.objectContaining({ type: "item", id: reviewItemId(SECOND) }),
+    );
+    expect(status()).toBe(`File 2 of 2: ${SECOND}`);
+    press("N");
+    await settle();
+    expect(status()).toBe(`File 1 of 2: ${FIRST}`);
+    press("P");
+    await settle();
+    expect(status()).toBe(`File 2 of 2: ${SECOND}`);
+  });
+
+  it("leaves the keys to text fields and the changed-files tree", async () => {
+    render(<DiffReview {...twoChangedFiles({ findOpen: true })} />);
+    await settle();
+    press("n", screen.getAllByRole("textbox")[0]!);
+    press("n", screen.getByRole("tree"));
+    await settle();
+    expect(stepped()).toEqual([]);
+    expect(status()).toBe("");
+  });
+
+  it("offers Edit for the files the source allows, at the change being reviewed", async () => {
+    everythingOnScreen();
+    const open = vi.fn();
+    const editFile = { canEdit: (file: { path: string }) => file.path === FIRST, open };
+    render(<DiffReview {...twoChangedFiles({ editFile })} />);
+    await settle();
+    const header = (path: string) => {
+      const onHeaderClick = vi.fn();
+      const item = codeView.items.find((candidate) => candidate.id === reviewItemId(path))!;
+      const view = render(
+        <TooltipProvider>
+          <div onClick={onHeaderClick}>{codeView.props!.renderHeaderMetadata!(item)}</div>
+        </TooltipProvider>,
+      );
+      return { view, onHeaderClick };
+    };
+
+    const first = header(FIRST);
+    fireEvent.click(within(first.view.container).getByRole("button", { name: `Edit ${FIRST}` }));
+    expect(open).toHaveBeenLastCalledWith(FIRST, 10);
+    // Editing doesn't fold or unfold the file, as a click on the header does.
+    expect(first.onHeaderClick).not.toHaveBeenCalled();
+    first.view.unmount();
+    expect(
+      within(header(SECOND).view.container).queryByRole("button", { name: `Edit ${SECOND}` }),
+    ).toBeNull();
+
+    // After stepping to the second change, Edit opens the file there; so does ⌘K.
+    press("n");
+    await settle();
+    press("n");
+    await settle();
+    const edit = Object.values(usePaletteCommandsStore.getState().groups)
+      .flatMap((group) => group.commands)
+      .find((command) => command.label === "Edit a.ts")!;
+    act(() => edit.run());
+    expect(open).toHaveBeenLastCalledWith(FIRST, 200);
   });
 });
 

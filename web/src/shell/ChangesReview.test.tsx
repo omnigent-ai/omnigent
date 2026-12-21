@@ -418,6 +418,48 @@ describe("ChangesReview", () => {
     expect(mocks.body.mock.calls.at(-1)![0].comments).toBeUndefined();
   });
 
+  it("offers Edit on the working copy's files that are left to edit, but not a commit's", () => {
+    const typed = (headIsWorkingCopy: boolean) =>
+      changes({
+        comparison: {
+          base: "branch-point",
+          status: null,
+          comparison: {
+            id: "c1",
+            ref: "v1",
+            baseOid: "a".repeat(40),
+            headOid: "b".repeat(40),
+            refOid: "a".repeat(40),
+            entries: [],
+            unrepresentableNames: 0,
+            listedAt: 1,
+            revisions: {
+              spec: { base: "v1", ...(headIsWorkingCopy ? {} : { head: "v2" }) },
+              baseDisplay: "v1",
+              headDisplay: headIsWorkingCopy ? "" : "v2",
+              headIsWorkingCopy,
+            },
+          },
+        } as WorkingCopyChanges["comparison"],
+      });
+    const onEditFile = vi.fn();
+    mocks.source.mockReturnValue(source(typed(true)));
+    const { props, rerender } = renderReview({ onEditFile });
+    const { editFile } = mocks.body.mock.calls.at(-1)![0] as WorkingCopyDiffReviewBodyProps;
+    const file = (change: string, isBinary = false) => ({ change, isBinary }) as never;
+    expect(editFile!.canEdit(file("modified"))).toBe(true);
+    expect(editFile!.canEdit(file("added"))).toBe(true);
+    // Nothing is left to edit of a deleted file, and a binary one has no text.
+    expect(editFile!.canEdit(file("deleted"))).toBe(false);
+    expect(editFile!.canEdit(file("modified", true))).toBe(false);
+    editFile!.open("src/app.ts", 12);
+    expect(onEditFile).toHaveBeenCalledWith("src/app.ts", 12);
+
+    mocks.source.mockReturnValue(source(typed(false)));
+    rerender(<ChangesReview {...props} />);
+    expect(mocks.body.mock.calls.at(-1)![0].editFile).toBeUndefined();
+  });
+
   it("offers no comments where nothing can take them", () => {
     mocks.source.mockReturnValue(source(changes()));
     renderReview();
@@ -1810,6 +1852,16 @@ describe("a review of a worktree inside the workspace", () => {
     expect(onCommentOnFile).toHaveBeenCalledWith(
       expect.objectContaining({ path: ".worktrees/feature/src/app.ts", start_index: 0 }),
     );
+  });
+
+  it("edits a worktree's file by the path the session names it", () => {
+    mocks.folder = folder();
+    mocks.source.mockReturnValue(source(changes()));
+    const onEditFile = vi.fn();
+    renderReview({ onEditFile });
+    const body = mocks.body.mock.calls.at(-1)![0] as WorkingCopyDiffReviewBodyProps;
+    body.editFile!.open("src/app.ts", 3);
+    expect(onEditFile).toHaveBeenCalledWith(".worktrees/feature/src/app.ts", 3);
   });
 
   it("keeps a worktree's comments and file opener across a parent's renders", () => {

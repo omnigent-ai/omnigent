@@ -382,6 +382,7 @@ export interface WorkingCopyDiffReviewProps {
   folderActions?: DiffReviewProps["folderActions"];
   fileActionsInPalette?: DiffReviewProps["fileActionsInPalette"];
   onOpenFileInNewTab?: DiffReviewProps["onOpenFileInNewTab"];
+  editFile?: DiffReviewProps["editFile"];
   /** False while the viewer is mounted but hidden; the review's ⌘K commands are withdrawn. */
   active?: boolean;
 }
@@ -465,6 +466,7 @@ export function WorkingCopyDiffReviewBody({
   folderActions,
   fileActionsInPalette,
   onOpenFileInNewTab,
+  editFile,
   active = true,
   reviewScope = `changes:${conversationId}`,
 }: WorkingCopyDiffReviewBodyProps) {
@@ -673,6 +675,7 @@ export function WorkingCopyDiffReviewBody({
         folderActions={folderActions}
         fileActionsInPalette={fileActionsInPalette}
         onOpenFileInNewTab={onOpenFileInNewTab}
+        editFile={editFile}
         markedLines={markedLines}
         initialScrollAnchor={initialScrollAnchor}
         onScrollAnchorChange={saveScrollAnchor}

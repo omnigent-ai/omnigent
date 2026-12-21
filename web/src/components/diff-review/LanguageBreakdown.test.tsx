@@ -31,6 +31,8 @@ function command(listedFileCount: number) {
     openFilters: () => {},
     listedFileCount,
     openLanguageBreakdown: () => {},
+    stepChange: () => {},
+    stepFile: () => {},
     testFileView: "all",
     setTestFileView: () => {},
     layout: "unified",

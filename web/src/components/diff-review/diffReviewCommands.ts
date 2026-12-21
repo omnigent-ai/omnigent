@@ -2,8 +2,12 @@
 // definitions, so a control and its command share a label, state, and handler.
 
 import {
+  ArrowDownIcon,
   ArrowDownWideNarrowIcon,
+  ArrowUpIcon,
   ChartBarIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
   Columns2Icon,
@@ -20,6 +24,7 @@ import {
 } from "lucide-react";
 import { AVAILABLE, unavailableBecause, type PaletteCommand } from "@/store/paletteCommands";
 import { settingCommand } from "@/store/paletteSettings";
+import type { ShortcutId } from "@/lib/shortcuts/registry";
 import {
   nextTestFileView,
   testFileViewLabel,
@@ -32,6 +37,10 @@ export type DiffReviewCommandId =
   | "search-files"
   | "filter-files"
   | "show-language-breakdown"
+  | "next-change"
+  | "previous-change"
+  | "next-file"
+  | "previous-file"
   | "show-hidden-matches"
   | "toggle-generated-files"
   | "toggle-viewed-files"
@@ -58,6 +67,8 @@ export interface DiffReviewCommand {
   movesFocus?: boolean;
   /** For a view setting: how ⌘K shows it, one row with a page of every value. */
   setting?: DiffReviewSetting;
+  /** The key that runs it while the review has focus, shown beside its tooltip and palette row. */
+  shortcut?: ShortcutId;
   run: () => void;
 }
 
@@ -132,6 +143,9 @@ export interface DiffReviewCommandState {
   listedFileCount: number;
   /** Opens the toolbar's breakdown of the listed files' changed lines by language. */
   openLanguageBreakdown: () => void;
+  /** Steps through the listed files' changes, and from file to file. */
+  stepChange: (direction: 1 | -1) => void;
+  stepFile: (direction: 1 | -1) => void;
   /** Offers showing or hiding generated files as a row of its own; absent leaves it to the filter menu. */
   generatedFiles?: { shown: boolean; count: number; setShown: (shown: boolean) => void };
   /** Files marked viewed, for a review whose files can be marked. */
@@ -185,6 +199,53 @@ export function ownedFilesCommand(
   };
 }
 
+/** Next and previous change and file; the toolbar shows the change steppers. */
+function stepCommands(state: DiffReviewCommandState): DiffReviewCommand[] {
+  const unavailableReason = state.listedFileCount > 0 ? undefined : NO_LISTED_FILES;
+  const step = (
+    id: DiffReviewCommandId,
+    label: string,
+    icon: LucideIcon,
+    shortcut: ShortcutId,
+    keywords: string[],
+    run: () => void,
+  ): DiffReviewCommand => ({ id, label, icon, keywords, shortcut, unavailableReason, run });
+  return [
+    step(
+      "next-change",
+      "Next change",
+      ChevronDownIcon,
+      "diffReview.nextChange",
+      ["next", "change", "hunk", "jump", "navigate", "down"],
+      () => state.stepChange(1),
+    ),
+    step(
+      "previous-change",
+      "Previous change",
+      ChevronUpIcon,
+      "diffReview.previousChange",
+      ["previous", "change", "hunk", "jump", "navigate", "up"],
+      () => state.stepChange(-1),
+    ),
+    step(
+      "next-file",
+      "Next changed file",
+      ArrowDownIcon,
+      "diffReview.nextFile",
+      ["next", "file", "jump", "navigate"],
+      () => state.stepFile(1),
+    ),
+    step(
+      "previous-file",
+      "Previous changed file",
+      ArrowUpIcon,
+      "diffReview.previousFile",
+      ["previous", "file", "jump", "navigate"],
+      () => state.stepFile(-1),
+    ),
+  ];
+}
+
 /** The review's commands, in toolbar order. */
 export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCommand[] {
   const commands: DiffReviewCommand[] = [
@@ -222,6 +283,7 @@ export function diffReviewCommands(state: DiffReviewCommandState): DiffReviewCom
       movesFocus: true,
       run: state.openLanguageBreakdown,
     },
+    ...stepCommands(state),
   ];
   const { generatedFiles, viewedFiles, languages, ownedFiles, hiddenMatches } = state;
   if (hiddenMatches) {
@@ -452,6 +514,7 @@ export function diffReviewPaletteCommands(
       keywords,
       availability,
       movesFocus: command.movesFocus,
+      shortcut: command.shortcut,
       run: command.run,
     };
   });

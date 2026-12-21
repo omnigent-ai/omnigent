@@ -886,6 +886,21 @@ describe("Changes tab", () => {
     );
   });
 
+  it("edits a changed file in a Files tab at its line, for a reader who may edit", async () => {
+    const { onOpen } = renderView({ kind: "changes" }, { permissionLevel: 2 });
+    await screen.findByTestId("changes-review");
+    captured.review!.onEditFile!("src/app.ts", 12);
+    expect(onOpen).toHaveBeenCalledWith(
+      { place: { kind: "files", path: "src/app.ts", line: { start: 12 } } },
+      { opener: "user" },
+    );
+    cleanup();
+    // A read-only reader's review offers no Edit.
+    renderView({ kind: "changes" }, { permissionLevel: 1 });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.onEditFile).toBeUndefined();
+  });
+
   it("hands a comment's selection on to whoever opens the file for it", async () => {
     const onCommentOnFile = vi.fn();
     renderView({ kind: "changes" }, { onCommentOnFile });

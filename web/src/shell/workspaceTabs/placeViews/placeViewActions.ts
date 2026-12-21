@@ -76,6 +76,12 @@ export function changedFileViewed(path: string): PlaceViewAction {
   return { type: "open", link: { place: { kind: "files", path } }, options: USER };
 }
 
+/** Changes review's Edit: the file in a Files tab, its editor at the reviewed line. */
+export function changedFileEdited(path: string, line: number | undefined): PlaceViewAction {
+  const place: FilesPlace = { kind: "files", path, ...(line ? { line: { start: line } } : {}) };
+  return { type: "open", link: { place }, options: USER };
+}
+
 /**
  * The comparison the session shows, kept on the visit with the folder whose review shows it
  * (`root`, null for the workspace): a step when the person picked it.

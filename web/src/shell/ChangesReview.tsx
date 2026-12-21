@@ -15,6 +15,7 @@ import {
   RefreshCwIcon,
 } from "lucide-react";
 
+import type { DiffReviewEditFile } from "@/components/diff-review/DiffReview";
 import type { DiffReviewFile } from "@/components/diff-review/diffReviewModel";
 import {
   DiffReviewToolbar,
@@ -161,6 +162,11 @@ export interface ChangesReviewProps {
   onCommentOnFile?: (request: CommentSelectionRequest) => void;
   /** Opens a changed file in a tab of its own, from a middle click or ⌘Enter on its tree row. */
   onOpenFileInNewTab?: (path: string, options: { background: boolean }) => void;
+  /**
+   * Opens a changed file in its editor at a line, from Edit on the uncommitted changes; absent
+   * where the reader can't edit the session's files.
+   */
+  onEditFile?: (path: string, line: number | undefined) => void;
   /** The changed files' order, shared with the Changes list. */
   sort: ChangedSort;
 }
@@ -571,10 +577,10 @@ export function ChangesReview(props: ChangesReviewProps) {
   }, [holding, sameFolder, onComparisonShown, comparison, shownRoot, stands, landing]);
   // A repository's review names files as the session does; kept across renders, so the
   // review's file actions and comments don't rebuild when the parent renders.
-  const { onViewFile, onCommentOnFile, onOpenFileInNewTab, revealPath } = props;
+  const { onViewFile, onCommentOnFile, onOpenFileInNewTab, onEditFile, revealPath } = props;
   const repositoryActions = useMemo((): Pick<
     ChangesReviewAtProps,
-    "onViewFile" | "onCommentOnFile" | "onOpenFileInNewTab"
+    "onViewFile" | "onCommentOnFile" | "onOpenFileInNewTab" | "onEditFile"
   > | null => {
     if (!repository) return null;
     const toSession = (path: string) => workspacePathInRepository(path, repository);
@@ -585,8 +591,9 @@ export function ChangesReview(props: ChangesReviewProps) {
         ((request) => onCommentOnFile({ ...request, path: toSession(request.path) })),
       onOpenFileInNewTab:
         onOpenFileInNewTab && ((path, options) => onOpenFileInNewTab(toSession(path), options)),
+      onEditFile: onEditFile && ((path, line) => onEditFile(toSession(path), line)),
     };
-  }, [repository, onViewFile, onCommentOnFile, onOpenFileInNewTab]);
+  }, [repository, onViewFile, onCommentOnFile, onOpenFileInNewTab, onEditFile]);
   const { onComparisonShown: _recorded, comparisonRoot: _root, ...shared } = props;
   const mapped: ChangesReviewAtProps = repositoryActions
     ? {
@@ -653,6 +660,7 @@ function ChangesReviewAt({
   onShowDefaultComparison,
   onCommentOnFile,
   onOpenFileInNewTab,
+  onEditFile,
   sort,
   folder,
 }: ChangesReviewAtProps & { folder: ReviewFolder }) {
@@ -749,6 +757,14 @@ function ChangesReviewAt({
           })
         : undefined,
     [changesActive, workingCopyHead, onCommentOnFile, sessionPath],
+  );
+  // Edit on each file left to edit, where the review's after side is the working copy.
+  const editFile = useMemo(
+    (): DiffReviewEditFile | undefined =>
+      workingCopyHead && onEditFile
+        ? { canEdit: (file) => file.change !== "deleted" && !file.isBinary, open: onEditFile }
+        : undefined,
+    [workingCopyHead, onEditFile],
   );
   // Here, above the review, so access lost while no review is shown still clears its text.
   useForgetDiffTextWhenRevoked(conversationId, changes.permitted);
@@ -1270,6 +1286,7 @@ function ChangesReviewAt({
         folderActions={folderActions}
         fileActionsInPalette={changesActive}
         onOpenFileInNewTab={onOpenFileInNewTab}
+        editFile={editFile}
         active={changesActive}
       />
     </div>,

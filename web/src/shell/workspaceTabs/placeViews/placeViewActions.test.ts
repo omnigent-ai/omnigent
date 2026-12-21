@@ -7,6 +7,7 @@ import {
   changesFileInNewTab,
   changesOverview,
   fileTabFileChosen,
+  changedFileEdited,
   changedFileViewed,
   changesDefaultComparison,
   fileViewDiffRequested,
@@ -218,6 +219,19 @@ describe("pull request parts the tab can't show yet", () => {
 describe("Changes review's links out", () => {
   it("views a changed file in a Files tab", () => {
     expect(changedFileViewed("src/a.ts")).toEqual({
+      type: "open",
+      link: { place: { kind: "files", path: "src/a.ts" } },
+      options: { opener: "user" },
+    });
+  });
+
+  it("edits a changed file in a Files tab at the reviewed line, or its top", () => {
+    expect(changedFileEdited("src/a.ts", 12)).toEqual({
+      type: "open",
+      link: { place: { kind: "files", path: "src/a.ts", line: { start: 12 } } },
+      options: { opener: "user" },
+    });
+    expect(changedFileEdited("src/a.ts", undefined)).toEqual({
       type: "open",
       link: { place: { kind: "files", path: "src/a.ts" } },
       options: { opener: "user" },
