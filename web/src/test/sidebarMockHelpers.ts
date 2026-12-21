@@ -1,7 +1,7 @@
 /** Default hook stubs and data builders for Sidebar component tests. */
 import { vi } from "vitest";
 import { fireEvent, screen } from "@testing-library/react";
-import type { Conversation, useConversations } from "@/hooks/useConversations";
+import type { Conversation, ProjectSummary, useConversations } from "@/hooks/useConversations";
 import type { SidebarListQuery } from "@/hooks/useSidebarData";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -47,6 +47,8 @@ export function conversationHooksMock() {
     useBulkStopSessions: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     useStopSession: () => ({ mutate: vi.fn() }),
     useProjects: () => ({ data: [] }),
+    useProjectNameResolution: (name: string, projects?: ProjectSummary[]) =>
+      projects?.find((project) => project.name === name),
     useProjectSessions: () => ({
       data: undefined,
       isLoading: false,
