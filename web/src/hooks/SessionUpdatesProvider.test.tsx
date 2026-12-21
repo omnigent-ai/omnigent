@@ -39,6 +39,8 @@ const start = vi.fn();
 const refreshRouting = vi.fn();
 const subscribe = vi.fn((_fn: () => void) => () => {});
 const subscribeStatus = vi.fn((_fn: () => void) => () => {});
+// What the mocked socket reports from isConnected(); tests flip it and notify.
+let socketConnected = false;
 vi.mock("@/lib/sessionUpdatesSocket", () => ({
   sessionUpdatesSocket: {
     start: (...args: unknown[]) => start(...args),
@@ -47,14 +49,18 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
     setWatched: (...args: unknown[]) => setWatched(...args),
     subscribe: (fn: () => void) => subscribe(fn),
     subscribeStatus: (fn: () => void) => subscribeStatus(fn),
-    isConnected: () => false,
+    isConnected: () => socketConnected,
   },
 }));
 
 import { SidebarDataContext, SidebarDataProvider, useSidebarView } from "./useSidebarData";
 import { useCanEdit } from "./usePermissions";
 import { sidebarConfig } from "@/lib/sidebarConfig";
-import { CHILD_ROW_RECHECK_MS, SessionUpdatesProvider } from "./SessionUpdatesProvider";
+import {
+  CHILD_ROW_RECHECK_MS,
+  RECONNECT_RECONCILE_JITTER_MS,
+  SessionUpdatesProvider,
+} from "./SessionUpdatesProvider";
 import { useSaveProjectOrder } from "./useProjectOrder";
 import * as projectsApi from "@/lib/projectsApi";
 import { modalHostId } from "@/lib/sessionHost";
@@ -179,9 +185,10 @@ function lastWatched(): string[] {
 beforeEach(() => {
   setWatched.mockClear();
   start.mockClear();
-  refreshRouting.mockClear();
   subscribe.mockClear();
   subscribeStatus.mockClear();
+  refreshRouting.mockReset();
+  socketConnected = false;
 });
 
 afterEach(() => {
@@ -2353,5 +2360,151 @@ describe("SessionUpdatesProvider sub-agent list refetches that must keep working
     }
     // Two windows: one re-read at 5 min, one at 10 min, not one per snapshot.
     expect(fetchChildren.mock.calls.length - before).toBe(2);
+  });
+});
+
+describe("SessionUpdatesProvider list reconcile after a reconnect", () => {
+  // Flip the mocked socket's state and tell the provider, as the socket does.
+  function setSocketConnected(value: boolean): void {
+    socketConnected = value;
+    for (const [onStatus] of subscribeStatus.mock.calls) act(() => onStatus());
+  }
+
+  // Past the random delay and the scheduler's debounce.
+  // Async, so a finished round releases the scheduler for the next one.
+  const pastReconcileDelay = () =>
+    act(() => vi.advanceTimersByTimeAsync(RECONNECT_RECONCILE_JITTER_MS + 1_000));
+
+  const snapshot = () => act(() => frameHandler()({ type: "snapshot", items: [conv("conv_a")] }));
+
+  it("refetches the lists once on the first snapshot after a reconnect", async () => {
+    // A session created while the socket was down is in no watch-set, so only a list fetch finds it.
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_a"]);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      setSocketConnected(true);
+      snapshot();
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+
+      setSocketConnected(false);
+      setSocketConnected(true);
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+      snapshot();
+      await pastReconcileDelay();
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({ queryKey: ["conversations"] }),
+      );
+      const afterFirst = listInvalidations(invalidate).length;
+
+      // One round per reconnect, not per snapshot.
+      snapshot();
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(afterFirst);
+
+      setSocketConnected(false);
+      setSocketConnected(true);
+      snapshot();
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate).length).toBeGreaterThan(afterFirst);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Rounds over every list: only those invalidate the whole "conversations" prefix.
+  const fullRounds = (invalidate: { mock: { calls: unknown[][] } }) =>
+    invalidate.mock.calls.filter(([filters]: unknown[]) => {
+      const { queryKey } = (filters ?? {}) as { queryKey?: unknown[] };
+      return queryKey?.length === 1 && queryKey[0] === "conversations";
+    }).length;
+
+  it.each([
+    ["recently refreshed", 10_000],
+    ["idle past the activity minute", 61_000],
+  ])("runs one full round per reconnect on a tab %s", async (_label, idleMs) => {
+    // An idle tab's snapshot would start the activity round; the reconnect round replaces it.
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.9);
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_a"]);
+      renderProvider(client, ["/"]);
+      setSocketConnected(true);
+      snapshot();
+      await act(() => vi.advanceTimersByTimeAsync(idleMs));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      setSocketConnected(false);
+      setSocketConnected(true);
+      snapshot();
+      // Frames while the jittered round waits don't start another.
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      act(() => frameHandler()({ type: "changed", items: [conv("conv_a")] }));
+      await pastReconcileDelay();
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(fullRounds(invalidate)).toBe(1);
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refetch the lists for connections dropped before the server answers", async () => {
+    // A server that accepts and closes again (a restart, a limiter) must not drive list reads.
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_a"]);
+      renderProvider(client, ["/"]);
+      setSocketConnected(true);
+      snapshot();
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      for (let i = 0; i < 3; i++) {
+        setSocketConnected(false);
+        setSocketConnected(true);
+      }
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refetch the lists when it re-keys its own socket", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      const tree = (
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <SidebarDataContext.Provider value={identityReadySidebarData}>
+              <SessionUpdatesProvider>{null}</SessionUpdatesProvider>
+            </SidebarDataContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(tree);
+      setSocketConnected(true);
+      // The re-key closes the socket and opens a new one.
+      refreshRouting.mockImplementation(() => setSocketConnected(false));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      seedConversations(client, ["conv_a"]);
+      rerender(tree);
+      expect(refreshRouting).toHaveBeenCalledOnce();
+      setSocketConnected(true);
+      snapshot();
+      await pastReconcileDelay();
+      expect(listInvalidations(invalidate)).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

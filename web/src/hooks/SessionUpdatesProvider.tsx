@@ -92,6 +92,12 @@ export const StreamedSessionIdsContext = createContext<ReadonlySet<string>>(new 
  */
 export const CHILD_ROW_RECHECK_MS = 5 * 60_000;
 
+/**
+ * Upper bound of the random delay before the list reconcile that follows a
+ * reconnect, so the tabs a server restart reconnects together don't refetch in step.
+ */
+export const RECONNECT_RECONCILE_JITTER_MS = 5_000;
+
 /** Query hash of the Archived view's project-picker scan. */
 const ARCHIVED_PROJECT_NAMES_HASH = hashKey(ARCHIVED_PROJECT_NAMES_KEY);
 
@@ -523,6 +529,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!identityReady) return;
     let cacheUnsub: (() => void) | null = null;
+    // Set while the provider restarts the socket for a new routing key, which drops nothing.
+    let restartingSocket = false;
     const tryResolveAndStart = (): boolean => {
       // Only the user's own unarchived, unfiltered list decides the modal host:
       // shared, archived, search and project rows are not this user's home hosts.
@@ -551,7 +559,12 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         );
       });
       resolveModalHost(ownHostIds.filter((id): id is string => id !== null));
-      sessionUpdatesSocket.refreshRouting();
+      restartingSocket = true;
+      try {
+        sessionUpdatesSocket.refreshRouting();
+      } finally {
+        restartingSocket = false;
+      }
       return true;
     };
     // Already succeeded (cache warm from a prior mount)? Latch immediately.
@@ -630,11 +643,25 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       if (targets.size > 0) reconciler.schedule(targets);
     });
 
+    // A session created while the socket was down never joined the watch-set, so the first
+    // snapshot after a reconnect can't announce it, and the connected lists poll only every
+    // few minutes. That snapshot reconciles every list once, after a jittered delay. That
+    // round is the tab's one full round for the reconnect: it stands in for the activity
+    // round an idle tab's snapshot would start, and a full round that starts first replaces it.
+    let wasConnected = sessionUpdatesSocket.isConnected();
+    let droppedSinceSnapshot = false;
+    const reconcileAfterReconnect = () => {
+      droppedSinceSnapshot = false;
+      reconciler.scheduleDeferred(Math.random() * RECONNECT_RECONCILE_JITTER_MS);
+    };
     const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
-      if (!sessionUpdatesSocket.isConnected()) {
-        childRowFingerprintsRef.current.clear();
-        setStreamedIds(new Set());
+      if (sessionUpdatesSocket.isConnected()) {
+        wasConnected = true;
+        return;
       }
+      childRowFingerprintsRef.current.clear();
+      setStreamedIds(new Set());
+      if (wasConnected && !restartingSocket) droppedSinceSnapshot = true;
     });
 
     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered = []) => {
@@ -702,6 +729,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           noteStreamPendingState(items);
           syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
+            if (droppedSinceSnapshot) reconcileAfterReconnect();
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
             // keep the map bounded. A pruned session that re-enters the
