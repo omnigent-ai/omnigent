@@ -9,6 +9,8 @@ drift.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from omnigent import harness_plugins as hp
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
 from omnigent.harness_capabilities import (
@@ -81,12 +83,18 @@ def test_subagents_matches_its_implementing_mechanism() -> None:
        reports its sub-agent lifecycle in its own ``_meta`` and the runner mints
        the child from that. No built-in row uses this today — the mechanism
        stays for a community ACP plugin — so nothing is added below.
+    3. An **SDK executor** that offers its agent's spawn tool and reports each
+       spawn as ``SubAgentStarted``: claude-sdk, through Claude Code's ``Agent``.
 
     Keeping the derivation here means a harness cannot publish a ``subagents``
     capability on ``/v1/harnesses`` that nothing implements, or implement one it
     does not publish.
     """
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
     subagent_capable = {agent.harness for agent in native_agents() if agent.subagent_wrapper_label}
+    if "Agent" in ClaudeSDKExecutor()._base_tools(SimpleNamespace()):  # type: ignore[arg-type]
+        subagent_capable.add("claude-sdk")
     for harness, capability in harness_capabilities().items():
         expected = harness in subagent_capable
         assert capability.subagents == expected, harness

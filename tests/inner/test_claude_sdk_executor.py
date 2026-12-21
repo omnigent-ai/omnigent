@@ -3523,8 +3523,9 @@ class TestStreamEventStreaming(unittest.TestCase):
                 {"no-session-persistence": None, "replay-user-messages": None},
             )
             # Skill remains available for configured skills; ToolSearch
-            # keeps large MCP definitions deferred until they are needed.
-            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch"])
+            # keeps large MCP definitions deferred until they are needed;
+            # Agent spawns sub-agents mirrored as child sessions.
+            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertEqual(query_calls[0]["env"]["ENABLE_TOOL_SEARCH"], "true")
             self.assertEqual(query_calls[0]["allowed_tools"], [])
             self.assertEqual(query_calls[1]["session_id"], "session-b")
@@ -3595,8 +3596,8 @@ class TestStreamEventStreaming(unittest.TestCase):
                     )
                 ]
             # OS operations route through sys_os_* MCP tools, not SDK
-            # built-ins. Skill and ToolSearch do not widen OS access.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            # built-ins. Skill, ToolSearch and Agent do not widen OS access.
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertIn("mcp__omnigent__sleep", captured_options["allowed_tools"])
             self.assertNotIn("Bash", captured_options["allowed_tools"])
             self.assertIsInstance(events[-1], TurnComplete)
@@ -3664,7 +3665,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             # (Bash/Read/Edit/Write/Glob/Grep) stay absent — that's
             # what this test pins. Neither base tool widens the FS attack
             # surface.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertEqual(captured_options["allowed_tools"], ["mcp__omnigent__sleep"])
             self.assertIsInstance(events[-1], TurnComplete)
 
@@ -6324,7 +6325,7 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
                 "",
             )
         ]
-        assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
+        assert captured_options["tools"] == ["Skill", "ToolSearch", "Agent", "Bash"]
         expected_allowed = (
             ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
         )
@@ -7405,25 +7406,36 @@ def _sdk_result(usage: dict[str, int], num_turns: int):
     )
 
 
-async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
-    """Drive the real executor through each scripted turn; return each turn's usage."""
+async def _run_scripted_turns(turn_scripts: list[list[object]]) -> list[list[object]]:
+    """Drive the real executor through each scripted turn; return each turn's events."""
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     executor = ClaudeSDKExecutor()
-    usages = []
+    turns = []
     with patch(
         "omnigent.inner.claude_sdk_executor._ensure_sdk",
         return_value=_scripted_usage_sdk(turn_scripts),
     ):
         while turn_scripts:
-            events = [
-                event
-                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
-            ]
-            turn = next(event for event in events if isinstance(event, TurnComplete))
-            assert turn.usage is not None
-            usages.append(turn.usage)
+            turns.append(
+                [
+                    event
+                    async for event in executor.run_turn(
+                        [{"role": "user", "content": "hi"}], [], ""
+                    )
+                ]
+            )
     await executor.close()
+    return turns
+
+
+async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
+    """Drive the real executor through each scripted turn; return each turn's usage."""
+    usages = []
+    for events in await _run_scripted_turns(turn_scripts):
+        turn = next(event for event in events if isinstance(event, TurnComplete))
+        assert turn.usage is not None
+        usages.append(turn.usage)
     return usages
 
 
@@ -7517,6 +7529,419 @@ async def test_context_tokens_measure_last_main_call_with_subagent_traffic(
     assert usage["total_tokens"] == 900
     assert usage["cache_read_input_tokens"] == 20540
     assert usage["cache_creation_input_tokens"] == 200
+
+
+def _agent_spawn_turn(streaming: bool, *, agent_result: bool = True) -> list[object]:
+    """One turn that spawns a sub-agent with Claude Code's ``Agent`` tool."""
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        StreamEvent,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    def text_delta(text: str, parent: str | None = None) -> list[object]:
+        if not streaming:
+            return []
+        delta = {"type": "text_delta", "text": text}
+        return [
+            StreamEvent(
+                uuid="u",
+                session_id="s1",
+                event={"type": "content_block_delta", "delta": delta},
+                parent_tool_use_id=parent,
+            )
+        ]
+
+    spawn = ToolUseBlock(
+        id="toolu_agent",
+        name="Agent",
+        input={
+            "description": "Count files",
+            "prompt": "Count the Python files.",
+            "subagent_type": "general-purpose",
+            "model": "haiku",
+        },
+    )
+    script: list[object] = [
+        *text_delta("Delegating."),
+        AssistantMessage(content=[TextBlock(text="Delegating."), spawn], model="claude-opus-4-7"),
+        *text_delta("Looking.", parent="toolu_agent"),
+        AssistantMessage(
+            content=[
+                TextBlock(text="Looking."),
+                ToolUseBlock(id="toolu_glob", name="Glob", input={"pattern": "**/*.py"}),
+                ToolUseBlock(
+                    id="toolu_read", name="mcp__omnigent__sys_os_read", input={"path": "a.py"}
+                ),
+            ],
+            model="claude-haiku-4-5",
+            parent_tool_use_id="toolu_agent",
+        ),
+        UserMessage(
+            content=[
+                ToolResultBlock(tool_use_id="toolu_glob", content="a.py"),
+                ToolResultBlock(tool_use_id="toolu_read", content="print()"),
+            ],
+            parent_tool_use_id="toolu_agent",
+        ),
+    ]
+    if agent_result:
+        script += [
+            UserMessage(
+                content=[
+                    ToolResultBlock(
+                        tool_use_id="toolu_agent",
+                        content=[{"type": "text", "text": "There is 1 Python file."}],
+                    )
+                ]
+            ),
+            *text_delta("One file."),
+            AssistantMessage(content=[TextBlock(text="One file.")], model="claude-opus-4-7"),
+        ]
+    script.append(_sdk_result({"input_tokens": 10, "output_tokens": 5}, num_turns=2))
+    return script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_agent_spawn_is_mirrored_as_a_child_session(streaming: bool) -> None:
+    """A Claude Code ``Agent`` spawn becomes a child session, not parent output.
+
+    The sub-agent's text and model stay out of the parent's reply and usage;
+    its tool calls go to the child, and the ``Agent`` result completes it.
+    """
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted, SubAgentToolCall
+
+    [events] = await _run_scripted_turns([_agent_spawn_turn(streaming)])
+
+    turn = events[-1]
+    assert isinstance(turn, TurnComplete)
+    assert turn.response == "Delegating.One file."
+    assert turn.usage is not None
+    assert turn.usage["model"] == "claude-opus-4-7"
+    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "Delegating.One file."
+    assert [e for e in events if isinstance(e, SubAgentStarted)] == [
+        SubAgentStarted(
+            child_key="toolu_agent", title="Count files", task="Count the Python files."
+        )
+    ]
+    assert [e for e in events if isinstance(e, SubAgentToolCall)] == [
+        SubAgentToolCall(
+            child_key="toolu_agent", call_id="toolu_glob", name="Glob", args={"pattern": "**/*.py"}
+        ),
+        SubAgentToolCall(
+            child_key="toolu_agent",
+            call_id="toolu_read",
+            name="sys_os_read",
+            args={"path": "a.py"},
+        ),
+    ]
+    # The parent shows its own Agent call, plus the sub-agent's Omnigent call,
+    # which dispatches through this turn and must pair with its observed id.
+    requests = [e.metadata["call_id"] for e in events if isinstance(e, ToolCallRequest)]
+    completions = [e.metadata["call_id"] for e in events if isinstance(e, ToolCallComplete)]
+    assert requests == ["toolu_agent", "toolu_read"]
+    assert completions == ["toolu_read", "toolu_agent"]
+    assert [e for e in events if isinstance(e, SubAgentCompleted)] == [
+        SubAgentCompleted(child_key="toolu_agent", ok=True, summary="There is 1 Python file.")
+    ]
+    # The child closes after its last tool call and before the parent's reply.
+    kinds = [type(e).__name__ for e in events if type(e).__name__.startswith("SubAgent")]
+    assert kinds == [
+        "SubAgentStarted",
+        "SubAgentToolCall",
+        "SubAgentToolCall",
+        "SubAgentCompleted",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_spawn_without_a_result_fails_its_child_at_turn_end() -> None:
+    from omnigent.inner.executor import SubAgentCompleted
+
+    [events] = await _run_scripted_turns([_agent_spawn_turn(True, agent_result=False)])
+
+    done = [e for e in events if isinstance(e, SubAgentCompleted)]
+    assert [(e.child_key, e.ok) for e in done] == [("toolu_agent", False)]
+    assert events.index(done[0]) < len(events) - 1
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_denied_agent_spawn_mints_no_child() -> None:
+    """A spawn the router denies never runs, so no child session is started."""
+    from claude_agent_sdk.types import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
+
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted
+
+    script = [
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_agent", name="Agent", input={"prompt": "x"})],
+            model="claude-opus-4-7",
+        ),
+        UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="toolu_agent",
+                    content="Smart Routing picked another model; use sys_session_create.",
+                    is_error=True,
+                )
+            ]
+        ),
+        _sdk_result({"input_tokens": 10, "output_tokens": 5}, num_turns=1),
+    ]
+
+    [events] = await _run_scripted_turns([script])
+
+    assert not [e for e in events if isinstance(e, SubAgentStarted | SubAgentCompleted)]
+    assert [e.metadata["call_id"] for e in events if isinstance(e, ToolCallComplete)] == [
+        "toolu_agent"
+    ]
+
+
+def _live_cli_sdk(outbox: asyncio.Queue, replies: list[list[object]]):
+    """Real SDK message types over one output stream, like a CLI that talks between turns.
+
+    Each query appends its scripted reply to *outbox*; the test may append
+    more output between turns, as background work does.
+    """
+    from claude_agent_sdk import types as sdk_types
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = sdk_types.AssistantMessage
+        UserMessage = sdk_types.UserMessage
+        SystemMessage = sdk_types.SystemMessage
+        StreamEvent = sdk_types.StreamEvent
+        ResultMessage = sdk_types.ResultMessage
+        ClaudeAgentOptions = sdk_types.ClaudeAgentOptions
+        TextBlock = sdk_types.TextBlock
+        ThinkingBlock = sdk_types.ThinkingBlock
+        ToolUseBlock = sdk_types.ToolUseBlock
+        ToolResultBlock = sdk_types.ToolResultBlock
+
+        class ClaudeSDKClient(_SDKClient):
+            async def query(self, prompt, session_id="default"):
+                for message in replies.pop(0):
+                    outbox.put_nowait(message)
+
+            async def receive_messages(self):
+                while True:
+                    yield await outbox.get()
+
+            async def receive_response(self):
+                async for message in self.receive_messages():
+                    yield message
+                    if isinstance(message, sdk_types.ResultMessage):
+                        return
+
+    return _FakeSDK
+
+
+def _background_spawn_script() -> list[object]:
+    """A turn that launches a background sub-agent which starts working at once."""
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        SystemMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    spawn = ToolUseBlock(
+        id="toolu_agent",
+        name="Agent",
+        input={"description": "slow echo", "prompt": "Echo slowly.", "run_in_background": True},
+    )
+    return [
+        UserMessage(content="Start it in the background."),
+        AssistantMessage(content=[spawn], model="claude-opus-4-7"),
+        SystemMessage(
+            subtype="task_started",
+            data={"tool_use_id": "toolu_agent", "task_id": "a1", "is_backgrounded": True},
+        ),
+        UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="toolu_agent", content="Async agent launched successfully."
+                )
+            ]
+        ),
+        AssistantMessage(content=[TextBlock(text="LAUNCHED")], model="claude-opus-4-7"),
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_sleep", name="Bash", input={"command": "sleep 5"})],
+            model="claude-haiku-4-5",
+            parent_tool_use_id="toolu_agent",
+        ),
+        _sdk_result({"input_tokens": 10, "output_tokens": 5}, num_turns=2),
+    ]
+
+
+async def _drain_turn(executor, prompt: str) -> list[object]:
+    return [
+        event async for event in executor.run_turn([{"role": "user", "content": prompt}], [], "")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_while_idle", [True, False], ids=["idle", "after_next_prompt"])
+async def test_background_agent_reports_to_its_child_and_parent_on_a_later_turn(
+    report_while_idle: bool,
+) -> None:
+    """A background sub-agent outlives its turn; its report reaches the next one.
+
+    The child stays open when the spawning turn ends. The sub-agent's later
+    work, its ``task_notification`` and the turn the CLI starts to report it
+    arrive either while the session is idle or after the next prompt is sent
+    but before the CLI echoes it. Either way the next turn closes the child,
+    shows the CLI's report ahead of its own reply, and bills both.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        SystemMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted, SubAgentToolCall
+
+    background_report = [
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_cat", name="Bash", input={"command": "cat out"})],
+            model="claude-haiku-4-5",
+            parent_tool_use_id="toolu_agent",
+        ),
+        SystemMessage(
+            subtype="task_notification",
+            data={
+                "tool_use_id": "toolu_agent",
+                "task_id": "a1",
+                "status": "completed",
+                "summary": "It printed DONE.",
+            },
+        ),
+        SystemMessage(subtype="init", data={}),
+        AssistantMessage(
+            content=[
+                ToolUseBlock(
+                    id="toolu_note", name="mcp__omnigent__sys_os_read", input={"path": "out"}
+                )
+            ],
+            model="claude-opus-4-7",
+        ),
+        UserMessage(content=[ToolResultBlock(tool_use_id="toolu_note", content="DONE")]),
+        AssistantMessage(
+            content=[TextBlock(text="The background agent printed DONE.")],
+            model="claude-opus-4-7",
+        ),
+        _sdk_result({"input_tokens": 100, "output_tokens": 7}, num_turns=1),
+    ]
+    next_reply = [
+        UserMessage(content="And now?"),
+        AssistantMessage(content=[TextBlock(text="SECOND")], model="claude-opus-4-7"),
+        _sdk_result({"input_tokens": 20, "output_tokens": 3}, num_turns=1),
+    ]
+    outbox: asyncio.Queue = asyncio.Queue()
+    replies = [
+        _background_spawn_script(),
+        next_reply if report_while_idle else [*background_report, *next_reply],
+    ]
+    executor = ClaudeSDKExecutor()
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_live_cli_sdk(outbox, replies),
+    ):
+        first = await _drain_turn(executor, "Start it in the background.")
+        if report_while_idle:
+            for message in background_report:
+                outbox.put_nowait(message)
+            while not outbox.empty():
+                await asyncio.sleep(0)
+        second = await _drain_turn(executor, "And now?")
+    await executor.close()
+
+    assert [type(e).__name__ for e in first if type(e).__name__.startswith("SubAgent")] == [
+        "SubAgentStarted",
+        "SubAgentToolCall",
+    ]
+    assert isinstance(first[-1], TurnComplete)
+    assert first[-1].response == "LAUNCHED"
+
+    assert [e for e in second if type(e).__name__.startswith("SubAgent")] == [
+        SubAgentStarted(child_key="toolu_agent", title="slow echo", task=""),
+        SubAgentToolCall(
+            child_key="toolu_agent", call_id="toolu_cat", name="Bash", args={"command": "cat out"}
+        ),
+        SubAgentCompleted(child_key="toolu_agent", ok=True, summary="It printed DONE."),
+    ]
+    turn = second[-1]
+    assert isinstance(turn, TurnComplete)
+    assert turn.response == "The background agent printed DONE.\n\nSECOND"
+    assert turn.usage is not None
+    assert (turn.usage["input_tokens"], turn.usage["output_tokens"]) == (120, 10)
+    # The CLI's own turn called an Omnigent tool. Made while idle, the call was
+    # refused and never dispatched, so its id must not wait for a dispatch.
+    [request] = [e for e in second if isinstance(e, ToolCallRequest)]
+    assert request.metadata == {"call_id": "toolu_note", "internally_executed": report_while_idle}
+
+
+@pytest.mark.asyncio
+async def test_omnigent_tools_are_refused_to_background_work_between_turns() -> None:
+    """Between turns no turn can record or answer an Omnigent tool call."""
+    from omnigent.inner.claude_sdk_executor import _IDLE_OMNIGENT_TOOL_ERROR, _ClaudeClientState
+
+    executor = _default_executor()
+    executor._tool_executor = AsyncMock(return_value={"ok": True})
+    options = SimpleNamespace()
+    state = _ClaudeClientState(client=SimpleNamespace(options=options), model=None)
+    executor._clients["s1"] = state
+    run_tool = executor._query_tool_executor("s1", [options])
+
+    assert await run_tool("sys_os_read", {"path": "a"}) == {"ok": True}
+    state.idle = True
+    assert await run_tool("sys_os_read", {"path": "a"}) == {
+        "error": _IDLE_OMNIGENT_TOOL_ERROR,
+        "blocked": True,
+    }
+    executor._tool_executor.assert_awaited_once()
+
+
+def test_spawn_mirror_reopens_a_resumed_background_child_and_fails_it_when_abandoned() -> None:
+    """A background child can finish, resume and finish again; a lost CLI fails it."""
+    from claude_agent_sdk.types import ToolUseBlock
+
+    from omnigent.inner.claude_sdk_executor import _AgentSpawnMirror
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted
+
+    mirror = _AgentSpawnMirror()
+    mirror.note_spawn(ToolUseBlock(id="t1", name="Agent", input={"prompt": "p"}))
+    mirror.mark_background("t1")
+    assert mirror.subagent_events("t1", []) == [
+        SubAgentStarted(child_key="t1", title="Sub-agent", task="p")
+    ]
+    assert mirror.end_turn() == []
+    done = {"tool_use_id": "t1", "status": "completed", "summary": "first"}
+    assert mirror.notification(done) == [
+        SubAgentStarted(child_key="t1", title="Sub-agent", task=""),
+        SubAgentCompleted(child_key="t1", ok=True, summary="first"),
+    ]
+    assert mirror.notification(done) == []
+    # Resumed by its own background shell finishing, then stopped.
+    assert [type(e) for e in mirror.subagent_events("t1", [])] == []
+    stopped = {"tool_use_id": "t1", "status": "stopped", "summary": "second"}
+    assert mirror.notification(stopped) == [
+        SubAgentCompleted(child_key="t1", ok=False, summary="second")
+    ]
+    mirror.subagent_events("t1", [])
+    assert [(e.child_key, e.ok) for e in mirror.abandon() if isinstance(e, SubAgentCompleted)] == [
+        ("t1", False)
+    ]
 
 
 @pytest.mark.asyncio

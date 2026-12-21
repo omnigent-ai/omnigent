@@ -75,6 +75,8 @@ describe("isSubagentRoutingSession", () => {
     // this switch, because they are created rather than spawned in-harness.
     expect(isSubagentRoutingSession({ ...top, harness: "codex" })).toBe(true);
     expect(isSubagentRoutingSession({ ...top, harness: "openai-agents" })).toBe(true);
+    // claude-sdk also routes Claude Code's own Agent spawns in-process.
+    expect(isSubagentRoutingSession({ ...top, harness: "claude-sdk" })).toBe(true);
     expect(isSubagentRoutingSession({ ...top, harness: "not-a-real-harness" })).toBe(true);
     expect(isSubagentRoutingSession({ ...top, harness: null })).toBe(true);
   });
