@@ -15,7 +15,9 @@ vi.mock("@/store/chatStore", async (importOriginal) => ({
   ...(await importOriginal<typeof ChatStoreModule>()),
   ensureConversationStreamed: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id: string | null) => ({
     session: id ? { id, labels: {} } : null,
     isLoading: false,

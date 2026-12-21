@@ -6,14 +6,16 @@ import asyncio
 import contextlib
 import json
 import logging
+import weakref
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.entities.conversation import COMPACTION_SUMMARY_REPLAY_PROMPT
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
@@ -22,6 +24,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
+from omnigent.runner.session_history import SessionHistory, build_session_history
 from omnigent.scheduled_context import SCHEDULED_RUN_HEADER
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.polling import poll_until_async
@@ -1647,6 +1650,265 @@ class _FakeServerClient:
                 return {"data": page, "has_more": has_more}
 
         return _Resp()
+
+
+def _build_history_helpers(
+    server_client: _FakeServerClient | httpx.AsyncClient,
+    last_server_item_id: dict[str, str],
+) -> SessionHistory:
+    async def unexpected_persist(_session_id: str, _items: list[dict[str, Any]]) -> None:
+        raise AssertionError("Loading history must not persist items")
+
+    return build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id=last_server_item_id,
+        _persist_cancellation_items=unexpected_persist,
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=cast(httpx.AsyncClient, server_client),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_kind", ["summary", "snapshot", "empty-snapshot", "no-summary"])
+@pytest.mark.parametrize(
+    ("compaction_indices", "drop_index"),
+    [
+        ((), None),
+        ((), 349),
+        ((), 999),
+        ((0,), None),
+        ((349,), None),
+        ((250,), None),
+        ((249,), None),
+        ((150,), None),
+        ((149,), None),
+        ((149,), 250),
+        ((49,), None),
+        ((10, 149, 250), None),
+        ((300, 340), None),
+        ((149, 349), 349),
+        ((249, 250), 250),
+        ((250,), 250),
+        ((250,), 349),
+        ((250,), 0),
+    ],
+)
+async def test_history_load_prunes_to_latest_retained_compaction(
+    snapshot_kind: str,
+    compaction_indices: tuple[int, ...],
+    drop_index: int | None,
+) -> None:
+    history: list[dict[str, Any]] = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": [{"type": "input_text", "text": f"message {index}"}],
+        }
+        for index in range(350)
+    ]
+    snapshot = [{"type": "message", "role": "assistant", "content": "snapshot context"}]
+    for index in compaction_indices:
+        history[index] = {
+            "id": f"item_{index}",
+            "type": "compaction",
+        }
+        if snapshot_kind != "no-summary":
+            history[index]["summary"] = f"summary {index}"
+        if snapshot_kind in ("snapshot", "empty-snapshot"):
+            history[index]["compacted_messages"] = snapshot if snapshot_kind == "snapshot" else []
+
+    latest_compaction = max(
+        (index for index in compaction_indices if index != drop_index), default=-1
+    )
+    expected = [
+        item
+        for index, item in enumerate(history)
+        if index > latest_compaction and index != drop_index
+    ]
+    if latest_compaction >= 0:
+        if snapshot_kind == "snapshot":
+            expected = snapshot + expected
+        else:
+            summary = "" if snapshot_kind == "no-summary" else f"summary {latest_compaction}"
+            expected = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": COMPACTION_SUMMARY_REPLAY_PROMPT}],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": summary}],
+                },
+                *expected,
+            ]
+
+    server_client = _FakeServerClient(history)
+    last_server_item_id = {"history": "previous_anchor"}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+    loaded = await helpers.load_history_as_input(
+        "history", drop_item_id=f"item_{drop_index}" if drop_index is not None else None
+    )
+
+    assert loaded == expected
+    assert last_server_item_id == {"history": "item_349"}
+    assert server_client.get_calls == [
+        {
+            "limit": "100",
+            "order": "asc",
+            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+        }
+        for page_index in range(4)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_load_releases_compacted_pages_while_paginating() -> None:
+    class TrackedItem(dict[str, Any]):
+        pass
+
+    seen_items: list[weakref.ReferenceType[TrackedItem]] = []
+    live_item_counts: list[int] = []
+    history: list[dict[str, Any]] = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": str(index)}],
+        }
+        for index in range(1000)
+    ]
+    for index in range(99, 900, 100):
+        history[index] = {
+            "id": f"item_{index}",
+            "type": "compaction",
+            "summary": f"summary {index}",
+        }
+
+    class CopyingServerClient(_FakeServerClient):
+        """Track decoded item lifetimes separately from the server's source items."""
+
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: float = 10.0
+        ) -> Any:
+            response = await super().get(url, params=params, timeout=timeout)
+            payload = response.json()
+            decoded = [TrackedItem(item) for item in payload["data"]]
+            seen_items.extend(weakref.ref(item) for item in decoded)
+            live_item_counts.append(sum(reference() is not None for reference in seen_items))
+            response.json = lambda: {**payload, "data": decoded}
+            return response
+
+    server_client = CopyingServerClient(history)
+    last_server_item_id: dict[str, str] = {}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+
+    assert await helpers.load_history_as_input("history") == helpers.convert_raw_items_to_input(
+        history
+    )
+    assert last_server_item_id == {"history": "item_999"}
+    assert len(server_client.get_calls) == 10
+    assert len(seen_items) == 1000
+    assert max(live_item_counts) <= 200
+
+
+@pytest.mark.asyncio
+async def test_history_load_empty_preserves_existing_anchor() -> None:
+    server_client = _FakeServerClient([])
+    last_server_item_id = {"history": "previous_anchor"}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+
+    assert await helpers.load_history_as_input("history") == []
+    assert last_server_item_id == {"history": "previous_anchor"}
+    assert server_client.get_calls == [{"limit": "100", "order": "asc"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [404, 503, "connection"])
+@pytest.mark.parametrize("failure_page", [1, 2, 3])
+@pytest.mark.parametrize("compacted", [False, True])
+async def test_history_load_http_failure_keeps_chronological_prefix(
+    failure: int | str,
+    failure_page: int,
+    compacted: bool,
+) -> None:
+    history = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": str(index)}],
+        }
+        for index in range(250)
+    ]
+    if compacted:
+        for index in (50, 150):
+            history[index] = {
+                "id": f"item_{index}",
+                "type": "compaction",
+                "summary": f"summary {index}",
+            }
+
+    class FailingServerClient(_FakeServerClient):
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: float = 10.0
+        ) -> Any:
+            assert params is not None
+            if len(self.get_calls) + 1 == failure_page:
+                self.get_calls.append(dict(params))
+                if failure == "connection":
+                    raise httpx.ConnectError("history endpoint unavailable")
+                return httpx.Response(cast(int, failure))
+            return await super().get(url, params=params, timeout=timeout)
+
+    server_client = FailingServerClient(history)
+    last_server_item_id = {"history": "previous_anchor"}
+    helpers = _build_history_helpers(server_client, last_server_item_id)
+    expected_count = (failure_page - 1) * 100
+    expected = helpers.convert_raw_items_to_input(
+        [item for item in history[:expected_count] if item["id"] != "item_150"]
+    )
+
+    assert await helpers.load_history_as_input("history", drop_item_id="item_150") == expected
+    assert last_server_item_id == {
+        "history": f"item_{expected_count - 1}" if expected_count else "previous_anchor"
+    }
+    assert server_client.get_calls == [
+        {
+            "limit": "100",
+            "order": "asc",
+            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
+        }
+        for page_index in range(failure_page)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_page", [1, 2])
+async def test_history_load_invalid_json_is_not_retried(invalid_page: int) -> None:
+    calls: list[dict[str, str]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(dict(request.url.params))
+        if len(calls) == invalid_page:
+            return httpx.Response(200, text="invalid JSON")
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "item_100", "type": "message"}], "has_more": True},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://history.test"
+    ) as server_client:
+        helpers = _build_history_helpers(server_client, {})
+        with pytest.raises(ValueError):
+            await helpers.load_history_as_input("history")
+
+    assert len(calls) == invalid_page
+    assert all(call["order"] == "asc" for call in calls)
 
 
 def _build_recovery_app(

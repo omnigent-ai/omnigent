@@ -75,6 +75,12 @@ const FloatingComposerPage = withPageView(
     })),
   ),
 );
+const MainSessionPage = withPageView(
+  "main_session",
+  withPaneLoading(
+    lazy(() => import("@/pages/MainSessionPage").then((m) => ({ default: m.MainSessionPage }))),
+  ),
+);
 const InboxPage = withPageView(
   "inbox",
   withPaneLoading(lazy(() => import("@/pages/InboxPage").then((m) => ({ default: m.InboxPage })))),
@@ -86,6 +92,12 @@ const ProjectHomePage = withPageView(
   "project_home",
   withPaneLoading(
     lazy(() => import("@/pages/ProjectHomePage").then((m) => ({ default: m.ProjectHomePage }))),
+  ),
+);
+const TicketLinkPage = withPageView(
+  "ticket_link",
+  withPaneLoading(
+    lazy(() => import("@/pages/TicketLinkPage").then((m) => ({ default: m.TicketLinkPage }))),
   ),
 );
 const TasksPage = withPaneLoading(
@@ -305,7 +317,27 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
+          <Route
+            path={`${prefix}/main`}
+            element={
+              <FeatureGatedPage feature="main_session">
+                <MainSessionPage />
+              </FeatureGatedPage>
+            }
+          />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
+          <Route
+            path={`${prefix}/projects/:projectId/:ticketRef`}
+            element={
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.factory_available !== true ? (
+                <NotFoundPage />
+              ) : (
+                <TicketLinkPage />
+              )
+            }
+          />
           <Route
             path={`${prefix}/canvas`}
             element={

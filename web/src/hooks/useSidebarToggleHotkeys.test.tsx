@@ -249,6 +249,20 @@ describe("useSidebarToggleHotkeys in the desktop app", () => {
     expect(onToggleRight).toHaveBeenCalledTimes(1);
   });
 
+  it("toggles the left sidebar from the focused composer input (plain text, no Bold binding)", () => {
+    const { onToggleLeft, onToggleRight } = setupNative(true);
+    const composer = document.createElement("div");
+    composer.setAttribute("contenteditable", "true");
+    composer.setAttribute(COMPOSER_INPUT_ATTRIBUTE, "");
+    composer.tabIndex = 0;
+    document.body.append(composer);
+    composer.focus();
+    pressB({ metaKey: true }, composer);
+    expect(onToggleLeft).toHaveBeenCalledTimes(1);
+    pressB({ metaKey: true, shiftKey: true, key: "B" }, composer);
+    expect(onToggleRight).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     [
       "a terminal off macOS, where tmux uses it",

@@ -5,10 +5,11 @@ picture in the workspace. Only the session's owner can see it, and they can
 click, type, scroll and navigate in it. It works in a plain browser tab and in
 the desktop app.
 
-It is separate from the desktop app's embedded Browser tab, and the agent's
-`browser_*` tools do not drive it. An agent can still use the same Chrome
-through any tool that speaks the DevTools protocol, and its work then shows
-up in the pane.
+It is separate from the desktop app's embedded Browser tab. When the host owns
+its Chrome (below), the agent's `browser_*` tools drive it instead of the
+embedded Browser tab, so you watch the agent work in the Chrome browser tab;
+see [Agents in the host's Chrome](#agents-in-the-hosts-chrome). An agent can
+also use any Chrome through a tool that speaks the DevTools protocol.
 
 ## Turn it on
 
@@ -81,8 +82,8 @@ Chromium binary.
 
 Each session works in its own tabs of that one Chrome:
 
-- A session opens its own blank tab the first time its tab is shown, and its
-  tab picker lists only its own tabs.
+- A session opens its own blank tab the first time its tab is shown, and the
+  workspace rail lists, opens and closes only its own tabs.
 - Pop-ups and links opened in a new tab belong to the session whose tab opened
   them.
 - A tab no session owns, such as one an agent opened directly, goes to the next
@@ -90,13 +91,94 @@ Each session works in its own tabs of that one Chrome:
   it.
 - When the server stops a runner, the tabs of each session it was the current
   runner for are closed, including a session `/clear` continued on it and any
-  pop-ups those tabs opened while nobody watched. A session's current runner is
+  pop-ups those tabs opened while nobody watched. They close even when the host
+  can't record it in its state file. A session's current runner is
   the one launched for it last, else the one that last showed its tabs. Relaunching a session keeps its tabs. A runner that exits by itself, or a
   session deleted without stopping its runner, leaves its tabs open until
   Chrome restarts. When Chrome restarts, every session gets a fresh tab.
 
-Agents reach Chrome over its DevTools port directly, so keeping to their
-session's tabs is a convention for them, not something the host enforces.
+Agents that reach Chrome over its DevTools port directly, rather than through
+their `browser_*` tools, keep to their session's tabs by convention; the host
+doesn't enforce it.
+
+### Agents in the host's Chrome
+
+While the server has `chrome_browser` and `chrome_browser_agent_tools` on
+(`OMNIGENT_FEATURES=chrome_browser,chrome_browser_agent_tools`; the second is
+off by default, and stays off until host Chrome gets a network-level egress
+proxy, [#17133](https://github.com/omnigent-ai/omnigent/issues/17133)) and the
+session's host owns its Chrome and hasn't turned it off in Settings, the
+agent's `browser_*` tools use that Chrome, whichever app the session is open in. A Chrome you bring yourself is not driven this way, nor is an
+agent whose `os_env.sandbox` turns its network off or enforces any network
+policy (egress rules, TCP routes, an SSH broker), since the browser would get
+around it, nor an agent whose spec the runner couldn't load, nor a `pi-native`
+session (Pi registers its tools once, when it starts, so they couldn't follow
+the feature turning on or off). In those cases,
+and without host-owned Chrome, the tools drive the desktop app's embedded
+Browser tab as before. The runner reads the flags when it connects to the
+server, and the server's live answer rides on each message it sends the runner
+and on session start, so turning them on or off is heard from the next one.
+While they're on, the runner also reads them again at most every 30 seconds,
+on an agent action or, while a tab is watched, on a timer, so turning one off
+is heard within that even with no message; while they're off, or no tab is
+watched and no agent acts, it doesn't ask. Each agent action also reads the
+session's browser-tools label and opens its own DevTools connection; each watched tab keeps
+one more open, and the policy's DNS answers are cached for 30 seconds per
+origin, each lookup bounded at 5 seconds (a slower one counts as not public).
+
+- The agent acts in the tab the session's Chrome browser tab shows, else the
+  tab it used last, else the session's first tab, else a new tab of its own.
+  A session's browser actions run one at a time.
+- The tools work as in the desktop app, which supplies their page scripts:
+  `browser_navigate`, `browser_snapshot` (the same tree and refs),
+  `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`,
+  `browser_scroll`, `browser_select_option`, `browser_check`,
+  `browser_screenshot`, `browser_go_back`, `browser_go_forward` and
+  `browser_reload`. Clicks, keys and typing are real input, with the desktop's
+  checks: a covered or moving element, a native picker or `<select>`, a file
+  picker, or a page that navigated mid-action is refused with its reason.
+  `browser_drag` and `browser_tabs` aren't offered here yet. The desktop app's
+  **Advanced browser tools for agents** switch, when off, still limits the
+  agent to the first five.
+- The agent may open only what the desktop app lets agents open: http(s)
+  pages on public addresses, plus this host's own `localhost` (but not the
+  host Chrome's DevTools port). The agent drives only the Chrome the host
+  started: if the host couldn't start it, or something else holds its port,
+  the agent's browser tools refuse rather than use that browser.
+- Once the agent has used a tab, every HTTP(S) request the tab makes, its
+  cross-site frames and dedicated workers included, waits for that policy
+  before it is sent, between actions too, as in the desktop app's agent views,
+  for as long as the runner watches the tab. When it stops watching while the
+  tab stays open (the feature turned off, the runner stopped, or, past 64
+  watched tabs, the least recently used idle one let go), it sends the tab to
+  `about:blank` first, so the page doesn't keep running without the guard. It
+  can't when the runner is killed (a forced stop, out of memory), when the
+  watch's own DevTools connection drops, or when the watch fails: then the
+  page stays loaded with its requests no longer held, until it navigates or the
+  tab closes. The agent is still refused that page, since its next action
+  there never saw it load.
+
+  While the tab is watched, a redirect or a link to a private, link-local or
+  metadata address is refused. This holds for your own browsing in that tab as
+  well: a private or intranet page you open there is refused too. Use a tab the
+  agent hasn't used for those. Not held, until the egress proxy: a service or
+  shared worker's own requests (it runs outside the tab), and a pop-up's
+  requests before the agent's first action in it.
+- The runner also watches where those tabs' pages actually connected. A page
+  that reached a non-public address (a name that resolved to one for Chrome,
+  say), including through a redirect on the way, or opened a WebSocket to one,
+  isn't shown to the agent. Chrome's
+  DevTools protocol can't stop a WebSocket before it connects, so during an
+  action such a page is cancelled once seen (sent to `about:blank`, which ends
+  its connections), and between actions it's only hidden. The desktop app,
+  unlike host Chrome, also blocks agent WebSockets before they connect. Nor is
+  a page the runner didn't see load shown, such as one open before the agent's
+  first action; the agent can reload it, or navigate away.
+- While the agent sends input to the tab you're watching, your clicks, typing
+  and navigation in that tab are ignored, and the tab says so. While it only
+  waits for a page to load, you can still go back or reload.
+- The agent uses the Chrome's sign-ins, so any agent on the host can act as
+  the accounts signed in there.
 
 ### Bring your own Chrome
 
@@ -116,6 +198,101 @@ one pixel per CSS pixel, which looks soft on high-DPI screens; add
 Viewers on standard screens still get frames at their own density. The address
 may be the `http://` debugging address or Chrome's `ws://` browser endpoint.
 
+### Your Mac's Chrome
+
+On a Mac, the desktop app can run Google Chrome itself, so the Chrome browser
+tab works for a session on any host, even one with no Chrome or no screen. The
+server's `chrome_browser` feature turns this on; nothing else is needed on the
+server or the host. The Mac needs the desktop app and Google Chrome in
+`/Applications`.
+
+- **The host's Chrome wins.** The tab first attaches to the host. Only when the
+  host says it has no Chrome does the desktop show its own; while the host's
+  runner is offline, the tab says so, as it does without a Mac. The one
+  exception is a session whose agent acts in this Mac's Chrome (a host can own a
+  Chrome its agent doesn't drive): the tab shows the Mac's Chrome, the one the
+  agent uses, from its first action until you stop the agent using it, when it
+  goes back to the host's Chrome at once. (Each desktop window learns this from
+  the agent's actions it runs, so another window or a reload shows the host's
+  Chrome until the agent's next action; the tab checks the session is still
+  bound to this Mac each time it attaches, reconnects included, and goes back to
+  the host's Chrome when an action runs in the embedded Browser.)
+- **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
+  DevTools pipe: it has no debugging port, so no other program on the Mac can
+  reach it. Frames go straight from Electron to the tab and never reach the
+  server. Opening the tab on a Mac binds the session to that Mac. Another device
+  or a plain browser tab shows "This session's Chrome runs in the Omnigent
+  desktop app on your Mac" instead; another Mac's desktop app also offers
+  **Use this Mac's Chrome instead**.
+- **One profile.** All of your sessions on a server share one Chrome profile on
+  the Mac, so a sign-in serves them all. Each session has its own tabs.
+- **Agents.** A session's agent uses this Chrome only after you allow it for that
+  session, on its first browser action; an action whose dialog is still open as
+  its time runs out tells the agent it's waiting for you. **⋯** > **Stop this
+  session's agent using this Chrome** takes that back: the agent's browser
+  actions are refused at once until you choose **⋯** > **Let this session's
+  agent use this Chrome…** (after a reload, its next action asks again). After a
+  "Don't Allow", that item asks again at once. Agents open http(s) pages only. They can always
+  open this Mac's own loopback (`localhost`, `127.0.0.0/8`, `[::1]`,
+  `*.localhost`, and names that resolve only to loopback), whichever host the
+  session runs on, so sign-in checks that call a local agent (such as Okta
+  FastPass) work. They never open other private or metadata addresses, or names
+  that resolve to them. Once the agent has used a tab, that tab's rule holds for
+  your own browsing in it too, and the tab says when it blocked a page. The
+  Mac's Chrome grants Chrome's own loopback permission to every page in it, your
+  own included, since Chrome would otherwise refuse public pages the Mac's
+  loopback; its checks for other private addresses stay on. Answers you gave
+  before this rule stay valid: a session you allowed isn't asked again.
+  Agents with a limited network, and a session you share with others, always use
+  the app's own browser.
+- **Downloads and dialogs.** Chrome downloads nothing; the tab says when the page
+  it shows tried to. A page's alert or confirm dialog can't show in the picture,
+  so it's answered (an alert accepted, a confirm dismissed) and the tab says so.
+- **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
+  that couldn't read the session's binding, gets the usual message instead.
+  Each account signed in to a server has its own profile on the Mac.
+- **Without Google Chrome**, the tab says to install it, and nothing is bound to
+  that Mac.
+
+Sign-ins run on the Mac, from the tab's **⋯** menu:
+
+- **Add sign-ins…** > **Sign in in a Chrome window** opens Chrome in a window on
+  the shared profile at the start page (http or https). Sign in, then close the
+  window; Chrome goes back to headless, and the tab comes back on the page it
+  showed, after a **Cancel** too.
+- **Sites that check the device**, such as an organization's sites whose
+  identity provider accepts only a managed Chrome profile, need the Mac's Chrome
+  signed in as one. On a page that says so, the tab offers **Sign in**: the
+  sign-in window opens at Chrome's account sign-in; sign in with your work
+  account and accept when Chrome asks to make it a work profile. The Mac's
+  Chrome then uses that profile. Copying sign-ins doesn't make a profile managed.
+- **Okta Verify.** A sign-in that opens Okta Verify does so with a link of Okta
+  Verify's own scheme, which headless Chrome can't ask about. The tab hands the
+  shown page's Okta Verify link, and no other app's, to macOS, at most once
+  every 5 seconds, and says so.
+- **Import** in the toolbar (also **⋯** > **Add sign-ins…** > **Import from
+  Chrome**) brings your everyday Chrome's sign-ins over: **All sites** by
+  default, or **Only the sites I choose**. Those start from the server's
+  `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
+  you can add or remove sites for this import. As on a host, a site includes its
+  subdomains and its parent domains' cookies, and whole top-level domains or
+  shared suffixes such as `co.uk` or `github.io` are refused. The desktop app
+  asks you to confirm, naming the sites that have cookies and how many each has
+  (or that none has), before it touches the Keychain; macOS then asks whether
+  Omnigent may use "Chrome Safe Storage". Choose **Allow**, not **Always
+  Allow**, which would let Omnigent read the key again without asking. The key
+  and the cookies stay in the desktop app.
+- The server's `needs_setup_patterns` and `first_setup_patterns` apply here as on
+  a host: on a page they match, the tab offers the sign-in window. A
+  `first_setup_patterns` page stops counting once a sign-in window has finished
+  since the desktop app started, until **Reset browser…**. The Mac runs only
+  patterns in a small grammar that can't take long to match: text, escapes,
+  `.` and character classes, at most one varying repeat of one of those besides
+  a trailing `.*`, and unrepeated groups of plain-text alternatives none of which
+  begins another, such as `(signin|remediate)`. Other patterns, Python-only
+  syntax included, are skipped on the Mac; use prefixes for anything more.
+- **Reset browser…** deletes the shared profile, signing it out everywhere.
+
 ## Make it the default browser
 
 With the feature on, **Settings** > **General** > **Links** has **Default
@@ -127,7 +304,8 @@ choice, kept on this device, for where Omnigent opens a page for you:
   tabs, as the switch did.
 - **Chrome browser** opens them in the session's Chrome browser tab, opening
   the tab if it isn't open. In the desktop app, the workspace's new browser tab
-  (⌘T) opens the Chrome browser tab too.
+  (⌘T) opens the Chrome browser, showing the session's Chrome tabs, when it isn't
+  in the rail, and a new Chrome tab once it is.
 
 The switch's setting carries over: on becomes **In-app browser** and off
 becomes **System browser**. In a plain browser, which has no in-app browser,
@@ -161,6 +339,27 @@ it yourself from the tab's menu (below), or, when the deployment has a profile
 setup setting (further below), from the card the tab shows on a page that needs
 a signed-in profile.
 
+### Okta Verify and managed profiles
+
+The host's headless Chrome grants Chrome's own loopback permission to every
+page in it, so a sign-in's device check that calls a local agent (such as Okta
+FastPass) can work. Chrome takes the grant back whenever a DevTools client that
+gave it leaves, so the host keeps its client while Chrome runs and renews the grant
+every 2 seconds. With your own Chrome (`OMNIGENT_CHROME_BROWSER_CDP_URL`, no
+host-owned Chrome), or under an older host, the tab's viewer gives and renews it
+while it's open. It's browser-wide there too, so every tab in that Chrome's profile
+can reach the loopback while a viewer is open, not only the tab's own pages. That holds for any site, not just a sign-in's: a page you
+or an agent open there can reach services on the host's loopback that don't
+check who's calling, as on the Mac's Chrome. Chrome keeps refusing other private
+addresses. When a page opens Okta Verify by its own app link
+(`com-okta-authenticator:`), which headless Chrome can't ask about, the host
+hands that link, and no other app's, to the tab, at most once every 5 seconds.
+The desktop app opens Okta Verify when the session's host is this Mac.
+Elsewhere, such as a remote host, the tab offers **Sign in** in a Chrome window
+instead. On an identity provider's page that accepts only a managed Chrome
+profile, the tab offers the same **Sign in**: sign in with your work account and
+accept when Chrome asks to make it a work profile.
+
 ### Sign in from the tab's menu
 
 Choose **⋯** > **Add sign-ins…** in the tab's toolbar. The item is
@@ -169,8 +368,9 @@ host's Omnigent is new enough. It needs no profile setup setting.
 
 The dialog lists the ways to add sign-ins:
 
-- **Copy from my Chrome** (recommended, listed first): use the sites you're
-  already signed in to in your everyday Google Chrome on the host. See below.
+- **Import from Chrome** (recommended, listed first; also **Import** in the
+  toolbar): bring your sign-ins over from your everyday Google Chrome on the
+  host. See below.
 - **Sign in in a Chrome window**, for a work-account sign-in or sites you aren't
   signed in to yet. It's offered when the host has a screen (macOS, or Linux
   with `DISPLAY` or `WAYLAND_DISPLAY`) and Google Chrome installed.
@@ -198,10 +398,14 @@ for example after the host restarts.
 
 When you are already signed in to a site in your everyday Google Chrome on the
 host, the host's Chrome can take that site's cookies instead of you signing in
-again. Choose **⋯** > **Add sign-ins…** > **Copy from my Chrome**. It works on
-macOS hosts only for now; Linux and Windows hosts aren't supported yet.
+again. Choose **Import** in the tab's toolbar, or **⋯** > **Add sign-ins…** >
+**Import from Chrome**. It works on macOS hosts only for now; Linux and Windows
+hosts aren't supported yet.
 
-The choice lists the **Sites** to copy. Each site includes its subdomains, and
+It imports **All sites** by default: every unexpired cookie of the profile,
+each counted for its own site. A host whose Omnigent predates this takes chosen
+sites only, and says so. **Only the sites I choose** lists the **Sites** to
+copy. Each site includes its subdomains, and
 the domain cookies of its parent domains, where single sign-on often keeps its
 cookie: `app.example.com` also copies `x.app.example.com` and `.example.com`'s
 domain cookies, but not `evilexample.com` or `example.com`'s host-only ones. The
@@ -212,8 +416,7 @@ site. A site is a bare domain such as `example.com`: no `https://`, path, port o
 `*`, not a top-level domain alone, and an IP address only in full.
 
 The choice also names the source: Google Chrome, the profile you used last
-(from Chrome's `Local State`; `Default` if it names none). **Copy from my
-Chrome** then:
+(from Chrome's `Local State`; `Default` if it names none). **Import** then:
 
 1. copies that profile's cookie database, with its `-wal` or `-journal` file,
    into a private temporary folder, again if Chrome wrote to it meanwhile, and
@@ -233,7 +436,7 @@ Chrome** then:
    (`Storage.setCookies`), then reads them back. Chrome doesn't restart, and
    every session's pages stay open.
 
-The tab then says "Copied N cookies for M sites", names any listed site your
+The tab then says "Imported your sign-ins for M sites", names any listed site your
 Chrome had no cookies for, any site with a cookie the host's Chrome didn't take,
 and how many cookies couldn't be read. Session cookies (ones that last only
 until Chrome closes) are copied too, and last until the host's Chrome next
@@ -291,9 +494,12 @@ or, without one, when you close the window; either way Chrome must show a
 signed-in account, or setup fails. The host then relaunches
 headless Chrome on that profile and the same port, reopens each session's
 pages. If you typed an address that bounced to the sign-in page, the tab opens
-it again. A window with no
-page change for 10 minutes, or closed without an account, ends setup: Chrome
-comes back as it was, and the tab shows why with **Try again**.
+it again. The window stays open as long as you need, through the identity
+provider's sign-in, MFA and Chrome's work-profile prompt; **Cancel** in the tab
+ends it. A window closed without an account ends setup: Chrome comes back as it
+was, and the tab shows why with **Try again**. However setup ends, Chrome's next
+launch uses the profile it ended signed in on, such as the work profile a
+sign-in created.
 
 One setup runs per host, and at most 3 start in 10 minutes, whichever way they
 start, because each one restarts the Chrome every session uses. While it runs, the Chrome browser tab
@@ -496,10 +702,18 @@ warning. Page addresses are never logged above debug level.
   **Retry** to dial at once.
 - A managed profile's policy can stop the tab showing some pages, such as a
   force-installed extension's New Tab page. Those tabs are left out of the
-  picker until they show another page; if no other tab is open, the pane opens
+  rail until they show another page; if no other tab is open, the pane opens
   a blank one.
-- The pane follows one tab at a time; pick another from the toolbar when Chrome
-  has several. When the same Chrome is open in several windows, the last one
-  resized sets the page size for all of them.
+- Each Chrome tab is a tab in the workspace rail; the pane shows the one picked
+  there. The rail refreshes the list while the Chrome browser is on screen, so
+  tabs opened meanwhile appear the next time it is. When it is shown again, the
+  host shows the tab it showed last, and the rail follows. A chat link opens in
+  a new Chrome tab.
+- Tabs aren't restored. After the session is stopped or Chrome restarts, the
+  session starts again with a single blank tab, as before Chrome tabs were
+  rail tabs; the rail's remembered list is only what it shows until the host
+  reports. Reopening the pages left open could come back as a change of its own.
+- When the same Chrome is open in several windows, the last one resized sets
+  the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.

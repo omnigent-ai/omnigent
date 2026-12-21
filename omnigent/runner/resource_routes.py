@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import mimetypes
@@ -11,6 +12,7 @@ import os
 import re
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -24,6 +26,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.responses import RangeNotSatisfiable
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent._platform import normalize_interactive_shells
 from omnigent.entities.session_resources import (
@@ -76,6 +79,11 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.runner.slow_io import run_provider_cli, run_slow_io
 from omnigent.spec.types import AgentSpec
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_MAX,
+    AUTO_COMPACT_WINDOW_MIN,
+    AUTO_COMPACT_WINDOW_REQUEST_KEY,
+)
 from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
 from omnigent.terminals.shell_inspection import (
     TERMINAL_SHELL_NOT_FOUND,
@@ -92,6 +100,23 @@ if TYPE_CHECKING:
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
 
 _logger = logging.getLogger("omnigent.runner.app")
+
+
+def _requested_auto_compact_disabled(body: Mapping[str, Any]) -> bool:
+    """Whether the server sent an explicit null window, meaning Factory's window is off."""
+    return (
+        AUTO_COMPACT_WINDOW_REQUEST_KEY in body and body[AUTO_COMPACT_WINDOW_REQUEST_KEY] is None
+    )
+
+
+def _requested_auto_compact_window(body: Mapping[str, Any]) -> int | None:
+    """The window the server sent with a terminal ensure, or ``None`` when absent or invalid."""
+    raw = body.get(AUTO_COMPACT_WINDOW_REQUEST_KEY)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if not AUTO_COMPACT_WINDOW_MIN <= raw <= AUTO_COMPACT_WINDOW_MAX:
+        return None
+    return raw
 
 
 def _download_byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -124,6 +149,7 @@ class _EnsureCommentRelayStartedFn(Protocol):
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None: ...
 
 
@@ -142,6 +168,45 @@ def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
         "server_tracked": body.get("server_tracked"),
         "default_pr_url": body.get("default_pr_url"),
     }
+
+
+def _invalid_write_body(message: str) -> JSONResponse:
+    """Refuse a file write whose body isn't a JSON object.
+
+    :param message: The reason, worded as the server words it.
+    :returns: A 400 the server passes through to its caller.
+    """
+    return JSONResponse(
+        status_code=400, content={"error": {"code": "invalid_input", "message": message}}
+    )
+
+
+class _GitHubReadBudget:
+    """Serve each GitHub resource request under the server's ``github_read_budget`` and
+    ``github_etag_reads`` stamps.
+
+    Pure ASGI, so the stamp's context reaches the route and the worker thread it runs ``gh`` on.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or "/resources/github" not in scope.get("path", ""):
+            await self.app(scope, receive, send)
+            return
+        from omnigent.runner import github_etag_reads, pr_resource
+
+        query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        stamp = query.get("github_read_budget", [None])[-1]
+        etag_reads = query.get("github_etag_reads", [None])[-1]
+        # Anything but a read may change a pull request in ways no ETag probe sees.
+        writes = scope.get("method", "GET") not in ("GET", "HEAD")
+        with (
+            pr_resource.github_read_budget_scope(stamp, etag_reads),
+            github_etag_reads.forgetting_after() if writes else nullcontext(),
+        ):
+            await self.app(scope, receive, send)
 
 
 def register_resource_routes(
@@ -189,6 +254,8 @@ def register_resource_routes(
     The keyword arguments are the runner app's shared session state and helpers.
     """
     from omnigent.runtime.filesystem_registry import detect_git_root
+
+    app.add_middleware(_GitHubReadBudget)
 
     async def _resolve_conversation_id(response_id: str) -> str | None:
         return _resp_to_conv.get(response_id)
@@ -443,6 +510,8 @@ def register_resource_routes(
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
                 rebind_bridge=_rebind_claude_bridge,
+                auto_compact_window=_requested_auto_compact_window(body),
+                auto_compact_disabled=_requested_auto_compact_disabled(body),
             )
             _ensure_build: (
                 Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None
@@ -2147,8 +2216,18 @@ def register_resource_routes(
         relative_path: str,
         request: Request,
     ) -> JSONResponse:
-        from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+            ContentTooLargeToHash,
+        )
 
+        # A server forwards a large body unparsed, so refuse a bad one here as it would.
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError) as exc:  # invalid JSON or text encoding
+            return _invalid_write_body(f"Request body must be a JSON object: {exc}")
+        if not isinstance(body, dict):
+            return _invalid_write_body("Request body must be a JSON object.")
         agent_spec = await _require_os_env(session_id)
         env = resource_registry.resolve_environment(
             session_id,
@@ -2156,11 +2235,34 @@ def register_resource_routes(
             agent_spec,
         )
         fs = CallerProcessFilesystem(env)
-        body = await request.json()
         content_str = body.get("content", "")
         encoding = body.get("encoding", "utf-8")
         create_parents = body.get("create_parents", True)
         content_bytes = content_str.encode(encoding)
+        if_match = request.headers.get("if-match")
+        if if_match is not None and if_match.strip() != "*":
+            # RFC 9110 If-Match: a different current ETag means a newer write, so refuse it.
+            # Not atomic with the write below: this narrows the race but doesn't close it.
+            # A file too large to hash never had an ETag issued, so it never matches.
+            try:
+                current_sha256 = await fs.content_sha256(relative_path)
+            except ContentTooLargeToHash:
+                current_sha256 = None
+            current_etag = f'"{current_sha256}"' if current_sha256 else None
+            offered = {tag.strip() for tag in if_match.split(",")}
+            if current_etag is None or current_etag not in offered:
+                return JSONResponse(
+                    status_code=412,
+                    content={
+                        "error": {
+                            "code": "precondition_failed",
+                            "message": (
+                                f"Path {relative_path!r} changed since it was "
+                                "read; reopen it and save again"
+                            ),
+                        }
+                    },
+                )
         await _seed_editor_original(fs, relative_path, session_id, environment_id)
         result = await fs.write(
             relative_path,
@@ -2415,7 +2517,11 @@ def register_resource_routes(
 
             payload["encoding"] = "base64"
             payload["content"] = base64.b64encode(content.data).decode()
-        return JSONResponse(status_code=200, content=payload)
+        headers = {}
+        if not content.truncated:
+            # Strong validator over the bytes a conditional write compares against.
+            headers["ETag"] = f'"{hashlib.sha256(content.data).hexdigest()}"'
+        return JSONResponse(status_code=200, content=payload, headers=headers)
 
     def _fs_entry_to_dict(entry: FilesystemEntry) -> dict[str, object]:
         from omnigent.runner.environment_filesystem import entry_payload

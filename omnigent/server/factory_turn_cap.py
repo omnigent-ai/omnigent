@@ -11,13 +11,19 @@ from typing import Any
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.session_level_cap import (
     FORWARDED_INPUT_CAP_LABEL,
     FORWARDED_INPUTS_CLOSED_LABEL,
     TURN_LEVEL_CAP_LABEL,
 )
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, ConversationStore
+from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
+    ConcurrentLabelInsert,
+    ConversationStore,
+    LabelChange,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -25,9 +31,7 @@ MAX_OUTSTANDING_INPUTS = 6
 CAS_ATTEMPTS = 8
 # An input's id, a candidate end's marker ("@") or an input still being saved ("+").
 _ENTRY_KEY = r"[+@]?[0-9a-f]{32}"
-#: Prefixes an enqueue's reservation while its input is being saved. Once the input is
-#: saved, the enqueue or the claim that sends it replaces the entry with the input's own
-#: id, so a failed enqueue's cleanup can't remove the cap of a saved or sent input.
+# Older writers mark a reservation with "+" until they finish saving the input.
 _SAVING = "+"
 REMEDY = (
     "This session is capped by an earlier Slack request. "
@@ -91,6 +95,11 @@ def entries(written: str | None) -> dict[str, int]:
         raise _refusal() from exc
 
 
+def cap_not_preserved() -> OmnigentError:
+    """The refusal for a capped message whose cap can't be kept, when sent or queued."""
+    return OmnigentError("The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN)
+
+
 def effective_level_cap(
     labels: Mapping[str, str], *, forwarded: bool, actor: Mapping[str, str] | None = None
 ) -> int | None:
@@ -106,64 +115,88 @@ def effective_level_cap(
     return min(caps) if caps else None
 
 
-def reserve_unsaved_input(
-    store: ConversationStore, session_id: str, input_id: str, cap: int
-) -> None:
-    """Reserve before saving the input, so the session is capped and the slot is held."""
-    _reserve(store, session_id, _SAVING + input_id, cap)
+def _input_change(input_id: str, cap: int) -> Callable[[dict[str, int]], None]:
+    if (
+        not re.fullmatch(r"[0-9a-f]{32}", input_id)
+        or type(cap) is not int
+        or cap not in (LEVEL_READ, LEVEL_EDIT)
+    ):
+        raise _refusal()
+
+    def change(current: dict[str, int]) -> None:
+        old = current.pop(_SAVING + input_id, cap)
+        if input_id not in current and len(current) >= MAX_OUTSTANDING_INPUTS:
+            raise _full()
+        current[input_id] = min(old, current.get(input_id, cap), cap)
+
+    return change
+
+
+def _serialized(current: dict[str, int], *, reserve: bool) -> str | None:
+    value = json.dumps(current, sort_keys=True, separators=(",", ":")) if current else None
+    if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+        raise _full() if reserve else _refusal()
+    return value
+
+
+async def write_with_input_cap[T](
+    store: ConversationStore, session_id: str, input_id: str, cap: int, write: Callable[..., T]
+) -> T:
+    """Reserve in the input transaction; retry once to drain legacy pre-save slots."""
+    change = _input_change(input_id, cap)
+
+    def apply(written: str | None) -> str | None:
+        current = entries(written)
+        change(current)
+        return _serialized(current, reserve=True)
+
+    label_change = LabelChange(FORWARDED_INPUT_CAP_LABEL, apply)
+
+    def perform() -> T:
+        try:
+            return write(label_change=label_change)
+        except ConcurrentLabelInsert:
+            pass  # The entire input transaction rolled back. Retry against the winning value.
+        except OmnigentError as error:
+            if error.code != ErrorCode.FACTORY_ROUTER_UNAVAILABLE:
+                raise
+            reclaim_legacy_slots()
+
+        try:
+            return write(label_change=label_change)
+        except ConcurrentLabelInsert as error:
+            raise OmnigentError(
+                "Another writer reserved a forwarded input concurrently; retry on a later poll.",
+                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
+            ) from error
+
+    def reclaim_legacy_slots() -> None:
+        # Older servers can leave pre-save reservations behind. Reclaim only those
+        # without a queued capped input, and retry the rolled-back write once.
+        def reclaim(current: dict[str, int]) -> None:
+            for key in list(current):
+                if key.startswith(_SAVING) and not _queued_with_cap(store, session_id, key[1:]):
+                    del current[key]
+
+        _update_entries(store, session_id, reclaim)
+
+    return await to_thread_joined(perform)
 
 
 def reserve_input(store: ConversationStore, session_id: str, input_id: str, cap: int) -> None:
-    """Reserve under the input's own id before it is sent, replacing its enqueue's entry."""
-    _reserve(store, session_id, input_id, cap)
+    _update_entries(store, session_id, _input_change(input_id, cap), reserve=True)
 
 
 def finish_input(store: ConversationStore, session_id: str, input_id: str) -> None:
     """Remove only this input; duplicates cannot remove a later input's cap."""
-    _change_entry(store, session_id, input_id, None)
+    if not re.fullmatch(_ENTRY_KEY, input_id):
+        raise _refusal()
 
+    def remove(current: dict[str, int]) -> None:
+        current.pop(input_id, None)
+        current.pop(_SAVING + input_id, None)
 
-def confirm_saved_input(
-    store: ConversationStore, session_id: str, input_id: str, cap: int
-) -> None:
-    """Hold a just-saved input's cap under its own id, or withdraw the input unsent.
-
-    The input's id replaces its tentative entry, and a full set never drops an input's
-    id. The write also fails the compare-and-set of any full set's drop decided while the
-    input wasn't saved yet, so that drop looks again. If a drop already removed the
-    entry, it is written again; if that fails, the input is withdrawn and refused, so its
-    sender retries on a later poll. An input a claim already took is left to that claim,
-    which reserves before it sends, so an input that has already ended isn't capped again.
-    """
-
-    def unsent() -> bool:
-        item = store.get_item(session_id, input_id)
-        return (
-            item is not None
-            and item.response_id == PENDING_INPUT_RESPONSE_ID
-            and item.status == "in_progress"
-        )
-
-    try:
-        _reserve(store, session_id, input_id, cap, only_if=unsent)
-    except Exception:
-        if store.transition_pending_input(
-            session_id, input_id, expected="in_progress", status=None
-        ):
-            raise
-
-
-def release_unsaved_input(store: ConversationStore, session_id: str, input_id: str) -> None:
-    """Remove a failed enqueue's reservation unless its queued, capped input was saved.
-
-    An enqueue reserves before it saves the input. If the save failed or was cancelled,
-    no terminal event will remove the reservation. Left in place, it would keep the
-    session capped and hold one of its slots for good. A save that committed although its
-    caller saw an error leaves a queued, capped input, so its reservation stays. An input
-    that was already sent is unaffected: its claim replaced this entry with its own id.
-    """
-    if not _queued_with_cap(store, session_id, input_id):
-        _change_entry(store, session_id, _SAVING + input_id, None)
+    _update_entries(store, session_id, remove)
 
 
 def _queued_with_cap(store: ConversationStore, session_id: str, input_id: str) -> bool:
@@ -174,61 +207,6 @@ def _queued_with_cap(store: ConversationStore, session_id: str, input_id: str) -
         and getattr(getattr(item.data, "startup_options", None), "factory_level_cap", None)
         is not None
     )
-
-
-def _reserve(
-    store: ConversationStore,
-    session_id: str,
-    key: str,
-    cap: int,
-    *,
-    only_if: Callable[[], bool] | None = None,
-) -> None:
-    if type(cap) is not int or cap not in (LEVEL_READ, LEVEL_EDIT):
-        raise _refusal()
-    _change_entry(store, session_id, key, cap, only_if=only_if)
-
-
-def _change_entry(
-    store: ConversationStore,
-    session_id: str,
-    key: str,
-    cap: int | None,
-    *,
-    only_if: Callable[[], bool] | None = None,
-) -> None:
-    """Change *key*'s entry by compare-and-set, re-checking *only_if* on every attempt.
-
-    A claim or an end that runs between the check and the write changes the label, so
-    the write fails and the check runs again on the new state.
-    """
-    if not re.fullmatch(_ENTRY_KEY if cap is None else r"\+?[0-9a-f]{32}", key):
-        raise _refusal()
-    # An input's own id also covers its enqueue's entry, which its claim replaces.
-    saving = None if key.startswith(("@", _SAVING)) else _SAVING + key
-
-    def change(current: dict[str, int]) -> None:
-        if only_if is not None and not only_if():
-            return
-        caps = [current.pop(saving)] if saving is not None and saving in current else []
-        if cap is None:
-            current.pop(key, None)
-            return
-        if key not in current and len(current) >= MAX_OUTSTANDING_INPUTS:
-            # A full set may hold the entries of enqueues that failed before their input
-            # was saved. Drop those: an input saved later reserves again when claimed.
-            for stale in [
-                other
-                for other in current
-                if other.startswith(_SAVING)
-                and not _queued_with_cap(store, session_id, other[len(_SAVING) :])
-            ]:
-                del current[stale]
-            if len(current) >= MAX_OUTSTANDING_INPUTS:
-                raise _full()
-        current[key] = min([*caps, current.get(key, cap), cap])
-
-    _update_entries(store, session_id, change, reserve=cap is not None)
 
 
 def collapse_inputs(
@@ -270,9 +248,7 @@ def _update_entries(
             )
             current = entries(previous)
             change(current)
-            value = json.dumps(current, sort_keys=True, separators=(",", ":")) if current else None
-            if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
-                raise _full() if reserve else _refusal()
+            value = _serialized(current, reserve=reserve)
             if value == previous or store.replace_label_if(
                 session_id, FORWARDED_INPUT_CAP_LABEL, expected=previous, value=value
             ):

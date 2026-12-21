@@ -21,6 +21,7 @@ secret. People's own writes are stored as written.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -47,6 +48,7 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
+    QUESTION,
     Ask,
     answers,
     needs_human,
@@ -64,6 +66,7 @@ from omnigent.factory.assignees import (
     shown_labels,
     stored_assignee,
 )
+from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -193,7 +196,7 @@ def require_level(caller: FactoryCaller, min_level: int) -> None:
 
     :raises OmnigentError: ``FORBIDDEN``.
     """
-    if caller.user_id is None and caller.project.user_id is not None:
+    if caller.principal_id is None and caller.project.user_id is not None:
         raise OmnigentError("Sign in to work on this board", code=ErrorCode.FORBIDDEN)
     if caller.level < min_level:
         raise OmnigentError(
@@ -560,7 +563,7 @@ def event_view(
         )
         if person_mentions:
             payload["person_mentions"] = person_mentions
-    return {
+    view = {
         "id": event.id,
         "ticket_id": event.ticket_id,
         "position": event.position,
@@ -570,6 +573,10 @@ def event_view(
         "payload": payload,
         "created_at": event.created_at,
     }
+    # The reserved system writer's user id is the owner's; only the display uses this.
+    if event.actor.agent_id == SYSTEM_ACTOR:
+        view["system"] = True
+    return view
 
 
 def _event_views(
@@ -732,10 +739,22 @@ def _approval_context(
     """Recheck approval authority under the project's lock, retaining the turn cap."""
     if not factory.project_active(project):
         raise _ticket_not_found()
-    level = factory.project_level(project, caller.user_id, session=session) or 0
-    if caller.level_cap is not None:
-        level = min(level, caller.level_cap)
-    current = replace(caller, project=project, level=level)
+    if caller.source_session_id is not None:
+        from omnigent.factory.access import agent_caller
+
+        current = agent_caller(
+            factory,
+            project,
+            caller.source_session_id,
+            caller.user_id,
+            caller.level_cap,
+            session=session,
+        )
+    else:
+        level = factory.project_level(project, caller.user_id, session=session) or 0
+        if caller.level_cap is not None:
+            level = min(level, caller.level_cap)
+        current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
     return current, _reads(factory, current, labels, removed, session=session)
 
@@ -767,6 +786,7 @@ def _settle(
     explicit: bool,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
+    filing: bool = False,
 ) -> _Settled:
     """Check the sign-offs a write gives, and raise or answer an ask, from locked labels.
 
@@ -780,6 +800,7 @@ def _settle(
         after,
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
+        filing=filing,
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
@@ -803,6 +824,19 @@ def _settle(
         )
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
+        if (
+            caller.source_session_id is not None
+            and ask.reason == QUESTION
+            and ask.question is None
+        ):
+            raise _invalid(
+                "A needs-human ask needs the exact question: "
+                "put it in the `needs-human` label value, "
+                "or create the ticket first and ask with ticket_update and `comment`."
+                if filing
+                else "A needs-human ask needs the exact question: put it in `comment`, "
+                "with an @mention of the person who decides."
+            )
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
@@ -866,6 +900,8 @@ def create_ticket(
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
     external_ref: str | None = None,
+    source_ticket_id: str | None = None,
+    follow_up_for: str | None = None,
 ) -> dict[str, Any]:
     """File a ticket, in the project's initial stage unless *stage_id* names another.
 
@@ -898,54 +934,98 @@ def create_ticket(
     if found:
         created["redacted"] = found
     related = _related(None, related_ids)
-    settled = _settle(
-        caller,
-        _reads(factory, caller, stored),
-        before=[],
-        after=stored,
-        requested_by=caller.user_id,
-        latest_ask=None,
-        comment=None,
-        explicit=True,
-        original_labels=validated_labels,
-    )
+    if follow_up_for not in (None, "source_owner", "caller"):
+        raise _invalid("Choose source_owner or caller for follow-up attribution")
+    if follow_up_for is not None and source_ticket_id is None:
+        raise _invalid("Follow-up attribution requires a source ticket")
+    if follow_up_for == "source_owner" and caller.source_session_id is None:
+        raise _invalid("Direct human follow-ups use the caller as requester and owner")
+    attribution = follow_up_for or ("source_owner" if caller.source_session_id else "caller")
+    source_id = parse_id(source_ticket_id) if source_ticket_id is not None else None
+    if source_ticket_id is not None:
+        if source_id is None:
+            raise _ticket_not_found()
+        related = _related(None, list(dict.fromkeys([*related, source_id])))
+        created["source_ticket_id"] = source_id
     current = caller
+    current_reads: _Reads | None = None
+
+    def settle_creation(requester: str | None, reads: _Reads) -> list[tuple[str, dict[str, Any]]]:
+        settled = _settle(
+            current,
+            reads,
+            before=[],
+            after=stored,
+            filing=True,
+            requested_by=requester,
+            latest_ask=None,
+            comment=None,
+            explicit=True,
+            original_labels=validated_labels,
+        )
+        return [*_ask_events(settled), *linked]
+
+    events = (
+        settle_creation(caller.user_id, _reads(factory, caller, stored))
+        if source_id is None
+        else []
+    )
 
     def check_project(session: Session, project: Project) -> None:
-        nonlocal current
-        current, reads = _approval_context(factory, caller, project, session, stored)
+        nonlocal current, current_reads
+        current, current_reads = _approval_context(factory, caller, project, session, stored)
         given_sign_offs(
             current,
             (),
             stored,
-            from_reviewer=reads.from_reviewer,
-            from_router=reads.from_router,
+            from_reviewer=current_reads.from_reviewer,
+            from_router=current_reads.from_router,
+            filing=True,
         )
+
+    def choose_requester(
+        session: Session,
+    ) -> tuple[str | None, Sequence[tuple[str, dict[str, Any]]], dict[str, Any]]:
+        assert source_id is not None and current_reads is not None
+        source = factory.tickets.get_ticket(caller.project.id, source_id, session=session)
+        if source is None:
+            raise _ticket_not_found()
+        audit = {"follow_up_for": attribution}
+        requester = source.owner_id if attribution == "source_owner" else caller.user_id
+        return requester, settle_creation(requester, current_reads), audit
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
+        # Validate against the registry under the existing creation lock.
+        kind = next((label["value"] for label in stored if label["key"] == KIND_LABEL), None)
+        if kind is not None and project is not None:
+            rules = project_work_rules(factory_settings(project.config))
+            if not any(item.id == kind for item in rules.kinds):
+                raise _invalid("Choose an existing ticket kind or file without one")
         stage = stages.initial if stage_id is None else _stage(stages, stage_id)
         if stage.id != stages.initial.id:
             require_level(caller, LEVEL_EDIT)
         return stage.id, {"stage": stage.snapshot()}
 
     with _store_errors():
-        ticket = factory.tickets.create_ticket(
+        ticket, recorded = factory.tickets.create_ticket_recording(
             caller.project.id,
             title=title,
             description=description,
             choose_stage=choose,
             check_project=check_project
-            if APPROVED_LABEL in {label["key"] for label in stored}
+            if source_id is not None or APPROVED_LABEL in {label["key"] for label in stored}
             else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
+            choose_requester=choose_requester if source_id is not None else None,
             payload=created,
-            events=[*_ask_events(settled), *linked],
+            events=events,
         )
-    factory.ticket_events_written(ticket)
+    # Published as soon as the commit returns, before any read that could still fail.
+    factory.ticket_events_written(ticket, recorded)
     factory.queue_usage(
         "ticket.filed",
         project_id=caller.project.id,
@@ -1114,7 +1194,7 @@ def update_ticket(
         raise _ticket_not_found()
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, events)
     return _with_ask(factory, current, ticket, asked)
 
 
@@ -1185,7 +1265,7 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
-    factory.ticket_events_written(ticket)
+    factory.ticket_events_written(ticket, events)
     return {
         "ticket": _with_ask(factory, caller, ticket),
         "comment": _event_views(factory, caller, ticket, [event])[0],
@@ -1303,7 +1383,7 @@ def reassign_owner(
     if result is None:
         raise _ticket_not_found()
     if result[1]:
-        factory.ticket_events_written(result[0])
+        factory.ticket_events_written(result[0], result[1])
     return ticket_view(result[0], _roles_for(factory, caller.project, [result[0].labels]))
 
 
@@ -1594,10 +1674,54 @@ def _store_cursor(after: str | None, fingerprint: str | None) -> str | None:
     raise _invalid("This cursor belongs to a different filter; start again from the first page")
 
 
+def _number_mark(mark: str, number: int) -> str:
+    """A number search's cursor fingerprint. Servers that predate number search refuse it."""
+    return hashlib.sha256(f"{mark}:number:{number}".encode()).hexdigest()[:16]
+
+
+def _pending_mark(mark: str) -> str:
+    """The fingerprint of a number search that hasn't shown its named ticket yet."""
+    return hashlib.sha256(f"{mark}:pending".encode()).hexdigest()[:16]
+
+
+def _number_cursor(after: str | None, mark: str, legacy: str | None) -> tuple[str | None, bool]:
+    """The store cursor a number search's *after* carries, and whether the named ticket
+    was already shown. A cursor marked *legacy*, or an unmarked one when *legacy* is
+    ``None``, comes from an older server that never showed it.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a cursor from a different filter.
+    """
+    if after is None:
+        return None, True
+    if after.startswith(_FILTER_CURSOR_PREFIX):
+        found, _, cursor = after.removeprefix(_FILTER_CURSOR_PREFIX).partition(".")
+        if found in (mark, _pending_mark(mark), legacy):
+            return cursor, found == mark
+    elif legacy is None:
+        return after, False
+    raise _invalid("This cursor belongs to a different filter; start again from the first page")
+
+
+def _number_next(
+    cursor: str | None,
+    mark: str,
+    shown: bool,
+    found: list[tuple[Ticket, dict[str, str]]],
+    number: int,
+) -> str | None:
+    """The next cursor of a number search: marked pending until the named ticket shows."""
+    if cursor is None:
+        return None
+    if not (shown or any(ticket.number == number for ticket, _ in found)):
+        mark = _pending_mark(mark)
+    return f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}"
+
+
 @dataclass(frozen=True)
 class _BoardFilter:
     needs: str | None = None
     terms: tuple[str, ...] = ()
+    number: int | None = None
 
     @property
     def active(self) -> bool:
@@ -1614,7 +1738,7 @@ def _board_filter(
     terms = tuple(search_terms(query)) if query is not None else ()
     if query is not None and not terms:
         raise _invalid("Search for at least one word")
-    return _BoardFilter(needs, terms)
+    return _BoardFilter(needs, terms, _number_query(query) if query is not None else None)
 
 
 def _board_mark(
@@ -1667,7 +1791,7 @@ def _board_hit(
             caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
             return None
-    return _match(ticket, list(selected.terms)) if selected.terms else {}
+    return _query_match(ticket, list(selected.terms), selected.number) if selected.terms else {}
 
 
 def _board_scan(
@@ -1681,6 +1805,7 @@ def _board_scan(
     limit: int,
     budget: list[int],
     kind: str | None = None,
+    skip_number: int | None = None,
 ) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
     """Filter bounded source pages, resuming at the last candidate actually examined.
 
@@ -1716,6 +1841,8 @@ def _board_scan(
             cursor = ticket_cursor(ticket)
             if kind is not None and not _owner_contains(owner, ticket.owner_id):
                 continue
+            if skip_number is not None and ticket.number == skip_number:
+                continue
             hit = _board_hit(ticket, caller, selected, asks)
             if hit is not None:
                 found.append((ticket, hit))
@@ -1723,6 +1850,33 @@ def _board_scan(
                     return found, cursor if more or index + 1 < len(page.items) else None
         cursor = page.next_cursor
     return found, cursor if more else None
+
+
+def _named_board_hit(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    selected: _BoardFilter,
+    number: int,
+    *,
+    stage_id: str | None,
+    owner: OwnerSelection,
+) -> tuple[Ticket, dict[str, str]] | None:
+    """The ticket a number search names, read directly, when it passes the board filter."""
+    with _store_errors():
+        ticket = factory.tickets.get_ticket_by_number(caller.project.id, number)
+        if (
+            ticket is None
+            or (stage_id is not None and ticket.stage_id != stage_id)
+            or not _owner_contains(owner, ticket.owner_id)
+        ):
+            return None
+        asks = (
+            factory.tickets.board_asks(caller.project.id, [ticket])
+            if selected.needs == "you"
+            else {}
+        )
+    hit = _board_hit(ticket, caller, selected, asks)
+    return (ticket, hit) if hit is not None else None
 
 
 def _board_listing(
@@ -1745,24 +1899,48 @@ def _board_listing(
     if owner is not None:
         _require_exact(factory, "owner")
     mark = _board_mark(caller, selected, mode, stage_id, owner, kind)
-    found, cursor = _board_scan(
-        factory,
-        caller,
-        selected,
-        stage_id=stage_id,
-        owner=owner,
-        after=_store_cursor(after, mark),
-        limit=_page(limit),
-        budget=[SCAN_MAX],
-        kind=kind,
+    number = selected.number if mode == "search" and kind is None else None
+    if number is None:
+        store_after, shown = _store_cursor(after, mark), False
+    else:
+        legacy, mark = mark, _number_mark(mark, number)
+        store_after, shown = _number_cursor(after, mark, legacy)
+    named = (
+        _named_board_hit(factory, caller, selected, number, stage_id=stage_id, owner=owner)
+        if number is not None and after is None
+        else None
+    )
+    budget = [SCAN_MAX]
+    found, cursor = _named_first(
+        named,
+        lambda size: _board_scan(
+            factory,
+            caller,
+            selected,
+            stage_id=stage_id,
+            owner=owner,
+            after=store_after,
+            limit=size,
+            budget=budget,
+            kind=kind,
+            skip_number=number if shown else None,
+        ),
+        _page(limit),
     )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
+    next_cursor = (
+        _number_next(cursor, mark, shown, found, number)
+        if number is not None
+        else f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}"
+        if cursor
+        else None
+    )
     return {
         "data": [
             {**ticket_view(ticket, roles), **({"match": hit} if mode == "search" else {})}
             for ticket, hit in found
         ],
-        "next_cursor": f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}" if cursor else None,
+        "next_cursor": next_cursor,
     }
 
 
@@ -1903,6 +2081,7 @@ def list_events(
     *,
     after: str | None = None,
     since_position: int | None = None,
+    before_position: int | None = None,
     limit: int = 50,
     newest_first: bool = False,
 ) -> dict[str, Any]:
@@ -1915,6 +2094,7 @@ def list_events(
             ticket.id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=_page(limit),
             newest_first=newest_first,
         )
@@ -2206,10 +2386,14 @@ def search_terms(query: str) -> list[str]:
     return list(dict.fromkeys(word.casefold() for word in query.split()))[:SEARCH_TERMS_MAX]
 
 
-def search_snippet(text: str, term: str) -> str:
+def search_snippet(text: str, term: str | re.Pattern[str]) -> str:
     """A one-line excerpt of *text* around the first *term*, clipped with ellipses."""
     flat = " ".join(text.split())
-    at = flat.casefold().find(term)
+    if isinstance(term, str):
+        at = flat.casefold().find(term)
+    else:
+        found = term.search(flat)
+        at = found.start() if found else -1
     if at < 0 or len(flat) <= SEARCH_SNIPPET_CHARS:
         return flat[:SEARCH_SNIPPET_CHARS]
     end = min(len(flat), max(0, at - SEARCH_SNIPPET_CHARS // 3) + SEARCH_SNIPPET_CHARS)
@@ -2225,6 +2409,58 @@ def _match(ticket: Ticket, terms: list[str]) -> dict[str, str] | None:
     if terms[0] in title:
         return {"field": "title", "snippet": ""}
     return {"field": "description", "snippet": search_snippet(ticket.description, terms[0])}
+
+
+# "T-12", "T12" and "#12", in any case. A bare number such as "12" stays a word search.
+_NUMBER_QUERY = re.compile(r"\s*(?:t-?|#)([1-9][0-9]{0,14})\s*", re.IGNORECASE)
+
+
+def _number_query(query: str) -> int | None:
+    """The ticket number *query* names on its own, or ``None`` for an ordinary search."""
+    matched = _NUMBER_QUERY.fullmatch(query)
+    return int(matched.group(1)) if matched else None
+
+
+@functools.lru_cache(maxsize=64)
+def _number_pattern(number: int) -> re.Pattern[str]:
+    """Mentions of ticket *number* in any accepted form, but not of a longer number."""
+    return re.compile(rf"(?<![0-9a-z])(?:t-?|#){number}(?![0-9])", re.IGNORECASE)
+
+
+def _query_match(ticket: Ticket, terms: list[str], number: int | None) -> dict[str, str] | None:
+    """Where a search hits *ticket*: by its own number, by a mention of that number,
+    or, for an ordinary query, by every word in its title or description."""
+    if number is None:
+        return _match(ticket, terms)
+    if ticket.number == number:
+        return {"field": "number", "snippet": ""}
+    pattern = _number_pattern(number)
+    if pattern.search(ticket.title):
+        return {"field": "title", "snippet": ""}
+    if pattern.search(ticket.description) is None:
+        return None
+    return {"field": "description", "snippet": search_snippet(ticket.description, pattern)}
+
+
+# Larger than any stored id, so a cursor at a ticket's second resumes before that ticket.
+_TOP_ID = "f" * 32
+
+
+def _named_first(
+    named: tuple[Ticket, dict[str, str]] | None,
+    scan: Callable[[int], tuple[list[tuple[Ticket, dict[str, str]]], str | None]],
+    limit: int,
+) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
+    """*named* in the first of *limit* slots, then what *scan* finds. A one-ticket page
+    holds only *named*, and its cursor resumes just before the first mention."""
+    if named is None:
+        return scan(limit)
+    found, cursor = scan(max(1, limit - 1))
+    if limit > 1:
+        return [named, *found], cursor
+    if not found:
+        return [named], cursor
+    return [named], f"{found[0][0].created_at}:{_TOP_ID}"
 
 
 class _ScanStop(Exception):
@@ -2305,6 +2541,45 @@ def _finished_since(
     }
 
 
+def _number_search(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    number: int,
+    *,
+    stage_id: str | None,
+    after: str | None,
+    limit: int,
+) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
+    """The ticket numbered *number* first on the first page, read directly, then the
+    newest tickets that mention that number. Its cursors carry a number-search mark."""
+    mark = _number_mark(
+        _board_mark(caller, _board_filter(caller, None, f"t-{number}"), "search", stage_id, None),
+        number,
+    )
+    store_after, shown = _number_cursor(after, mark, None)
+    named = None
+    if after is None:
+        with _store_errors():
+            named = factory.tickets.get_ticket_by_number(caller.project.id, number)
+        if named is not None and stage_id is not None and named.stage_id != stage_id:
+            named = None
+    found, cursor = _named_first(
+        (named, {"field": "number", "snippet": ""}) if named is not None else None,
+        lambda size: _scan(
+            factory,
+            caller,
+            lambda ticket: (
+                None if shown and ticket.number == number else _query_match(ticket, [], number)
+            ),
+            stage_id=stage_id,
+            after=store_after,
+            limit=size,
+        ),
+        limit,
+    )
+    return found, _number_next(cursor, mark, shown, found, number)
+
+
 def search_tickets(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -2318,8 +2593,10 @@ def search_tickets(
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
 
-    One call reads at most :data:`SCAN_MAX` tickets; ``next_cursor`` resumes
-    from the last one it read, so a long board is searched page by page.
+    A query that names a ticket number ("T-12", "T12" or "#12") puts that ticket
+    first, then the tickets that mention that exact number. One call reads at most
+    :data:`SCAN_MAX` tickets; ``next_cursor`` resumes from the last one it read, so a
+    long board is searched page by page.
     """
     require_level(caller, LEVEL_READ)
     selected = _board_filter(caller, needs, query)
@@ -2337,14 +2614,20 @@ def search_tickets(
     terms = search_terms(query)
     if not terms:
         raise _invalid("Search for at least one word")
-    found, cursor = _scan(
-        factory,
-        caller,
-        lambda ticket: _match(ticket, terms),
-        stage_id=stage_id,
-        after=after,
-        limit=_page(limit),
-    )
+    number = _number_query(query)
+    if number is None:
+        found, cursor = _scan(
+            factory,
+            caller,
+            lambda ticket: _match(ticket, terms),
+            stage_id=stage_id,
+            after=after,
+            limit=_page(limit),
+        )
+    else:
+        found, cursor = _number_search(
+            factory, caller, number, stage_id=stage_id, after=after, limit=_page(limit)
+        )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
         "data": [{**ticket_view(ticket, roles), "match": hit} for ticket, hit in found],

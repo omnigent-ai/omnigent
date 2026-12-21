@@ -228,8 +228,8 @@ DOC_KINDS: dict[str, DocKind] = {
         project_total_cap=40_000,
     ),
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
-    # A project's link to one Slack channel; its payload names the channel.
-    "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
+    # The project counter enforces one binding in the channel claim transaction.
+    "slack_binding": DocKind(code=105, cap=1, key=key_format(ID)),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     # Two documents per reply, enough for 20 replies an hour over 30 days.
@@ -244,6 +244,10 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
     ),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
+    # How a person resolved a mandate proposal, and its text, keyed by its id, so its
+    # chat card can still show them once the proposal is gone. Each holds up to a
+    # mandate's 32 KB.
+    "mandate_outcome": DocKind(code=121, cap=100, key=key_format(ID), ttl_days=30),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session. Each holds that session tree's integer micro-dollar
