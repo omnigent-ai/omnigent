@@ -35,7 +35,7 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
     error: null,
   })),
 }));
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useConversations as useTestConversations } from "@/hooks/useConversations";
 
 vi.mock("@/hooks/useSidebarData", async () => ({
@@ -153,7 +153,13 @@ import {
   type AvailableAgent,
 } from "@/hooks/useAvailableAgents";
 import { installAgentBundle } from "@/lib/agentsApi";
-import { useHostFilesystem, type HostFilesystemEntry } from "@/hooks/useHostFilesystem";
+import {
+  useCreateHostDirectory,
+  useHostFilesystem,
+  type HostFilesystemEntry,
+} from "@/hooks/useHostFilesystem";
+import type { Project } from "@/lib/projectsApi";
+import { projectLeadHomePath } from "@/projectHome/projectHomeNavigation";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";
 import type * as HostWorktreesModule from "@/hooks/useHostWorktrees";
 import { useDirectorySessions } from "@/hooks/useDirectorySessions";
@@ -190,6 +196,30 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CHUNK_RETRY_MS } from "@/components/BrowserPane/designTools/retryingChunk";
 
 import type * as FactoryHomeIdeasModule from "./newSessionHome/FactoryHomeIdeas";
+import type * as CreateFactoryProjectModule from "@/hooks/useCreateFactoryProject";
+import type * as FactorySetupProjectModule from "@/projectHome/FactorySetupProject";
+
+// Project mode's create and Lead handoff; each test sets the outcome.
+const factoryProject = vi.hoisted(() => ({
+  create: vi.fn(),
+  enableFactory: vi.fn(),
+  queueSetup: vi.fn(),
+}));
+vi.mock("@/hooks/useCreateFactoryProject", async (importOriginal) => ({
+  ...(await importOriginal<typeof CreateFactoryProjectModule>()),
+  useCreateFactoryProject: () => ({
+    create: factoryProject.create,
+    enableFactory: factoryProject.enableFactory,
+    createPending: false,
+    createError: null,
+    factoryPending: false,
+    factoryInFlight: () => false,
+  }),
+}));
+vi.mock("@/projectHome/FactorySetupProject", async (importOriginal) => ({
+  ...(await importOriginal<typeof FactorySetupProjectModule>()),
+  queueProjectSetup: factoryProject.queueSetup,
+}));
 
 const factoryChunk = vi.hoisted(() => ({ broken: false, attempts: 0 }));
 vi.mock("./newSessionHome/FactoryHomeIdeas", async (importOriginal) => {
@@ -15139,5 +15169,172 @@ describe("New Chat composer engine", () => {
     expect(screen.getByTestId("new-chat-landing-input").tagName).toBe("TEXTAREA");
     expect(document.querySelector('[data-composer-engine="codemirror"]')).toBeNull();
     expect(codeMirrorComposerLoad().status).toBe("idle");
+  });
+});
+
+describe("starter card project mode", () => {
+  const CARD = /^Codebase migration/;
+  const NEW_FOLDER = "~/omnigent-projects/codebase-migration";
+  const CREATED: Project = { id: "proj_1", name: "Codebase migration" };
+  const createDirectory = vi.fn();
+
+  // The cards load lazily; loading them once up front keeps each test's wait short.
+  beforeAll(async () => {
+    await import("./newSessionHome/FactoryHomeIdeas");
+  });
+  beforeEach(() => {
+    setupLandingMocks();
+    factoryProject.create.mockReset();
+    factoryProject.enableFactory.mockReset();
+    factoryProject.queueSetup.mockReset();
+    createDirectory.mockReset().mockImplementation(async ({ path }: { path: string }) => path);
+    vi.mocked(useCreateHostDirectory).mockReturnValue({
+      mutateAsync: createDirectory,
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateHostDirectory>);
+  });
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  async function chooseCard(): Promise<string> {
+    renderLanding(FACTORY_IDEAS_INFO);
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    return (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
+  }
+
+  it("names the project for the card and offers Create project", async () => {
+    const prompt = await chooseCard();
+    expect(prompt).toMatch(/^Build a factory that migrates a codebase/);
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Codebase migration");
+    expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
+      "codebase-migration (new folder)",
+    );
+    expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Create project");
+    expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      "Creates the Factory project “Codebase migration” on This machine and sends this to its Lead. Nothing runs until you agree to the Lead’s plan.",
+    );
+    expect(screen.getByRole("button", { name: CARD })).toHaveTextContent("In the composer");
+    expect(screen.queryByTestId("new-chat-landing-attach-icon")).toBeNull();
+    expect(screen.queryByTestId("new-chat-landing-workspace-chip")).toBeNull();
+  });
+
+  it("renames on Enter and keeps the name on Escape", async () => {
+    await chooseCard();
+    fireEvent.click(screen.getByTestId("home-project-name"));
+    fireEvent.change(screen.getByTestId("home-project-name-input"), {
+      target: { value: "Payments migration" },
+    });
+    fireEvent.keyDown(screen.getByTestId("home-project-name-input"), { key: "Enter" });
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Payments migration");
+    expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
+      "payments-migration (new folder)",
+    );
+    expect(screen.getByTestId("home-project-note")).toHaveTextContent("“Payments migration”");
+
+    fireEvent.click(screen.getByTestId("home-project-name"));
+    fireEvent.change(screen.getByTestId("home-project-name-input"), {
+      target: { value: "Discarded" },
+    });
+    fireEvent.keyDown(screen.getByTestId("home-project-name-input"), { key: "Escape" });
+    expect(screen.queryByTestId("home-project-name-input")).toBeNull();
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Payments migration");
+  });
+
+  it("leaves project mode on ✕ and keeps the prompt", async () => {
+    const prompt = await chooseCard();
+    fireEvent.click(screen.getByTestId("home-project-close"));
+    expect(screen.queryByTestId("home-project-name")).toBeNull();
+    expect(screen.queryByTestId("home-project-note")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
+    expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Start session");
+    expect(screen.getByTestId("new-chat-landing-workspace-chip")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: CARD })).not.toHaveTextContent("In the composer");
+  });
+
+  it("swaps a mode that skips approval for Manual and says so", async () => {
+    renderLanding(FACTORY_IDEAS_INFO);
+    pickPermissionOption("bypassPermissions");
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Manual",
+      ),
+    );
+    expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      "Projects keep approvals on, so it uses Manual instead of Bypass permissions.",
+    );
+    openPermissions();
+    const bypass = screen.getByTestId("new-chat-landing-permission-option-bypassPermissions");
+    expect(bypass).toHaveAttribute("data-disabled");
+    expect(bypass).toHaveTextContent("Not available in Factory projects, which keep approvals on");
+    fireEvent.click(screen.getByTestId("new-chat-landing-permission-option-acceptEdits"));
+    expect(screen.getByTestId("home-project-note")).not.toHaveTextContent("instead of");
+  });
+
+  it("creates the project with the composer's settings, then briefs and opens its Lead", async () => {
+    let finish: (created: unknown) => void = () => {};
+    factoryProject.create.mockImplementation(
+      (_input, steps: { onProgress?: (step: string) => void }) => {
+        steps.onProgress?.("creating-project");
+        steps.onProgress?.("starting-lead");
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    );
+    renderLanding(FACTORY_IDEAS_INFO);
+    pickPermissionOption("acceptEdits");
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    const prompt = (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Starting Lead…"),
+    );
+    expect(createDirectory).toHaveBeenCalledWith({ hostId: "host_1", path: NEW_FOLDER });
+    expect(factoryProject.create).toHaveBeenCalledWith(
+      {
+        name: "Codebase migration",
+        config: { host_id: "host_1", workspace: NEW_FOLDER },
+        launch: expect.objectContaining({
+          agentId: "a1",
+          harness: "claude-native",
+          permissionMode: "acceptEdits",
+        }),
+      },
+      expect.objectContaining({ isCurrent: expect.any(Function) }),
+    );
+    await act(async () => finish({ project: CREATED, factory: true, leadSessionId: "lead_1" }));
+    expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
+      leadSessionId: "lead_1",
+      brief: prompt,
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("landing-location")).toHaveTextContent(
+        projectLeadHomePath("Codebase migration", "proj_1"),
+      ),
+    );
+  });
+
+  it("shows a failed create with Try again and keeps the prompt", async () => {
+    factoryProject.create
+      .mockRejectedValueOnce(new Error("Server unavailable"))
+      .mockResolvedValueOnce({ project: CREATED, factory: true, leadSessionId: "lead_1" });
+    const prompt = await chooseCard();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    const error = await screen.findByTestId("home-project-error");
+    expect(error).toHaveTextContent(
+      "The project couldn’t be created. Try again. Your prompt is kept.",
+    );
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
+    fireEvent.click(screen.getByTestId("home-project-retry"));
+    await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+    expect(factoryProject.create).toHaveBeenCalledTimes(2);
+    // The retry reuses the folder the first attempt made.
+    expect(createDirectory).toHaveBeenCalledTimes(1);
   });
 });
