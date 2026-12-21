@@ -88,6 +88,16 @@ _CONFIRMATION_MARKERS = (
     "Permissions updated to ",
     "Permission selection requested: ",
 )
+# Codex word-wraps a long echo onto the next row without indenting it.
+_WRAPPED_SPACE = r"(?:[ \t]+|[ \t]*\n[ \t]*)"
+
+
+def _wrapped_phrase(text: str) -> str:
+    """:returns: A pattern for *text* whose words may wrap onto the next row."""
+    return _WRAPPED_SPACE.join(re.escape(word) for word in text.split())
+
+
+_CONFIRMATION_RE = re.compile("|".join(_wrapped_phrase(m) for m in _CONFIRMATION_MARKERS))
 
 
 def codex_permissions_menu(pane_text: str) -> dict[str, str]:
@@ -107,13 +117,11 @@ def codex_permissions_menu(pane_text: str) -> dict[str, str]:
 
 def codex_permission_switch_confirmed(pane_text: str, label: str) -> bool:
     """Return whether Codex acknowledged the latest permission selection."""
-    confirmations = [
-        line.split(marker, 1)[1].strip()
-        for line in pane_text.splitlines()
-        for marker in _CONFIRMATION_MARKERS
-        if marker in line
-    ]
-    return bool(confirmations) and confirmations[-1] == label
+    echoes = list(_CONFIRMATION_RE.finditer(pane_text))
+    if not echoes:
+        return False
+    selection = re.compile(_WRAPPED_SPACE + _wrapped_phrase(label) + r"[ \t]*(?:\n|\Z)")
+    return selection.match(pane_text, echoes[-1].end()) is not None
 
 
 # Sandbox ``type`` spellings Codex uses (the app-server ``thread/settings/updated``
@@ -125,13 +133,14 @@ _READ_ONLY_SANDBOX_TYPES = frozenset({"readOnly", "read-only"})
 def codex_permission_preset_from_thread_settings(settings: object) -> str | None:
     """Map a Codex ``threadSettings`` payload to a ``/permissions`` preset value.
 
-    Reads the approval fields Codex emits on a ``thread/settings/updated`` (and
-    ``thread/resume``) notification. Presets are distinguished by, in order: a
-    full-access sandbox/profile/``never`` policy → ``full-access``; a read-only
-    sandbox/profile → ``read-only``; an ``auto_review`` reviewer under on-request
-    → ``approve-for-me``; a plain on-request policy → ``ask-for-approval``.
+    Reads the approval fields Codex emits on a ``thread/settings/updated``
+    notification (``sandboxPolicy``) or a ``thread/resume`` response
+    (``sandbox``). Presets are distinguished by, in order: a full-access
+    sandbox/profile → ``full-access``; a read-only sandbox/profile →
+    ``read-only``; an ``auto_review`` reviewer under on-request →
+    ``approve-for-me``; a plain on-request policy → ``ask-for-approval``.
     Returns ``None`` when the payload doesn't resolve to a preset (e.g. a custom
-    profile).
+    profile, or a ``never`` policy under a workspace-write sandbox).
 
     :param settings: The ``threadSettings`` mapping (or anything, defensively).
     :returns: A value from :data:`CODEX_NATIVE_PERMISSION_VALUES`, or ``None``.
@@ -141,21 +150,19 @@ def codex_permission_preset_from_thread_settings(settings: object) -> str | None
     approval_policy = settings.get("approvalPolicy")
     reviewer = settings.get("approvalsReviewer")
     sandbox = settings.get("sandboxPolicy")
+    if sandbox is None:
+        sandbox = settings.get("sandbox")
     sandbox_type = sandbox.get("type") if isinstance(sandbox, Mapping) else None
     if not isinstance(sandbox_type, str):
         sandbox_type = None
     profile = settings.get("activePermissionProfile")
     profile_id = profile.get("id") if isinstance(profile, Mapping) else None
-    if (
-        sandbox_type in _FULL_ACCESS_SANDBOX_TYPES
-        or profile_id == ":danger-full-access"
-        or approval_policy == "never"
-    ):
+    # A ``never`` policy alone is not Full Access: the sandbox can still deny
+    # network access and ``.git`` writes.
+    if sandbox_type in _FULL_ACCESS_SANDBOX_TYPES or profile_id == ":danger-full-access":
         return "full-access"
     if sandbox_type in _READ_ONLY_SANDBOX_TYPES or profile_id == ":read-only":
         return "read-only"
-    if reviewer == "auto_review":
-        return "approve-for-me"
-    if approval_policy == "on-request":
-        return "ask-for-approval"
-    return None
+    if approval_policy != "on-request":
+        return None
+    return "approve-for-me" if reviewer == "auto_review" else "ask-for-approval"
