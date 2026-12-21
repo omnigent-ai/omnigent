@@ -3212,6 +3212,12 @@ class SessionForkRequest(_SandboxProfileSelection):
         capability gate, label and ``409`` as a managed create's ``host_id``.
         ``None`` lets the server mint one. Only valid with
         ``host_type: "managed"``.
+    :param continuation: The fork carries the source's conversation on rather
+        than starting a new one, as a rewind does. It is shared as the source is
+        (the source's grants, and its public access only where still allowed)
+        instead of with the creation defaults, and only the source's owner may ask.
+        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items is refused with
+        a 400 rather than copied in part. Mutually exclusive with ``side_chat``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**
@@ -3245,6 +3251,7 @@ class SessionForkRequest(_SandboxProfileSelection):
     # it is hidden from the left sidebar (it surfaces only as a Workspace-rail
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
+    continuation: bool = False
 
     model_config = ConfigDict(extra="forbid")
 

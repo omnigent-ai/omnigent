@@ -11338,6 +11338,12 @@
             "title": "Codex Bypass Sandbox",
             "type": "boolean"
           },
+          "continuation": {
+            "default": false,
+            "description": "The fork carries the source's conversation on rather than starting a new one, as a rewind does. It is shared as the source is (the source's grants, and its public access only where still allowed) instead of with the creation defaults, and only the source's owner may ask. A history of more than `FORK_CONTINUATION_MAX_ITEMS` items is refused with a 400 rather than copied in part. Mutually exclusive with `side_chat`.",
+            "title": "Continuation",
+            "type": "boolean"
+          },
           "host_id": {
             "anyOf": [
               {

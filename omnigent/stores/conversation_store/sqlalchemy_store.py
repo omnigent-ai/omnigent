@@ -9225,6 +9225,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -9388,11 +9389,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             marked. Either way the fork is tracked when the source's root is.
             ``None`` (tracking off) reads nothing beyond the source's own labels,
             so only a fork of a root keeps its tracked stamp.
+        :param max_copied_items: Most items the fork may copy, e.g. ``20000``.
+            Counted with one read of at most this many rows plus one, before any item
+            is loaded; a longer history raises instead of being copied in part.
+            ``None`` copies all of it.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
         :raises ValueError: If *up_to_response_id* is set but no item in
-            the source conversation has that ``response_id``, if
+            the source conversation has that ``response_id``, if the history to
+            copy has more than *max_copied_items* items, if
             *before_item_id* names no source item, or if both are set.
         """
         return self._fork_conversation_with_id(
@@ -9427,6 +9433,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             created_by=created_by,
             side_chat_parent_id=side_chat_parent_id,
             forked_by_owner=forked_by_owner,
+            max_copied_items=max_copied_items,
         )
 
     def _fork_conversation_with_id(
@@ -9463,6 +9470,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         created_by: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -9626,6 +9634,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
+            if copy_items and max_copied_items is not None:
+                # One index range read of at most cap + 1 rows, before any item is
+                # loaded, so an oversized history is refused instead of materialized.
+                counted_query = select(SqlConversationItem.position).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source_conversation_id,
+                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                )
+                if cutoff_position is not None:
+                    counted_query = counted_query.where(
+                        SqlConversationItem.position <= cutoff_position
+                    )
+                retained = session.execute(
+                    select(func.count()).select_from(
+                        counted_query.limit(max_copied_items + 1).subquery()
+                    )
+                ).scalar_one()
+                if retained > max_copied_items:
+                    raise ValueError(
+                        f"history too large to copy: more than {max_copied_items} items"
+                    )
+                items_query = items_query.limit(max_copied_items)
             if session.get_bind().dialect.driver == "mysqldb":
                 # mysqlclient's buffered cursor keeps the whole native result while it
                 # builds the rows, about doubling a long history's peak memory; streamed,

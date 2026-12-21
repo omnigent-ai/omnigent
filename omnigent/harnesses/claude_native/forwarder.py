@@ -4431,7 +4431,7 @@ async def _create_fork_replacement_session(
     :param bridge_dir: Native Claude bridge directory.
     :param up_to_response_id: Last response the fork keeps, e.g.
         ``"resp_claude_ab12"``, for a ``/rewind``; the fork then also keeps the
-        source's title. ``None`` forks the whole history.
+        source's title and sharing. ``None`` forks the whole history as before.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
         new-session binding, or terminal transfer. Clearing the old
@@ -4445,6 +4445,8 @@ async def _create_fork_replacement_session(
     fork_body: dict[str, object] = {}
     if up_to_response_id is not None:
         fork_body["up_to_response_id"] = up_to_response_id
+        # A rewind carries the conversation on, so it is shared as the source is.
+        fork_body["continuation"] = True
         title = old.get("title")
         if isinstance(title, str) and title:
             fork_body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]

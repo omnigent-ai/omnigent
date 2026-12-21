@@ -348,6 +348,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    FORK_CONTINUATION_MAX_ITEMS,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -6413,6 +6414,15 @@ def register_core_routes(
             raise OmnigentError(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
             )
+        if body.continuation:
+            if body.side_chat:
+                raise OmnigentError(
+                    "A continuation fork cannot be a side chat", code=ErrorCode.INVALID_INPUT
+                )
+            # It is shared as the source is, so only the source's owner may ask.
+            await _require_access_and_level(
+                user_id, source_id, LEVEL_OWNER, permission_store, conversation_store
+            )
         if source.agent_id is None:
             raise OmnigentError(
                 "Source session has no agent binding — cannot fork.",
@@ -7073,6 +7083,10 @@ def register_core_routes(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             )
+        # Passed only for a continuation, so a store that predates it is not asked.
+        copy_cap: dict[str, Any] = (
+            {"max_copied_items": FORK_CONTINUATION_MAX_ITEMS} if body.continuation else {}
+        )
         try:
             new_conv = await asyncio.to_thread(
                 conversation_store.fork_conversation,
@@ -7115,6 +7129,7 @@ def register_core_routes(
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,
                 forked_by_owner=forked_by_owner,
+                **copy_cap,
             )
         except LookupError as exc:
             await drop_unused_copy()
@@ -7192,6 +7207,12 @@ def register_core_routes(
         if permission_store is not None and user_id is not None and not continue_source:
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
+        if body.continuation:
+            # The fork has no grants but the caller's until here, so nobody else can
+            # open it before it is shared as the source is.
+            await _copy_session_grants(
+                source_id, new_conv.id, request.app.state, new_conv.workspace
+            )
         # Provision in the background with the caller's credentials.
         try:
             if body.host_type == "managed":
@@ -7219,7 +7240,12 @@ def register_core_routes(
         # Default-public grant only after the managed launch was accepted (see
         # the create paths). A side chat is a private scratch fork of the
         # caller's own view; a continuation takes its source's sharing instead.
-        if user_id is not None and not body.side_chat and not continue_source:
+        if (
+            user_id is not None
+            and not body.side_chat
+            and not continue_source
+            and not body.continuation
+        ):
             await _grant_default_public(
                 request.app.state,
                 permission_store,

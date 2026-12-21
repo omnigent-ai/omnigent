@@ -1322,6 +1322,16 @@ Request body matches `SessionForkRequest`:
     source's full native transcript. When null or omitted, the full
     history is copied.
 
+  continuation (boolean, default false)
+    The fork carries the source's conversation on, as a terminal
+    `/rewind` does, rather than starting a new one. It is shared as the
+    source is: the source's grants are copied before the fork is returned
+    (public access only where the server's sharing policy still allows
+    it) instead of applying the creation defaults. Only the source's
+    owner may ask (403 otherwise). A history of more than 20000 items to
+    copy is refused with 400 instead of being copied in part. Cannot be
+    combined with `side_chat`.
+
   side_chat (boolean, default false)
     Creates the fork as a side chat: hidden from the session list,
     listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed

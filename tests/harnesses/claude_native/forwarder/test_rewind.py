@@ -186,6 +186,7 @@ async def test_confirmed_rewind_forks_just_before_the_prompt_and_moves_the_termi
     assert rotated == "conv_fork"
     fork = next(body for method, path, body in server.calls if path.endswith("/fork"))
     assert fork["title"] == "Fix login"
+    assert fork["continuation"] is True
     from omnigent.harnesses.claude_native.bridge import read_transcript_items_from_offset
 
     first_reply = next(
