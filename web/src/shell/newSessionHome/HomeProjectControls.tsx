@@ -1,6 +1,6 @@
 // The home composer's controls while a starter card puts it in project mode.
 
-import { forwardRef, useRef, useState, type ComponentPropsWithoutRef } from "react";
+import { forwardRef, useEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import {
   CircleAlertIcon,
   FolderIcon,
@@ -41,9 +41,18 @@ export function HomeProjectName({
   const [editing, setEditing] = useState(false);
   // Enter or Escape settles the edit, so the blur as the input unmounts changes nothing.
   const settled = useRef(false);
-  const finish = (value: string | null) => {
+  // Enter or Escape hands focus back to the name; a blur leaves it where the user moved it.
+  const refocus = useRef(false);
+  const nameButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (editing || !refocus.current) return;
+    refocus.current = false;
+    nameButton.current?.focus();
+  }, [editing]);
+  const finish = (value: string | null, fromKey = false) => {
     if (settled.current) return;
     settled.current = true;
+    refocus.current = fromKey;
     setEditing(false);
     const trimmed = value?.trim();
     if (trimmed && trimmed !== name) onRename(trimmed);
@@ -71,17 +80,18 @@ export function HomeProjectName({
             if (isImeCompositionKeyEvent(event)) return;
             if (event.key === "Enter") {
               event.preventDefault();
-              finish(event.currentTarget.value);
+              finish(event.currentTarget.value, true);
             } else if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
-              finish(null);
+              finish(null, true);
             }
           }}
           onBlur={(event) => finish(event.currentTarget.value)}
         />
       ) : (
         <button
+          ref={nameButton}
           type="button"
           className="inline-flex h-6 min-w-0 max-w-[40%] cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:cursor-default disabled:opacity-50"
           title="Rename the project"
@@ -243,7 +253,7 @@ export function HomeProjectNote({
   name,
   hostLabel,
   modeReset,
-  defaultModeLabel,
+  modeLabel,
   error,
   leadIssue,
   retryDisabled,
@@ -254,7 +264,8 @@ export function HomeProjectNote({
   hostLabel: string | null;
   /** The approval-skipping mode the project replaced, if any. */
   modeReset: string | null;
-  defaultModeLabel: string;
+  /** The mode the composer uses now. */
+  modeLabel: string;
   error: HomeProjectError | null;
   /** Why the project's Lead couldn't start with the composer's settings. */
   leadIssue: string | null;
@@ -288,12 +299,8 @@ export function HomeProjectNote({
   }
   if (leadIssue !== null) {
     return (
-      <p
-        className="home-project-note home-project-note-error text-sm"
-        role="status"
-        data-testid="home-project-lead-issue"
-      >
-        <CircleAlertIcon className="size-4 shrink-0" aria-hidden="true" />
+      <p className="home-project-note text-sm" role="status" data-testid="home-project-lead-issue">
+        <InfoIcon className="size-4 shrink-0" aria-hidden="true" />
         <span>{leadIssue}</span>
       </p>
     );
@@ -303,10 +310,10 @@ export function HomeProjectNote({
       <InfoIcon className="size-4 shrink-0" aria-hidden="true" />
       <span>
         Creates the Factory project <b>“{name}”</b>
-        {hostLabel === null ? "" : ` on ${hostLabel}`} and sends this to its Lead. Nothing runs
-        until you agree to the Lead’s plan.
+        {hostLabel === null ? "" : ` on ${hostLabel.replace(/^This\b/, "this")}`} and sends this to
+        its Lead. Nothing runs until you agree to the Lead’s plan.
         {modeReset !== null &&
-          ` Projects keep approvals on, so it uses ${defaultModeLabel} instead of ${modeReset}.`}
+          ` Projects don’t skip approvals, so it uses ${modeLabel} instead of ${modeReset}.`}
       </span>
     </p>
   );

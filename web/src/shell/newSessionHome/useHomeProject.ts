@@ -1,7 +1,7 @@
 // The home composer's project mode: a starter card names a new Factory project, and
 // sending creates it, starts its Lead and queues the prompt as the Lead's setup brief.
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCreateHostDirectory } from "@/hooks/useHostFilesystem";
 import {
   type CreatedFactoryProject,
@@ -47,8 +47,8 @@ export interface HomeProjectRequest {
   launch: FactoryProjectLaunchSettings;
 }
 
-export const DUPLICATE_PROJECT_MESSAGE =
-  "A project with this name already exists. Use a different name.";
+// New project's wording for a taken name, which trying again can't fix.
+export const DUPLICATE_PROJECT_MESSAGE = friendlyProjectError(new Error("already exists"));
 
 const ONE_REPOSITORY_MESSAGE =
   "A project works in one repository. Keep one in the sandbox's repositories to create it.";
@@ -75,6 +75,13 @@ export function useHomeProject({
   const generation = useRef(0);
   const factoryProject = useCreateFactoryProject();
   const createDirectory = useCreateHostDirectory();
+  // Leaving the page ends a submission, so a folder made after that creates no project.
+  useEffect(
+    () => () => {
+      generation.current += 1;
+    },
+    [],
+  );
 
   const reset = () => {
     generation.current += 1;

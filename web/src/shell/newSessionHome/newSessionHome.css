@@ -258,7 +258,7 @@
     border-color 150ms;
 }
 
-.home-idea-card:hover {
+.home-idea-card:hover:not(:disabled) {
   background-color: var(--home-card-hover);
   border-color: var(--home-card-border);
 }
@@ -481,7 +481,7 @@
     transform 150ms;
 }
 
-.home-idea-card:hover .home-idea-card-cta,
+.home-idea-card:hover:not(:disabled) .home-idea-card-cta,
 .home-idea-card:focus-visible .home-idea-card-cta,
 .home-idea-card[data-chosen] .home-idea-card-cta {
   opacity: 1;

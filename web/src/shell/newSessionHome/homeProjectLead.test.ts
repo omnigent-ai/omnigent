@@ -1,5 +1,6 @@
+// Which agents and modes can start a home-composer project's Lead, and what the composer says.
 import { describe, expect, it } from "vitest";
-import { homeProjectLeadIssue } from "./homeProjectLead";
+import { homeProjectFallbackMode, homeProjectLeadIssue } from "./homeProjectLead";
 
 describe("homeProjectLeadIssue", () => {
   const issue = (
@@ -22,7 +23,7 @@ describe("homeProjectLeadIssue", () => {
     "refuses %s, whose roles have no mode to start in",
     (harness) => {
       expect(issue(harness, undefined, true, "Pi")).toBe(
-        "A project’s Lead can’t run on Pi yet. Choose another agent.",
+        "A project’s Lead can’t run on Pi yet. Choose a Claude or Codex agent.",
       );
     },
   );
@@ -35,7 +36,24 @@ describe("homeProjectLeadIssue", () => {
 
   it("refuses a harness with offered modes on a server that can't save one", () => {
     expect(issue("devin-native", undefined, false, "Devin")).toBe(
-      "A project’s Lead can’t run on Devin yet. Choose another agent.",
+      "A project’s Lead can’t run on Devin yet. Choose a Claude or Codex agent.",
     );
+  });
+});
+
+describe("homeProjectFallbackMode", () => {
+  // The server's AUTOMATIC_REVIEW_PERMISSION_MODES.
+  it.each([
+    ["claude-native", "auto"],
+    ["codex-native", "approve-for-me"],
+    ["cursor-native", "auto-review"],
+    ["devin-native", "smart"],
+  ])("uses %s's automatic-review mode", (harness, mode) => {
+    expect(homeProjectFallbackMode(harness, true)).toBe(mode);
+  });
+
+  it("uses the harness default where a project can't save a reviewed mode", () => {
+    expect(homeProjectFallbackMode("claude-native", false)).toBe("default");
+    expect(homeProjectFallbackMode("antigravity-native", true)).toBe("default");
   });
 });

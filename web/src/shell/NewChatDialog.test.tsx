@@ -197,6 +197,7 @@ import { CHUNK_RETRY_MS } from "@/components/BrowserPane/designTools/retryingChu
 
 import type * as FactoryHomeIdeasModule from "./newSessionHome/FactoryHomeIdeas";
 import type * as CreateFactoryProjectModule from "@/hooks/useCreateFactoryProject";
+import { FactorySetupError } from "@/hooks/useCreateFactoryProject";
 import type * as FactorySetupProjectModule from "@/projectHome/FactorySetupProject";
 
 // Project mode's create and Lead handoff; each test sets the outcome.
@@ -15214,7 +15215,7 @@ describe("starter card project mode", () => {
     );
     expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Create project");
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
-      "Creates the Factory project “Codebase migration” on This machine and sends this to its Lead. Nothing runs until you agree to the Lead’s plan.",
+      "Creates the Factory project “Codebase migration” on this machine and sends this to its Lead. Nothing runs until you agree to the Lead’s plan.",
     );
     expect(screen.getByRole("button", { name: CARD })).toHaveTextContent("In the composer");
     expect(screen.queryByTestId("new-chat-landing-attach-icon")).toBeNull();
@@ -15229,6 +15230,7 @@ describe("starter card project mode", () => {
     });
     fireEvent.keyDown(screen.getByTestId("home-project-name-input"), { key: "Enter" });
     expect(screen.getByTestId("home-project-name")).toHaveTextContent("Payments migration");
+    expect(screen.getByTestId("home-project-name")).toHaveFocus();
     expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
       "payments-migration (new folder)",
     );
@@ -15241,11 +15243,14 @@ describe("starter card project mode", () => {
     fireEvent.keyDown(screen.getByTestId("home-project-name-input"), { key: "Escape" });
     expect(screen.queryByTestId("home-project-name-input")).toBeNull();
     expect(screen.getByTestId("home-project-name")).toHaveTextContent("Payments migration");
+    expect(screen.getByTestId("home-project-name")).toHaveFocus();
   });
 
   it("leaves project mode on ✕ and keeps the prompt", async () => {
     const prompt = await chooseCard();
+    screen.getByTestId("home-project-close").focus();
     fireEvent.click(screen.getByTestId("home-project-close"));
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveFocus();
     expect(screen.queryByTestId("home-project-name")).toBeNull();
     expect(screen.queryByTestId("home-project-note")).toBeNull();
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
@@ -15254,17 +15259,17 @@ describe("starter card project mode", () => {
     expect(screen.getByRole("button", { name: CARD })).not.toHaveTextContent("In the composer");
   });
 
-  it("swaps a mode that skips approval for Manual and says so", async () => {
-    renderLanding(FACTORY_IDEAS_INFO);
+  it("swaps a mode that skips approval for automatic review and says so", async () => {
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
     pickPermissionOption("bypassPermissions");
     fireEvent.click(await screen.findByRole("button", { name: CARD }));
     await waitFor(() =>
       expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-        "Permission mode: Manual",
+        "Permission mode: Auto",
       ),
     );
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
-      "Projects keep approvals on, so it uses Manual instead of Bypass permissions.",
+      "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
     openPermissions();
     const bypass = screen.getByTestId("new-chat-landing-permission-option-bypassPermissions");
@@ -15272,6 +15277,32 @@ describe("starter card project mode", () => {
     expect(bypass).toHaveTextContent("Not available in Factory projects, which keep approvals on");
     fireEvent.click(screen.getByTestId("new-chat-landing-permission-option-acceptEdits"));
     expect(screen.getByTestId("home-project-note")).not.toHaveTextContent("instead of");
+  });
+
+  async function chooseCardOverBypass(): Promise<void> {
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+    pickPermissionOption("bypassPermissions");
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Auto",
+      ),
+    );
+  }
+
+  it("keeps the saved mode for ordinary sessions while it uses Auto", async () => {
+    await chooseCardOverBypass();
+    expect(
+      JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY) ?? "{}")["claude-native"],
+    ).toMatchObject({ mode: "bypassPermissions" });
+  });
+
+  it("puts the replaced mode back on ✕", async () => {
+    await chooseCardOverBypass();
+    fireEvent.click(screen.getByTestId("home-project-close"));
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Bypass permissions",
+    );
   });
 
   it("creates the project with the composer's settings, then briefs and opens its Lead", async () => {
@@ -15325,6 +15356,86 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Starting Lead…");
   });
 
+  it("briefs the Lead with tags as a session gets them, and refuses files a new folder lacks", async () => {
+    useConversationsMock.mockReturnValue({
+      data: {
+        pages: [
+          {
+            data: [{ id: "s_alpha", object: "conversation", title: "Alpha planning", labels: {} }],
+          },
+        ],
+      },
+    });
+    useHostFilesystemMock.mockImplementation(((_hostId: string | null, path: string | null) => ({
+      data: {
+        entries:
+          path === "/Users/corey/repo"
+            ? [
+                {
+                  name: "README.md",
+                  path: "/Users/corey/repo/README.md",
+                  type: "file",
+                  bytes: 10,
+                  modified_at: 0,
+                },
+              ]
+            : [],
+        truncated: false,
+      },
+      isLoading: false,
+      error: null,
+      isPlaceholderData: false,
+    })) as unknown as typeof useHostFilesystem);
+    factoryProject.create.mockResolvedValue({
+      project: CREATED,
+      factory: true,
+      leadSessionId: "lead_1",
+    });
+    await chooseCard();
+    const input = screen.getByTestId("new-chat-landing-input");
+    fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+    fireEvent.click(screen.getByTestId("session-mention-category-sessions"));
+    fireEvent.click(screen.getByTitle("Tag session Alpha planning"));
+    const sessionTagged = "@Alpha planning @";
+    fireEvent.change(input, {
+      target: { value: sessionTagged, selectionStart: sessionTagged.length },
+    });
+    fireEvent.click(screen.getByTitle("Attach README.md"));
+    const draft = "@Alpha planning @README.md continue it";
+    fireEvent.change(input, { target: { value: draft, selectionStart: draft.length } });
+
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    expect(submit).toBeDisabled();
+    fireEvent.pointerDown(submit.parentElement!, { pointerType: "mouse", button: 0 });
+    expect(await screen.findByTestId("new-chat-landing-submit-error-tooltip")).toHaveTextContent(
+      "A new project folder doesn’t have the files you tagged. Remove the file tags, or keep the current folder.",
+    );
+
+    fireEvent.pointerDown(screen.getByTestId("home-project-folder"), { button: 0 });
+    fireEvent.click(screen.getByTestId("home-project-folder-current"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+    expect(factoryProject.queueSetup.mock.calls[0][1].brief).toMatch(
+      /^\[Session: "Alpha planning" id=s_alpha subagent=no\] \[Attached: README\.md\] continue it\n\n\[Tagged sessions:/,
+    );
+  });
+
+  it("creates no project when the page closes while its folder is made", async () => {
+    let finishFolder: () => void = () => {};
+    createDirectory.mockImplementation(
+      ({ path }: { path: string }) =>
+        new Promise((resolve) => {
+          finishFolder = () => resolve(path);
+        }),
+    );
+    await chooseCard();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(createDirectory).toHaveBeenCalledTimes(1));
+    cleanup();
+    await act(async () => finishFolder());
+    expect(factoryProject.create).not.toHaveBeenCalled();
+  });
+
   it("leaves the mode out on a server that can't save one for a project", async () => {
     factoryProject.create.mockResolvedValue(null);
     renderLanding(FACTORY_IDEAS_INFO);
@@ -15339,7 +15450,7 @@ describe("starter card project mode", () => {
     mockAgents([testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" })]);
     const prompt = await chooseCard();
     expect(screen.getByTestId("home-project-lead-issue")).toHaveTextContent(
-      "A project’s Lead can’t run on Pi yet. Choose another agent.",
+      "A project’s Lead can’t run on Pi yet. Choose a Claude or Codex agent.",
     );
     expect(screen.queryByTestId("home-project-note")).toBeNull();
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
@@ -15395,5 +15506,29 @@ describe("starter card project mode", () => {
     expect(factoryProject.create).toHaveBeenCalledTimes(2);
     // The retry reuses the folder the first attempt made.
     expect(createDirectory).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a saved project's card and ✕ until its setup is retried", async () => {
+    factoryProject.create.mockRejectedValueOnce(
+      new FactorySetupError(CREATED, new Error("Server unavailable")),
+    );
+    factoryProject.enableFactory.mockResolvedValueOnce({
+      project: CREATED,
+      factory: true,
+      leadSessionId: "lead_1",
+    });
+    await chooseCard();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await screen.findByTestId("home-project-retry");
+    expect(screen.getByRole("button", { name: CARD })).toBeDisabled();
+    expect(screen.getByTestId("home-project-close")).toBeDisabled();
+    // The retry uses the settings the project was saved with, so they can't change.
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toBeDisabled();
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("home-project-retry"));
+    await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+    expect(factoryProject.enableFactory).toHaveBeenCalledWith(CREATED, expect.anything());
+    expect(factoryProject.create).toHaveBeenCalledTimes(1);
   });
 });

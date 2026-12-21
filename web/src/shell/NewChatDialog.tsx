@@ -13,7 +13,7 @@ import {
   HomeProjectNote,
   HomeProjectSendButton,
 } from "./newSessionHome/HomeProjectControls";
-import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
+import { homeProjectFallbackMode, homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { type HomeProjectRequest, useHomeProject } from "./newSessionHome/useHomeProject";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
@@ -359,7 +359,6 @@ import {
   DEVIN_NATIVE_PERMISSION_MODES,
   SMART_ROUTING_APPROVAL_OPTIONS,
   SMART_ROUTING_MANUAL,
-  nativeDefaultPermissionMode,
   type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
@@ -450,6 +449,7 @@ import {
   expandMentionTokens,
   hostAllowsAcpFileMentions,
   presentMentions,
+  presentTaggedMentions,
   readTaggedMentions,
   type TaggedMentions,
   withSessionMentionHint,
@@ -1334,6 +1334,7 @@ export function AgentHarnessPicker({
   hasAgents,
   loading = false,
   interactiveWhileLoading = false,
+  disabled = false,
   disabledLabel,
   cacheKey = null,
   host,
@@ -1379,6 +1380,8 @@ export function AgentHarnessPicker({
   hasAgents: boolean;
   loading?: boolean;
   interactiveWhileLoading?: boolean;
+  /** Shows the selection but can't be opened. */
+  disabled?: boolean;
   /** Non-interactive placeholder when no execution target is selected. */
   disabledLabel?: string;
   cacheKey?: string | null;
@@ -1598,6 +1601,7 @@ export function AgentHarnessPicker({
   useEffect(() => {
     if (!openNonce || openNonce === appliedOpenNonce.current) return;
     appliedOpenNonce.current = openNonce;
+    if (disabled) return;
     pendingConfigAgentId.current = null;
     setFocusConfigAgentId(null);
     if (effectiveAgentId && hasSelectedConfig) {
@@ -1613,7 +1617,7 @@ export function AgentHarnessPicker({
       }
     }
     changeOpen(true);
-  }, [openNonce, effectiveAgentId, hasSelectedConfig, isMobile, open, changeOpen]);
+  }, [openNonce, disabled, effectiveAgentId, hasSelectedConfig, isMobile, open, changeOpen]);
 
   const renderEntry = (agent: AvailableAgent): ReactNode => {
     const active = !autoHarnessActive && agent.id === effectiveAgentId;
@@ -1915,7 +1919,8 @@ export function AgentHarnessPicker({
       onOpenChange={changeOpen}
       trigger={{
         appearance,
-        disabled: disabledLabel !== undefined || previewOnly || (!hasAgents && !curated),
+        disabled:
+          disabled || disabledLabel !== undefined || previewOnly || (!hasAgents && !curated),
         "aria-busy": loading || undefined,
         label: disabledLabel ?? visibleCachedPreview?.label ?? triggerAccessibleName,
         model: disabledLabel ?? visibleCachedPreview?.model ?? triggerText,
@@ -3554,6 +3559,8 @@ function NewChatLandingContent({
   });
   // The chosen card's project, while the cards are on offer.
   const homeProjectDraft = showFactoryIdeas ? homeProject.draft : null;
+  // A saved project whose setup failed keeps the settings it was saved with until its retry.
+  const homeProjectSaved = homeProjectDraft !== null && homeProject.saved;
   // A card click rings the composer briefly, so the eye follows the prompt up.
   const [homeProjectFlash, setHomeProjectFlash] = useState<number | null>(null);
   useEffect(() => {
@@ -4913,6 +4920,7 @@ function NewChatLandingContent({
       isEntryConfigurable(selectedAgent) &&
       !noExecutionTargetSelected &&
       !creating &&
+      !homeProjectSaved &&
       (!pickerLoading || pickerInteractiveWhileLoading),
   );
   const selectedConfigContent =
@@ -5056,7 +5064,8 @@ function NewChatLandingContent({
     ? () => setCodexPlanMode((armed) => !armed)
     : undefined;
   const codexPlanToggleLabel = codexPlanMode ? "Exit Plan mode" : "Enter Plan mode";
-  const selectDirectMode = (mode: string) => {
+  // `remember: false` changes only this composer, leaving the saved pick for later sessions.
+  const selectDirectMode = (mode: string, remember = true) => {
     if (smartRoutingHarnessSelected) {
       const approval = SMART_ROUTING_APPROVAL_OPTIONS.find((option) => option.value === mode);
       if (approval) {
@@ -5073,9 +5082,11 @@ function NewChatLandingContent({
         const selection = applyCodexApprovalSelection(mode, approvalMode);
         setApprovalMode(selection.approvalMode);
         setBypassSandbox(selection.bypass);
-        rememberPickerOptions(selectedNativeHarness, {
-          mode: selection.bypass ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE : selection.approvalMode,
-        });
+        if (remember) {
+          rememberPickerOptions(selectedNativeHarness, {
+            mode: selection.bypass ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE : selection.approvalMode,
+          });
+        }
         return;
       }
       setApprovalMode(mode);
@@ -5083,7 +5094,7 @@ function NewChatLandingContent({
     } else if (supportsCursorMode) setCursorExecMode(mode);
     else if (supportsAgySkipPermissions) setAgySkipMode(mode);
     else if (supportsDevinPermission) setDevinPermissionMode(mode);
-    rememberPickerOptions(selectedNativeHarness, { mode });
+    if (remember) rememberPickerOptions(selectedNativeHarness, { mode });
   };
   const selectedDirectMode = smartRoutingHarnessSelected
     ? smartRoutingApproval
@@ -5100,16 +5111,16 @@ function NewChatLandingContent({
             : selectedNativeHarness === "devin-native"
               ? devinPermissionMode
               : undefined;
-  // Factory projects keep approvals on, so project mode trades a skipping mode for the default.
-  const projectFallbackMode =
-    homeProjectDraft !== null &&
-    !smartRoutingHarnessSelected &&
-    selectedDirectMode !== undefined &&
-    APPROVAL_SKIPPING_PERMISSION_MODES.has(selectedDirectMode)
-      ? nativeDefaultPermissionMode(selectedNativeHarness)
-      : null;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
+  // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
+  const projectFallbackMode =
+    homeProjectDraft !== null &&
+    projectLeadHarness !== null &&
+    selectedDirectMode !== undefined &&
+    APPROVAL_SKIPPING_PERMISSION_MODES.has(selectedDirectMode)
+      ? homeProjectFallbackMode(projectLeadHarness, projectModesSaved)
+      : null;
   // Roles take only the modes Factory offers them, on a server that can save one;
   // otherwise the project keeps the harness default.
   const rolePermissionMode =
@@ -5126,10 +5137,14 @@ function NewChatLandingContent({
           permissionMode: rolePermissionMode,
           modesSaved: projectModesSaved,
         });
+  // The skipping mode project mode set aside, which ✕ puts back unless the user picked another.
+  const projectReplacedModeRef = useRef<{ harness: string; mode: string } | null>(null);
   const applyProjectFallbackMode = useStableCallback(() => {
     if (projectFallbackMode === null || selectedDirectMode === undefined) return;
+    if (!selectedNativeHarness) return;
     const replaced = directModeOptions.find((option) => option.value === selectedDirectMode);
-    selectDirectMode(projectFallbackMode);
+    projectReplacedModeRef.current = { harness: selectedNativeHarness, mode: selectedDirectMode };
+    selectDirectMode(projectFallbackMode, false);
     homeProject.setModeReset(replaced?.label ?? selectedDirectMode);
   });
   useEffect(() => {
@@ -5148,8 +5163,18 @@ function NewChatLandingContent({
             : option,
         );
   const selectPermissionOption = (mode: string) => {
+    projectReplacedModeRef.current = null;
     selectDirectMode(mode);
     homeProject.setModeReset(null);
+  };
+  const leaveHomeProject = () => {
+    const replaced = projectReplacedModeRef.current;
+    projectReplacedModeRef.current = null;
+    homeProject.leave();
+    if (replaced !== null && replaced.harness === selectedNativeHarness) {
+      selectDirectMode(replaced.mode, false);
+    }
+    textareaRef.current?.focus();
   };
   // Clear shared state on agent changes; the harness seed restores its own
   // saved options. Initial agent resolution must preserve the landing draft.
@@ -6227,6 +6252,12 @@ function NewChatLandingContent({
       ),
     [mentionedItems, mentionedSessions, mentionedAttachments, selectedAgent?.harness, message],
   );
+  /** The prompt as the agent receives it, each tag replaced by its marker. */
+  const outgoingPrompt = () =>
+    withSessionMentionHint(
+      expandMentionTokens(sanitizeInitialPrompt(message), taggedMentions),
+      taggedMentions.some((m) => m.marker.startsWith("[Session: ")),
+    );
   const highlight = useComposerHighlight({
     value: message,
     commandNames: skillCommandNames,
@@ -6433,16 +6464,30 @@ function NewChatLandingContent({
       if (files.length > 0) {
         return {
           field: "other",
-          message: "The project's Lead gets your text only. Remove the attachments to continue.",
+          message: "The project’s Lead gets your text only. Remove the attachments to continue.",
         };
       }
       if (effectiveAgentId === PENDING_AGENT_ID) {
         return {
           field: "other",
-          message: "A project can't start with an unsaved custom agent. Choose a saved agent.",
+          message: "A project can’t start with an unsaved custom agent. Choose a saved agent.",
         };
       }
       if (projectLeadIssue !== null) return { field: "other", message: projectLeadIssue };
+      // Tagged files are paths in the composer's folder, which only that placement keeps.
+      const keepsFolder =
+        !sandboxSelected && homeProjectDraft.folder === "current" && workspaceValid;
+      const taggedFiles = presentTaggedMentions({ files: mentionedItems, sessions: [] }, [
+        message,
+      ])?.files;
+      if (!keepsFolder && (taggedFiles?.length ?? 0) > 0) {
+        return {
+          field: "other",
+          message: sandboxSelected
+            ? "A sandboxed project can’t open the files you tagged. Remove the file tags to continue."
+            : "A new project folder doesn’t have the files you tagged. Remove the file tags, or keep the current folder.",
+        };
+      }
     }
     if (selectedAgent == null || creating) return { field: "other", message: null };
     return null;
@@ -6820,30 +6865,17 @@ function NewChatLandingContent({
   /** The routing, model and effort a launch on *agent* pins. */
   const launchModelSettings = (agent: (typeof agentList)[number] | undefined) => {
     const nativeHarness = nativeCodingAgentForAvailableAgent(agent)?.harness;
-    // Smart Routing — server-side. The fully-auto harness always routes
-    // (harness + model), so send "on" to keep the persisted state consistent
-    // with the lit routing icon. Otherwise only send it when routing is
-    // eligible for the effective harness, so a stale "on" can't ride along
-    // invisibly with no control to clear it.
+    // The fully-auto harness always routes; elsewhere routing rides along only
+    // where it's eligible, so a stale "on" can't stick with no control to clear it.
     const costControlOverride =
       pickedHarness === AUTO_HARNESS_ID || smartRoutingHarnessSelected
         ? "on"
         : smartRoutingEligible
           ? (costControlMode ?? undefined)
           : undefined;
-    // Belt and braces: the server routes a turn only while the session has no
-    // pinned model ("on" plus no `model_override` is what makes it route), so
-    // sending both would silently disable routing for the whole session. Never
-    // pin a model or an effort alongside routing, whatever the UI state says.
+    // The server routes only while no model is pinned, so routing pins no model or effort.
     const routingOwnsModel = costControlOverride === "on";
-    // Normalized create-time model / effort — shared by the optimistic seed
-    // and the POST body so the temp composer shows exactly what the create
-    // request pins. Never pinned alongside routing.
-    // A stored Fusion id can go stale (host switch, or a restored draft after
-    // the combo was retired). The controls display it through
-    // `currentFusionCombo` (which falls back to a real combo), so resolve the
-    // SAME way here — otherwise Create would send a combo Devin no longer
-    // offers while the picker showed a different one.
+    // Resolve a stale Fusion id as the picker shows it, so Create sends the combo on screen.
     const submittedModel =
       fusionSelected && pickerFusion !== undefined
         ? currentFusionCombo(pickerFusion, fusionModelUid).modelUid
@@ -6851,10 +6883,7 @@ function NewChatLandingContent({
     const normalizedModelOverride =
       !smartRoutingHarnessSelected &&
       !routingOwnsModel &&
-      // devin's Model+Effort live under its own `devinMode` capability (not
-      // `modelPicker`), so — like codex-native — pin the pick by harness or
-      // the New-Chat selection never reaches `_auto_create_devin_terminal`
-      // and Devin launches on its own config default.
+      // Codex and Devin pick models outside `modelPicker`, so their pick is pinned by harness.
       (sandboxHasModelCatalog ||
         nativeAgentHasCapability(agent, "modelPicker") ||
         nativeHarness === "codex-native" ||
@@ -6887,7 +6916,7 @@ function NewChatLandingContent({
       agentList.find((entry) => entry.id === effectiveAgentId),
     );
     return {
-      brief: message.trim(),
+      brief: outgoingPrompt().trim(),
       sandbox: sandboxSelected
         ? { provider: effectiveSandboxProvider ?? null, repositories: sandboxRepoSelections }
         : null,
@@ -7038,10 +7067,7 @@ function NewChatLandingContent({
       // from the marker; no upload happens. Folders carry a trailing "/".
       // Computed BEFORE the create so `smart_routing_message` classifies the
       // prompt the agent actually receives, not the raw textarea value.
-      const initialPrompt = withSessionMentionHint(
-        expandMentionTokens(sanitizeInitialPrompt(message), taggedMentions),
-        taggedMentions.some((m) => m.marker.startsWith("[Session: ")),
-      );
+      const initialPrompt = outgoingPrompt();
       // Native terminal agents open terminal-first: `omnigent.ui: terminal`
       // tells the UI to render the terminal wrapper, and `omnigent.wrapper`
       // selects which CLI bridge the runner launches — the values are the
@@ -7818,7 +7844,7 @@ function NewChatLandingContent({
     </>
   );
   const homeProjectClose = (
-    <HomeProjectCloseButton disabled={creating} onClick={homeProject.leave} />
+    <HomeProjectCloseButton disabled={creating || homeProjectSaved} onClick={leaveHomeProject} />
   );
   const workspaceControls = (
     <NewChatWorkspaceControls>
@@ -7833,7 +7859,7 @@ function NewChatLandingContent({
           {homeProjectDraft !== null && (
             <HomeProjectName
               name={homeProjectDraft.name}
-              disabled={creating || homeProject.saved}
+              disabled={creating || homeProjectSaved}
               onRename={homeProject.rename}
             />
           )}
@@ -7850,6 +7876,7 @@ function NewChatLandingContent({
                   sandboxRepoSelections.length > 0 ? sandboxRepoLabel : "None selected"
                 }`}
                 className="relative inline-flex h-6 min-w-10 mobile-touch-target mobile-app:h-auto max-w-[calc(50%-0.25rem)] cursor-pointer items-center gap-1 rounded-md border border-transparent bg-transparent px-1 text-xs leading-4 font-normal text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:min-w-11"
+                disabled={homeProjectSaved}
                 data-testid="new-chat-landing-repo-chip"
               >
                 <GitBranchIcon className="ui-icon" />
@@ -7943,13 +7970,13 @@ function NewChatLandingContent({
         >
           <HomeProjectName
             name={homeProjectDraft.name}
-            disabled={creating || homeProject.saved}
+            disabled={creating || homeProjectSaved}
             onRename={homeProject.rename}
           />
           <HomeProjectFolderMenu
             draft={homeProjectDraft}
             currentFolder={workspaceValid ? workspaceTrimmed : null}
-            disabled={creating || homeProject.saved}
+            disabled={creating || homeProjectSaved}
             onChoose={homeProject.setFolder}
             onBrowse={() => {
               setWorkspacePickerInitialPath(
@@ -8233,7 +8260,8 @@ function NewChatLandingContent({
   const factoryIdeas = showFactoryIdeas && (
     <NewSessionFactory
       chosenTitle={homeProjectDraft?.ideaTitle ?? null}
-      disabled={creating}
+      // A saved project whose setup failed keeps the composer until its retry succeeds.
+      disabled={creating || homeProjectSaved}
       onChooseIdea={(idea) => {
         setMessage(idea.prompt);
         resetTaggedMentionsRef.current();
@@ -8636,7 +8664,7 @@ function NewChatLandingContent({
                           // Two short rows: size to the text, wrapping at the pill's width.
                           contentClassName="w-max max-w-64"
                         >
-                          <DropdownMenuTrigger asChild>
+                          <DropdownMenuTrigger asChild disabled={homeProjectSaved}>
                             <ComposerHostTrigger
                               appearance={isMobileViewport ? "header" : "composer"}
                               label={hostChipLabel}
@@ -8888,6 +8916,7 @@ function NewChatLandingContent({
                           selectedValue={selectedDirectMode}
                           loading={pickerLoading}
                           interactiveWhileLoading={interactiveWhileLoading}
+                          disabled={homeProjectSaved}
                           options={permissionOptions}
                           onSelect={selectPermissionOption}
                           testIdPrefix="new-chat-landing"
@@ -8982,6 +9011,7 @@ function NewChatLandingContent({
                     the selected entry's submenu owns run configuration. */}
                         <AgentHarnessPicker
                           appearance={isMobileViewport ? "header" : "composer"}
+                          disabled={homeProjectSaved}
                           openNonce={modelPickerOpenNonce}
                           shortcutKeys={MODEL_PICKER_KEYS}
                           cyclePreview={
@@ -9196,7 +9226,7 @@ function NewChatLandingContent({
                   : null
               }
               modeReset={homeProject.modeReset}
-              defaultModeLabel={
+              modeLabel={
                 directModeOptions.find((option) => option.value === selectedDirectMode)?.label ??
                 "the default mode"
               }
