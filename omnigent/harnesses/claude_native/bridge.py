@@ -5620,7 +5620,9 @@ def inject_user_message(
     is watched briefly for the rejection and the message is re-delivered
     escaped (space prefix) as plain user text — the message is never
     silently swallowed. A recognized skill prints no rejection and runs
-    exactly as before.
+    exactly as before. Such a command's arguments are pasted after its
+    ``/name `` has rendered: pasted together, arguments that collapse into
+    the placeholder take the command with them as plain text.
 
     :param bridge_dir: Bridge directory path.
     :param content: User text from the Omnigent web UI. Must be non-empty.
@@ -5689,7 +5691,23 @@ def inject_user_message(
         rejection_baseline = _count_unknown_command_rejections(
             _capture_pane(socket_path, tmux_target), rejection_needle
         )
-    _paste_and_submit(bridge_dir, socket_path, tmux_target, text=injected_text, needle=needle)
+    # A skill's long or multi-line arguments would collapse the whole draft into
+    # plain text, so its ``/name `` is pasted first. The needle includes the start
+    # of the arguments, so the command alone in the box doesn't match it.
+    command_lead = ""
+    submit_needle = needle
+    if (parts := _skill_command_paste_parts(injected_text)) is not None:
+        command_lead, command_args = parts
+        injected_text = command_lead + command_args
+        submit_needle = command_lead + _submit_needle(command_args)
+    _paste_and_submit(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        text=injected_text,
+        needle=submit_needle,
+        command_lead=command_lead,
+    )
     if rejection_needle is None:
         return
     if not _unknown_command_rejection_appeared(
@@ -5724,6 +5742,7 @@ def _paste_and_submit(
     *,
     text: str,
     needle: str,
+    command_lead: str = "",
 ) -> None:
     r"""
     Deliver *text* into Claude's input box as one paste plus a verified Enter.
@@ -5740,6 +5759,10 @@ def _paste_and_submit(
     :param text: Exact text to paste (already escaped as needed).
     :param needle: Draft marker from :func:`_submit_needle`; empty skips
         draft-visibility verification (blind submit).
+    :param command_lead: Leading ``/name `` of *text* to paste on its own
+        first (see :func:`_skill_command_paste_parts`), e.g.
+        ``"/setup-project "``; *needle* must then include the start of the
+        arguments. Empty pastes *text* at once.
     :returns: None.
     :raises ClaudeUserPromptPending: If a question or permission prompt is
         pending before the submit Enter; the message was not sent.
@@ -5774,11 +5797,12 @@ def _paste_and_submit(
     # Enter submits both together.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
-    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
+    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
         bridge_dir,
         socket_path,
         tmux_target,
         payload=payload,
+        command_lead=command_lead,
         needle=needle,
         tail_needle=tail_needle,
     )
@@ -5803,11 +5827,12 @@ def _paste_and_submit(
             extend_for_slow_boot=False,
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
+        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
             bridge_dir,
             socket_path,
             tmux_target,
             payload=payload,
+            command_lead=command_lead,
             needle=needle,
             tail_needle=tail_needle,
         )
@@ -5871,6 +5896,77 @@ def _paste_and_submit(
     raise ClaudeMessageNotAccepted(
         f"Claude Code did not accept the submitted message within {_SUBMIT_VERIFY_TIMEOUT_S}s "
         "(the draft is still in the input box). The message was not delivered."
+    )
+
+
+def _paste_draft(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    payload: bytes,
+    command_lead: str,
+    needle: str,
+    tail_needle: str,
+) -> tuple[bool, str, int, int, float]:
+    """
+    Paste the draft, sending a skill command's ``/name `` and its arguments separately.
+
+    The arguments go in only once the command shows in the box, so the two
+    pastes can't arrive as one that collapses into a placeholder. When the
+    command, or then its arguments, doesn't show within the paste budget,
+    the box is cleared and the whole draft pasted at once as before. A box
+    that may hold only the command is never submitted, which would run the
+    skill without its arguments.
+
+    :param bridge_dir: Bridge directory whose temp paste file is written here.
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string.
+    :param payload: Encoded paste bytes of the whole draft.
+    :param command_lead: Leading ``/name `` of the draft to paste first, e.g.
+        ``"/setup-project "``; empty pastes *payload* at once.
+    :param needle: Marker for the whole draft, e.g. ``"/setup-project Triage"``.
+    :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
+        arguments' wait skips it when the command alone contains it.
+    :returns: The last paste's :func:`_paste_and_await_draft` result.
+    :raises ClaudeComposerNotCleared: If a split draft that didn't show could
+        not be cleared; nothing more was pasted.
+    :raises RuntimeError: If a ``tmux`` invocation fails.
+    """
+    if command_lead:
+        lead_payload = _paste_payload_bytes(command_lead)
+        lead_seen = _paste_and_await_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            payload=lead_payload,
+            needle=command_lead.strip(),
+        )[0]
+        delivery_diagnostics.record_details(command_lead_seen=lead_seen)
+        if lead_seen:
+            # A tail found in the command already showing can't tell the arguments arrived.
+            arguments_tail = tail_needle
+            if _comparable_draft_text(tail_needle) in _comparable_draft_text(command_lead):
+                arguments_tail = ""
+            arguments = _paste_and_await_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                payload=payload.removeprefix(lead_payload),
+                needle=needle,
+                tail_needle=arguments_tail,
+            )
+            delivery_diagnostics.record_details(command_arguments_seen=arguments[0])
+            if arguments[0]:
+                return arguments
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+    return _paste_and_await_draft(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        payload=payload,
+        needle=needle,
+        tail_needle=tail_needle,
     )
 
 
@@ -11919,6 +12015,29 @@ def _passthrough_slash_command_name(content: str) -> str | None:
     if name in _CLAUDE_CLI_DROPPED_COMMANDS:
         return None
     return name
+
+
+def _skill_command_paste_parts(text: str) -> tuple[str, str] | None:
+    r"""
+    Split a guessed skill command into its ``/name `` and its arguments, pasted separately.
+
+    Claude Code collapses a paste with three or more line breaks, or a long
+    one, into a ``[Pasted text #N]`` placeholder, then sends the whole draft
+    as plain text and the skill never runs. Pasted after the typed command,
+    only the arguments collapse.
+
+    :param text: Text about to be pasted, e.g. ``"/setup-project Triage\nescalations"``.
+    :returns: ``("/setup-project ", "Triage\nescalations")``, the whitespace
+        after the name becoming one space; ``None`` when *text* is not a
+        guessed skill command (see :func:`_passthrough_slash_command_name`)
+        with arguments.
+    """
+    match = re.match(r"(/\S+)\s+(\S.*)", text, re.DOTALL)
+    if match is None or _passthrough_slash_command_name(text) is None:
+        return None
+    if not _submit_needle(match.group(2)):
+        return None
+    return f"{match.group(1)} ", match.group(2)
 
 
 @dataclass(frozen=True)
