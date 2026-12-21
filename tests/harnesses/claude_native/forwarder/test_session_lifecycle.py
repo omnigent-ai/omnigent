@@ -996,6 +996,7 @@ async def _observe_terminal_prompt_change(
     history: Sequence[dict[str, Any]] = _TERMINAL_REWIND_HISTORY,
     failed_history_reads: int = 0,
     fork_status: int = 201,
+    old_patch_failures: Sequence[int | httpx.HTTPError] = (),
 ) -> tuple[str | None, list[tuple[str, str, dict[str, Any] | None]], Path]:
     """
     Let the forwarder see one statusLine prompt id, then *next_prompt_id*.
@@ -1014,6 +1015,8 @@ async def _observe_terminal_prompt_change(
     :param failed_history_reads: How many items reads fail with a 503 first.
     :param fork_status: Status of the fork request, e.g. ``422`` from an
         older server.
+    :param old_patch_failures: Status, or transport error, of each of the old
+        session's first PATCHes before they succeed, e.g. ``[429]``.
     :returns: The rotation result, the requests made, and the bridge dir.
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
@@ -1025,6 +1028,7 @@ async def _observe_terminal_prompt_change(
     )
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
     history_reads = itertools.count()
+    old_patch_replies = list(old_patch_failures)
 
     def handler(request: httpx.Request) -> httpx.Response:
         """
@@ -1050,6 +1054,11 @@ async def _observe_terminal_prompt_change(
         calls.append((request.method, path, body))
         if path == "/v1/sessions/conv_old/fork":
             return httpx.Response(fork_status, json={"id": "conv_fork"})
+        if request.method == "PATCH" and path == "/v1/sessions/conv_old" and old_patch_replies:
+            failure = old_patch_replies.pop(0)
+            if isinstance(failure, httpx.HTTPError):
+                raise failure
+            return httpx.Response(failure, json={})
         return httpx.Response(200, json={})
 
     if watch is None:
@@ -1271,11 +1280,19 @@ async def test_terminal_prompt_change_without_a_restore_keeps_the_chat(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("search_pages", [10, 1], ids=["both-read", "older-one-unread"])
 async def test_terminal_rewind_to_a_repeated_prompt_keeps_the_chat(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    search_pages: int,
 ) -> None:
-    """The input box cannot tell which of two identical prompts was restored, so nothing forks."""
+    """
+    The input box cannot tell which of two identical prompts was restored, so nothing forks.
+
+    A search that stops before the chat's first message cannot rule out an older copy either.
+    """
+    monkeypatch.setattr(forwarder, "_REWIND_SEARCH_PAGE_SIZE", 2)
+    monkeypatch.setattr(forwarder, "_REWIND_SEARCH_PAGES", search_pages)
     history = [
         *_TERMINAL_REWIND_HISTORY,
         _history_message(7, "user", "Second prompt"),
@@ -1334,6 +1351,55 @@ async def test_terminal_rewind_on_an_older_server_keeps_the_chat(
         ("POST", "/v1/sessions/conv_old/fork")
     ]
     assert watch.draft_wait_until is None
+
+
+@pytest.mark.asyncio
+async def test_terminal_rewind_waits_out_a_rate_limit_on_the_old_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rate-limited release is sent again, so the old chat leaves the live bridge."""
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("omnigent.util.http_retry._sleep", record_sleep)
+
+    rotated_to, calls, _bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path, monkeypatch, draft="Second prompt", old_patch_failures=[429]
+    )
+
+    assert rotated_to == "conv_fork"
+    old_patches = [
+        body
+        for method, path, body in calls
+        if (method, path) == ("PATCH", "/v1/sessions/conv_old")
+    ]
+    assert old_patches == [_OLD_SESSION_RELEASE, _OLD_SESSION_RELEASE]
+    assert len(sleeps) == 1
+
+
+@pytest.mark.asyncio
+async def test_terminal_rewind_still_points_the_old_chat_on_when_its_release_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the terminal has moved, a failed release still leaves the old chat its notice."""
+    rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path,
+        monkeypatch,
+        draft="Second prompt",
+        old_patch_failures=[httpx.ConnectError("server unreachable")],
+    )
+
+    assert rotated_to == "conv_fork"
+    assert read_active_session_id(bridge_dir) == "conv_fork"
+    assert [body["type"] for _, path, body in calls if path == "/v1/sessions/conv_old/events"] == [
+        "external_session_status",
+        "external_conversation_item",
+        "external_session_superseded",
+    ]
 
 
 @pytest.mark.asyncio

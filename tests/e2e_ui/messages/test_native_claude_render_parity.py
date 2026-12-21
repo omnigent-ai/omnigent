@@ -926,24 +926,20 @@ _RESTORE_CONVERSATION_MARKER = "Restore conversation"
 
 
 def _wait_for_pane(
-    page: Page, base_url: str, session_id: str, ready: Callable[[str], bool], what: str
+    page: Page, advert: dict[str, str], ready: Callable[[str], bool], what: str
 ) -> None:
     """Block until the TUI pane satisfies *ready*.
 
     :param page: The Playwright page (used for its polling sleep).
-    :param base_url: Spawned server base URL.
-    :param session_id: The session/conversation id.
+    :param advert: The terminal's tmux advert (see :func:`_tmux_advert`).
     :param ready: Predicate over the pane's visible text.
     :param what: The awaited state, for the failure message.
     :raises AssertionError: If the pane never reaches that state.
     """
     deadline = time.monotonic() + _TUI_SURFACE_TIMEOUT_S
     pane = ""
-    advert: dict[str, str] | None = None
     while time.monotonic() < deadline:
-        # Keep the first advert: a terminal /rewind relabels the session's bridge mid-wait.
-        advert = advert or _tmux_advert(base_url, session_id)
-        pane = "" if advert is None else _capture_pane(advert)
+        pane = _capture_pane(advert)
         if ready(pane):
             return
         page.wait_for_timeout(500)
@@ -997,12 +993,14 @@ def test_native_claude_terminal_rewind_rewinds_the_chat_transcript(
     _open_terminal_view(page)
     _wait_terminal_connected(page)
     _focus_tui(page)
+    # Resolve the pane first: the restore relabels this session's bridge.
+    advert = _tmux_advert(base_url, session_id)
+    assert advert is not None, "the terminal never advertised its tmux pane"
     page.keyboard.type("/rewind", delay=15)
     page.keyboard.press("Enter")
     _wait_for_pane(
         page,
-        base_url,
-        session_id,
+        advert,
         lambda pane: _marker_rendered(pane, _REWIND_PICKER_MARKER),
         "the /rewind picker",
     )
@@ -1012,8 +1010,7 @@ def test_native_claude_terminal_rewind_rewinds_the_chat_transcript(
         page.wait_for_timeout(300)
     _wait_for_pane(
         page,
-        base_url,
-        session_id,
+        advert,
         lambda pane: (
             _RESTORE_CONVERSATION_MARKER in pane
             and any("│" in line and restored_marker in line for line in pane.splitlines())
@@ -1023,8 +1020,7 @@ def test_native_claude_terminal_rewind_rewinds_the_chat_transcript(
     page.keyboard.press("Enter")
     _wait_for_pane(
         page,
-        base_url,
-        session_id,
+        advert,
         lambda pane: (
             _RESTORE_CONVERSATION_MARKER not in pane
             and dropped_marker not in pane

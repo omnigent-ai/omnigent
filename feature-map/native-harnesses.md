@@ -292,6 +292,11 @@ implements them separately, so a fix for one harness does not reach the others.
 configuration for model and effort, and send. Approval cards and the Terminal
 view appear in the session.
 
+**Terminal `/rewind`:** in a Claude Code native session's Terminal view, run
+`/rewind`, pick an earlier prompt and choose **Restore conversation**. Chat moves
+to a fork cut before that prompt, the prompt is back in the terminal's input box,
+and the old chat links to the fork. Unlike web `/rewind`, the same terminal moves.
+
 **Gateway attribution:** start a fresh Claude Code or Codex session from the
 desktop app, browser, iOS/Android app, and CLI. The session keeps that creating
 interface across resumes; backend children inherit it, and a fork records the

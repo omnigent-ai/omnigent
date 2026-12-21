@@ -4421,19 +4421,23 @@ async def _create_fork_replacement_session(
     if command == "/rewind":
         # Both sessions name the live Claude session, so the old one resumes in its own dir.
         old_session_patch["labels"] = {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}
-    clear_resp = await client.patch(
-        f"/v1/sessions/{url_component(old_session_id)}",
-        json=old_session_patch,
-    )
-    if clear_resp.status_code >= 400:
+    try:
+        clear_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(old_session_id)}",
+                json=old_session_patch,
+            )
+        )
+        clear_resp.raise_for_status()
+    except httpx.HTTPError:
+        # The terminal has moved, so the rotation stands and the caller still notifies.
         _logger.warning(
             "Failed to clear old claude-native runner binding after %s; "
-            "old_session=%s new_session=%s status=%s body=%s",
+            "old_session=%s new_session=%s",
             command,
             old_session_id,
             new_session_id,
-            clear_resp.status_code,
-            clear_resp.text,
+            exc_info=True,
             extra={"session_id": old_session_id},
         )
     return new_session_id
@@ -4585,15 +4589,16 @@ async def _terminal_rewind_prompt_id(
     """
     Find the chat's copy of the prompt a terminal ``/rewind`` restored.
 
-    It is the only user message whose text matches the draft in the last
-    ``_REWIND_SEARCH_PAGES`` pages of messages. The draft cannot tell repeated
-    prompts apart, so a second match finds none.
+    It is the only user message whose text matches the draft. The draft cannot
+    tell repeated prompts apart, so a second match finds none, as does a chat
+    longer than ``_REWIND_SEARCH_PAGES`` pages of messages.
 
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session id, e.g. ``"conv_old"``.
     :param draft: Input-box text from :func:`read_composer_draft`.
     :returns: The prompt's item id, e.g. ``"msg_abc"``, or ``None`` when no
-        message, or more than one, matches.
+        message, or more than one, matches, or the search stops before the
+        chat's first message.
     :raises httpx.HTTPError: If Omnigent rejects an items read.
     :raises RuntimeError: If an items page is not a JSON object.
     """
@@ -4604,16 +4609,18 @@ async def _terminal_rewind_prompt_id(
         "limit": _REWIND_SEARCH_PAGE_SIZE,
     }
     matches: list[dict[str, object]] = []
+    read_all = False
     for _ in range(_REWIND_SEARCH_PAGES):
         resp = await client.get(items_path, params=params)
         resp.raise_for_status()
         page = _parse_json_response(resp, context=f"session {session_id!r} messages")
         matches += [item for item in _page_items(page) if _message_matches_draft(item, draft)]
+        read_all = not page.get("has_more")
         last_id = page.get("last_id")
-        if len(matches) > 1 or not page.get("has_more") or not isinstance(last_id, str):
+        if len(matches) > 1 or read_all or not isinstance(last_id, str):
             break
         params["after"] = last_id
-    prompt_item_id = matches[0].get("id") if len(matches) == 1 else None
+    prompt_item_id = matches[0].get("id") if read_all and len(matches) == 1 else None
     return prompt_item_id if isinstance(prompt_item_id, str) and prompt_item_id else None
 
 
