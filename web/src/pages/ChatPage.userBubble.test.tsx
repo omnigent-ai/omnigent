@@ -690,7 +690,7 @@ describe("UserBubble edit button", () => {
       { type: "input_file", file_id: "file_1", filename: "notes.pdf" },
       { type: "input_text", text: "summarize this\n\n[Attached: src/app.ts]" },
     ];
-    const editMessage = renderEditable(userBubble("", { content }));
+    const editMessage = renderEditable(userBubble("", { content, promptItemId: "u1" }));
 
     fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
 
@@ -751,6 +751,12 @@ describe("UserBubble edit button", () => {
     const onEdit = renderEditable(userBubble("!ls -la", { shellCommand: "ls -la" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
     expect(onEdit).toHaveBeenCalledExactlyOnceWith({ text: "!ls -la" });
+  });
+
+  it("hands a message that is no saved prompt, like a skill echo, over with no prompt", () => {
+    const onEdit = renderEditable(userBubble("/simplify", { itemId: "sc_1:user" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith({ text: "/simplify" });
   });
 
   it("offers Edit on an accepted send that started a turn", () => {

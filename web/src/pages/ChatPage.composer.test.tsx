@@ -1,6 +1,7 @@
 import { renderWithQueryClient as render } from "@/test/renderWithQueryClient";
 import type { Comment } from "@/hooks/useComments";
-import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { LEVEL_MANAGE, LEVEL_OWNER } from "@/lib/permissionsApi";
+import { SIDE_CHAT_LABEL_KEY } from "@/lib/sessionListCache";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import {
@@ -251,6 +252,7 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 // (no host bound) in the isolated composer scenarios.
 const { composerSessionSnapshot } = vi.hoisted(() => ({
   composerSessionSnapshot: {
+    kind: "default" as "default" | "sub_agent",
     hostId: null as string | null,
     workspace: null as string | null,
     labels: {} as Record<string, string>,
@@ -336,7 +338,12 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
+import {
+  Composer,
+  composerEditRewinds,
+  computeIsWorking,
+  takeSpaceComposerQuote,
+} from "./ChatPage";
 import {
   queueSpaceComposerQuote,
   resetSpaceComposerQuotes,
@@ -11019,6 +11026,7 @@ describe("Composer — editing a sent message", () => {
     function renderRewindableComposer(
       harness: "claude-sdk" | "claude-native",
       advertised: Partial<typeof FALLBACK_SERVER_INFO> = { session_rewind: true },
+      overrides: Partial<Parameters<typeof Composer>[0]> = {},
     ) {
       const { sessionHarness } = useChatStore.getState();
       onTestFinished(() => useChatStore.setState({ sessionHarness }));
@@ -11028,7 +11036,7 @@ describe("Composer — editing a sent message", () => {
         .mockClear()
         .mockResolvedValue();
       const ref = createRef<ComponentRef<typeof Composer>>();
-      const props = composerProps({ isNativeWrapper: harness !== "claude-sdk" });
+      const props = composerProps({ isNativeWrapper: harness !== "claude-sdk", ...overrides });
       renderWithTooltips(
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...advertised }}>
           <Composer {...props} ref={ref} />
@@ -11091,7 +11099,12 @@ describe("Composer — editing a sent message", () => {
       act(() => useChatStore.setState({ sessionStatus: "running" }));
       fireEvent.click(within(dialog).getByRole("button", { name: "Rewind and edit" }));
 
-      await waitFor(() => expect(toasts).toHaveLength(2));
+      await waitFor(() =>
+        expect(toasts).toEqual([
+          "Stop the agent before editing a sent message.",
+          "Stop the agent before editing a sent message.",
+        ]),
+      );
       expect(rewindToPrompt).not.toHaveBeenCalled();
       expect(textarea()).toHaveValue("");
     });
@@ -11130,6 +11143,38 @@ describe("Composer — editing a sent message", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(textarea()).toHaveValue("Summarize these @src/app.ts");
       expect(rewindToPrompt).not.toHaveBeenCalled();
+    });
+
+    // The server refuses these rewinds, so Edit keeps copying the message.
+    it.each([
+      ["a sub-agent session", { kind: "sub_agent" as const }, {}],
+      ["a side chat", { labels: { [SIDE_CHAT_LABEL_KEY]: "1" } }, {}],
+      ["a collaborator who isn't the owner", {}, { permissionLevel: LEVEL_MANAGE }],
+      ["a viewer whose access is still loading", {}, { permissionPending: true }],
+    ])("copies the message in %s", (_case, session, overrides) => {
+      const { kind, labels } = composerSessionSnapshot;
+      onTestFinished(() => {
+        Object.assign(composerSessionSnapshot, { kind, labels });
+      });
+      Object.assign(composerSessionSnapshot, session);
+      const { ref, rewindToPrompt } = renderRewindableComposer(
+        "claude-sdk",
+        { session_rewind: true },
+        overrides,
+      );
+
+      act(() => ref.current?.editSentMessage(savedMessage));
+
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(textarea()).toHaveValue("Add parser tests");
+      expect(rewindToPrompt).not.toHaveBeenCalled();
+    });
+
+    it("rewinds only once the session is known", () => {
+      const topLevel = { kind: "default" as const, labels: {} };
+      expect(composerEditRewinds(true, topLevel, LEVEL_OWNER, false)).toBe(true);
+      expect(composerEditRewinds(true, null, LEVEL_OWNER, false)).toBe(false);
+      expect(composerEditRewinds(false, topLevel, LEVEL_OWNER, false)).toBe(false);
     });
   });
 });

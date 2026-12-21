@@ -1473,8 +1473,9 @@ function UserBubble({
                 onClick={() =>
                   editSentMessage({
                     text: isShellCommand ? text : userMessageBody(bubble.content),
-                    // A pending send or shell command is no prompt a rewind can return to.
-                    ...(bubble.pending || isShellCommand ? {} : { itemId: bubble.itemId }),
+                    ...(bubble.promptItemId !== undefined && !isShellCommand
+                      ? { itemId: bubble.promptItemId }
+                      : {}),
                   })
                 }
                 componentId="chat.message.edit_user"

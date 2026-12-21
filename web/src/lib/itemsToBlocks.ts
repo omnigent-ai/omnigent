@@ -507,6 +507,7 @@ function skillEchoBlock(item: SlashCommandItem): UserMessageBlock | null {
     type: "user_message",
     ctx: { ...ctxFor(item), itemId: slashCommandEchoItemId(item.id) },
     content: [{ type: "input_text", text: slashCommandEchoText(item.name, item.arguments) }],
+    skillEcho: true,
   };
 }
 

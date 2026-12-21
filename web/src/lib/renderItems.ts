@@ -224,6 +224,8 @@ export type Bubble =
       shellCommand?: string;
       /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
       origin?: string;
+      /** The saved prompt item shown, which a rewind can return to; absent for derived bubbles. */
+      promptItemId?: string;
       /** Human author email, when known. */
       createdBy?: string;
       /** Epoch seconds of this message, when known — server-stamped from
@@ -963,6 +965,12 @@ function walkBubbles(
           b.type === "user_message" ? b.content : [{ type: "input_text", text: `!${b.input}` }],
         ...(b.type === "terminal_command" ? { shellCommand: b.input } : {}),
         ...(b.type === "user_message" && b.origin !== undefined ? { origin: b.origin } : {}),
+        ...(b.type === "user_message" &&
+        b.ctx.itemId !== null &&
+        b.skillEcho !== true &&
+        !isSystemUserContent(b.content)
+          ? { promptItemId: b.ctx.itemId }
+          : {}),
         ...(b.ctx.createdBy !== undefined ? { createdBy: b.ctx.createdBy } : {}),
         // Server stamp on cold load, client stamp while live — display
         // only, so either clock is correct here.
@@ -2141,6 +2149,7 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.rateLimited?.failed !== b.rateLimited?.failed ||
       a.shellCommand !== b.shellCommand ||
       a.origin !== b.origin ||
+      a.promptItemId !== b.promptItemId ||
       a.content.length !== b.content.length
     )
       return false;

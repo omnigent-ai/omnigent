@@ -545,8 +545,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   in the composer to edit and send. It does not ask about the composer's draft.
   While the agent is working it only shows "Stop the agent before editing a sent
   message."; it never stops the agent itself.
-  Elsewhere (other harnesses, side chats, grid panes, shell commands, messages
-  not saved yet, or a server without `session_rewind`) it copies the text and "@"-mentions into
+  Elsewhere (other harnesses, side chats, sub-agent sessions, viewers who aren't the owner,
+  grid panes, shell commands, skill echoes, messages not saved yet, or a server without
+  `session_rewind`) it copies the text and "@"-mentions into
   that pane's composer; attachments stay with the original message, which the
   agent already has. The transcript is unchanged. Sending is a new message,
   steered or queued like any mid-turn send, and Edit never stops the agent. A

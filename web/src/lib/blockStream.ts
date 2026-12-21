@@ -676,6 +676,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
           content: [
             { type: "input_text", text: slashCommandEchoText(event.name, event.arguments) },
           ],
+          skillEcho: true,
         } satisfies UserMessageBlock;
       }
       yield {
