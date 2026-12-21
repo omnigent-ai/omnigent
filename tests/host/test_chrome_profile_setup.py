@@ -855,6 +855,19 @@ async def test_an_adopted_window_already_on_the_done_page_finishes_setup(
     assert await setup._follow(cdp, _SETTING, already_set_up=False) is None  # type: ignore[arg-type]
 
 
+async def test_a_window_gone_before_discovery_ends_setup_after_the_grace(tmp_path: Path) -> None:
+    """Chrome on macOS can outlive its last window, so the connection stays open and silent."""
+    setup = _setup(_new_host(tmp_path), [], last_tab_grace_s=0.1)
+    cdp = _ScriptedCdp([[], []], [])
+
+    reason = await asyncio.wait_for(
+        setup._follow(cdp, _SETTING, already_set_up=False),  # type: ignore[arg-type]
+        timeout=5,
+    )
+
+    assert reason == REASON_WINDOW_CLOSED
+
+
 async def test_a_stop_signal_during_setup_closes_the_setup_window(host: ChromeBrowserHost) -> None:
     outcomes: list[SetupOutcome] = []
     setup = _setup(host, outcomes, "idle")

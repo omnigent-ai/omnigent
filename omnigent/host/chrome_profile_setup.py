@@ -732,6 +732,9 @@ class ChromeProfileSetup:
                 for url, profile in pages.values()
             )
 
+        # A window already gone before discovery gets the same brief wait as one that closes.
+        if not pages and not await self._adopt_new_window(cdp, pages):
+            return REASON_CANCELLED if self._cancel.is_set() else REASON_WINDOW_CLOSED
         if is_done():
             return None
         # No time limit while the window has a page: the user may take long over a sign-in, and
