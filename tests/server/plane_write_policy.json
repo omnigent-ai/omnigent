@@ -55,14 +55,16 @@
       "omnigent.server.scheduled.fire:"
     ],
     "comments": [
-      "omnigent.server.routes.comments:"
+      "omnigent.server.routes.comments:",
+      "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.delete_conversation.delete_metadata"
     ],
     "preferences": [
       "omnigent.stores.preference_store.sqlalchemy_store:",
       "omnigent.stores.proactive_agent_settings_store:",
       "omnigent.stores.host_store:",
       "omnigent.stores.conversation_store.sqlalchemy_store:",
-      "omnigent.stores.user_settings_store:"
+      "omnigent.stores.user_settings_store:",
+      "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.set_default_timezone"
     ],
     "agents": [
       "omnigent.server.app:",
@@ -98,7 +100,13 @@
     "omnigent.factory.share_provider:SqlProjectShareProvider": "omnigent.factory.share_provider:SqlProjectShareProvider",
     "omnigent.factory.seen:FactorySeenStore": "omnigent.factory.seen:SqlAlchemyFactorySeenStore",
     "omnigent.factory.beta.store:BetaFactoryStore": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore",
-    "omnigent.stores.artifact_store:ArtifactStore": "omnigent.stores.artifact_store.local:LocalArtifactStore"
+    "omnigent.stores.artifact_store:ArtifactStore": "omnigent.stores.artifact_store.local:LocalArtifactStore",
+    "omnigent.stores.scheduled_task_store.dispatch:ScheduledTaskDispatchStore": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore",
+    "omnigent.stores.space_store:SpaceStore": "omnigent.stores.space_store.local:LocalSpaceStore",
+    "omnigent.server.admin_list:AdminFlagStore": "omnigent.server.accounts_store:SqlAlchemyAccountStore omnigent.stores.permission_store.sqlalchemy_store:SqlAlchemyPermissionStore",
+    "omnigent.connections:ConnectionStore": "omnigent.connections.github:GithubConnectionStore omnigent.connections.databricks:DatabricksConnectionStore",
+    "omnigent.server.routes.connections_base:ConnectionHooks": "omnigent.server.routes.connections_github:GithubConnectionHooks omnigent.server.routes.connections_databricks:DatabricksConnectionHooks",
+    "omnigent.server.scheduled.scheduler:_ActiveTaskSource": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
   },
   "receivers": {
     "host_store _host_store": "omnigent.stores.host_store:HostStore",
@@ -121,7 +129,10 @@
     "beta_factory_store _beta_factory_store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore",
     "factory _factory runtime _runtime": "omnigent.factory.runtime:FactoryRuntime",
     "access_provider": "omnigent.factory.share_provider:SqlProjectShareProvider",
-    "artifact_store": "omnigent.stores.artifact_store.local:LocalArtifactStore"
+    "artifact_store": "omnigent.stores.artifact_store.local:LocalArtifactStore",
+    "account_store": "omnigent.server.accounts_store:SqlAlchemyAccountStore",
+    "settings_store user_settings_store": "omnigent.stores.user_settings_store:UserSettingsStore",
+    "github_store": "omnigent.connections.github:GithubConnectionStore"
   },
   "returns": {
     "omnigent.factory.access:factory_for": "omnigent.factory.runtime:FactoryRuntime"
@@ -175,6 +186,12 @@
     },
     "omnigent.factory.beta.pr_metrics:merged_pr_page": {
       "store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore"
+    },
+    "omnigent.server.proactive_agent:ProactiveProvisioner.ensure_task": {
+      "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    },
+    "omnigent.server.routes.proactive_agent_admin:_all_tasks": {
+      "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
     }
   },
   "scope_functions": {
@@ -183,185 +200,8 @@
     "omnigent.factory.file_folders:folders_scope": "files",
     "omnigent.factory.seen:seen_key": "preferences"
   },
-  "type_preserving_calls": "partial get values list tuple cast select query scalar scalars execute where limit one first one_or_none scalar_one_or_none get_envelope_row select_envelope_rows open_envelope_rows",
-  "stores": {
-    "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore": {
-      "tables": "omnigent_conversation_metadata",
-      "methods": {
-        "omnigent_conversation_metadata[project_id]": "create_conversation add_new_sibling set_conversation_project create_session_with_agent fork_conversation"
-      }
-    },
-    "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore": {
-      "tables": "scheduled_tasks",
-      "methods": {
-        "": [
-          "__init__ get get_many list list_owner_page list_for_agent list_active_all_workspaces",
-          "get_default_timezone set_default_timezone create_run list_inbox_failures get_run list_runs",
-          "list_run_statuses has_active_run list_failed_runs get_in_flight_run_for_conversation",
-          "get_running_run_by_conversation has_starting_run_for_conversation",
-          "list_running_runs_for_tasks list_latest_run_status_for_tasks configure_dispatch",
-          "configure_trigger_polling list_uninitialized_tasks check_dispatch_support",
-          "pause_invalid_schedule list_due_tasks skip_overlapping_occurrence",
-          "queue_overlapping_occurrence has_queued_run get_run_task request_manual_run",
-          "list_event_triggered_tasks record_event_run record_event_runs list_pending_runs",
-          "renew_starting_run list_expired_starting_runs"
-        ],
-        "*": [
-          "create update clear_project_id adopt_session release_session delete purge_deleted_tasks",
-          "update_run has_unfinished_run reset_dispatch_cursors initialize_next_run_at",
-          "complete_schedule claim_scheduled_run skip_scheduled_occurrence claim_pending_run",
-          "claim_pending_event_runs transition_starting_run hand_back_timer_firing"
-        ]
-      }
-    },
-    "omnigent.stores.comment_store.sqlalchemy_store:SqlAlchemyCommentStore": {
-      "tables": "comments",
-      "methods": {
-        "": "__init__ transaction_engine get list_for_conversation list_page get_comments_fingerprints",
-        "*": "add update_comment delete delete_conversation_batch remove_conversation"
-      }
-    },
-    "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore": {
-      "tables": "projects",
-      "methods": {
-        "": [
-          "__init__ set_access_provider factory_tables_ready sql_grants_ready ticket_numbers_ready",
-          "project_deletion_scope get get_for_access list get_many list_page get_order",
-          "get_order_preference"
-        ],
-        "*": "create update",
-        "projects project_ticket_counters project_identities project_shares preferences": "delete",
-        "preferences": "save_order"
-      }
-    },
-    "omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore": {
-      "tables": "files",
-      "methods": {
-        "": "__init__ transaction_engine is_blob_key_orphaned get list",
-        "*": "create delete delete_all_for_session delete_session_files_batch"
-      }
-    },
-    "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore": {
-      "tables": "agents",
-      "methods": {
-        "": "__init__ get get_for_factory get_by_name list get_many get_names supports_config_edit supports_user_agents list_project_agents",
-        "*": [
-          "set_factory_available create update update_configuration delete create_user_agent",
-          "create_project_agent detach_project_agents promote_project_agent list_user_agents",
-          "_recover_orphaned_project_agents"
-        ]
-      }
-    },
-    "omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore": {
-      "tables": "project_ticket_events",
-      "methods": {
-        "": [
-          "__init__ owner_comparisons_exact filter_groups get_ticket get_ticket_by_number",
-          "newest_position newest_positions get_ticket_with_context list_tickets scan_project_keys",
-          "scan_ticket_page scan_ticket_activity list_tickets_with_roles filter_lanes filter_counts",
-          "stage_counts list_events list_events_of_kind first_event board_asks latest_event",
-          "recent_events awaiting_worker pending_notifications notification_owner_generation",
-          "notification_event notification_events card_session_ids card_session_totals card_asks",
-          "ticket_sessions linked_ticket_sessions scan_linked_tickets has_event scan_output_tickets",
-          "count_project_tickets"
-        ],
-        "*": [
-          "set_notification_state reserve_notification_route defer_notification_capacity",
-          "record_notification_route_outcomes reserve_notification_batch",
-          "reserve_notification_singleton settle_notification_batch cleanup_notification_batches",
-          "recover_notification_handoff"
-        ],
-        "project_tickets project_ticket_events project_ticket_counters": "create_ticket create_ticket_recording",
-        "project_tickets project_ticket_counters": "backfill_ticket_numbers",
-        "project_ticket_events project_tickets": "append_scan_reminder append_event",
-        "project_tickets project_ticket_events": "update_ticket edit_ticket",
-        "project_ticket_sessions": "link_session unlink_session",
-        "project_tickets project_ticket_events project_ticket_sessions": "delete_ticket delete_project_tickets delete_project_ticket_batch"
-      }
-    },
-    "omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore": {
-      "tables": "project_identities",
-      "methods": {
-        "": "__init__ get_lead check_identity_creation identity_exists get_identity active_session_names list_identities",
-        "*": "update_placement update_identity prepare_session_start release_active_session set_active_session delete_project_identities",
-        "project_identities agents": "create_identity claim_role_agent",
-        "project_identities projects": "delete_identity"
-      }
-    },
-    "omnigent.factory.project_settings:SqlAlchemyFactorySettingsStore": {
-      "tables": "projects",
-      "methods": {
-        "": "__init__ lead_exists snapshot projects_turned_on",
-        "*": "update_session_defaults disable_for_cleanup set_retired",
-        "projects project_identities": "update",
-        "projects project_tickets": "update_stages"
-      }
-    },
-    "omnigent.factory.share_provider:SqlProjectShareProvider": {
-      "tables": "project_shares preferences",
-      "methods": {
-        "": "__init__ level level_for_active_project cleanup_level level_in_transaction levels shared_with_me grants session_levels on_project_created",
-        "*": "revoke on_project_deleted",
-        "project_shares": "grant"
-      }
-    },
-    "omnigent.factory.seen:SqlAlchemyFactorySeenStore": {
-      "tables": "preferences",
-      "methods": {
-        "": "__init__ get get_many boards",
-        "*": "update delete_project"
-      }
-    },
-    "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore": {
-      "tables": "beta_factory_docs",
-      "methods": {
-        "": [
-          "__init__ close now get_user_scope ensure_user_scope get_doc get_doc_after_gate get_docs",
-          "get_docs_page list_docs list_docs_after_gate read_events purge_steps deleted_projects",
-          "next_claim_workspace"
-        ],
-        "*": [
-          "put_doc append_kpi_revision delete_doc delete_doc_by_raw_key reserve_doc update_doc",
-          "update_claim_metadata cleanup_claim_metadata put_with_claim delete_with_claim",
-          "add_to_totals _purge_documents sweep_claims"
-        ],
-        "beta_factory_docs beta_factory_events": "record_board_read record_ticket_intake delete_project",
-        "beta_factory_events": "append_events _purge_events",
-        "beta_factory_queue": "acquire_lease checkpoint_lease release_lease retire_queue_rows _purge_worker_leases"
-      }
-    },
-    "omnigent.factory.file_lifecycle:FactoryFileLifecycle": {
-      "tables": "files",
-      "methods": {
-        "": "__init__ run_locked deletable",
-        "*": "register publish replace queue_delete finish_delete remove recover drain",
-        "projects": "mark_project_deleting"
-      }
-    },
-    "omnigent.server.accounts_store:SqlAlchemyAccountStore": {
-      "tables": "preferences scheduled_tasks",
-      "methods": {
-        "?": [
-          "__init__ attach_spaces create_user_with_password get_user with_runner_authority is_admin",
-          "set_admin list_users _locked_admin_ids delete_user _delete_deleted_spaces",
-          "_owned_workflow_ids _delete_deleted_workflows _owned_inbox_item_ids",
-          "_delete_deleted_inbox_items _delete_scheduled_task_grants _owned_task_keys login_snapshot",
-          "accepts_generation get_password_hash update_password mark_logged_in create_token",
-          "redeem_token purge_expired_tokens redeem_oidc_invite is_email_invited"
-        ]
-      }
-    }
-  },
-  "functions": {
-    "omnigent.stores.comment_store.sqlalchemy_store:add_comment_in_session": [
-      "comments"
-    ],
-    "omnigent.stores.comment_store.sqlalchemy_store:update_comment_in_session": [
-      "comments"
-    ]
-  },
+  "type_preserving_calls": "partial get values list tuple cast select query scalar scalars execute where limit one first one_or_none scalar_one_or_none get_envelope_row select_envelope_rows open_envelope_rows all order_by with_for_update join offset filter filter_by options",
   "scope_notes": [
-    "Method groups: * uses store tables, empty has no project effect, ? walks cleanup callbacks.",
     "Fixed session namespaces win; task completion/account cleanup may include project rows."
   ],
   "ownership_exceptions": {

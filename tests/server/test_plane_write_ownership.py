@@ -1,4 +1,7 @@
-"""Guard project writes; unresolved-call checks only cover store/*_store receivers."""
+"""Guard project writes against a reviewed baseline; reject new and stale triples.
+
+Unresolved-call checks cover store/*_store receivers and resolved store declarations.
+"""
 
 import ast
 import json
@@ -8,6 +11,8 @@ from contextlib import ExitStack
 from functools import cache
 from itertools import product
 from pathlib import Path
+
+import pytest
 
 from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.planes.routes import PROJECT_SERVED_NOW, record_route_planes, route_identity
@@ -19,8 +24,21 @@ ALLOWLIST_PATH = Path(__file__).with_name("plane_write_allowlist.txt")
 DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 SQL_WRITES = {"insert", "update", "delete", "add", "add_all", "merge", "bulk_save_objects"}
 SQL_SESSIONS = {"sqlalchemy.orm.Session", "sqlalchemy.orm.session.Session"}
+SQL_CONSTRUCTORS = {
+    f"sqlalchemy.{module}{operation}"
+    for module, operations in (
+        ("", ("insert", "update", "delete")),
+        ("dialects.postgresql.", ("insert",)),
+        ("dialects.sqlite.", ("insert",)),
+        ("dialects.mysql.", ("insert",)),
+    )
+    for operation in operations
+}
 SQL_TABLE = r"(?i)\b(?:(?:INSERT|MERGE)\s+INTO|UPDATE|DELETE\s+FROM)\s+[\"`\[]?(\w+)"
-CALL_LIMIT = "Unresolved-call checks only cover receivers named store or ending in _store."
+CALL_LIMIT = (
+    "Unresolved-call checks cover store/*_store receivers and resolved store declarations."
+)
+BASELINE = "Project writes use a reviewed baseline: add new triples and remove stale triples."
 
 
 def _words(value):
@@ -75,19 +93,11 @@ class WriteInventory:
         self.bindings = defaultdict(lambda: defaultdict(list))
         self.classes, self.resolving, self.tables = set(), set(), {}
         self.synthetic = {}
-        self.writers = dict(policy["functions"])
-        for store, spec in policy["stores"].items():
-            for tables, names in spec["methods"].items():
-                for method in _words(names):
-                    self.writers[store + "." + method] = (
-                        None
-                        if tables == "?"
-                        else (spec["tables"] if tables == "*" else tables).split()
-                    )
-        for name in ("canonical", "resolve", "calls", "direct_writes", "scopes", "store_tables"):
+        for name in ("canonical", "resolve", "calls", "direct_writes", "scopes", "effects"):
             setattr(self, name, cache(getattr(self, name)))
-        for store in policy["stores"]:
-            self.load(store.split(":")[0])
+        for stores in policy["implementations"].values():
+            for store in _words(stores):
+                self.load(store.split(":")[0])
 
     def load(self, module):
         """Index a local module on demand."""
@@ -129,6 +139,10 @@ class WriteInventory:
                         alias.name if alias.asname else alias.name.split(".")[0]
                     )
             elif isinstance(child, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                if isinstance(child, ast.AnnAssign):
+                    self.bindings[scope][ast.unparse(child.target)].append(
+                        _annotation(child.annotation)
+                    )
                 for target in child.targets if isinstance(child, ast.Assign) else [child.target]:
                     pairs = [(target, child.value)]
                     if isinstance(target, (ast.Tuple, ast.List)) and isinstance(
@@ -138,9 +152,17 @@ class WriteInventory:
                     for assigned, value in pairs:
                         self.bindings[scope][ast.unparse(assigned)].append(value)
             elif isinstance(child, (ast.For, ast.AsyncFor, ast.comprehension)):
-                self.bindings[scope][ast.unparse(child.target)].append(child.iter)
+                targets = (
+                    child.target.elts
+                    if isinstance(child.target, (ast.Tuple, ast.List))
+                    else [child.target]
+                )
+                for target in targets:
+                    self.bindings[scope][ast.unparse(target)].append(child.iter)
             elif isinstance(child, ast.arg) and child.annotation:
                 self.bindings[scope][child.arg].append(_annotation(child.annotation))
+            elif isinstance(child, ast.withitem) and child.optional_vars:
+                self.bindings[scope][ast.unparse(child.optional_vars)].append(child.context_expr)
 
     def canonical(self, name):
         """Follow imports and reexports to a qualified definition."""
@@ -204,17 +226,18 @@ class WriteInventory:
                 while parent in self.parents:
                     parent = self.parents[parent]
                     if parent in self.classes:
-                        return {parent}
+                        return set(_words(self.policy["implementations"].get(parent, parent)))
             current = scope
             while current:
                 result = self.values(self.bindings[current].get(expression.id, []), current)
                 if result:
-                    result = {self.policy["implementations"].get(item, item) for item in result}
-                    return (
-                        result
-                        if result - {"typing.Any", "typing_extensions.Any"}
-                        else result | set(self.policy["receivers"].get(expression.id, []))
-                    )
+                    result = {
+                        concrete
+                        for item in result
+                        for concrete in _words(self.policy["implementations"].get(item, item))
+                    }
+                    if result - {"typing.Any", "typing_extensions.Any"}:
+                        return result
                 current = self.parents.get(current)
             return set(self.policy["receivers"].get(expression.id, []))
         if isinstance(expression, ast.Attribute):
@@ -222,13 +245,23 @@ class WriteInventory:
             for receiver in {
                 ancestor
                 for value in self.resolve(expression.value, scope)
-                for ancestor in self.ancestors(value)
+                for ancestor in (
+                    {value}
+                    if value + "." + expression.attr in self.nodes
+                    else self.ancestors(value)
+                )
             }:
                 candidate = self.canonical(receiver + "." + expression.attr)
                 result.add(candidate)
+                if expression.attr == "__table__" and receiver in self.tables:
+                    result.add(receiver)
                 if receiver in self.classes:
                     for owner in (receiver, receiver + ".__init__"):
-                        for value in self.bindings[owner].get("self." + expression.attr, []):
+                        for value in self.bindings[owner].get(
+                            "self." + expression.attr, []
+                        ) + self.bindings[owner].get(expression.attr, []):
+                            if isinstance(value, str) and value in self.nodes:
+                                continue
                             fields |= self.resolve(value, owner)
                 if candidate in self.nodes:
                     definition = self.nodes[candidate]
@@ -257,10 +290,17 @@ class WriteInventory:
             for target in targets - self.classes:
                 result |= self.resolve(getattr(self.nodes.get(target), "returns", None), target)
                 result |= set(_words(self.policy["returns"].get(target, [])))
-            if ast.unparse(expression.func).split(".")[-1] in self.policy["type_preserving_calls"]:
+            for target in targets & self.classes:
+                method = target + ".__call__"
+                result |= self.resolve(getattr(self.nodes.get(method), "returns", None), method)
+            if (
+                targets & SQL_CONSTRUCTORS
+                or ast.unparse(expression.func).split(".")[-1]
+                in self.policy["type_preserving_calls"]
+            ):
                 result |= self.values(expression.args, scope)
                 if isinstance(expression.func, ast.Attribute):
-                    result |= self.resolve(expression.func.value, scope)
+                    result |= self.resolve(expression.func.value, scope) - SQL_SESSIONS
             return result
         if isinstance(expression, ast.Constant):
             return set()
@@ -281,16 +321,22 @@ class WriteInventory:
             for argument in [*node.args, *(item.value for item in node.keywords)]:
                 targets |= self.resolve(argument, scope) - self.classes
             edges |= targets & self.nodes.keys() - self.classes
-            if isinstance(node.func, ast.Attribute):
-                receiver = ast.unparse(node.func.value)
-                if (
-                    isinstance(node.func.value, (ast.Name, ast.Attribute))
-                    and (receiver.endswith("_store") or receiver == "store")
-                    and not any(target in self.nodes for target in self.resolve(node.func, scope))
+            for reference in [node.func, *node.args, *(item.value for item in node.keywords)]:
+                if not isinstance(reference, (ast.Name, ast.Attribute)):
+                    continue
+                receiver = (
+                    ast.unparse(reference.value) if isinstance(reference, ast.Attribute) else ""
+                )
+                resolved = self.resolve(reference, scope) & self.nodes.keys()
+                declarations = {
+                    target for target in resolved if self.store_declaration(target, receiver)
+                }
+                if ((receiver.endswith("_store") or receiver == "store") and not resolved) or (
+                    declarations and not resolved - declarations
                 ):
                     unresolved.add(
                         f"{scope} {self.files[scope].relative_to(ROOT)}:{node.lineno}: "
-                        f"{ast.unparse(node.func)}"
+                        f"{ast.unparse(reference)}"
                     )
         for module, registry in self.policy["dispatchers"].get(scope, []):
             self.load(module)
@@ -305,8 +351,23 @@ class WriteInventory:
                                 )
         return edges, unresolved
 
+    def store_declaration(self, target, receiver):
+        """A protocol or abstract store method needs a concrete implementation."""
+        parent = self.parents.get(target, "")
+        if parent not in self.classes or not (
+            parent.endswith("Store") or receiver == "store" or receiver.endswith("_store")
+        ):
+            return False
+        return bool(
+            self.values(self.nodes[parent].bases, self.parents[parent])
+            & {"typing.Protocol", "typing_extensions.Protocol"}
+        ) or any(
+            "abc.abstractmethod" in self.resolve(item, target)
+            for item in getattr(self.nodes[target], "decorator_list", [])
+        )
+
     def direct_writes(self, scope):
-        """Find SQL mutations and ORM row assignments outside mapped boundaries."""
+        """Find SQL mutations and ORM row assignments in an implementation."""
         tables, unresolved = set(), set()
         for node in _body(self.nodes[scope], session=True):
             expressions = []
@@ -317,16 +378,42 @@ class WriteInventory:
                     if name.startswith("sqlalchemy.")
                 }
                 operation = ast.unparse(node.func).rsplit(".", 1)
-                if operation[-1] in SQL_WRITES and (
-                    sql or operation[0] in {"session", "db_session"}
+                if sql & SQL_CONSTRUCTORS or (
+                    operation[-1] in SQL_WRITES
+                    and (
+                        any(name.rsplit(".", 1)[0] in SQL_SESSIONS for name in sql)
+                        or operation[0] in {"session", "db_session"}
+                    )
                 ):
                     expressions = node.args[:1]
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and operation[-1] in {"insert", "update", "delete"}
+                    and any(
+                        isinstance(part, ast.Attribute) and part.attr in {"query", "__table__"}
+                        for part in ast.walk(node.func.value)
+                    )
+                ):
+                    expressions = [node.func.value]
                 if any(name.endswith(".text") for name in sql):
                     for argument in node.args:
                         if isinstance(argument, ast.Constant):
                             tables.update(re.findall(SQL_TABLE, str(argument.value)))
+                if any(item.arg == "project_id" for item in node.keywords):
+                    models = self.resolve(node, scope) & self.tables.keys()
+                    tables.update(
+                        table + "[project_id]"
+                        for model in models
+                        if (table := self.tables[model]) + "[project_id]" in self.owners
+                    )
             elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
                 expressions = [node.value]
+                if node.attr == "project_id":
+                    tables.update(
+                        table + "[project_id]"
+                        for model in self.resolve(node.value, scope) & self.tables.keys()
+                        if (table := self.tables[model]) + "[project_id]" in self.owners
+                    )
             if expressions:
                 models = self.values(expressions, scope) & self.tables.keys()
                 tables.update(self.tables[model] for model in models)
@@ -343,7 +430,7 @@ class WriteInventory:
             for table, prefixes in self.policy["project_scopes"].items()
             if scope.startswith(tuple(prefixes))
         }
-        if scope not in self.nodes or scope in self.writers:
+        if scope not in self.nodes:
             return tables
         for node in _body(self.nodes[scope], session=True):
             if not isinstance(node, ast.Call):
@@ -355,20 +442,21 @@ class WriteInventory:
             for target in self.resolve(node.func, scope):
                 tables.update(_words(self.policy["scope_functions"].get(target, [])))
                 if project_argument:
-                    effects = self.writers.get(target) or [self.tables.get(target)]
+                    effects = self.effects(target) | {self.tables.get(target)}
                     tables.update(table for table in effects if self.owners.get(table) == "scoped")
         return tables
 
-    def store_tables(self, store):
-        """Derive store risk from its model writes and the ownership list."""
-        if store in self.policy["stores"]:
-            return set(self.policy["stores"][store]["tables"].split())
-        if store not in self.classes or not store.endswith("Store"):
-            return None
-        module = store.split(":")[0] + ":"
-        return set().union(
-            *(self.direct_writes(name)[0] for name in tuple(self.nodes) if name.startswith(module))
-        )
+    def effects(self, scope):
+        """Derive tables through implementation calls and transaction callbacks."""
+        tables, pending, visited = set(), [scope], set()
+        while pending:
+            target = pending.pop()
+            if target in visited or target not in self.nodes:
+                continue
+            visited.add(target)
+            tables.update(self.direct_writes(target)[0])
+            pending.extend(self.calls(target)[0] - visited)
+        return tables
 
     def owner(self, table, chain, project_scope=()):
         """Prefer fixed session namespaces; otherwise classify project scope."""
@@ -395,7 +483,7 @@ class WriteInventory:
         return f"{entry}\n  {' -> '.join(chain)}\n  {location}: table={table} owner={owner}"
 
     def inventory(self, entries):
-        """Ratchet qualified writes for each session caller."""
+        """Collect implementation writes for each session caller."""
         found, diagnostics, unresolved = set(), {}, set()
         for entry, endpoint in sorted(entries):
             queue, visited = deque([(endpoint, (endpoint,))]), set()
@@ -411,21 +499,8 @@ class WriteInventory:
                 if scope not in self.nodes:
                     unresolved.add(f"{entry}: unresolved entry {scope}")
                     continue
-                mapped = scope in self.writers and self.writers[scope] is not None
-                if mapped:
-                    tables = self.writers[scope]
-                else:
-                    store = self.parents.get(scope, "")
-                    footprint = self.store_tables(store)
-                    if footprint is not None and scope not in self.writers:
-                        if any(self.owner(table, (store,)) != "session" for table in footprint):
-                            unresolved.add(
-                                f"{entry}: unmapped project-capable store method {scope}; "
-                                + f"edit {POLICY_PATH.relative_to(ROOT)}"
-                            )
-                        continue
-                    tables, unknown = self.direct_writes(scope)
-                    unresolved |= {f"{entry}: {item}" for item in unknown}
+                tables, unknown = self.direct_writes(scope)
+                unresolved |= {f"{entry}: {item}" for item in unknown}
                 for table in tables:
                     owner = self.owner(table, chain, project_scope)
                     if owner == "unresolved":
@@ -435,15 +510,35 @@ class WriteInventory:
                         triple = (entry, scope, table)
                         found.add(triple)
                         diagnostics[triple] = self.describe(entry, chain, table)
-                if mapped:
-                    for target in self.policy["callbacks"].get(scope, []):
-                        queue.append((target, (*chain, target)))
-                    continue
                 edges, unknown = self.calls(scope)
                 unresolved |= {f"{entry}: {item}" for item in unknown}
                 for target in sorted(edges):
                     queue.append((target, (*chain, target)))
         return found, diagnostics, unresolved
+
+    def check(self, entries, allowed):
+        """Require explicit review of new writes and removal of stale exceptions."""
+        actual, diagnostics, unresolved = self.inventory(entries)
+        assert not unresolved, (
+            BASELINE
+            + "\n"
+            + CALL_LIMIT
+            + "\nUnresolved writes/calls:\n"
+            + "\n".join(sorted(unresolved))
+        )
+        assert actual == allowed, "\n".join(
+            [
+                BASELINE,
+                CALL_LIMIT,
+                "New session-plane project writes:",
+                *(diagnostics[item] for item in sorted(actual - allowed)),
+                "Stale allowlist entries (remove them):",
+                *(
+                    self.describe(entry, (site,), table)
+                    for entry, site, table in sorted(allowed - actual)
+                ),
+            ]
+        )
 
 
 def test_model_ownership_rejects_unknown_tables():
@@ -453,6 +548,51 @@ def test_model_ownership_rejects_unknown_tables():
     assert inventory.owner("projects", chain) == "project"
     assert inventory.owner("omnigent_conversation_metadata", chain) == "session"
     assert inventory.owner("unregistered_records", chain) == "unresolved"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "body", "message"),
+    [
+        (
+            "added",
+            "database.add(SqlProject()); database.add(SqlProjectIdentity())",
+            "New session-plane",
+        ),
+        ("removed", "pass", "Stale allowlist"),
+        ("protocol", "...", "Unresolved writes/calls"),
+        ("alias", "database.execute(pg_insert(SqlProject))", "New session-plane"),
+    ],
+    ids=["added", "removed", "protocol", "alias"],
+)
+def test_implementation_effects(mutation, body, message):
+    module = "omnigent.ownership_fixture"
+    policy = json.loads(POLICY_PATH.read_text())
+    for key in ("implementations", "receivers", "callbacks"):
+        policy[key] = {}
+    if mutation != "protocol":
+        policy["implementations"][module + ":ProjectRepository"] = module + ":ConcreteStore"
+    source = f"""
+from typing import Protocol
+from sqlalchemy.orm import Session as Database
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from omnigent.db.db_models import SqlProject, SqlProjectIdentity
+class ProjectRepository(Protocol):
+    def write(self): ...
+class ConcreteStore(ProjectRepository):
+    def write(self):
+        def transaction(database: Database):
+            {body}
+        run_transaction(transaction)
+def route(store: ProjectRepository):
+    run_in_thread(store.write)
+"""
+    inventory = WriteInventory(policy)
+    inventory._index(ast.parse(source), module, "", ROOT / "ownership_fixture.py")
+    allowed = {(module + ":route", module + ":ConcreteStore.write.transaction", "projects")}
+    if mutation not in {"added", "removed"}:
+        allowed = set()
+    with pytest.raises(AssertionError, match=message):
+        inventory.check({(module + ":route", module + ":route")}, allowed)
 
 
 def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
@@ -484,24 +624,9 @@ def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
         inventory.load("omnigent.server.app")
         startup, _ = inventory.calls("omnigent.server.app:create_app._lifespan")
         entries.update((f"worker/hook [{identity}]", identity) for identity in startup)
-        actual, diagnostics, unresolved = inventory.inventory(entries)
         allowed = {
             tuple(line.split(" | "))
             for line in ALLOWLIST_PATH.read_text().splitlines()
             if line and not line.startswith("#")
         }
-        assert not unresolved, (
-            CALL_LIMIT + "\nUnresolved writes/calls:\n" + "\n".join(sorted(unresolved))
-        )
-        assert actual == allowed, "\n".join(
-            [
-                CALL_LIMIT,
-                "New session-plane project writes:",
-                *(diagnostics[item] for item in sorted(actual - allowed)),
-                "Stale allowlist entries (remove them):",
-                *(
-                    inventory.describe(entry, (site,), table)
-                    for entry, site, table in sorted(allowed - actual)
-                ),
-            ]
-        )
+        inventory.check(entries, allowed)
