@@ -888,6 +888,9 @@ describe("UserBubble messages from another session", () => {
     const origin = screen.getByTestId("message-origin");
     expect(origin.textContent).toBe("From@Casual greeting");
     expect(screen.getByTestId("mention-pill")).toHaveAttribute("href", "/c/s_src");
+    // A long sender title truncates inside the bubble instead of widening the transcript.
+    expect(screen.getByTestId("mention-pill")).toHaveClass("min-w-0");
+    expect(screen.getByText("@Casual greeting")).toHaveClass("truncate");
     expect(screen.queryByText(/Message from session/)).not.toBeInTheDocument();
     expect(screen.getByText("hi there")).toBeInTheDocument();
     // Served from cache: no session fetch.
@@ -1001,12 +1004,17 @@ describe("UserBubble messages from another session", () => {
     renderOriginBubble(client, "[Message from session s_src]\n\nVerdict: approve\nDetails follow");
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
     expect(screen.getByTestId("message-origin").textContent).toBe("From@Reviewer");
+    // Beside the preview the sender keeps its width up to a cap, like the collapsed To row.
+    expect(screen.getByTestId("message-origin")).toHaveClass("min-w-0", "max-w-64", "shrink-0");
+    expect(screen.getByTestId("message-origin")).not.toHaveClass("shrink");
     expect(screen.getByTestId("expand-session-message").textContent).toBe("Verdict: approve");
     expect(screen.queryByTestId("user-message-content")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("expand-session-message"));
     expect(screen.queryByTestId("collapsed-session-message")).not.toBeInTheDocument();
     expect(screen.getByTestId("user-message-content").textContent).toContain("Details follow");
+    expect(screen.getByTestId("message-origin")).toHaveClass("min-w-0", "shrink");
+    expect(screen.getByTestId("message-origin")).not.toHaveClass("max-w-64");
 
     fireEvent.click(screen.getByTestId("collapse-session-message"));
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();

@@ -571,7 +571,7 @@ class MacChrome {
   }
 
   /**
-   * Relaunch Chrome in a window on the shared profile at `startUrl` (https), so the
+   * Relaunch Chrome in a window on the shared profile at `startUrl` (http or https), so the
    * user can sign in, including with passkeys a headless Chrome can't show. When
    * the window's last page closes, Chrome stops; the next `ensure()` is headless.
    */
@@ -582,8 +582,8 @@ class MacChrome {
     } catch {
       url = null;
     }
-    if (url?.protocol !== "https:") {
-      throw new MacChromeError("invalid_url", "A sign-in window opens an https page");
+    if (url?.protocol !== "https:" && url?.protocol !== "http:") {
+      throw new MacChromeError("invalid_url", "A sign-in window opens an http(s) page");
     }
     // Set before the stop, so an ensure() queued behind it is refused rather than given the window.
     const signIn = { url: url.href };

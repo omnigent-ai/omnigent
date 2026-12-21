@@ -95,6 +95,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -159,6 +160,7 @@ class _Board:
         db_uri: str,
         *,
         session_owner: Callable[[Conversation], str | None] | None = None,
+        permission_store: PermissionStore | None = None,
         ticket_numbers_ready: Callable[[], bool] | None = None,
     ) -> None:
         self.db_uri = db_uri
@@ -172,6 +174,7 @@ class _Board:
             enabled_for=self._enabled,
             access_provider=SqlProjectShareProvider(db_uri),
             conversation_store=self.conversations,
+            permission_store=permission_store,
             project_store=SqlAlchemyProjectStore(db_uri),
             session_owner=session_owner or (lambda session: self.owners.get(session.id, OWNER)),
             ticket_numbers_ready=ticket_numbers_ready,

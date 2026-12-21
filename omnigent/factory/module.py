@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -41,9 +42,13 @@ from omnigent.factory.stages import (
     stage_settings_fingerprint,
 )
 from omnigent.factory.work_rules import (
+    MAX_APPROVALS,
+    OWNER_CONFIRMATION_KEY,
+    WORK_RULES_MAX_KINDS,
+    TicketKindChange,
     WorkRules,
-    default_work_rules,
     project_work_rules,
+    software_template,
     work_rules_fingerprint,
 )
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -92,7 +97,7 @@ class FactorySettingsChange(BaseModel):
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
-    work_rules: WorkRules | None = None
+    work_rules: WorkRules | TicketKindChange | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -130,13 +135,18 @@ def settings_view(
         "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
-    if isinstance(rules, WorkRules):
-        defaults = rules if rules.format == 1 else default_work_rules()
-        view["approval_defaults"] = [rule.model_dump() for rule in defaults.approval_rules()]
+    if caller.is_owner and isinstance(rules, WorkRules):
+        view["approval_limits"] = {
+            "ordinary": MAX_APPROVALS,
+            "confirmation_key": OWNER_CONFIRMATION_KEY,
+        }
+        view["software_template"] = software_template().document()
     if error := rules.error:
         view["work_rules_error"] = error
-    if caller.is_owner:
+    if caller.is_owner or caller.level >= LEVEL_MANAGE:
+        view["kind_limit_reached"] = len(rules.kinds) >= WORK_RULES_MAX_KINDS
         view["work_rules_fingerprint"] = work_rules_fingerprint(settings)
+    if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
         home_space_id = settings.get(HOME_SPACE_SETTING)
         view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
@@ -200,7 +210,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def get_factory_settings(
         request: Request, response: Response, caller: reader
     ) -> dict[str, Any]:
-        """The project's Factory settings with a work rules ETag for the owner."""
+        """The project's Factory settings with a work rules ETag for kind editors."""
         factory = factory_for(request, caller.project.user_id)
         settings = await asyncio.to_thread(_settings_response, factory, caller.project, caller)
         if fingerprint := settings.get("work_rules_fingerprint"):
@@ -317,12 +327,20 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
-        home space or work rules (owner), in person. If-Match checks the work rules ETag."""
+        """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
+        if isinstance(body.work_rules, TicketKindChange):
+            changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
+
+        def check_manager(project: Project, session: Session) -> None:
+            if factory.project_level(project, caller.user_id, session=session) != LEVEL_MANAGE:
+                raise OmnigentError(
+                    "Manager access required to edit kinds", code=ErrorCode.FORBIDDEN
+                )
+
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
@@ -330,6 +348,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             actor_level=caller.level,
             changes=changes,
             expected_config=request.headers.get("if-match"),
+            authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
         )
         if project is None:
             raise not_found()
