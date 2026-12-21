@@ -1,5 +1,5 @@
 import { queryOptions, useQuery } from "@tanstack/react-query";
-import { useProjects } from "@/hooks/useConversations";
+import { useProjects, useProjectNameResolution } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
@@ -11,6 +11,7 @@ import {
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
@@ -118,10 +119,11 @@ export function useFactoryProject(projectName: string): {
   const serverInfo = useServerInfo();
   const ownerFeatureOn = isFeatureEnabled(serverInfo, "factory");
   const projects = useProjects({ enabled: featureOn });
+  const namedProject = useProjectNameResolution(projectName, projects.data);
   const ownProject = featureOn
-    ? projects.data?.find((project) =>
-        requestedId ? project.id === requestedId : project.name === projectName,
-      )
+    ? requestedId
+      ? projects.data?.find((project) => project.id === requestedId)
+      : namedProject
     : undefined;
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared =
@@ -144,8 +146,7 @@ export function useFactoryProject(projectName: string): {
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
-  const denied =
-    settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
+  const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,

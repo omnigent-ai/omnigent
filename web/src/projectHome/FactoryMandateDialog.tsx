@@ -29,35 +29,22 @@ import {
 } from "@/lib/factoryApi";
 import { teamAccess } from "./FactoryTeamDialog";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { relativeTime } from "@/lib/relativeTime";
 import { TextLineDiff } from "./TextLineDiff";
 import { readFactorySettings } from "./useFactoryProject";
+import {
+  MANDATE_MAX_BYTES,
+  MANDATE_PREVIEW_CLASS,
+  mandateBytes,
+  mandateTooLarge,
+  sameMandate,
+} from "./mandateText";
 
-/** Most UTF-8 bytes a mandate may hold; mirrors `PROJECT_MANDATE_MAX_BYTES` on the server. */
-export const MANDATE_MAX_BYTES = 32_000;
-/** Most characters a mandate may take once stored as JSON; mirrors `PROJECT_MANDATE_MAX_STORED`. */
-export const MANDATE_MAX_STORED = 40_000;
+export { MANDATE_MAX_BYTES, MANDATE_MAX_STORED } from "./mandateText";
+
 /** Past this size every session's instructions grow noticeably, so the dialog says so. */
 const MANDATE_LARGE_BYTES = 16_000;
-
-const encoder = new TextEncoder();
-const SHORT_ESCAPES = new Set(['"', "\\", "\n", "\r", "\t", "\b", "\f"]);
-
-/** The mandate's length as the server stores it: JSON with everything but printable ASCII escaped. */
-function storedLength(text: string): number {
-  let length = 2;
-  for (const character of text) {
-    const code = character.codePointAt(0) ?? 0;
-    if (SHORT_ESCAPES.has(character)) length += 2;
-    else if (code >= 0x20 && code <= 0x7e) length += 1;
-    else length += code > 0xffff ? 12 : 6;
-  }
-  return length;
-}
-
-// Document-scale headings for a long mandate: distinct from body text, but sized for a dialog.
-const MANDATE_PREVIEW_CLASS =
-  "text-sm [&_[data-streamdown=heading-1]]:text-lg [&_[data-streamdown=heading-2]]:text-base [&_[data-streamdown=heading-3]]:text-sm [&_[data-streamdown^=heading]]:mt-5 [&_[data-streamdown^=heading]]:mb-1.5";
 
 /** The mandate as first read, whether the caller may change it, and if proposals exist. */
 interface LoadedMandate {
@@ -106,6 +93,8 @@ export function FactoryMandateDialog({
     queryFn: () => listMandateProposals(projectId),
     enabled: loaded?.betaAvailable === true,
     staleTime: 0,
+    // Like the menu's count, which shares this query: a lasting refusal isn't retried.
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   // Proposals show only with beta on, never from a cache an earlier visit filled, and not at
   // all on a server without their routes, which answers with a generic unmatched route.
@@ -194,10 +183,6 @@ export function FactoryMandateDialog({
   );
 }
 
-function withoutTrailingNewlines(text: string): string {
-  return text.replace(/\n+$/, "");
-}
-
 /** When an agent proposed it, e.g. "Proposed 5m ago". */
 function proposedWhen(proposal: MandateProposal): string {
   const when = relativeTime(proposal.updated_at * 1000);
@@ -243,10 +228,8 @@ function MandateForm({
   const [accepted, setAccepted] = useState(false);
   // Editors open on Write, as the app's other Markdown editors do; others read it rendered.
   const [mode, setMode] = useState<"write" | "preview">(canEdit ? "write" : "preview");
-  const bytes = encoder.encode(draft).length;
-  // Non-ASCII text can fit the byte limit yet escape past the stored one.
-  const tooLongToStore = storedLength(draft) > MANDATE_MAX_STORED;
-  const tooLarge = bytes > MANDATE_MAX_BYTES || tooLongToStore;
+  const bytes = mandateBytes(draft);
+  const tooLarge = mandateTooLarge(draft);
   const large = !tooLarge && bytes > MANDATE_LARGE_BYTES;
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -276,8 +259,7 @@ function MandateForm({
           {proposals.map((proposal) => {
             const hidden = countHiddenCharacters(proposal.text);
             const stale = outdated.has(proposal.id);
-            const unchanged =
-              withoutTrailingNewlines(proposal.text) === withoutTrailingNewlines(baseline);
+            const unchanged = sameMandate(proposal.text, baseline);
             return (
               <div
                 key={proposal.id}
@@ -416,7 +398,7 @@ function MandateForm({
           data-testid="factory-mandate-size"
         >
           {bytes.toLocaleString()} / {MANDATE_MAX_BYTES.toLocaleString()} bytes
-          {tooLongToStore &&
+          {tooLarge &&
             bytes <= MANDATE_MAX_BYTES &&
             " · Too long to store: non-ASCII text takes more room. Shorten it to save."}
           {large &&

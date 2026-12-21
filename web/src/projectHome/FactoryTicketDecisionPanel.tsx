@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession } from "./FactoryTicketRoles";
 import {
@@ -24,6 +25,7 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
+const NO_PULL_REQUESTS: LoadedTicketPullRequests = { urls: [], complete: false };
 /** The server keeps at most this many code points of a question (`ASK_QUESTION_MAX_CHARS`). */
 const STORED_QUESTION_LIMIT = 500;
 
@@ -41,24 +43,29 @@ function FoldedQuestion({
   stored,
   whole,
   cut,
+  reachesStoredEnd = true,
   render,
 }: {
   stored: string;
   whole: string | null;
   /** Whether the server's copy reached its limit, so the question may continue. */
   cut: boolean;
-  render: (text: string) => ReactNode;
+  /** Whether the shown stem kept the stored copy's final line. */
+  reachesStoredEnd?: boolean;
+  render: (text: string, incompleteAt: number | undefined) => ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
   const more = whole !== null ? whole !== stored : cut;
   const shown =
     expanded && whole !== null ? whole : more && !expanded && stored ? `${stored}…` : stored;
+  const incompleteAt =
+    cut && reachesStoredEnd && !(expanded && whole !== null) ? stored.length : undefined;
   return (
     <div className="flex flex-col items-start gap-1">
       {/* Remounts on each toggle, so the longer text doesn't linger after Show less. */}
       <div id={contentId} key={expanded ? "whole" : "stored"} className="w-full min-w-0">
-        {render(shown)}
+        {render(shown, incompleteAt)}
         {expanded && whole === null && (
           <p className="mt-1 text-xs text-muted-foreground">
             The rest of this question hasn’t loaded here. See the full ask below.
@@ -102,6 +109,36 @@ function SeeFullAsk({
   );
 }
 
+/** The highlighted card for something the ticket needs from a person, titled by its need. */
+export function TicketAttentionCard({
+  title,
+  testId,
+  className,
+  children,
+}: {
+  title: string;
+  testId?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      aria-label={title}
+      data-testid={testId}
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10",
+        className,
+      )}
+    >
+      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
+        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
+        {title}
+      </p>
+      {children}
+    </section>
+  );
+}
+
 function askerName(
   ask: TicketAsk,
   identities: IdentityPage | undefined,
@@ -123,8 +160,10 @@ export function FactoryTicketDecision({
   onReply,
   askText = null,
   onShowAsk,
+  linkedPullRequests = NO_PULL_REQUESTS,
 }: {
   ask: TicketAsk;
+  linkedPullRequests?: LoadedTicketPullRequests;
   viewerId: string | null;
   identities: IdentityPage | undefined;
   /** Whether the viewer may comment, which is how an answer is posted. */
@@ -157,7 +196,7 @@ export function FactoryTicketDecision({
       <section
         aria-label={title}
         data-testid="factory-ticket-waiting"
-        className="flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3"
+        className="flex flex-col gap-3 rounded-lg border border-brand-accent/25 bg-brand-accent/[0.03] p-3 dark:bg-brand-accent/5"
       >
         <p className="flex items-start gap-2 text-sm font-semibold">
           <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -169,7 +208,11 @@ export function FactoryTicketDecision({
             stored={question}
             whole={askText}
             cut={cut}
-            render={(text) => <p className="text-sm whitespace-pre-wrap">{text}</p>}
+            render={(text, incompleteAt) => (
+              <TicketMarkdown linkedPullRequests={linkedPullRequests} incompleteAt={incompleteAt}>
+                {text}
+              </TicketMarkdown>
+            )}
           />
         )}
         {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
@@ -201,15 +244,7 @@ export function FactoryTicketDecision({
           options.length > 0 ? choiceLines(question) : [],
         );
   return (
-    <section
-      aria-label={title}
-      data-testid="factory-ticket-decision"
-      className="flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10"
-    >
-      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
-        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-        {title}
-      </p>
+    <TicketAttentionCard title={title} testId="factory-ticket-decision">
       <p className="text-xs text-muted-foreground">
         {asker && `From ${asker}`}
         {forWhom && `${asker ? ", for" : "For"} ${forWhom}`}
@@ -226,9 +261,14 @@ export function FactoryTicketDecision({
         stored={stem}
         whole={wholeStem}
         cut={cut}
-        render={(text) =>
+        reachesStoredEnd={stem.split("\n").at(-1)?.trim() === question.split("\n").at(-1)?.trim()}
+        render={(text, incompleteAt) =>
           text ? (
-            <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
+            <TicketMarkdown
+              linkedPullRequests={linkedPullRequests}
+              incompleteAt={incompleteAt}
+              className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"
+            >
               {text}
             </TicketMarkdown>
           ) : (
@@ -297,7 +337,7 @@ export function FactoryTicketDecision({
           className="h-auto self-start px-0 text-muted-foreground hover:text-foreground"
           onClick={onReply}
         >
-          {options.length > 0 ? "Or reply in your own words" : "Reply in your own words"}
+          {options.length > 0 ? "Or reply in your own words" : "Reply"}
         </Button>
       )}
       {seeFullAsk}
@@ -311,6 +351,6 @@ export function FactoryTicketDecision({
           {writeErrorMessage(answer.error)}
         </p>
       )}
-    </section>
+    </TicketAttentionCard>
   );
 }

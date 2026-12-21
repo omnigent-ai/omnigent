@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from omnigent.entities import Conversation, ScheduledTask
+from omnigent.entities import Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
@@ -19,6 +19,20 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     """Wire lazy session-side capabilities; registration opens no store and runs no query."""
     # Scheduling runs on the session plane.
     runtime.slack_manager_tasks = lambda: getattr(state, "scheduled_task_store", None)
+
+    def history_purged() -> bool:
+        """Whether a persistent scheduler was configured and started here.
+
+        It may not be purging at this moment, but a deleted task's history stays stored
+        until a later pass, here or on another replica, purges it; it's never lost.
+        """
+        from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+        return isinstance(
+            getattr(state, "scheduled_task_scheduler", None), PersistentTaskScheduler
+        )
+
+    runtime.slack_manager_history_purged = history_purged
     runtime.slack_manager_permissions = state.permission_store
 
     def manager_session_problem(
@@ -64,9 +78,7 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
 
     runtime.slack_manager_check_host = check_manager_host
 
-    def create_manager_session(
-        task: ScheduledTask, labels: dict[str, str]
-    ) -> PreparedManagerSession:
+    def create_manager_session(task: ScheduledTask, project: Project) -> PreparedManagerSession:
         from omnigent.server.scheduled.fire import _discard_session
 
         deps = manager_session_deps()
@@ -78,7 +90,7 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
         if loop is None or not loop.is_running() or loop is caller_loop:
             raise RuntimeError("Manager preparation requires a worker and the server loop")
         conv = asyncio.run_coroutine_threadsafe(
-            prepare_private_manager_session(deps, task, labels), loop
+            prepare_private_manager_session(deps, task, project), loop
         ).result()
 
         def discard() -> None:
@@ -87,6 +99,22 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
         return PreparedManagerSession(conv.id, discard, host_id=conv.host_id)
 
     runtime.slack_manager_create_session = create_manager_session
+
+    def teardown_manager_sandbox(task: ScheduledTask) -> None:
+        """Terminate a watcher's sandbox from a worker thread, on the server loop."""
+        from omnigent.server.scheduled.fire import terminate_watcher_sandbox
+
+        deps = manager_session_deps()
+        loop = runtime.slack_manager_loop
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            caller_loop = None
+        if loop is None or not loop.is_running() or loop is caller_loop:
+            raise RuntimeError("Manager cleanup requires a worker and the server loop")
+        asyncio.run_coroutine_threadsafe(terminate_watcher_sandbox(deps, task), loop).result()
+
+    runtime.slack_manager_teardown = teardown_manager_sandbox
 
 
 async def check_private_manager_host(
@@ -120,10 +148,8 @@ async def check_private_manager_host(
     # Check the Lead even when keeping a valid pin: preparation cannot safely
     # attach a sandbox continuation, and must not disturb the working manager.
     if lead_host is not None and lead_host.sandbox_provider is not None:
-        raise OmnigentError(
-            "The Slack manager can't run yet when the Lead runs in a managed sandbox",
-            code=ErrorCode.CONFLICT,
-        )
+        # The marked watcher's first fire provisions a sandbox for this Lead.
+        return ManagerPlacement(execution_target="managed_sandbox")
     if execution_target == "managed_sandbox":
         raise OmnigentError(
             "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
@@ -156,7 +182,7 @@ async def check_private_manager_host(
             ) from error
         raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
     if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
-        return ManagerPlacement(host_id=host_id)
+        return ManagerPlacement(host_id=host_id, configured_harnesses=host.configured_harnesses)
     if _deployment_is_sharded() and host_is_live(host):
         raise WrongReplicaError("The Lead's host is connected to another replica", host_id=host_id)
     raise OmnigentError(
@@ -165,25 +191,32 @@ async def check_private_manager_host(
 
 
 async def prepare_private_manager_session(
-    deps: FireDeps, task: ScheduledTask, labels: dict[str, str]
+    deps: FireDeps, task: ScheduledTask, project: Project
 ) -> Conversation:
     """Prepare an owner-only continuation for trusted Factory wiring, ignoring public defaults."""
     from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
     from omnigent.server.scheduled import fire as _fire
 
-    if factory_target(task.prompt) is None or task.session_mode != "continue":
+    target = factory_target(task.prompt)
+    if target is None or target[0] != project.id or task.session_mode != "continue":
         raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
     if task.execution_target == "connected_host" and task.host_id is None:
         raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
     try:
         task = await _fire._resolve_effective_task(deps, task)
-        problem = await _fire._validate_fire_session_inputs(
+        agent = await _fire._validate_fire_session_inputs(
             deps, task, validate_workspace=task.execution_target == "connected_host"
         )
-        if problem is not None:
-            raise OmnigentError(problem[0], code=problem[1])
+        if isinstance(agent, tuple):
+            raise OmnigentError(agent[0], code=agent[1])
         conv = await _fire._create_session(
-            deps, task, labels={**_fire._session_labels(task), **labels}, workflow=None
+            deps,
+            task,
+            labels=_fire._session_labels(task),
+            workflow=None,
+            manager_project=project,
+            manager_project_active=True,
+            agent=agent,
         )
     except _fire._CannotLaunchScheduledFire as error:
         if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
