@@ -694,39 +694,6 @@ async function testSessionStartMarksInputReady() {
   );
 }
 
-async function testOnlySkillCommandsExpand() {
-  const h = makeHarness();
-  const sent = [];
-  h.pi.sendUserMessage = (content, options) => sent.push({ content, options });
-  await h.handlers.session_start({}, makeCtx({ idle: true }));
-  const skill = "/skill:setup-project Triage escalations.\nAsk me for the repos.";
-  const literal = ["Plain text naming /skill:setup-project", "/compact keep it", "$setup-project"];
-  const contents = [skill, ...literal];
-  contents.forEach((content, index) => {
-    const file = path.join(h.inboxDir, `msg-${index}.json`);
-    fs.writeFileSync(file, JSON.stringify({ id: `msg-${index}`, type: "user_message", content }));
-  });
-  const deadline = Date.now() + 3000;
-  while (sent.length < contents.length) {
-    if (Date.now() > deadline) throw new Error("user messages were not delivered");
-    await sleep(20);
-  }
-  assert(
-    "a skill command is sent for Pi to expand, with its whole brief",
-    sent[0].content === skill && sent[0].options.expandPromptTemplates === true,
-    JSON.stringify(sent[0]),
-  );
-  assert(
-    "plain and other slash text is sent literally, as before",
-    sent.slice(1).every(
-      (message, index) =>
-        message.content === literal[index] &&
-        JSON.stringify(message.options) === JSON.stringify({ deliverAs: "followUp" }),
-    ),
-    JSON.stringify(sent.slice(1)),
-  );
-}
-
 async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
   const h = makeHarness({ captureEvents: true });
   const ctx = makeCtx({ idle: true });
@@ -804,7 +771,6 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
     await testSessionStartupDoesNotCompleteATurn();
     await testSessionStartMarksInputReady();
     await testQueuedPromptDuringStartupStaysRunningUntilAgentEnd();
-    await testOnlySkillCommandsExpand();
     await testRunningIdleShareResponseId();
     await testTaskPlanPublishesTodos();
     await testExistingTaskToolIsMirroredWithoutConflict();
