@@ -1012,17 +1012,22 @@ def test_resolve_cli_binary_windows_bare_name_never_shadows_a_later_dir(monkeypa
     assert _platform.resolve_cli_binary("codex") == str(late_dir / "codex.cmd")
 
 
-def test_resolve_cli_binary_windows_fallback_prefers_explicit_extension(monkeypatch, tmp_path):
-    """A configured ``claude.exe`` resolves to itself, not to a ``claude.exe.EXE`` beside it."""
+@pytest.mark.parametrize("pathext", [".COM;.EXE;.BAT;.CMD", ".COM;.EXE.;."])
+def test_resolve_cli_binary_windows_fallback_prefers_explicit_extension(
+    monkeypatch, tmp_path, pathext
+):
+    """A configured ``claude.exe`` resolves to itself, not to a ``claude.exe.EXE`` beside it.
+    Trailing dots in ``PATHEXT`` are ignored, and a lone ``.`` admits no extensionless shim."""
     installed = tmp_path / "claude.exe"
-    for path in (installed, tmp_path / "claude.exe.EXE"):
+    for path in (installed, tmp_path / "claude.exe.EXE", tmp_path / "codex"):
         path.write_text("")
         path.chmod(0o755)
-    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    monkeypatch.setenv("PATHEXT", pathext)
     monkeypatch.setattr(_platform, "IS_WINDOWS", True)
     monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
     assert _platform.resolve_cli_binary("claude.exe") == str(installed)
+    assert _platform.resolve_cli_binary("codex") is None
 
 
 @pytest.mark.parametrize("windows", [True, False])

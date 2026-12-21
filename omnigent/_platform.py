@@ -88,7 +88,9 @@ def _fallback_candidate_names(name: str) -> list[str]:
         return [name]
     # PATHEXT is ``;``-delimited on Windows; ``or`` also covers an empty value.
     pathext = os.environ.get("PATHEXT") or _WINDOWS_DEFAULT_PATHEXT
-    extensions = [ext for ext in pathext.split(";") if ext]
+    # Like ``shutil.which``, drop trailing dots (``.EXE.``); a lone ``.`` is
+    # dropped too, so it can't make extensionless shims match.
+    extensions = [ext.rstrip(".") for ext in pathext.split(";") if ext.rstrip(".")]
     names = [name + ext for ext in extensions]
     if any(name.upper().endswith(ext.upper()) for ext in extensions):
         names.insert(0, name)
