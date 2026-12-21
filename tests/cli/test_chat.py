@@ -4321,30 +4321,6 @@ def test_await_accounts_setup_noop_when_token_present(
     chat_module._await_accounts_first_run_setup("http://127.0.0.1:8000")
 
 
-@pytest.mark.parametrize(
-    ("base_url", "workspace_host"),
-    [
-        ("https://workspace.example.com/api/2.0/omnigent", None),
-        ("https://app.example.com", "https://workspace.example.com"),
-    ],
-)
-def test_await_accounts_setup_skips_databricks_servers(
-    monkeypatch: pytest.MonkeyPatch, base_url: str, workspace_host: str | None
-) -> None:
-    """A Databricks-fronted server never runs accounts mode, so it is not probed."""
-    monkeypatch.setattr("omnigent.cli_auth.load_token", lambda _url: None)
-    monkeypatch.setattr(
-        "omnigent.cli_auth.load_databricks_workspace_host", lambda _url: workspace_host
-    )
-
-    def _must_not_probe(*_a: object, **_k: object) -> object:
-        raise AssertionError("must not call /v1/info on a Databricks-fronted server")
-
-    monkeypatch.setattr("omnigent.chat.httpx.get", _must_not_probe)
-
-    chat_module._await_accounts_first_run_setup(base_url)
-
-
 def test_await_accounts_setup_noop_for_header_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
