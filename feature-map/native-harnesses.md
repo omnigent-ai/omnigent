@@ -801,15 +801,15 @@ Cross-harness journeys:
   it, Omnigent delivers a web message, another session's `sys_session_message`,
   a message during a running turn, or a web effort change. The delivered input
   reaches Claude without the person's text, and the text is back in the box as
-  left, including shell mode, collapsed pastes and drafts longer than the box
-  shows. Omnigent waits for a pause in the typing, for at most 15 seconds,
-  then sets the draft aside with Claude Code's own stash, which returns it
-  after the submit. A settings change waits only as long as its request
-  allows, and is refused with nothing typed if the typing goes on. When the
-  stash already holds another draft, the message waits, with a notice in Chat,
-  until the person sends or clears the draft. The tests need Claude Code and
-  tmux. Manually, type a sentence in the terminal without sending it, send a
-  Chat message, and check that the sentence is still in the input box.
+  left, including shell mode and collapsed pastes. Omnigent waits for a pause
+  in the typing, for at most 15 seconds, then sets the draft aside with Claude
+  Code's own stash, which returns it after the submit. A settings change waits
+  only as long as its request allows, and is refused with nothing typed if the
+  typing goes on. When the stash already holds another draft, or the draft is
+  taller than the terminal, the message waits, with a notice in Chat, until the
+  person sends or clears the draft. The tests need Claude Code and tmux.
+  Manually, type a sentence in the terminal without sending it, send a Chat
+  message, and check that the sentence is still in the input box.
 
 - **Antigravity permission choices (Chat and Inbox):**
   `tests/e2e_ui/approvals/test_agy_permission_full_prompt.py::test_agy_permission_persist_request_round_trip`

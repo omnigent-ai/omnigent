@@ -957,39 +957,46 @@ def test_message_waits_while_the_stash_holds_another_draft(
     claude.mark("The stashed draft is back in the input box")
 
 
-def test_draft_longer_than_the_input_box_survives_a_message(
+def test_draft_taller_than_the_terminal_holds_the_message_until_sent(
     claude: _ClaudeSession, person: _PersonTerminal
 ) -> None:
-    """A message arrives while the draft has more lines than Claude's input box shows."""
+    """A message waits while the draft is taller than the terminal, then goes after it.
+
+    Claude Code's classic renderer scrolls such a draft's stash marker out of view.
+    """
     token = secrets.token_hex(4)
     lines = [f"step {index} of the migration plan {token}" for index in range(1, 46)]
-    claude.mark("The person writes a draft longer than the input box shows")
+    claude.mark("The person writes a draft taller than the terminal")
     for index, line in enumerate(lines):
         person.type(line, delay=0.005)
         if index < len(lines) - 1:
             person.press(b"\n")
     _wait_for(
         lambda: lines[-1] in claude.pane() and lines[0] not in claude.pane(),
-        "the input box to show only the end of the long draft",
+        "the terminal to show only the end of the long draft",
     )
     marker = f"WEB_MESSAGE_{token}"
     claude.mark("A chat message is sent from the web UI")
-    send_user_text(
-        claude.client, session_id=claude.session_id, text=f"{marker} Reply with only ACK."
-    )
-    claude.wait_for_prompt(marker)
-    claude.mark("Claude received the web message")
-    try:
-        _wait_for(lambda: lines[-1] in claude.pane(), "the long draft to be back", 30)
-    except AssertionError:
-        raise AssertionError(
-            f"Claude's input box lost the long draft.\npane:\n{claude.pane()}"
-        ) from None
-    claude.mark("The long draft is back")
+    with _SessionStream(claude) as stream:
+        send_user_text(
+            claude.client, session_id=claude.session_id, text=f"{marker} Reply with only ACK."
+        )
+        _wait_for(
+            lambda: (
+                _HELD_NOTICE in stream.text().lower()
+                or any(marker in prompt for prompt in claude.prompts())
+            ),
+            "the message to be delivered or held",
+        )
+    assert not any(marker in prompt for prompt in claude.prompts())
+    assert lines[-1] in claude.pane(), claude.pane()
+    claude.mark("The message waits; the long draft is intact")
     person.press(b"\r")
     sent = claude.wait_for_prompt(lines[0])
-    claude.mark("The person sends the restored draft")
+    claude.mark("The person sends the long draft")
     assert sent.strip() == "\n".join(lines), sent
+    claude.wait_for_prompt(marker, timeout=120)
+    claude.mark("Then the waiting message is delivered")
 
 
 def test_peer_message_while_typing_in_the_web_terminal_keeps_every_keystroke(
