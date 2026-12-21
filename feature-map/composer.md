@@ -119,7 +119,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
-  or effort. States: no default, a Codex
+  or effort. Factory settings show **Repository** on a sandbox and **Working directory**
+  on a local host. A sandbox catalog offers its repositories and **Provider default**;
+  without a catalog, use the free-form URL/GitHub picker and optional branch.
+  **Clear branch** removes a saved branch only after Save. States: no default, a Codex
   effort the pinned model lacks (or, with no project model, the remembered
   model lacks), an explicit composer pick, remembered Smart Routing, another
   agent chosen, and a configured agent that picker curation

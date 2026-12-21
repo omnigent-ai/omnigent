@@ -317,9 +317,11 @@ export const NewProjectButton = memo(function NewProjectButton({
   const catalogMode =
     factoryAvailable && factoryEnabled && runsOnSandbox && repositoryCatalog.length > 0;
   const selectedRepository = repositories[0];
+  const draftRepositoryUrl = (selectedRepository?.url ?? pendingRepoUrl).trim();
   const catalogRepository = repositoryCatalog.find((repo) =>
-    isSandboxRepoInCatalog(selectedRepository?.url ?? "", [repo]),
+    isSandboxRepoInCatalog(draftRepositoryUrl, [repo]),
   );
+  const unsupportedRepository = catalogMode && draftRepositoryUrl !== "" && !catalogRepository;
   const repoUrl = repositoryMode
     ? (catalogMode
         ? (catalogRepository?.url ?? "")
@@ -440,10 +442,16 @@ export const NewProjectButton = memo(function NewProjectButton({
     const destination = (destinationOverride ?? destinationDefault).trim();
     const locking = repositoryMode && url !== "";
     if (repositoryMode) {
+      if (unsupportedRepository) {
+        setSubmitError(
+          `${sandboxOptionLabel(effectiveProvider)} can't open this repository. Pick one above, or choose your own laptop or devbox.`,
+        );
+        return;
+      }
       if (!catalogMode && selectedRepository && pendingRepoUrl.trim() !== "") {
         setSubmitError(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
-            "Finish or clear the repository URL before creating the project.",
+            "Add or clear the repository URL before creating the project.",
         );
         return;
       }
@@ -853,10 +861,12 @@ export const NewProjectButton = memo(function NewProjectButton({
             <div className="flex flex-col gap-2" data-testid="new-project-repository">
               {catalogMode ? (
                 <Select
-                  value={repoUrl || NO_RUN_ON_TARGET}
+                  value={repoUrl || draftRepositoryUrl || NO_RUN_ON_TARGET}
                   disabled={configurationDisabled}
                   onValueChange={(value) => {
                     setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
+                    setPendingRepoUrl("");
+                    setPendingRepoBranch("");
                     setSubmitError(null);
                   }}
                 >
@@ -868,6 +878,11 @@ export const NewProjectButton = memo(function NewProjectButton({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value={NO_RUN_ON_TARGET}>Provider default</SelectItem>
+                    {unsupportedRepository && (
+                      <SelectItem value={draftRepositoryUrl} disabled>
+                        {draftRepositoryUrl}
+                      </SelectItem>
+                    )}
                     {repositoryCatalog.map((repo) => (
                       <SelectItem key={repo.url} value={repo.url}>
                         {repo.name}
