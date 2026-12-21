@@ -170,6 +170,7 @@ const ROUTES: readonly SettingsRoute[] = [
     },
   },
   { url: "/v1/settings/session-title-instructions", body: { instructions: null, max_chars: 500 } },
+  { url: "/v1/settings/coding-agent-mode", body: { mode: "terminal" } },
   {
     url: "/v1/mcp-registry/services",
     body: {

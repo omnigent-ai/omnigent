@@ -173,6 +173,7 @@ import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
 import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
+import { CodingAgentModeControl } from "@/components/CodingAgentModeControl";
 import {
   Select,
   SelectContent,
@@ -2513,6 +2514,7 @@ function GeneralSection() {
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
+          <CodingAgentModeControl />
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />
