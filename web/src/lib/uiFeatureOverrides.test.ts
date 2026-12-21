@@ -114,19 +114,19 @@ describe("UI feature overrides", () => {
   it("ignores overrides for flags that are not listed", () => {
     localStorage.setItem(
       key,
-      JSON.stringify({ chrome_browser: true, sidebar_windowed_rows: false }),
+      JSON.stringify({ chrome_browser: true, sidebar_owner_filter_all_default: false }),
     );
     expect(readUiFeatureOverrides()).toEqual({});
     const reported = info({
       quick_pick_palette: true,
       chrome_browser: false,
-      sidebar_windowed_rows: true,
+      sidebar_owner_filter_all_default: true,
     });
     expect(isFeatureEnabled(reported, "chrome_browser")).toBe(false);
-    expect(isFeatureEnabled(reported, "sidebar_windowed_rows")).toBe(true);
+    expect(isFeatureEnabled(reported, "sidebar_owner_filter_all_default")).toBe(true);
     expect(activeUiFeatureOverrides(reported)).toEqual([]);
     expect(writeUiFeatureOverride("chrome_browser", true)).toBe(false);
-    expect(writeUiFeatureOverride("sidebar_windowed_rows", false)).toBe(false);
+    expect(writeUiFeatureOverride("sidebar_owner_filter_all_default", false)).toBe(false);
   });
 
   it("overrides Workspace sidebar v2 and Pull Requests v2", () => {

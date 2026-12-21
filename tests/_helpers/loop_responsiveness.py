@@ -54,6 +54,11 @@ class ProbeSample:
     started: float
     latency_s: float
     error: str | None = None
+    sent: float | None = None
+    headers: float | None = None
+    body: float | None = None
+    cpu_s: float | None = None
+    gc_pauses: tuple[tuple[str, float, float], ...] = ()
 
     @property
     def finished(self) -> float:
@@ -210,12 +215,30 @@ class ResponsivenessProbe:
         return ProbeWindow(label, start, end, overlapping)
 
 
-_OUT_OF_PROCESS_PROBE = """
+class GCRecorder:
+    """Record collection intervals on the same monotonic clock as the samples."""
+
+    def __init__(self) -> None:
+        self.pauses: list[tuple[str, float, float]] = []
+        self.started = 0.0
+
+    def __call__(self, phase: str, info: dict[str, int]) -> None:
+        now = time.monotonic()
+        if phase == "start":
+            self.started = now
+        else:
+            self.pauses.append((f"GC gen{info['generation']}", self.started, now))
+
+
+# Neither the isolated probe nor a pinned server can import checkout helpers.
+GC_BOOTSTRAP = "import gc, time\n" + inspect.getsource(GCRecorder)
+_OUT_OF_PROCESS_PROBE = (
+    GC_BOOTSTRAP
+    + """
 import http.client
 import json
 import select
 import sys
-import time
 from urllib.parse import urlsplit
 
 url = urlsplit(sys.argv[1])
@@ -223,24 +246,38 @@ connection_type = (
     http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
 )
 connection = connection_type(url.hostname, url.port, timeout=60)
+recorder = GCRecorder()
+gc.callbacks.append(recorder)
 with open(sys.argv[2], "w", buffering=1) as output:
     while True:
+        recorder.pauses.clear()
+        sent = headers = body = None
+        cpu_start = time.process_time()
         started = time.monotonic()
         error = None
         try:
             connection.request("GET", url.path or "/")
+            sent = time.monotonic()
             response = connection.getresponse()
+            headers = time.monotonic()
             response.read()
+            body = time.monotonic()
             if response.status != 200:
                 error = f"HTTP {response.status}"
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:300]
             connection.close()
-        output.write(json.dumps([started, time.monotonic() - started, error]) + "\\n")
+        latency = time.monotonic() - started
+        cpu = time.process_time() - cpu_start
+        output.write(json.dumps(dict(
+            started=started, latency_s=latency, error=error, sent=sent, headers=headers,
+            body=body, cpu_s=cpu, gc_pauses=recorder.pauses,
+        )) + "\\n")
         if select.select([sys.stdin], [], [], float(sys.argv[3]))[0]:
             break
 connection.close()
 """
+)
 
 
 @contextmanager
@@ -275,9 +312,10 @@ def out_of_process_probe(
                 process.wait(timeout=65)
             finally:
                 terminate_process(process)
-            samples.extend(
-                ProbeSample(*json.loads(line)) for line in output.read_text().splitlines()
-            )
+            for line in output.read_text().splitlines():
+                record = json.loads(line)
+                record["gc_pauses"] = tuple(map(tuple, record["gc_pauses"]))
+                samples.append(ProbeSample(**record))
 
 
 def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples: int) -> None:

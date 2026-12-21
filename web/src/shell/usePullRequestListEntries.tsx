@@ -133,6 +133,11 @@ import { isNotLinkedRefusal } from "@/pullRequestList/notLinkedRow";
 import { useOpenSessionPage } from "./OpenSessionPageContext";
 import type { PullRequestSessionSource } from "@/pullRequestList/subAgentPullRequests";
 import { useRowStateChanges } from "./useRowStateChanges";
+import {
+  usePullRequestMetadataEntries,
+  usePullRequestMetadataSession,
+} from "@/lib/pullRequestMetadata/react";
+import { catalogListRow, catalogListStats, LIST_ROW_FIELDS } from "./pullRequestListCatalog";
 import { approveRowOnHost, rowApproveLogin } from "./pullRequestRowApprove";
 import {
   isBeingRemoved,
@@ -368,7 +373,45 @@ export function usePullRequestListEntries(
     },
     allowed: automaticReads,
   });
-  const readUrls = readWindow ? readTargets : undefined;
+  // Where the session's host serves the pull request metadata catalog, rows read it instead:
+  // each row's own full read runs only for the rows the user works with (the exceptions).
+  // A sub-agent's row reads through the session that links it, so it reads as before.
+  const metadata = usePullRequestMetadataSession(conversationId);
+  const catalogTargets = useMemo(
+    () =>
+      metadata
+        ? associations.flatMap((association) => {
+            const linking = linkingSessionOf(association.url);
+            return linking && linking !== conversationId
+              ? []
+              : [{ sessionId: conversationId, githubHost: association.host, url: association.url }];
+          })
+        : [],
+    [metadata, associations, linkingSessionOf, conversationId],
+  );
+  const visibleRows = useMemo(() => new Set(readWindow?.visible ?? []), [readWindow?.visible]);
+  const catalogEntries = usePullRequestMetadataEntries(metadata, catalogTargets, (target) => ({
+    fields: LIST_ROW_FIELDS,
+    // A list without a window shows every row; a windowed one, the rows in its viewport.
+    visibility: !readWindow || visibleRows.has(target.url) ? "visible" : "near",
+  }));
+  const catalogUrls = useMemo(
+    () => new Set(catalogTargets.map((target) => target.url)),
+    [catalogTargets],
+  );
+  const exceptions = readWindow?.exceptions;
+  const readUrls = useMemo(() => {
+    if (!metadata) return readWindow ? readTargets : undefined;
+    return new Set(
+      associations
+        .map((association) => association.url)
+        .filter((url) =>
+          catalogUrls.has(url)
+            ? (exceptions?.includes(url) ?? false)
+            : !readWindow || readTargets.has(url),
+        ),
+    );
+  }, [metadata, readWindow, readTargets, associations, catalogUrls, exceptions]);
   const infos = usePullRequestInfos(
     conversationId,
     associations.map((association) => association.url),
@@ -448,11 +491,14 @@ export function usePullRequestListEntries(
     () =>
       hostReadsStats
         ? hostListStatsTargets(
-            live.map(({ association, offline, pr }) => ({ association, offline, pr })),
+            live
+              // The catalog reads its rows' stats; the batch reads only the others.
+              .filter(({ association }) => !catalogUrls.has(association.url))
+              .map(({ association, offline, pr }) => ({ association, offline, pr })),
             conversationId,
           )
         : [],
-    [conversationId, hostReadsStats, live],
+    [conversationId, hostReadsStats, live, catalogUrls],
   );
   const statsTargets = useMemo(
     () => [...fastTrackTargets, ...hostTargets],
@@ -482,20 +528,27 @@ export function usePullRequestListEntries(
       ),
     [live],
   );
-  const stats = useMemo(
-    () =>
-      withKnownStats(
-        withReportedStats(
-          readStats,
-          reportedStats,
-          live.map(({ association }) => association.url),
-        ),
-        knownStats,
+  const stats = useMemo(() => {
+    const read = withKnownStats(
+      withReportedStats(
+        readStats,
+        reportedStats,
+        live.map(({ association }) => association.url),
       ),
-    [readStats, reportedStats, live, knownStats],
-  );
+      knownStats,
+    );
+    if (catalogEntries.size === 0) return read;
+    // A catalog row's stats are its entry's, the moment IndexedDB or a read records it.
+    const byUrl = new Map(read.byUrl);
+    const gaps = new Map(read.gaps);
+    for (const [url, entry] of catalogEntries) {
+      byUrl.set(url, catalogListStats(entry));
+      gaps.delete(url);
+    }
+    return { ...read, byUrl, gaps };
+  }, [readStats, reportedStats, live, knownStats, catalogEntries]);
   // Laid out where a shell bridge reads them, or the session's host does.
-  const statsColumns = pullRequestListStatsDisplayed() || hostReadsStats;
+  const statsColumns = pullRequestListStatsDisplayed() || hostReadsStats || !!metadata;
   const statsServices = useMemo(
     () => new Map(statsTargets.map((target) => [target.url, "github" as const] as const)),
     [statsTargets],
@@ -535,18 +588,22 @@ export function usePullRequestListEntries(
         !pr.is_draft &&
         merge?.kind === "ready" &&
         mergeRequested !== mergeRequestKey(conversationId, association.url, merge.headSha);
+      // A catalog row its own full read hasn't answered shows the catalog's entry.
+      const entry = pr ? undefined : catalogEntries.get(association.url);
       return {
         association,
         // Each PR's own account: linked PRs can sit on other hosts or accounts.
         row: {
-          ...pullRequestListRow(
-            association,
-            pr,
-            data ? viewerLogin(data.auth) : null,
-            stats.byUrl.get(association.url),
-            mergeReadiness.get(association.url),
-            data?.dispatched_at,
-          ),
+          ...(entry
+            ? catalogListRow(association, entry, mergeReadiness.get(association.url))
+            : pullRequestListRow(
+                association,
+                pr,
+                data ? viewerLogin(data.auth) : null,
+                stats.byUrl.get(association.url),
+                mergeReadiness.get(association.url),
+                data?.dispatched_at,
+              )),
           sessionSource: sessionSources?.get(association.url),
         },
         pr,
@@ -561,7 +618,7 @@ export function usePullRequestListEntries(
         // failing: it shows what its list already knows.
         status: info?.error
           ? "error"
-          : pr
+          : pr || entry?.status === "found"
             ? "ready"
             : info?.isLoading || info?.isEnabled === false
               ? "loading"
@@ -586,6 +643,7 @@ export function usePullRequestListEntries(
     conversationId,
     sessionSources,
     linker,
+    catalogEntries,
   ]);
   const rows = useMemo(() => entries.map((entry) => entry.row), [entries]);
   const entriesByUrl = useMemo(
@@ -1002,11 +1060,20 @@ export function usePullRequestListEntries(
       warning={confirming.hint}
       // Offline, unlinked, or in another session: it shows its outcome but can't confirm.
       unavailable={confirmingEntry?.mergeUnavailable ?? true}
-      onMerged={() =>
+      onMerged={() => {
         setMergeRequested(
           mergeRequestKey(confirming.conversationId, confirming.url, confirming.headSha),
-        )
-      }
+        );
+        // The answer can't say merged rather than queued: the catalog reads the PR again.
+        if (metadata && confirming.conversationId === conversationId)
+          void metadata.scheduler.refresh([
+            {
+              sessionId: conversationId,
+              githubHost: new URL(confirming.url).hostname.toLowerCase(),
+              url: confirming.url,
+            },
+          ]);
+      }}
       onClose={() => setConfirming(undefined)}
     />
   );

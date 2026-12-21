@@ -361,6 +361,7 @@ class StartupInputOptions(BaseModel):
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
     factory_source_session_id: SkipJsonSchema[str | None] = None
+    factory_delivery: SkipJsonSchema[bool] = False
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
