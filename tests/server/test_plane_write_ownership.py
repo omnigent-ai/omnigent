@@ -16,11 +16,13 @@ import pytest
 
 from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.planes.routes import PROJECT_SERVED_NOW, record_route_planes, route_identity
+from omnigent.server import session_live_state
 from tests.server.test_route_planes import _build_route_app
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY_PATH = Path(__file__).with_name("plane_write_policy.json")
 ALLOWLIST_PATH = Path(__file__).with_name("plane_write_allowlist.txt")
+SESSION_LIFESPAN = "omnigent.server.app:create_app._lifespan"
 DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 SQL_WRITES = {"insert", "update", "delete", "add", "add_all", "merge", "bulk_save_objects"}
 SQL_SESSIONS = {"sqlalchemy.orm.Session", "sqlalchemy.orm.session.Session"}
@@ -370,6 +372,20 @@ class WriteInventory:
             for item in getattr(self.nodes[target], "decorator_list", [])
         )
 
+    def origins(self, expression, scope, visited=frozenset()):
+        """Walk an expression and its local bindings without following alias cycles."""
+        yield expression
+        if isinstance(expression, ast.Name):
+            if expression.id in visited:
+                return
+            visited = visited | {expression.id}
+            children = self.bindings[scope].get(expression.id, [])
+        else:
+            children = ast.iter_child_nodes(expression)
+        for child in children:
+            if isinstance(child, ast.AST):
+                yield from self.origins(child, scope, visited)
+
     def direct_writes(self, scope):
         """Find SQL mutations and ORM row assignments in an implementation."""
         tables, unresolved = set(), set()
@@ -395,12 +411,15 @@ class WriteInventory:
                     and operation[-1] in {"insert", "update", "delete"}
                     and any(
                         isinstance(part, ast.Attribute) and part.attr in {"query", "__table__"}
-                        for part in ast.walk(node.func.value)
+                        for part in self.origins(node.func.value, scope)
                     )
                 ):
                     expressions = [node.func.value]
                 if any(name.endswith(".text") for name in sql):
-                    for argument in node.args:
+                    for argument in [
+                        *node.args,
+                        *(item.value for item in node.keywords if item.arg == "text"),
+                    ]:
                         if isinstance(argument, ast.Constant):
                             tables.update(re.findall(SQL_TABLE, str(argument.value)))
                 if any(item.arg == "project_id" for item in node.keywords):
@@ -520,6 +539,13 @@ class WriteInventory:
                     queue.append((target, (*chain, target)))
         return found, diagnostics, unresolved
 
+    def worker_entries(self):
+        """Collect session worker and startup entry points."""
+        return {
+            (f"worker/hook [{identity}]", identity)
+            for identity in (*self.policy["session_workers"], SESSION_LIFESPAN)
+        }
+
     def check(self, entries, allowed):
         """Require explicit review of new writes and removal of stale exceptions."""
         actual, diagnostics, unresolved = self.inventory(entries)
@@ -566,19 +592,45 @@ def test_model_ownership_rejects_unknown_tables():
         ("protocol", "...", "Unresolved writes/calls"),
         ("alias", "database.execute(pg_insert(SqlProject))", "New session-plane"),
         ("class_scope", "database.execute(delete(SqlProject))", "New session-plane"),
+        (
+            "lifespan",
+            "database.execute(delete(SqlProject)); ghost_store.delete_project()",
+            "Unresolved writes/calls",
+        ),
+        (
+            "local_aliases",
+            "query = database.query(SqlProject); query.delete(); "
+            "table = SqlProjectIdentity.__table__; database.execute(table.delete())",
+            "New session-plane",
+        ),
+        (
+            "text_keyword",
+            'database.execute(text(text="DELETE FROM projects"))',
+            "New session-plane",
+        ),
     ],
-    ids=["added", "removed", "protocol", "alias", "class_scope"],
+    ids=[
+        "added",
+        "removed",
+        "protocol",
+        "alias",
+        "class_scope",
+        "lifespan",
+        "local_aliases",
+        "text_keyword",
+    ],
 )
 def test_implementation_effects(mutation, body, message):
-    module = "omnigent.ownership_fixture"
+    module = "omnigent.server.app" if mutation == "lifespan" else "omnigent.ownership_fixture"
     policy = json.loads(POLICY_PATH.read_text())
+    policy["session_workers"] = []
     for key in ("implementations", "receivers", "callbacks"):
         policy[key] = {}
     if mutation != "protocol":
         policy["implementations"][module + ":ProjectRepository"] = module + ":ConcreteStore"
     source = f"""
 from typing import Protocol
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.orm import Session as Database
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from omnigent.db.db_models import SqlProject, SqlProjectIdentity
@@ -592,14 +644,34 @@ class ConcreteStore(ProjectRepository):
         run_transaction(transaction)
 def route(store: ProjectRepository):
     run_in_thread(store.write)
+def create_app():
+    def _lifespan(database: Database):
+        {body}
 """
     inventory = WriteInventory(policy)
     inventory._index(ast.parse(source), module, "", ROOT / "ownership_fixture.py")
     allowed = {(module + ":route", module + ":ConcreteStore.write.transaction", "projects")}
     if mutation not in {"added", "removed"}:
         allowed = set()
+    entries = {(module + ":route", module + ":route")}
+    if mutation == "lifespan":
+        entries = inventory.worker_entries()
+        actual, _, unresolved = inventory.inventory(entries)
+        assert (f"worker/hook [{SESSION_LIFESPAN}]", SESSION_LIFESPAN, "projects") in actual
+        assert any("ghost_store.delete_project" in item for item in unresolved)
+    if mutation in {"added", "local_aliases"}:
+        actual, _, unresolved = inventory.inventory(entries)
+        tables = (
+            {"project_identities"} if mutation == "added" else {"projects", "project_identities"}
+        )
+        assert not unresolved
+        assert actual - allowed == {
+            (module + ":route", module + ":ConcreteStore.write.transaction", table)
+            for table in tables
+        }
+        assert not allowed - actual
     with pytest.raises(AssertionError, match=message):
-        inventory.check({(module + ":route", module + ":route")}, allowed)
+        inventory.check(entries, allowed)
 
 
 def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
@@ -608,6 +680,7 @@ def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
     policy = json.loads(POLICY_PATH.read_text())
     entries = set()
     with ExitStack() as cleanup:
+        cleanup.callback(session_live_state.configure, None)
         for source, plane in product(("accounts", "oidc"), ("session", "project")):
             app = _build_route_app(db_uri, tmp_path / source / plane, source, plane=plane)
             cleanup.callback(app.state.factory.close)
@@ -624,13 +697,8 @@ def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
                         (f"{method} {route.path} [{identity}]", identity)
                         for method in route.methods
                     )
-        entries.update(
-            (f"worker/hook [{identity}]", identity) for identity in policy["session_workers"]
-        )
         inventory = WriteInventory(policy)
-        inventory.load("omnigent.server.app")
-        startup, _ = inventory.calls("omnigent.server.app:create_app._lifespan")
-        entries.update((f"worker/hook [{identity}]", identity) for identity in startup)
+        entries.update(inventory.worker_entries())
         allowed = {
             tuple(line.split(" | "))
             for line in ALLOWLIST_PATH.read_text().splitlines()
