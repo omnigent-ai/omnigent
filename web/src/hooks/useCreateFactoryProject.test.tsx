@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTO_HARNESS_ID } from "@/lib/agentLabels";
@@ -52,6 +52,20 @@ const launch = {
   permissionMode: "plan",
 };
 
+function serverInfo(projectModes = true) {
+  return {
+    features: { factory: true },
+    factory_project_runtime_validation: true,
+    factory_project_permission_modes: projectModes,
+  };
+}
+
+/** Lets every queued promise continuation run. */
+const flush = () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
 function renderCreate() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -63,7 +77,7 @@ function renderCreate() {
 }
 
 beforeEach(() => {
-  mocks.serverInfo = { features: { factory: true }, factory_project_runtime_validation: true };
+  mocks.serverInfo = serverInfo();
   mocks.createProject
     .mockReset()
     .mockImplementation(async (name: string, config?: Record<string, unknown>) => ({
@@ -141,7 +155,15 @@ describe("useCreateFactoryProject", () => {
     ],
     ["a mode with Smart Routing", { harness: AUTO_HARNESS_ID, permissionMode: "default" }],
     ["a mode without a harness", { permissionMode: "default" }],
-  ])("refuses %s before any request", async (_case, settings) => {
+  ])("refuses %s", (_case, settings) => {
+    expect(() => factoryProjectConfig(placement, settings)).toThrow(FactoryProjectSettingsError);
+  });
+
+  it.each([
+    ["a mode that skips approval", { ...launch, permissionMode: "bypassPermissions" }, true],
+    ["a mode the server can't save", launch, false],
+  ])("refuses %s before any request", async (_case, settings, projectModes) => {
+    mocks.serverInfo = serverInfo(projectModes);
     const { result } = renderCreate();
     await expect(
       result.current.create({ name: "Garden", config: placement, launch: settings }),
@@ -173,70 +195,77 @@ describe("useCreateFactoryProject", () => {
     expect(client.getQueryData(factoryKeys.optIn(PROJECT_ID))).toEqual({ enabled: true });
   });
 
-  it("creates a plain project when Factory is off for it", async () => {
-    const { result } = renderCreate();
-    let created: CreatedFactoryProject | null = null;
-    await act(async () => {
-      created = await result.current.create({
-        name: "Garden",
-        config: placement,
-        launch,
-        factory: false,
-      });
-    });
-
-    expect(mocks.createProject).toHaveBeenCalledExactlyOnceWith(
-      "Garden",
-      expect.objectContaining({ permission_mode: "plan" }),
-      false,
-      { retryRateLimited: true },
-    );
-    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-    expect(created).toEqual({
-      project: expect.objectContaining({ id: PROJECT_ID }),
-      factory: false,
-    });
-  });
-
-  it("settles without Factory setup when the caller unmounts mid-create", async () => {
+  it("settles, with no further request, when the hook unmounts mid-create", async () => {
     let finishCreate!: (project: unknown) => void;
     mocks.createProject.mockReturnValue(
       new Promise((resolve) => {
         finishCreate = resolve;
       }),
     );
-    let mounted = true;
     const { result, unmount } = renderCreate();
     let pending!: Promise<CreatedFactoryProject | null>;
     act(() => {
-      pending = result.current.create(
-        { name: "Garden", config: placement, launch },
-        { isCurrent: () => mounted },
-      );
+      pending = result.current.create({ name: "Garden", config: placement, launch });
     });
     unmount();
-    mounted = false;
     finishCreate({ id: PROJECT_ID, name: "Garden", config: {} });
 
     await expect(pending).resolves.toBeNull();
+    await flush();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
   });
 
-  it("reports a setup error when another Factory setup is still running", async () => {
-    mocks.setFactoryEnabled.mockReturnValueOnce(new Promise(() => {}));
-    const { result } = renderCreate();
+  it("starts no Lead when the hook unmounts while opt-in is pending", async () => {
+    let finishOptIn!: (state: unknown) => void;
+    mocks.setFactoryEnabled.mockReturnValue(
+      new Promise((resolve) => {
+        finishOptIn = resolve;
+      }),
+    );
+    const { result, unmount } = renderCreate();
+    let pending!: Promise<CreatedFactoryProject | null>;
     act(() => {
-      void result.current.enableFactory({ id: "f".repeat(32), name: "Orchard", config: {} });
+      pending = result.current.create({ name: "Garden", config: placement, launch });
     });
-    let failure: unknown;
+    await waitFor(() => expect(mocks.setFactoryEnabled).toHaveBeenCalled());
+    unmount();
+
+    await expect(pending).resolves.toBeNull();
+    finishOptIn({ enabled: true });
+    await flush();
+    expect(mocks.startIdentitySession).not.toHaveBeenCalled();
+  });
+
+  it("retires a create that a later one replaces while opt-in is pending", async () => {
+    const replacedId = "a".repeat(32);
+    let finishOptIn!: (state: unknown) => void;
+    mocks.createProject.mockResolvedValueOnce({ id: replacedId, name: "Garden", config: {} });
+    mocks.setFactoryEnabled.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishOptIn = resolve;
+      }),
+    );
+    const { result } = renderCreate();
+    let replaced!: Promise<CreatedFactoryProject | null>;
+    act(() => {
+      replaced = result.current.create({ name: "Garden", config: placement, launch });
+    });
+    await waitFor(() => expect(mocks.setFactoryEnabled).toHaveBeenCalledWith(replacedId, true));
+    let created: CreatedFactoryProject | null = null;
     await act(async () => {
-      failure = await result.current
-        .create({ name: "Garden", config: placement, launch })
-        .catch((error: unknown) => error);
+      created = await result.current.create({ name: "Orchard", config: placement, launch });
     });
 
-    expect(failure).toBeInstanceOf(FactorySetupError);
-    expect((failure as FactorySetupError).project.id).toBe(PROJECT_ID);
+    await expect(replaced).resolves.toBeNull();
+    expect(created).toMatchObject({ project: { id: PROJECT_ID }, leadSessionId: LEAD_SESSION_ID });
+    await act(async () => {
+      finishOptIn({ enabled: true });
+      await flush();
+    });
+    expect(mocks.startIdentitySession).toHaveBeenCalledExactlyOnceWith(
+      PROJECT_ID,
+      LEAD_IDENTITY_ID,
+    );
   });
 
   it("keeps the created project when opt-in fails, and retries only the setup", async () => {

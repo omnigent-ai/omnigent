@@ -127,7 +127,8 @@ const always = () => true;
 
 /**
  * Creates a project and, unless Factory is off, turns Factory on and starts its Lead.
- * A create resolves `null` once a later create replaces it or the hook unmounts.
+ * A create resolves `null`, and starts no further step, once a later create replaces
+ * it or the hook unmounts.
  */
 export function useCreateFactoryProject() {
   const queryClient = useQueryClient();
@@ -135,24 +136,40 @@ export function useCreateFactoryProject() {
   const startLead = useStartFactoryLead();
   const serverInfo = useServerInfo();
   const [factoryPending, setFactoryPending] = useState(false);
-  const factoryInFlight = useRef(false);
+  // Projects whose Factory setup is running.
+  const factorySetups = useRef(new Set<string>());
+  const mounted = useRef(true);
+  const createGeneration = useRef(0);
   // React Query drops a replaced or unmounted `mutate` call's callbacks; this settles its promise.
   const dropPendingCreate = useRef<(() => void) | null>(null);
-  useEffect(() => () => dropPendingCreate.current?.(), []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      dropPendingCreate.current?.();
+    };
+  }, []);
   // Read when each step runs, so a flag turned off mid-create stops at the next step.
   const factoryAvailable = useStableCallback(() => isFeatureEnabled(serverInfo, "factory"));
   const runtimeValidation = useStableCallback(
     () => serverInfo !== "loading" && serverInfo.factory_project_runtime_validation === true,
   );
+  const projectModesSupported = useStableCallback(
+    () => serverInfo !== "loading" && serverInfo.factory_project_permission_modes === true,
+  );
 
-  /** Turns Factory on for *project* and starts its Lead; `null` while setup already runs. */
+  /**
+   * Turns Factory on for *project* and starts its Lead; `null` while setup for
+   * *project* already runs, or once the caller is no longer current.
+   */
   const enableFactory = useStableCallback(
     async (
       project: Project,
-      { isCurrent = always, onProgress }: FactoryProjectSteps = {},
+      { isCurrent: callerCurrent = always, onProgress }: FactoryProjectSteps = {},
     ): Promise<CreatedFactoryProject | null> => {
-      if (factoryInFlight.current) return null;
-      factoryInFlight.current = true;
+      if (factorySetups.current.has(project.id)) return null;
+      const isCurrent = () => mounted.current && callerCurrent();
+      factorySetups.current.add(project.id);
       setFactoryPending(true);
       try {
         const confirmed = await setFactoryEnabled(project.id, true);
@@ -171,29 +188,34 @@ export function useCreateFactoryProject() {
         if (!isCurrent()) return null;
         throw new FactorySetupError(project, error);
       } finally {
-        factoryInFlight.current = false;
-        setFactoryPending(false);
+        factorySetups.current.delete(project.id);
+        setFactoryPending(factorySetups.current.size > 0);
       }
     },
   );
 
   const create = useStableCallback(
-    (
+    async (
       input: CreateFactoryProjectInput,
       steps: FactoryProjectSteps = {},
-    ): Promise<CreatedFactoryProject | null> =>
-      new Promise((resolve, reject) => {
-        const isCurrent = steps.isCurrent ?? always;
-        const factory = (input.factory ?? true) && factoryAvailable();
-        const config = factoryProjectConfig(input.config ?? {}, input.launch);
-        const issue = factory ? factoryRuntimeConfigIssue(config) : null;
-        if (issue) throw new FactoryRuntimeConfigError(issue);
-        dropPendingCreate.current?.();
-        const drop = () => resolve(null);
-        dropPendingCreate.current = drop;
-        const settled = () => {
-          if (dropPendingCreate.current === drop) dropPendingCreate.current = null;
-        };
+    ): Promise<CreatedFactoryProject | null> => {
+      const factory = (input.factory ?? true) && factoryAvailable();
+      const config = factoryProjectConfig(input.config ?? {}, input.launch);
+      if (config.permission_mode && !(factory && projectModesSupported())) {
+        throw new FactoryProjectSettingsError(
+          "This server can't save a permission mode for this project. Choose no mode.",
+        );
+      }
+      const issue = factory ? factoryRuntimeConfigIssue(config) : null;
+      if (issue) throw new FactoryRuntimeConfigError(issue);
+      dropPendingCreate.current?.();
+      const generation = ++createGeneration.current;
+      const callerCurrent = steps.isCurrent ?? always;
+      const isCurrent = () =>
+        mounted.current && generation === createGeneration.current && callerCurrent();
+      let drop = () => {};
+      const outcome = new Promise<CreatedFactoryProject | null>((resolve, reject) => {
+        drop = () => resolve(null);
         steps.onProgress?.("creating-project");
         createProject.mutate(
           {
@@ -203,27 +225,24 @@ export function useCreateFactoryProject() {
           },
           {
             onSuccess: (project) => {
-              settled();
               if (!isCurrent()) return resolve(null);
               const setUp = factory && factoryAvailable();
               steps.onCreated?.(project, setUp);
               if (!setUp) return resolve({ project, factory: false });
               // Starts the opt-in request before returning, as the save settles.
-              enableFactory(project, steps).then((created) => {
-                if (created === null && isCurrent()) {
-                  const running = new Error("Another Factory setup is still running.");
-                  reject(new FactorySetupError(project, running));
-                } else resolve(created);
-              }, reject);
+              enableFactory(project, { ...steps, isCurrent }).then(resolve, reject);
             },
-            onError: (error) => {
-              settled();
-              if (isCurrent()) reject(error);
-              else resolve(null);
-            },
+            onError: (error) => (isCurrent() ? reject(error) : resolve(null)),
           },
         );
-      }),
+      });
+      dropPendingCreate.current = drop;
+      try {
+        return await outcome;
+      } finally {
+        if (dropPendingCreate.current === drop) dropPendingCreate.current = null;
+      }
+    },
   );
 
   return {
@@ -232,9 +251,9 @@ export function useCreateFactoryProject() {
     enableFactory,
     createPending: createProject.isPending,
     createError: createProject.isError ? createProject.error : null,
-    /** Factory opt-in or the Lead start is running. */
+    /** A Factory opt-in or Lead start is running. */
     factoryPending,
     /** Read synchronously, before a re-render shows `factoryPending`. */
-    factoryInFlight: () => factoryInFlight.current,
+    factoryInFlight: () => factorySetups.current.size > 0,
   };
 }
