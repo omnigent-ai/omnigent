@@ -66,6 +66,18 @@ function useSetupRun(projectId: string): SetupRun {
   return useSetupRuns((state) => state.runs[projectId] ?? IDLE_RUN);
 }
 
+/** What the Lead's empty chat shows while a setup command waits for it to start. */
+export const LEAD_STARTING_STATUS = "Starting your project’s Lead…";
+
+/**
+ * Whether a setup command is queued for *sessionId* and hasn't gone out. Sending adds it to that
+ * chat at once, and a failed send drops it, so either ends this.
+ */
+export function useSetupCommandQueued(projectId: string, sessionId: string | null): boolean {
+  const target = useSetupRuns((state) => state.runs[projectId]?.target ?? null);
+  return sessionId !== null && target === sessionId;
+}
+
 /**
  * Queues `/setup-project <brief>` for *projectId*, as if its owner had clicked "Set up my
  * project" and typed *brief* after the command. The project page's sender sends it to

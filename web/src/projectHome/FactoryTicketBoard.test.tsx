@@ -103,16 +103,19 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
     sessionId,
     panelTitle,
     notice,
+    emptyStatus,
     onClose,
   }: {
     sessionId: string;
     panelTitle?: string;
     notice?: ReactNode;
+    emptyStatus?: string;
     onClose: () => void;
   }) => (
     <section data-testid="project-session-panel">
       {panelTitle ?? `Chat with ${sessionId}`}
       {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
+      {emptyStatus && <p role="status">{emptyStatus}</p>}
       <textarea aria-label="Message" />
       <Link to={`/c/${sessionId}`} aria-label="Open full session">
         Expand
@@ -4997,6 +5000,73 @@ describe("Set up my project", () => {
     ).rejects.toThrow();
     expect(sendSlashCommand).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  const STARTING = "Starting your project’s Lead…";
+
+  it.each([
+    ["the brief goes out", 200],
+    ["the send fails", 500],
+  ] as const)(
+    "shows the Lead starting in its empty chat while a brief is queued, until %s",
+    async (_case, sessionStatus) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat(["setup-project"]);
+      // The Lead's session reads as started only once the test answers.
+      const sessionReads: ((reply: Reply) => void)[] = [];
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          path === "/v1/sessions/lead-1"
+            ? new Promise<Reply>((resolve) => {
+                sessionReads.push(resolve);
+              })
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      renderHome(true, "/projects/Payments?session=lead-1");
+
+      const panel = await screen.findByTestId("project-session-panel");
+      await screen.findByRole("button", { name: "Lead chat" });
+      // With nothing queued, the empty chat is as it was.
+      expect(within(panel).queryByText(STARTING)).toBeNull();
+
+      act(() => queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF }));
+      expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+      await waitFor(() => expect(sessionReads.length).toBeGreaterThan(0));
+      const reply: Reply =
+        sessionStatus === 200
+          ? leadChat("GET", "/v1/sessions/lead-1")!
+          : [500, { error: { code: "internal", message: "Unavailable" } }];
+      await act(async () => sessionReads.forEach((answer) => answer(reply)));
+
+      await waitFor(() => expect(within(panel).queryByText(STARTING)).toBeNull());
+      if (sessionStatus === 200) {
+        expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+          "setup-project",
+          BRIEF,
+          "agent-lead",
+          { pinnedConversationId: "lead-1" },
+        );
+        expect(error).not.toHaveBeenCalled();
+      } else {
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again.");
+        expect(sendSlashCommand).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("shows no starting status to a viewer who can't run setup, even with a brief queued", async () => {
+    serve({ owned: false, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    // No sender runs for this viewer, so nothing would ever clear it.
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await screen.findByRole("button", { name: "Lead chat" });
+    expect(within(panel).queryByText(STARTING)).toBeNull();
   });
 
   it("holds a brief queued again without a session for the click, then sends only it", async () => {
