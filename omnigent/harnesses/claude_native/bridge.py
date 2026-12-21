@@ -2151,6 +2151,30 @@ def claude_global_config_path(
     return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
 
 
+def _claude_trusted_directories(workspace: Path, added_dirs: Sequence[Path]) -> list[Path]:
+    """
+    Return the directories whose trust entries a Claude launch needs.
+
+    Claude Code treats a trusted directory's subdirectories as trusted, so an
+    added directory under the bridge root (a session's skill overlay) is
+    trusted through the root: one entry serves every session, instead of a
+    new entry per session that a concurrent rewrite of the config can drop.
+
+    :param workspace: The workspace Claude launches in, e.g.
+        ``Path("/home/user/repo")``.
+    :param added_dirs: Directories passed to ``--add-dir``, e.g.
+        ``(Path("/tmp/omnigent-501/claude-native/abc/agent-skills"),)``.
+    :returns: The workspace, then each added directory or the bridge root
+        in its place, without duplicates.
+    """
+    bridge_root = _BRIDGE_ROOT.resolve()
+    directories = [workspace]
+    for directory in added_dirs:
+        under_root = directory.resolve().is_relative_to(bridge_root)
+        directories.append(bridge_root if under_root else directory)
+    return list(dict.fromkeys(directories))
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2187,7 +2211,8 @@ def ensure_claude_workspace_trusted(
     hook; only the unhookable startup gates are pre-accepted.
 
     Runners sharing a config serialize updates across sessions. Claude Code
-    itself writes the file independently.
+    writes independently, so :func:`_claude_trusted_directories` uses one
+    bridge root entry to avoid rewriting the config for each skill overlay.
 
     :param workspace: The runner workspace Claude will launch in, e.g.
         ``Path("/home/user/repo-worktrees/feature-x")``. Resolved to an
@@ -2216,14 +2241,14 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
-    directories = (workspace, *added_dirs)
+    directories = _claude_trusted_directories(workspace, added_dirs)
     # A fully configured, read-only profile must still be usable.
     if _claude_trust_update(config_path, directories) is None:
         return
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # Claude reserves <config>.lock for a directory. Re-read under our own
-    # lock so a concurrent launch cannot overwrite another session's overlay.
+    # lock so a concurrent launch cannot overwrite another session's trust.
     with FileLock(f"{config_path}.omnigent.lock", mode=0o600, timeout=5):
         updated = _claude_trust_update(config_path, directories)
         if updated is not None:
