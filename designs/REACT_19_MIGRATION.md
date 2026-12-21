@@ -1,6 +1,6 @@
 # React 19 migration
 
-- Status: step 0 passed on 2026-12-15 (F9, F10); PRs 1–4 merged, PR 5 dropped, PR 6 in progress.
+- Status: step 0 passed on 2026-12-15 (F9, F10); PRs 1–4 and 6 merged, PR 5 dropped, PR 7 in this change.
 - Scope: OSS web app (`web/`), the embed build consumed by the managed host, and
   the Electron/iOS/Android shells that load the served SPA.
 - Line numbers below are as of `ad752576f4`. Prefer the named symbol when a line
@@ -320,7 +320,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - `react: () => require("react-19")`, plus `jsx`, `jsxDev`, `dom`, `client` (`react-dom-19/client`) and `reactIs` (`react-is-19`).
   - Aliased as `react-19-loader`.
 - `web/src/reactOverride/react19Entry.ts`: `export default setupReactOverride(loaders)`. No top-level `await` (D15).
-- `web/vite.config.ts`, for `build` and `serve` only, **never** `test`:
+- `web/vite.config.ts`, for `build` and `serve` only, **never** `test`. `vite.reactOverride.ts` merges the override into the unchanged app config; test mode or `VITEST` returns that config without resolving unavailable aliases:
   - `resolve.alias`, as ordered exact regexes:
     - `^react$`, `^react/jsx-runtime$`, `^react/jsx-dev-runtime$`, `^react-dom$`, `^react-dom/client$` and `^react-is$` → the shims;
     - `^react-18…$`, `^react-dom-18…$` and `^react-is-18$` → `require.resolve` of the installed packages;
@@ -329,21 +329,21 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - A `resolveId` plugin (`enforce: "pre"`), also added to `optimizeDeps.rolldownOptions.plugins`. For importers inside the realpath of `react-19`/`react-dom-19`, it maps `react` → `react19-internal.cjs` and `react-dom` → `react19-dom-internal.cjs` (D16).
   - `optimizeDeps.include`: `react-19-loader`, `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client`, `react-is`.
   - `build.rollupOptions.input`: `{ index: "index.html", react19: "src/reactOverride/react19Entry.ts" }`, with `preserveEntrySignatures: "allow-extension"`.
-- `transformIndexHtml` (`order: "post"`, build and dev) replaces exactly one entry `<script type="module" src=…>`, and throws if it finds any other count, with:
+- `transformIndexHtml` (`order: "post"`, build and dev) replaces exactly one canonical Vite entry `<script>` and fails closed on other markup or repeated entry URLs. It serializes the testable `inlineLoader.ts` and `reloadOnReact18.ts` functions into the HTML so the tested logic is the shipped logic. The replacement contains:
   - `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="<entry>">`;
   - `<meta name="omnigent-react19-entry" content="<react19 entry>">`. It's a non-fetching carrier, and `_rewrite_web_ui_index` rewrites its `="./` URL for base paths like any other asset URL;
   - an inline module loader:
     - read both URLs from those elements, never from string literals;
     - if `window.__OMNIGENT_REACT_VERSION === 19`: import the 19 entry, check that its default export is a promise, and await it;
     - on error: if 19 is committed (`__OMNIGENT_REACT_OVERRIDE.version` starts with `19.`), reload on 18 and don't start the app; otherwise warn and continue on 18;
-    - then `await import(entry)`; if that fails after commit, reload on 18.
+    - append a module script for the app entry and await both its load and `import(entry)`, so the document's load event waits for its graph. Both use the same URL and module map, so the app evaluates once; if either fails after commit, reload on 18.
     - Reload on 18 means writing the `sessionStorage["omnigent:react19-failed"]` marker and calling `location.reload()`. If the write throws, `location.replace` with `?react=18` instead.
   - In dev, the URLs are `/src/main.tsx` and `/src/reactOverride/react19Entry.ts`. The React Refresh preamble stays before the loader.
 - `web/src/reactOverride/setupReactOverride.ts(loaders)`:
   - **Version selection:** if `window.__OMNIGENT_REACT_VERSION !== 19` → return.
-  - **React already imported:** any override global already set → stay on 18 (warn; throw in dev). Check both before and after awaiting the chunk.
+  - **React already imported:** any override global already set → stay on 18 (warn; throw in dev). The HTML loader checks before fetching the entry; setup checks before and after awaiting its injected loaders.
   - **Loading `react`:** call `loaders.react()`, check `version.startsWith("19.")`, and commit its global.
-  - **Loading the rest:** `jsx` must export `jsx`. `jsxDev` must export `jsxDEV` in dev; production React 19 has none.
+  - **Loading the rest:** `jsx` must export `jsx`. `jsxDev` must export `jsxDEV` in dev; production React 19 has none. Both runtimes must share React's `Fragment`.
   - **Version checks after commit:** `dom.version` and `client.version` must start with `react.version`; renderers may add a `-next-…` suffix.
   - **`react-is` check:** `reactIs.isFragment(react.createElement(react.Fragment))` must be true.
   - **Failure handling:** any throw before `react` is committed → return (18). After commit → the marker + reload path.
@@ -426,5 +426,5 @@ PR 1, PR 2, PR 3 (any order); PR 5 dropped
 - Q4: Whether the four timing failures in PR 1 hide a product behaviour change.
 - Q5: Whether the server default in PR 8 lands in PR 8 or PR 9.
 - Q6: The removal version for D12.
-- Q7: Whether any supported deployment sets a CSP that blocks inline scripts. If one does, the loader needs to ship as an external same-origin file, and so does the existing inline script in `index.html`.
+- Q7 (code checked): the SPA server and iOS/Android shells do not set a script CSP or nonce; the server's auth `frame-ancestors` policy and extension-asset sandbox apply to other routes. Electron's local auxiliary pages have their own CSPs, not the served SPA. A deployment proxy may still impose a restrictive CSP; if so, both the loader and the existing inline `index.html` script need an allowed nonce or external files.
 - Q8: Safari/iOS 15 and live dev-server HMR transport, not tested in step 0. Check them in PR 7's manual verification.

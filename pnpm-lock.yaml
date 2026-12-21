@@ -562,6 +562,12 @@ importers:
       react-dom-19:
         specifier: npm:react-dom@19.3.1
         version: react-dom@19.3.1(react@18.3.1)
+      react-is-18:
+        specifier: npm:react-is@18.3.1
+        version: react-is@18.3.1
+      react-is-19:
+        specifier: npm:react-is@19.3.0
+        version: react-is@19.3.0
       storybook:
         specifier: ^10.6.2
         version: 10.6.2(@types/react@19.2.17)(prettier@3.9.10)(react@18.3.1)(vitest@4.1.12)

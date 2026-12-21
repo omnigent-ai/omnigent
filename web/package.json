@@ -157,6 +157,8 @@
     "prettier": "^3.9.10",
     "react-19": "npm:react@19.3.1",
     "react-dom-19": "npm:react-dom@19.3.1",
+    "react-is-18": "npm:react-is@18.3.1",
+    "react-is-19": "npm:react-is@19.3.0",
     "storybook": "^10.6.2",
     "tailwindcss": "^4.2.4",
     "typescript": "~6.0.2",

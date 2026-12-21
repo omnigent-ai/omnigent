@@ -214,14 +214,37 @@
         ],
         "patterns": [
           {
-            "group": ["react-19", "react-19/*", "react-dom-19", "react-dom-19/*"],
-            "message": "react-19 / react-dom-19 are for unit tests only; import react / react-dom."
+            "group": [
+              "react-19",
+              "react-19/*",
+              "react-dom-19",
+              "react-dom-19/*",
+              "react-is-19",
+              "react-is-19/*",
+              "react-19-loader",
+              "**/react19-internal.cjs",
+              "**/react19-dom-internal.cjs"
+            ],
+            "message": "Direct React 19 imports and internal proxies are limited to src/reactOverride."
           }
         ]
       }
     ]
   },
   "overrides": [
+    {
+      "files": ["src/reactOverride/**"],
+      "rules": {
+        "no-underscore-dangle": "off",
+        "no-restricted-imports": "off"
+      }
+    },
+    {
+      "files": ["src/reactOverride/shims/*.cjs"],
+      "rules": {
+        "no-multi-assign": "off"
+      }
+    },
     {
       "files": ["src/lib/host.ts", "src/lib/accountsApi.ts"],
       "rules": {
@@ -284,8 +307,18 @@
             ],
             "patterns": [
               {
-                "group": ["react-19", "react-19/*", "react-dom-19", "react-dom-19/*"],
-                "message": "react-19 / react-dom-19 are for unit tests only; import react / react-dom."
+                "group": [
+                  "react-19",
+                  "react-19/*",
+                  "react-dom-19",
+                  "react-dom-19/*",
+                  "react-is-19",
+                  "react-is-19/*",
+                  "react-19-loader",
+                  "**/react19-internal.cjs",
+                  "**/react19-dom-internal.cjs"
+                ],
+                "message": "Direct React 19 imports and internal proxies are limited to src/reactOverride."
               }
             ]
           }
