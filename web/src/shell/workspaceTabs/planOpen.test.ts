@@ -844,6 +844,37 @@ describe("canShow", () => {
       { kind: "chat", id: "c" },
       true,
     ],
+    [
+      {
+        id: "S",
+        place: { kind: "space", id: "a" },
+        binding: { kind: "space", id: "a" },
+        dirty: false,
+      },
+      { kind: "space", id: "a" },
+      true,
+    ],
+    [
+      {
+        id: "S",
+        place: { kind: "space", id: "a" },
+        binding: { kind: "space", id: "a" },
+        dirty: false,
+      },
+      { kind: "space", id: "b" },
+      false,
+    ],
+    [
+      {
+        id: "S",
+        place: { kind: "space", id: "a" },
+        binding: { kind: "space", id: "a" },
+        dirty: false,
+      },
+      { kind: "files" },
+      false,
+    ],
+    [files, { kind: "space", id: "a" }, false],
   ])("%#", (tab, place, expected) => {
     expect(canShow(tab, place)).toBe(expected);
   });

@@ -37,8 +37,6 @@ export interface DiffReviewPresentation {
   treeRowActions?: boolean;
   /** Offers the generated-files and language filters as ⌘K rows of their own. */
   filterCommands?: boolean;
-  /** "icons": the file's status icon marks added and deleted files, without a label. */
-  fileBadges?: "labels" | "icons";
   /** Code size and line height for this review; the font family still follows Appearance. */
   codeMetrics?: { fontSizePx: number; lineHeightPx: number };
   messages?: DiffReviewMessages;

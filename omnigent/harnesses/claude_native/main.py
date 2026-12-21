@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -34,6 +35,7 @@ from omnigent.runtime.tool_result_replay import (
     strip_unparseable_image_output,
     tool_result_content_blocks,
 )
+from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 # termios/tty are POSIX-only and drive the native (tmux/PTY) Claude terminal,
@@ -43,6 +45,7 @@ if sys.platform != "win32":
     import termios
     import tty
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -94,6 +97,7 @@ from omnigent.databricks_ai_gateway import (
     is_ug_route,
     with_gateway_attribution_lines,
 )
+from omnigent.entities.conversation import external_item_id
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
@@ -146,6 +150,7 @@ from omnigent.models.claude_model_vocabulary import (
     claude_model_alias,
     served_canonical_overrides,
 )
+from omnigent.native._native_resume_backup import keep_original_resume_transcript
 from omnigent.native._native_resume_hint import echo_native_resume_hint
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
 from omnigent.native.native_terminal import (
@@ -160,10 +165,10 @@ from omnigent.native.native_terminal import (
 from omnigent.native.native_terminal import (
     bind_session_runner as _bind_session_runner,
 )
+from omnigent.native.native_terminal import file_in_launch_project, post_initial_prompt
 from omnigent.native.native_terminal import (
     normalize_extra_args as _normalize_extra_args,
 )
-from omnigent.native.native_terminal import post_initial_prompt
 from omnigent.native.native_terminal import (
     request_with_429_retry as _request_with_429_retry,
 )
@@ -279,6 +284,7 @@ _CLAUDE_TOOL_ENV_SCRIPT = "claude_tool_env.sh"
 # Claude Code waits 10 minutes by default for response headers, so a request
 # whose connection died silently (e.g. across host sleep) stalls the turn.
 _CLAUDE_CODE_API_TIMEOUT_ENV = "API_TIMEOUT_MS"
+_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 # Claude Code env vars that pin each model-tier alias to a provider-specific
 # model ID.  When set, the /model picker shows these IDs as options rather
 # than normalising to canonical Anthropic names (which the Databricks gateway
@@ -311,6 +317,23 @@ _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
 PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
 #: The latest live discovery per (profile, workspace URL), with its monotonic time.
 _live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
+_FAILED_LIVE_DISCOVERY_HOLD_S = 60.0
+# Two 10 s listings, a 30 s auth allowance, and scheduling margin.
+_LIVE_DISCOVERY_WAIT_TIMEOUT_S = 55.0
+_LIVE_DISCOVERY_ABANDON_AFTER_S = 60.0
+
+
+@dataclass
+class _ClaudeDiscoveryAttempt:
+    workspace_url: str
+    started_at: float
+    result: Future[DatabricksClaudeCatalog] = field(default_factory=Future)
+    retry_after: float = 0.0
+
+
+# One attempt per profile, shared by concurrent resolves and retained on failure.
+_live_claude_discovery_attempts: dict[str, _ClaudeDiscoveryAttempt] = {}
+_live_claude_discovery_lock = threading.Lock()
 #: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
 _live_discovery_max_age_s: ContextVar[float] = ContextVar(
     "omnigent_live_claude_discovery_max_age_s", default=0.0
@@ -348,10 +371,16 @@ _RESUME_ACTION_LEAVE = "leave"
 # Capped exponential backoff for the attach-WS reconnect loop.
 _ATTACH_INITIAL_RECONNECT_DELAY_S = 0.5
 _ATTACH_MAX_RECONNECT_DELAY_S = 5.0
+# A 1013 ("try again later") close, sent while the session's runner isn't connected, backs off
+# to this cap instead, so a CLI left open against an offline runner doesn't redial for hours.
+_ATTACH_MAX_UNAVAILABLE_RECONNECT_DELAY_S = 60.0
+# An attach that stayed up this long was healthy, so a later failure starts the backoff over.
+_ATTACH_HEALTHY_S = 10.0
+_WS_CLOSE_TRY_AGAIN_LATER = 1013
 _CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S = 0.25
 _DIRECT_TMUX_ATTACH_TERMINATE_TIMEOUT_S = 5.0
 _DIRECT_TMUX_ATTACH_KILL_TIMEOUT_S = 1.0
-_CLAUDE_TERMINAL_GONE_WATCH_INTERVAL_S = 0.25
+_CLAUDE_TERMINAL_GONE_WATCH_INTERVAL_S = 2.0
 _CLAUDE_TERMINAL_GONE_WATCH_HTTP_TIMEOUT_S = 1.0
 _CLAUDE_STARTUP_PROFILE_ENV_VAR = "OMNIGENT_CLAUDE_STARTUP_PROFILE"
 
@@ -480,6 +509,7 @@ class ClaudeNativeUcodeConfig:
         equivalence information.
     :param subscription_auth: Use the selected claude.ai login without inherited
         API keys or bearer tokens. Claude still owns its model configuration.
+    :param catalog_stale: Model discovery failed and the provider models are cached.
     """
 
     env: dict[str, str]
@@ -488,6 +518,7 @@ class ClaudeNativeUcodeConfig:
     routable_models: tuple[str, ...] = ()
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
+    catalog_stale: bool = False
 
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
@@ -1669,13 +1700,15 @@ async def claude_reprobed_launch_catalog(
 
 def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None) -> bool:
     """
-    Whether this config's stored catalog is past the freshness TTL.
+    Whether model discovery failed or the stored catalog is past its freshness TTL.
 
     :param claude_config: The resolved launch config, or ``None``.
-    :returns: ``True`` when the store holds only a stale entry.
+    :returns: ``True`` when the catalog cannot be treated as fresh.
     """
     from omnigent.models import model_catalog_store
 
+    if claude_config is not None and claude_config.catalog_stale:
+        return True
     return model_catalog_store.catalog_is_stale(
         "claude-native", claude_catalog_fingerprint(claude_config)
     )
@@ -1708,6 +1741,7 @@ def build_native_claude_terminal_env(
     claude_config: ClaudeNativeUcodeConfig | None,
     *,
     client_surface: str | None = None,
+    auto_compact_window: int | None = None,
 ) -> dict[str, str]:
     """
     Build env overrides for a native Claude Code terminal process.
@@ -1727,6 +1761,9 @@ def build_native_claude_terminal_env(
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
         ``None`` means use Claude Code's own native auth.
+    :param auto_compact_window: Token count to auto-compact at, e.g. ``250000``;
+        ``None`` leaves Claude Code's own window. An explicit value already in the
+        terminal env or the process env wins.
     :returns: Environment overrides for the terminal process, e.g.
         ``{"ENABLE_TOOL_SEARCH": "true"}``.
     """
@@ -1768,6 +1805,12 @@ def build_native_claude_terminal_env(
 
         retry_env = RetryPolicy().claude_cli.env()
         terminal_env[_CLAUDE_CODE_API_TIMEOUT_ENV] = retry_env[_CLAUDE_CODE_API_TIMEOUT_ENV]
+    if (
+        auto_compact_window is not None
+        and _CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV not in terminal_env
+        and not os.environ.get(_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV)
+    ):
+        terminal_env[_CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV] = str(auto_compact_window)
     # A raw credential can override the helper or open Claude's API-key menu.
     for name in native_claude_auth_env_unset(claude_config):
         if name in terminal_env:
@@ -1817,6 +1860,7 @@ def run_claude_native(
     use_claude_config: bool = False,
     auto_open_conversation: bool = False,
     startup_profiler: StartupProfiler | None = None,
+    project_id: str | None = None,
 ) -> None:
     """
     Launch Claude Code in an Omnigent terminal and attach locally.
@@ -1848,9 +1892,13 @@ def run_claude_native(
     :param startup_profiler: Optional shared startup profiler from the
         Click command. ``None`` creates one from
         ``OMNIGENT_CLAUDE_STARTUP_PROFILE``.
+    :param project_id: Project to file a new session in, e.g.
+        ``"proj_abc123"``. Requires *server*; ignored when resuming.
     :returns: None after the attach session ends.
     :raises click.ClickException: If setup, launch, or attach fails.
     """
+    if project_id is not None and server is None:
+        raise click.ClickException("Filing a Claude session in a project requires a server.")
     claude_args = _normalize_extra_args(
         extra_args=extra_args, legacy_args=claude_args, legacy_param="claude_args"
     )
@@ -1909,6 +1957,7 @@ def run_claude_native(
                 prompt=prompt,
                 auto_open_conversation=auto_open_conversation,
                 startup_profiler=startup_profiler,
+                project_id=project_id,
             )
 
 
@@ -1940,8 +1989,9 @@ def _resolve_session_id_for_resume(
     if not resume_picker:
         return None
     # Deferred — omnigent_client / repl pull in heavy graphs we don't want at startup.
-    from omnigent_client import OmnigentClient, OmnigentError
+    from omnigent_client import OmnigentError
 
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.host.identity import load_host_identity_if_present
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
@@ -1960,9 +2010,7 @@ def _resolve_session_id_for_resume(
     invoking_host_id = identity.host_id if identity is not None else None
 
     async def _drive() -> str | None:
-        async with OmnigentClient(
-            base_url=base_url, headers=headers if headers else None
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
                 wrapper_value=_WRAPPER_LABEL_VALUE,
@@ -3403,7 +3451,7 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
     """
     The workspace's live Claude catalog, reusing a recent one when the caller allows.
 
-    Every successful discovery is remembered; a failure raises and is not.
+    Concurrent resolves share one attempt; failures hold for 60 seconds before retrying.
 
     :param profile: Databricks CLI profile name, e.g. ``"<your-profile>"``.
     :param workspace_url: The profile's workspace URL, e.g. ``"https://example.com"``.
@@ -3413,15 +3461,43 @@ def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCa
     from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 
     key = (profile, workspace_url)
-    remembered = _live_claude_discovery.get(key)
-    if (
-        remembered is not None
-        and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
-    ):
-        return remembered[1]
-    creds = resolve_databricks_workspace(profile)
-    catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-    _live_claude_discovery[key] = (time.monotonic(), catalog)
+    with _live_claude_discovery_lock:
+        now = time.monotonic()
+        remembered = _live_claude_discovery.get(key)
+        if remembered is not None and now - remembered[0] < _live_discovery_max_age_s.get():
+            return remembered[1]
+        attempt = _live_claude_discovery_attempts.get(profile)
+        shared_attempt = (
+            attempt is not None
+            and attempt.workspace_url == workspace_url
+            and (
+                (
+                    not attempt.result.done()
+                    and now - attempt.started_at < _LIVE_DISCOVERY_ABANDON_AFTER_S
+                )
+                or now < attempt.retry_after
+            )
+        )
+        if not shared_attempt:
+            attempt = _ClaudeDiscoveryAttempt(workspace_url, started_at=now)
+            _live_claude_discovery_attempts[profile] = attempt
+    assert attempt is not None
+    if shared_attempt:
+        return attempt.result.result(timeout=_LIVE_DISCOVERY_WAIT_TIMEOUT_S)
+    try:
+        creds = resolve_databricks_workspace(profile)
+        catalog = discover_databricks_claude_catalog(creds.host, creds.token)
+    except Exception as exc:
+        attempt.retry_after = time.monotonic() + _FAILED_LIVE_DISCOVERY_HOLD_S
+        attempt.result.set_exception(exc)
+        raise
+    except BaseException as exc:
+        attempt.result.set_exception(exc)
+        raise
+    with _live_claude_discovery_lock:
+        if _live_claude_discovery_attempts.get(profile) is attempt:
+            _live_claude_discovery[key] = (time.monotonic(), catalog)
+    attempt.result.set_result(catalog)
     return catalog
 
 
@@ -3487,6 +3563,7 @@ def _ucode_config_for_profile(
     )
     claude_models = dict(workspace_state.claude_models)
     routable_models: tuple[str, ...] = ()
+    catalog_stale = False
     if refresh_models:
         live_models: dict[str, str] | None = None
         try:
@@ -3495,6 +3572,7 @@ def _ucode_config_for_profile(
             live_models = dict(live_catalog.families)
             routable_models = live_catalog.model_ids
         except Exception as exc:
+            catalog_stale = True
             # Recoverable fallback; frames are debug-only so a TTY-mirrored
             # host console stays concise.
             _logger.warning(
@@ -3606,6 +3684,7 @@ def _ucode_config_for_profile(
         # Databricks discovery reports ids that wrap the canonical Claude id.
         # Keep that translation here; launch consumers treat ids as opaque.
         model_overrides=served_canonical_overrides(routable_models),
+        catalog_stale=catalog_stale,
     )
 
 
@@ -4755,7 +4834,9 @@ async def _attach_with_reconnect(
     (4405 close), or when the terminal is gone (4404 close, or
     post-close probe reports missing / not-running). Other outcomes —
     connection refused, abnormal close, clean close during a server
-    bounce — back off and reattach. ``recover=None`` disables reconnect
+    bounce — back off and reattach. A 1013 close, sent while the
+    session's runner isn't connected, is reported once and backs off to
+    a minute. ``recover=None`` disables reconnect
     entirely (the local-server flow owns the server lifecycle and has
     nothing to reconnect to); the loop runs ``attach`` once and returns.
 
@@ -4796,6 +4877,7 @@ async def _attach_with_reconnect(
     """
     delay = _ATTACH_INITIAL_RECONNECT_DELAY_S
     first_attempt = True
+    waiting_shown = False
     while True:
         current_session_id = session_id
         if active_session_id_reader is not None:
@@ -4815,6 +4897,10 @@ async def _attach_with_reconnect(
                     exc_info=True,
                 )
         first_attempt = False
+        attach_started = _attach_clock()
+        # How long an established attach lasted; a failed handshake or connect attached nothing.
+        attached_for = 0.0
+        unavailable_reason: str | None = None
         try:
             if (
                 close_attach_on_terminal_gone
@@ -4851,6 +4937,7 @@ async def _attach_with_reconnect(
             else:
                 user_requested_exit = await attach(current_attach_url, headers=headers)
         except ConnectionClosed as exc:
+            attached_for = _attach_clock() - attach_started
             if _is_terminal_detached_close(exc):
                 # The user detached from tmux: the session (and Claude)
                 # is still alive. Do NOT reconnect or tear anything
@@ -4869,10 +4956,13 @@ async def _attach_with_reconnect(
                 return _AttachOutcome.EXITED
             if recover is None:
                 raise
-            click.echo(
-                f"\n{session_name} session connection lost ({exc}); reconnecting...",
-                err=True,
-            )
+            if exc.rcvd is not None and exc.rcvd.code == _WS_CLOSE_TRY_AGAIN_LATER:
+                unavailable_reason = exc.rcvd.reason or "try again later"
+            else:
+                click.echo(
+                    f"\n{session_name} session connection lost ({exc}); reconnecting...",
+                    err=True,
+                )
         except (WebSocketException, OSError, ConnectionError) as exc:
             if recover is None:
                 raise
@@ -4882,6 +4972,7 @@ async def _attach_with_reconnect(
                 err=True,
             )
         else:
+            attached_for = _attach_clock() - attach_started
             if user_requested_exit or recover is None:
                 return _AttachOutcome.EXITED
             if base_url is not None and current_session_id is not None and terminal_id is not None:
@@ -4900,8 +4991,24 @@ async def _attach_with_reconnect(
                 f"\n{session_name} session connection closed by server; reconnecting...",
                 err=True,
             )
-        await _sleep(delay)
-        delay = min(delay * 2, _ATTACH_MAX_RECONNECT_DELAY_S)
+        if attached_for >= _ATTACH_HEALTHY_S:
+            delay = _ATTACH_INITIAL_RECONNECT_DELAY_S
+            waiting_shown = False
+        if unavailable_reason is None:
+            await _sleep(min(delay, _ATTACH_MAX_RECONNECT_DELAY_S))
+            delay = min(delay * 2, _ATTACH_MAX_RECONNECT_DELAY_S)
+            continue
+        # The server says try again later, e.g. the runner is offline: say so once, then
+        # wait longer each time, with jitter so many waiting CLIs don't redial together.
+        if not waiting_shown:
+            click.echo(
+                f"\n{session_name} session unavailable ({unavailable_reason}); "
+                "waiting to reconnect...",
+                err=True,
+            )
+            waiting_shown = True
+        await _sleep(retry_wait_seconds(None, backoff=delay))
+        delay = min(delay * 2, _ATTACH_MAX_UNAVAILABLE_RECONNECT_DELAY_S)
 
 
 async def _is_terminal_resource_gone(
@@ -4986,6 +5093,10 @@ async def _sleep(seconds: float) -> None:
     :returns: None after the sleep completes.
     """
     await asyncio.sleep(seconds)
+
+
+# Stubbable clock for the reconnect loop's healthy-attach check, like :func:`_sleep`.
+_attach_clock = time.monotonic
 
 
 def _is_terminal_not_found_close(exc: ConnectionClosed) -> bool:
@@ -5236,6 +5347,7 @@ async def _prepare_claude_terminal_via_daemon(
     workspace: str,
     startup_profiler: StartupProfiler | None = None,
     startup_progress: RunnerStartupProgress | None = None,
+    project_id: str | None = None,
 ) -> PreparedClaudeTerminal:
     """
     Create/resolve a session and bring its terminal up via the daemon.
@@ -5268,6 +5380,8 @@ async def _prepare_claude_terminal_via_daemon(
         marks. ``None`` disables output.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
+    :param project_id: Project to file a fresh session in, e.g.
+        ``"proj_abc123"``. Unused when resuming *session_id*.
     :returns: Prepared terminal details (with tmux coordinates when the
         runner is local, enabling the direct-attach fast path).
     :raises click.ClickException: If any setup step fails.
@@ -5305,6 +5419,7 @@ async def _prepare_claude_terminal_via_daemon(
                     bridge_id=None,
                     claude_args=tuple(persist_args),
                     terminal_launch_args=persist_args or None,
+                    project_id=project_id,
                 ),
                 wait_for_host_online(client, host_id, timeout_s=_DAEMON_HOST_ONLINE_TIMEOUT_S),
             )
@@ -5473,6 +5588,7 @@ def _run_with_remote_server(
     prompt: str | None = None,
     auto_open_conversation: bool = False,
     startup_profiler: StartupProfiler | None = None,
+    project_id: str | None = None,
 ) -> None:
     """
     Launch Claude on a remote Omnigent server via the connect daemon.
@@ -5503,6 +5619,7 @@ def _run_with_remote_server(
         conversation URL after the session is prepared.
     :param startup_profiler: Optional startup profiler for timing
         marks. ``None`` disables output.
+    :param project_id: Project to file a new session in, e.g. ``"proj_abc123"``.
     :returns: None.
     """
     from omnigent.chat import _bundle_agent, _remote_headers, _server_auth
@@ -5598,6 +5715,7 @@ def _run_with_remote_server(
                         workspace=str(Path.cwd().resolve()),
                         startup_profiler=startup_profiler,
                         startup_progress=progress,
+                        project_id=project_id,
                     )
                 )
                 _mark_startup_step(
@@ -5731,10 +5849,10 @@ async def _prepare_claude_terminal(
         marks. ``None`` disables output.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
-    :param append_system_prompt: Session startup instructions for
-        ``--append-system-prompt``, applied on fresh launch and cold
-        resume only — the hot-reattach fast path below returns before
-        this is used, so it never relaunches or duplicates the flag.
+    :param append_system_prompt: Session startup instructions. Fresh launches
+        read them from a private prompt file; a resumed conversation uses
+        SessionStart context. The hot-reattach fast path below returns before
+        this is used, so it never relaunches Claude or re-applies them.
     :returns: Prepared terminal details.
     :raises click.ClickException: If any server operation fails.
     """
@@ -6156,6 +6274,8 @@ async def _ensure_local_claude_resume_transcript(
     wrapper always rewrites it from committed Omnigent items before launch so
     Omnigent remains the source of truth when a previous local Claude JSONL
     has diverged.
+    The first local transcript it replaces is kept beside it as
+    ``<sid>.jsonl.omnigent-backup``.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g.
@@ -6250,6 +6370,9 @@ async def _ensure_local_claude_resume_transcript(
         if resume_copy:
             # Publish the marker first so import never sees an unmarked copy.
             target.with_suffix(RESUME_COPY_MARKER_SUFFIX).touch(mode=0o600)
+        else:
+            # A resume copy is Omnigent's own file; only the user's original is kept.
+            keep_original_resume_transcript(target)
         os.replace(tmp, target)
     except OSError as exc:
         raise click.ClickException(
@@ -6787,6 +6910,8 @@ def _claude_transcript_record_from_session_item(
                 return None
             record_type = "user"
             message = {"role": "user", "content": user_content}
+            if item.get("is_meta") is True:
+                extra["isMeta"] = True
         elif role == "assistant":
             assistant_content = _claude_assistant_content_from_api_blocks(item.get("content"))
             if assistant_content is None and allow_native_message_content:
@@ -6981,7 +7106,7 @@ def _snapshot_source_ids(entry: _JsonObject) -> list[object]:
 def _snapshot_item_ids(session_id: str, source_ids: list[object]) -> set[str]:
     """Return the Omnigent item ids of forwarded items a snapshot already covers."""
     return {
-        uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-external-item:{session_id}:{source_id}").hex
+        external_item_id(session_id, source_id)
         for source_id in source_ids
         if isinstance(source_id, str)
     }
@@ -7368,6 +7493,7 @@ async def _create_claude_session(
     bridge_id: str | None,
     claude_args: tuple[str, ...] = (),
     terminal_launch_args: list[str] | None = None,
+    project_id: str | None = None,
 ) -> str:
     """
     Create a bundled terminal-first Claude session.
@@ -7396,6 +7522,8 @@ async def _create_claude_session(
         and applies them when it auto-launches the terminal. ``None``
         (the CLI-direct path, which passes args via the live terminal
         POST instead) persists nothing.
+    :param project_id: Project to file the session in, e.g.
+        ``"proj_abc123"``. ``None`` leaves it unfiled.
     :returns: New session id, e.g. ``"conv_abc123"``.
     :raises click.ClickException: If creation fails.
     """
@@ -7409,6 +7537,7 @@ async def _create_claude_session(
     effort = resolve_launch_effort_level(claude_args)
     if effort is not None:
         metadata["reasoning_effort"] = effort
+    file_in_launch_project(metadata, project_id)
     resp = await client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},
@@ -7784,7 +7913,7 @@ async def attach_local_terminal(
         try:
             await _send_resize(ws, stdin_fd)
             stop_waiter = signal_restore.stop_event.wait()
-            tasks = {
+            tasks: set[asyncio.Task[bool | None]] = {
                 asyncio.create_task(
                     _stdin_to_websocket(ws, stdin_fd, eof_event=stdin_eof),
                     name="claude-stdin-to-ws",
@@ -7794,22 +7923,37 @@ async def attach_local_terminal(
                 ),
                 asyncio.create_task(stop_waiter, name="claude-attach-signal"),
             }
+            watcher = None
             if terminal_gone_probe is not None:
-                tasks.add(
-                    asyncio.create_task(
-                        _close_ws_when_terminal_gone(
-                            ws,
-                            terminal_gone_probe=terminal_gone_probe,
-                            poll_interval_s=terminal_gone_watch_interval_s,
-                        ),
-                        name="claude-terminal-gone-watcher",
-                    )
+                watcher = asyncio.create_task(
+                    _close_ws_when_terminal_gone(
+                        ws,
+                        terminal_gone_probe=terminal_gone_probe,
+                        poll_interval_s=terminal_gone_watch_interval_s,
+                    ),
+                    name="claude-terminal-gone-watcher",
                 )
+                tasks.add(watcher)
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # The peer can close while stdout is blocked. Let the receiver drain
+            # buffered frames and surface the relay's close code.
+            if (
+                watcher is not None
+                and done == {watcher}
+                and not watcher.cancelled()
+                and watcher.exception() is None
+                and not watcher.result()
+            ):
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            # A terminal probe can consume cancellation during TCP connect and resume polling.
+            # Bound cleanup and cancel any survivors again without delaying reconnect.
+            cleanup = asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait({cleanup}, timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S)
+            if not cleanup.done():
+                for task in pending:
+                    task.cancel()
             for task in done:
                 task.result()
         finally:
@@ -7825,7 +7969,7 @@ async def _close_ws_when_terminal_gone(
     *,
     terminal_gone_probe: Callable[[], Awaitable[bool]],
     poll_interval_s: float,
-) -> None:
+) -> bool:
     """
     Close the client WebSocket when the Omnigent terminal resource stops.
 
@@ -7839,12 +7983,19 @@ async def _close_ws_when_terminal_gone(
         when the terminal resource is stopped.
     :param poll_interval_s: Seconds to sleep between probes,
         e.g. ``0.25``.
-    :returns: None after closing the WebSocket, or when cancelled.
+    :returns: ``True`` for a local terminal shutdown, ``False`` if the peer
+        already closed the socket. The watcher also exits on cancellation.
     """
+    await asyncio.sleep(poll_interval_s)
     while True:
-        await asyncio.sleep(poll_interval_s)
+        if ws.close_code is not None:
+            return False
         terminal_gone = await terminal_gone_probe()
         if not terminal_gone:
+            # A probe can swallow both cancellations while the attach socket closes.
+            if ws.close_code is not None:
+                return False
+            await asyncio.sleep(poll_interval_s)
             continue
 
         try:
@@ -7854,7 +8005,7 @@ async def _close_ws_when_terminal_gone(
                 "claude-native terminal-gone watcher close failed",
                 exc_info=True,
             )
-        return
+        return True
 
 
 def _websocket_connect(
