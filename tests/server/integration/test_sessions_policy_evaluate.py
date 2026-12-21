@@ -1137,10 +1137,11 @@ async def test_a_policy_added_while_a_pi_ask_edit_waits_applies_to_it(
     try:
         elicitation_id = await asyncio.wait_for(drain, timeout=5)
         second = asyncio.create_task(edit())
+        # The first edit's check and its recheck under the gate, then the second's check.
         async with asyncio.timeout(5):
-            while len(builds) < 2:
+            while len(builds) < 3:
                 await asyncio.sleep(0.01)
-        assert builds == [PolicyBuild.GUARDS, PolicyBuild.GUARDS]
+        assert builds == [PolicyBuild.GUARDS] * 3
         response = await policy_client.post(
             f"/v1/sessions/{session_id}/policies",
             json={

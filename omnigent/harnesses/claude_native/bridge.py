@@ -289,6 +289,9 @@ _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+# Pi's ask mode posts the tools its hook skips here. Only a relay whose calls can take
+# the server's ask-only path serves it; any other relay, an older one included, 404s.
+_PI_ASK_TOOL_PATH = "/tool/pi-ask"
 _LOST_CONNECTION_MESSAGE = (
     "Omnigent tools aren't available: this session's connection files are missing. "
     "If this doesn't clear within a few seconds, restart the session."
@@ -9466,7 +9469,8 @@ def start_tool_relay(
         record native file-mutating tool calls in the session's filesystem
         registry.
     :param ask_only_calls: Whether ``tool_executor`` sends calls through the runner's
-        MCP proxy, so a Pi ``ask`` call can take the server's ask-only path.
+        MCP proxy, so the relay serves Pi's ``ask`` calls on ``/tool/pi-ask`` and sends
+        them to the server's ask-only path.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -9854,8 +9858,8 @@ def _tool_relay_handler_factory(
         for each ``/hook/observe-tool`` payload, so the runner can record
         native file-mutating tool calls in the session's filesystem
         registry.
-    :param ask_only_calls: Whether ``tool_executor`` sends calls through the runner's
-        MCP proxy, which can reach the server's ask-only path.
+    :param ask_only_calls: Whether to serve ``/tool/pi-ask``, whose calls take the
+        server's ask-only path through the runner's MCP proxy.
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
 
@@ -9879,8 +9883,9 @@ def _tool_relay_handler_factory(
 
             :returns: None.
             """
+            tool_paths = ("/tool", _PI_ASK_TOOL_PATH) if ask_only_calls else ("/tool",)
             if self.path not in (
-                "/tool",
+                *tool_paths,
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
                 "/hook/claude/memory-permission",
@@ -9938,12 +9943,6 @@ def _tool_relay_handler_factory(
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
-            # Pi's ask mode sends the tools its hook skips here with ``"ask"``. Only
-            # the server's ask-only path can show its guard ran, so refuse it elsewhere.
-            approval = payload.get("approval")
-            if approval not in (None, "ask") or (approval == "ask" and not ask_only_calls):
-                self._send_json(_mcp_error(f"this tool relay can't take approval {approval!r}"))
-                return
             # Native hooks may be reusing a no-policy ALLOW; keep that from
             # outliving a policy this call adds.
             mutation = (
@@ -9980,7 +9979,7 @@ def _tool_relay_handler_factory(
                     name,
                     arguments,
                     keep_alive=keep_alive,
-                    ask_only=approval == "ask",
+                    ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
                 self.wfile.write(json.dumps(result).encode("utf-8") + b"\n")

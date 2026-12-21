@@ -1270,7 +1270,7 @@ async def test_a_pi_ask_relay_call_runs_only_where_the_server_asks(
             trust_env=False,
         ) as client:
             call = asyncio.create_task(
-                client.post("/tool", json={"name": tool, "arguments": {}, "approval": "ask"})
+                client.post("/tool/pi-ask", json={"name": tool, "arguments": {}})
             )
             if server == "current":
                 while elicitation_id not in pending_approvals._pending:

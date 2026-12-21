@@ -2015,6 +2015,7 @@ const askTools = [
   "sys_scheduled_task_update",
   "sys_reminder_set",
   "sys_watch_set",
+  "sys_call_async",
 ];
 
 fs.mkdirSync(inboxDir, { recursive: true });
@@ -2058,13 +2059,16 @@ process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
 // a JSON-RPC tools/call and the right auth headers.
 const fetchCalls = [];
 let toolResult = { content: [{ type: "text", text: '{"tickets": []}' }] };
+// An older relay doesn't serve /tool/pi-ask, so it answers 404.
+let piAskStatus = 200;
 global.fetch = async (url, request) => {
   fetchCalls.push({ url, request });
-  if (url.endsWith("/tool")) {
+  if (url.endsWith("/tool") || url.endsWith("/tool/pi-ask")) {
+    const status = url.endsWith("/tool/pi-ask") ? piAskStatus : 200;
     // The relay sends heartbeat newlines, then one MCP tool-result line.
     return {
-      ok: true,
-      status: 200,
+      ok: status === 200,
+      status,
       async text() { return `\n\n${JSON.stringify(toolResult)}\n`; },
     };
   }
@@ -2160,22 +2164,32 @@ require(extensionPath)(pi);
   await registered.sys_terminal_launch.execute("call-4", { terminal: "bash" });
   assert.equal(fetchCalls[0].url, "http://omnigent.test/v1/sessions/conv_abc/mcp");
 
-  // In ask mode, a tool the server asks before goes to the relay's ask-only path,
-  // and the relay's error, as from an older server, blocks it.
+  // In ask mode, a tool the server asks before goes to the relay's ask-only path and
+  // nowhere else. An older relay's 404 blocks it, as does the relay's error from an
+  // older server.
   flagValues["omnigent-approval"] = "ask";
   toolResult = { content: [{ type: "text", text: "wasn't run" }], isError: true };
   for (const name of askTools) {
-    fetchCalls.length = 0;
-    const blocked = await registered[name].execute("call-ask", { terminal: "bash" });
-    assert.equal(fetchCalls.length, 1, JSON.stringify(fetchCalls));
-    assert.equal(fetchCalls[0].url, "http://127.0.0.1:4321/tool");
-    assert.deepEqual(JSON.parse(fetchCalls[0].request.body), {
-      name,
-      arguments: { terminal: "bash" },
-      approval: "ask",
-    });
-    assert.deepEqual(blocked, { content: [{ type: "text", text: "wasn't run" }], isError: true });
+    for (const status of [404, 200]) {
+      piAskStatus = status;
+      fetchCalls.length = 0;
+      const blocked = await registered[name].execute("call-ask", { terminal: "bash" });
+      assert.deepEqual(
+        fetchCalls.map((call) => call.url),
+        ["http://127.0.0.1:4321/tool/pi-ask"],
+      );
+      assert.deepEqual(JSON.parse(fetchCalls[0].request.body), {
+        name,
+        arguments: { terminal: "bash" },
+      });
+      assert.equal(blocked.isError, true);
+      assert.match(
+        blocked.content[0].text,
+        status === 404 ? /this Omnigent runner can't ask before it/ : /wasn't run/,
+      );
+    }
   }
+  piAskStatus = 200;
   // Other bridged tools keep their route in ask mode.
   fetchCalls.length = 0;
   await registered.sys_os_read.execute("call-5", { path: "/etc/hosts" });

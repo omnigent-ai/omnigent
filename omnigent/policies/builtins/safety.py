@@ -619,10 +619,11 @@ SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
 )
 
 # Bridged tools a Pi session in ``ask`` mode sends only to the server's ask-only path, so
-# an older server can't run them unasked. Keep aligned with ``PI_ASK_ONLY_TOOLS`` in
-# omnigent_pi_native_extension.js.
+# an older server can't run them unasked. ``sys_call_async`` is there because its inner
+# call is checked by the session's engine, which on an older server lacks the Pi guard.
+# Keep aligned with ``PI_ASK_ONLY_TOOLS`` in omnigent_pi_native_extension.js.
 PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
-    PI_NATIVE_ASK_BRIDGED_TOOLS | SCHEDULED_TASK_APPROVAL_TOOLS
+    PI_NATIVE_ASK_BRIDGED_TOOLS | SCHEDULED_TASK_APPROVAL_TOOLS | {"sys_call_async"}
 )
 
 

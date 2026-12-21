@@ -368,3 +368,84 @@ async def test_the_pi_ask_path_runs_a_scheduled_task_change_only_where_the_revie
         ).json()
     assert "sys_watch_set wasn't run" in refused.get("error", {}).get("message", ""), refused
     assert executions == []
+
+
+async def test_the_pi_ask_path_runs_sys_call_async_whose_inner_call_asks_once(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``sys_call_async`` reaches the runner on Pi's ask-only path, and its inner call asks once.
+
+    The outer call asks nothing itself; the runner's check of the inner terminal command
+    raises the only card, and Approve lets it run.
+    """
+    from omnigent.runner.tool_dispatch import _evaluate_async_tool_call_policy
+    from omnigent.runtime import session_stream
+
+    session_id = (await create_test_session(client, name="pi-ask"))["id"]
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    inner_checks: list[asyncio.Task[bool]] = []
+
+    async def runner(request: httpx.Request) -> httpx.Response:
+        params = json.loads(request.content).get("params") or {}
+        if params.get("name") != "sys_call_async":
+            return httpx.Response(200, json={})  # The card's popup forward.
+        arguments = params["arguments"]
+        # Like the runner, check the inner call in the background and return a handle.
+        check = _evaluate_async_tool_call_policy(
+            arguments["tool"], arguments["args"], server_client=client, conversation_id=session_id
+        )
+        inner_checks.append(asyncio.create_task(check))
+        return httpx.Response(200, json={"result": {"output": "handle_1"}})
+
+    async def first_card() -> dict[str, Any]:
+        async for event in session_stream.subscribe(session_id):
+            if event.get("type") == "response.elicitation_request":
+                return event
+        raise AssertionError("the session stream ended without a card")
+
+    call = {
+        "name": "sys_call_async",
+        "arguments": {
+            "tool": "sys_terminal_launch",
+            "args": json.dumps({"terminal": "bash", "session": "s1"}),
+        },
+    }
+    card = asyncio.create_task(first_card())
+    await asyncio.sleep(0.05)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(runner), base_url="http://runner.test"
+        ) as runner_client:
+            monkeypatch.setattr(
+                sessions_routes, "_get_runner_client", AsyncMock(return_value=runner_client)
+            )
+            result = (
+                await client.post(
+                    f"/v1/sessions/{session_id}/mcp/pi-ask",
+                    json=_jsonrpc("tools/call", params=call),
+                )
+            ).json()
+            assert result["result"]["content"] == [{"type": "text", "text": "handle_1"}], result
+            [inner] = inner_checks
+            event = await asyncio.wait_for(card, timeout=5)
+            assert event["params"]["policy_name"] == "__ask_before_pi_changes"
+            assert "sys_terminal_launch" in event["params"]["message"]
+            assert not inner.done()
+            response = await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+                json={"action": "accept"},
+            )
+            assert response.status_code == 202, response.text
+            # One resolution settles the inner call: a second card would park it again.
+            assert await asyncio.wait_for(inner, timeout=5) is True
+    finally:
+        tasks = [card, *inner_checks]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

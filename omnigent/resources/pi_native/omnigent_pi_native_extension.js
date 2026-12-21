@@ -62,9 +62,10 @@ const _FAIL_CLOSED_REASON =
 // PI_NATIVE_NO_ASK_TOOLS in omnigent/policies/builtins/safety.py.
 const _APPROVAL_FLAG = "omnigent-approval";
 const PI_NO_ASK_TOOLS = new Set(["read", "grep", "find", "ls", "manage_todo_list"]);
-// Bridged tools the server asks before in ask mode: Pi's bridged guard and the
-// scheduled-task review. They go through the runner relay to the server's ask-only
-// path, which an older server lacks, so they never run unasked. Keep aligned with
+// Bridged tools that Pi's bridged guard or the scheduled-task review asks before in
+// ask mode, and sys_call_async, whose inner call the tool hook's Pi guard checks.
+// They go through the runner relay to the server's ask-only path, which an older
+// server lacks, so they never run unasked. Keep aligned with
 // PI_NATIVE_ASK_ONLY_PATH_TOOLS in safety.py.
 const PI_ASK_ONLY_TOOLS = new Set([
   "_omnigent_factory__project_ticket_file",
@@ -75,6 +76,7 @@ const PI_ASK_ONLY_TOOLS = new Set([
   "sys_scheduled_task_update",
   "sys_reminder_set",
   "sys_watch_set",
+  "sys_call_async",
 ]);
 const _UNCONFIRMED_ASK_REASON =
   "blocked: the Omnigent server didn't confirm it asked before this tool, " +
@@ -644,7 +646,8 @@ function relayToolError(text) {
 
 /**
  * Send a registered tool through the authenticated runner relay (``POST {relayUrl}/tool``).
- * Ask-only requests fail closed if the relay or server can't enforce approval.
+ * Ask-only calls use ``/tool/pi-ask`` instead, which an older relay answers with 404, so
+ * they fail closed if the relay or server can't enforce approval.
  */
 async function callRelayTool(toolName, args, signal, { askOnly = false } = {}) {
   const relay = relayCredentials();
@@ -653,16 +656,18 @@ async function callRelayTool(toolName, args, signal, { askOnly = false } = {}) {
   }
   let text;
   try {
-    const resp = await fetch(`${relay.url}/tool`, {
+    const resp = await fetch(`${relay.url}${askOnly ? "/tool/pi-ask" : "/tool"}`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${relay.token}` },
-      body: JSON.stringify({
-        name: toolName,
-        arguments: args || {},
-        ...(askOnly ? { approval: "ask" } : {}),
-      }),
+      body: JSON.stringify({ name: toolName, arguments: args || {} }),
       ...(signal ? { signal } : {}),
     });
+    if (askOnly && resp.status === 404) {
+      return relayToolError(
+        `Tool '${toolName}' wasn't run: this Omnigent runner can't ask before it in ` +
+          "Pi's ask mode. Update Omnigent.",
+      );
+    }
     if (!resp.ok) return relayToolError(`Omnigent tool relay call failed: HTTP ${resp.status}`);
     text = await resp.text();
   } catch (err) {

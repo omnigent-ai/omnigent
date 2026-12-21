@@ -801,8 +801,8 @@ def register_agent_routes(
 
         :param session_id: Session whose agent's MCP servers to proxy, e.g. ``"conv_abc123"``.
         :param request: The incoming FastAPI request.
-        :param pi_ask: Whether this is Pi's ask-only path, which runs only the bridged
-            tools Pi's ask mode asks before, and only once the engine holds their guards.
+        :param pi_ask: Whether this is Pi's ask-only path, which runs only
+            :data:`PI_NATIVE_ASK_ONLY_PATH_TOOLS`, and only once the engine holds their guards.
         :returns: A ``application/json`` JSON-RPC 2.0 response.
         """
         if runner_router is None:

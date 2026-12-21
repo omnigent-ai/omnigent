@@ -279,7 +279,9 @@ the header menu), and each place is a separate entry point.
   fold under **Agent & model**, marked **Project defaults** or **Custom**.
   This section shows the effective harness and permission mode when available.
   The owner can use **Permission mode** to replace an unsupported choice or
-  **Remove permission_mode** to inherit the default.
+  **Remove permission_mode** to inherit the default. On pi-native it offers only
+  **Ask before Pi’s changes**, and only on a server that declares Pi's role mode;
+  an older server offers none (see [Factory rules](factory-rules.md#sub-features)).
   Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
