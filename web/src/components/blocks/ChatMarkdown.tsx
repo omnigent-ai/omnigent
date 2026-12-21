@@ -57,7 +57,11 @@ import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { isRemoteVideoUrl } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
-import { projectFileLinkWithoutSliceKey, withProjectSliceKey } from "@/lib/projectUrl";
+import {
+  projectFileLinkWithoutSliceKey,
+  projectViewerLinkWithoutSliceKey,
+  withProjectSliceKey,
+} from "@/lib/projectUrl";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import {
   isPinned,
@@ -99,6 +103,7 @@ import {
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
+import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 
 /** What Streamdown marks its links with, which the chat's link styles select. */
 const STREAMDOWN_LINK_DATA = { "data-streamdown": "link" };
@@ -237,7 +242,10 @@ export function WorkspaceFileLink({
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
   // Bare project URLs also arrive marked as workspace paths.
   const target = typeof marked === "string" ? marked : href;
-  const projectHref = target ? projectFileLinkWithoutSliceKey(target, "navigation") : null;
+  const projectHref = target
+    ? (projectViewerLinkWithoutSliceKey(target) ??
+      projectFileLinkWithoutSliceKey(target, "navigation"))
+    : null;
   const path = typeof marked === "string" && projectHref === null ? marked : "";
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
@@ -530,7 +538,11 @@ function ChatPullRequestReferenceLink({
   /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
   active: boolean;
 }) {
-  const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
+  // The card reads what the session's host looks up, or the catalog where it serves one.
+  const catalog = usePullRequestMetadataSession(hostSession || null);
+  const looksUp =
+    usePullRequestMethodServed(hostSession, "lookupPullRequest") ||
+    (catalog !== null && pullRequest.provider === "github");
   const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
   const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (

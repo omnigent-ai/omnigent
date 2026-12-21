@@ -1,4 +1,5 @@
 import { useId, useState, type KeyboardEvent } from "react";
+import { InfoIcon } from "lucide-react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -6,6 +7,7 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -158,6 +160,7 @@ function EnabledSlackLinksSettings({
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
   const linkErrorId = useId();
+  const linkNoticeId = useId();
   const [draft, setDraft] = useState({
     channel_id: "",
     team_id: "",
@@ -472,17 +475,28 @@ function EnabledSlackLinksSettings({
         </p>
       )}
       {canManage && (
-        <div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={!channelId}
-            loading={link.isPending}
-            onClick={submit}
-          >
-            Link channel
-          </Button>
-        </div>
+        <>
+          <Alert id={linkNoticeId} role="note" className="bg-muted/50">
+            <InfoIcon />
+            <AlertDescription>
+              Anyone who can see this project’s board can open its Lead session and read the Slack
+              messages it receives from this channel, including who sent them. The bot forwards
+              messages that @mention it, and replies in those threads.
+            </AlertDescription>
+          </Alert>
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!channelId}
+              loading={link.isPending}
+              onClick={submit}
+              aria-describedby={linkNoticeId}
+            >
+              Link channel
+            </Button>
+          </div>
+        </>
       )}
     </section>
   );

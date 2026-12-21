@@ -159,6 +159,19 @@ export function hostChangeRoute(sessionId: string, method: Method): HostChangeRo
   return { conversationId: sessionId, key: route.key };
 }
 
+/**
+ * Whether `sessionId`'s host lists `capability` on its page's route now, outside React: the
+ * signed-in user's decided route, while the flags still turn it on. Read at each use.
+ */
+export function pullRequestHostServes(sessionId: string, capability: string): boolean {
+  const route = decidedRoutes.get(decidedFor(sessionId, getCurrentUserId()));
+  return (
+    route !== undefined &&
+    enabledWorkspaceRoutes().includes(route.route) &&
+    route.served.has(capability)
+  );
+}
+
 /** Whether a change captured for `route` would still go there through `method`. */
 export function hostChangeRouteCurrent(route: HostChangeRoute, method: Method): boolean {
   return hostChangeRoute(route.conversationId, method)?.key === route.key;

@@ -1881,6 +1881,13 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     (fake_home / ".gemini" / "antigravity-cli" / "installation_id").write_text(
         "cli-install-id", encoding="utf-8"
     )
+    # agy 1.6 file-backed storage (no OS keyring) needs both files to be signed in.
+    unified_token = Path("antigravity-cli") / "antigravity-oauth-token-unified"
+    unified_session = Path("antigravity-cli") / "antigravity-oauth-token-unified-session"
+    (fake_home / ".gemini" / unified_token).write_text(
+        '{"token":{"access_token":"unified-token"},"unified":true}', encoding="utf-8"
+    )
+    (fake_home / ".gemini" / unified_session).write_text("", encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
     bridge_dir = tmp_path / "bridge"
@@ -1889,6 +1896,10 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
 
     iso_gemini = agy_gemini_dir(bridge_dir)
     assert env == {}
+    assert (iso_gemini / unified_token).read_text(encoding="utf-8") == (
+        '{"token":{"access_token":"unified-token"},"unified":true}'
+    )
+    assert (iso_gemini / unified_session).is_file()
     # OAuth credentials are COPIED (never moved) into the isolated tree.
     macos_token = iso_gemini / "oauth_creds.json"
     linux_token = iso_gemini / "antigravity-cli" / "antigravity-oauth-token"

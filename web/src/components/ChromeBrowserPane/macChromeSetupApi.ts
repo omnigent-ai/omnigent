@@ -97,17 +97,115 @@ const MAX_MATCHED_URL = 2048;
 const MAX_PATTERN = 512;
 // A literal address, optionally followed by `.*`: compared as text, with no regex at all.
 const LITERAL_PATTERN = /^((?:\\[^a-zA-Z0-9]|[^\\.*+?()[\]{}|^$])*)(\.\*)?$/;
-// A quantified group that itself repeats, such as `(a+)+`: the shape that backtracks badly.
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[*+}](?:[^()\\]|\\.)*\)[*+{]/;
+const QUANTIFIER = /^(?:[*+?]|\{(\d{1,3})(?:(,)(\d{0,3}))?\})/;
+// Escapes standing for a character set, and for the string's ends.
+const CLASS_ESCAPES = new Set(["d", "D", "w", "W", "s", "S"]);
+const ANCHOR_ESCAPES = new Set(["A", "Z"]);
 
 type CompiledPattern = (url: string) => boolean;
 const compiled = new Map<string, CompiledPattern | null>();
 let warnedUnusable = false;
 
+/** The alternatives of a group of plain text, `(signin|remediate)`; null for anything more. */
+function plainAlternatives(body: string): string[] | null {
+  const alternatives = [""];
+  for (let at = 0; at < body.length; at += 1) {
+    const char = body[at];
+    if (char === "|") alternatives.push("");
+    else if (char === "\\") {
+      const next = body[at + 1];
+      if (next === undefined || /[a-zA-Z0-9]/.test(next)) return null;
+      alternatives[alternatives.length - 1] += next;
+      at += 1;
+    } else if (".*+?()[]{}^$".includes(char)) return null;
+    else alternatives[alternatives.length - 1] += char;
+  }
+  return alternatives;
+}
+
+/**
+ * Whether a server pattern is in the grammar this pane runs, whose every match takes time about
+ * the address's length times the pattern's: text, escapes, `.` and character classes; repeats of
+ * one of those only, at most one that can vary besides a trailing `.*`; and unrepeated groups of
+ * plain-text alternatives none of which begins another, so at most one fits at any place.
+ * Lookarounds, back-references and repeated groups, the shapes that backtrack, aren't in it, nor
+ * is Python-only syntax.
+ */
+function inSafeGrammar(source: string, ignoreCase: boolean): boolean {
+  let varying = 0;
+  let atom = false;
+  for (let at = 0; at < source.length;) {
+    const rest = source.slice(at);
+    const quantifier = QUANTIFIER.exec(rest);
+    if (quantifier) {
+      if (!atom) return false;
+      atom = false;
+      let length = quantifier[0].length;
+      // A lazy repeat matches the same strings; a possessive one isn't JavaScript.
+      if (source[at + length] === "?") length += 1;
+      else if (source[at + length] === "+") return false;
+      const fixed = quantifier[1] !== undefined && quantifier[2] === undefined;
+      const trailingAny =
+        rest.startsWith("*") &&
+        length === 1 &&
+        at + 1 === source.length &&
+        source[at - 1] === "." &&
+        source[at - 2] !== "\\";
+      if (!fixed && !trailingAny) varying += 1;
+      if (varying > 1) return false;
+      at += length;
+      continue;
+    }
+    const char = source[at];
+    if (char === "\\") {
+      const next = source[at + 1];
+      if (next === undefined) return false;
+      if (ANCHOR_ESCAPES.has(next)) atom = false;
+      else if (CLASS_ESCAPES.has(next) || !/[a-zA-Z0-9]/.test(next)) atom = true;
+      else return false;
+      at += 2;
+    } else if (char === "[") {
+      // A class to its closing bracket; a `]` first, or escaped, is part of it.
+      let end = at + 1;
+      if (source[end] === "^") end += 1;
+      if (source[end] === "]") end += 1;
+      while (end < source.length && source[end] !== "]") end += source[end] === "\\" ? 2 : 1;
+      if (end >= source.length) return false;
+      atom = true;
+      at = end + 1;
+    } else if (char === "(") {
+      const close = source.indexOf(")", at);
+      if (close === -1) return false;
+      // Plain, non-capturing or named; any other `(?` is a lookaround, a flag or a reference.
+      const opening = /^\?(?::|P?<[A-Za-z_]\w*>)/.exec(source.slice(at + 1, close));
+      const body = source.slice(at + 1 + (opening?.[0].length ?? 0), close);
+      if (body.startsWith("?")) return false;
+      const alternatives = plainAlternatives(body)?.map((text) =>
+        ignoreCase ? text.toLowerCase() : text,
+      );
+      if (alternatives === undefined) return false;
+      // `(a|aa)`, `(x|x)` or `(|x)`: more than one could fit at a place, so a failing match tries each.
+      if (alternatives.some((a, i) => alternatives.some((b, j) => i !== j && b.startsWith(a)))) {
+        return false;
+      }
+      // Never repeated: the group is one choice among texts, made once.
+      if (QUANTIFIER.test(source.slice(close + 1))) return false;
+      atom = false;
+      at = close + 1;
+    } else if (char === ")" || char === "|" || char === "{" || char === "}") {
+      return false;
+    } else {
+      atom = char !== "^" && char !== "$";
+      at += 1;
+    }
+  }
+  return true;
+}
+
 /**
  * A server pattern (Python `re`, matched with `fullmatch`) as a check this pane can run safely:
- * text comparison for a literal, a translated RegExp otherwise, or null when it can't be run
- * here (unknown syntax, or a shape that backtracks), which never matches.
+ * text comparison for a literal, a RegExp for one in the safe grammar, or null for any other,
+ * which never matches here.
  */
 function compilePattern(pattern: string): CompiledPattern | null {
   if (compiled.has(pattern)) return compiled.get(pattern) ?? null;
@@ -116,26 +214,27 @@ function compilePattern(pattern: string): CompiledPattern | null {
   if (literal) {
     const text = literal[1].replace(/\\(.)/g, "$1");
     check = literal[2] ? (url) => url.startsWith(text) : (url) => url === text;
-  } else if (pattern.length <= MAX_PATTERN && !NESTED_QUANTIFIER.test(pattern)) {
+  } else if (pattern.length <= MAX_PATTERN) {
     let source = pattern;
     let flags = "";
-    // Python's leading inline flags, named groups and string anchors, in JS's spelling.
+    // Python's leading inline flags and string anchors, in JS's spelling.
     const inline = /^\(\?([aiLmsux]+)\)/.exec(source);
     if (inline) {
       source = source.slice(inline[0].length);
       if (inline[1].includes("i")) flags += "i";
       if (inline[1].includes("s")) flags += "s";
     }
-    source = source
-      .replace(/\(\?P</g, "(?<")
-      .replace(/\(\?P=(\w+)\)/g, "\\k<$1>")
-      .replace(/\\A/g, "^")
-      .replace(/\\Z/g, "$");
-    try {
-      const regex = new RegExp(`^(?:${source})$`, flags);
-      check = (url) => regex.test(url);
-    } catch {
-      check = null;
+    if (inSafeGrammar(source, flags.includes("i"))) {
+      source = source
+        .replace(/\(\?P</g, "(?<")
+        .replace(/\\A/g, "^")
+        .replace(/\\Z/g, "$");
+      try {
+        const regex = new RegExp(`^(?:${source})$`, flags);
+        check = (url) => regex.test(url);
+      } catch {
+        check = null;
+      }
     }
   }
   if (check === null && !warnedUnusable) {
@@ -191,7 +290,13 @@ export function macChromeSetupBackend(
     copyResultFrom(await asked(call), 200);
   return {
     // The Mac always has both: a window on its own screen, and the user's own Chrome to copy from.
-    menuOptions: () => Promise.resolve({ signIn: true, copySignIns: true }),
+    // An older shell's importer takes chosen sites only, so it isn't offered every site.
+    menuOptions: () =>
+      Promise.resolve({
+        signIn: true,
+        copySignIns: true,
+        copyAllSites: bridge.copyAllSites === true,
+      }),
     getSetup: () => setup(() => bridge.signInStatus(macChromeUser())),
     startSetup: async (_sessionId, startUrl) => {
       const start = startUrl ?? (await setting()).setupStartUrl ?? undefined;
@@ -203,6 +308,11 @@ export function macChromeSetupBackend(
       const { copySignInDomains } = await setting();
       return copyReply(() => bridge.previewCopySignIns(copySignInDomains, macChromeUser()));
     },
-    copy: (_sessionId, domains) => copyReply(() => bridge.copySignIns(domains, macChromeUser())),
+    copy: (_sessionId, sites) =>
+      copyReply(() =>
+        sites === "all"
+          ? bridge.copySignIns([], { ...macChromeUser(), all: true })
+          : bridge.copySignIns([...sites], macChromeUser()),
+      ),
   };
 }
