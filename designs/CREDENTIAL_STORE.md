@@ -48,6 +48,8 @@ One table, `connections`:
 | `secret_enc` | text | KMS ciphertext (base64) of a JSON blob holding *all* secret material (access token, refresh token, …) |
 | `metadata_json` | text | non-secret provider metadata (login, ids, scopes, expiries, …) as JSON |
 | `created_at` / `updated_at` | integer | unix epoch seconds (repo convention; `workspace_id` is the lone `bigint`) |
+| `refresh_generation` | bigint | fencing token for refresh coordination; bumped on lease acquisition and reconnect |
+| `refresh_lease_owner` / `refresh_lease_expires_at` | str(64) / bigint, nullable | the one replica currently refreshing this row, and its lease expiry (epoch seconds) |
 
 Primary key: `(workspace_id, user_id, provider, account_id)`.
 
@@ -100,6 +102,10 @@ secret makes, so only deployments that turn it on need that extra permission.
 The cipher checks the serving flag on every oversized write. Reads are never
 gated. Follow the [reader-first rollout](FEATURE_FLAGS.md#kms-envelope-writes)
 before enabling writes, including for OAuth refreshes.
+
+Vault Transit has no equivalent size limit: `VaultSecretCipher` encrypts the
+whole secret in one Transit call, so large secrets (e.g. harness-login OAuth
+blobs) store on a Vault deployment with no extra flag or permission.
 
 `build_secret_cipher()` is the single seam where a deployment selects the
 backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,
