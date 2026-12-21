@@ -403,6 +403,35 @@ describe("side-chat working indicator", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
   });
+  it.each([
+    ['"No messages yet"', undefined],
+    ["the status of a send on its way", "Starting your project’s Lead…"],
+  ] as const)(
+    "titles a full session's empty transcript with %s until its first message shows",
+    (_case, emptyStatus) => {
+      const entry = conversationRegistry.acquire(childId);
+      entry.setState({ sessionStatus: "idle" });
+      renderPane(<SideChatPane childId={childId} fullSession emptyStatus={emptyStatus} />);
+      const title = emptyStatus ?? "No messages yet";
+      // A status is announced; the plain empty state isn't.
+      const announced = screen.getByText(title).closest('[role="status"]') !== null;
+      expect(announced).toBe(emptyStatus !== undefined);
+
+      act(() =>
+        entry.setState({
+          pendingUserMessages: [
+            {
+              tempId: "pend_brief",
+              content: [{ type: "input_text", text: "Triage escalations." }],
+            },
+          ],
+        }),
+      );
+      expect(screen.getByText("Triage escalations.")).toBeInTheDocument();
+      expect(screen.queryByText(title)).toBeNull();
+    },
+  );
+
   it("shows progress before a native child's first transcript bubble arrives", () => {
     renderPane(<SideChatPane childId={childId} />);
 
