@@ -345,9 +345,7 @@ async def test_the_pi_ask_path_runs_a_scheduled_task_change_only_where_the_revie
         harness_override="pi-native",
         terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
     )
-    monkeypatch.setattr(
-        harness_settings, "session_skips_scheduled_task_review", lambda *_args: True
-    )
+    monkeypatch.setattr(harness_settings, "scheduled_task_review", lambda *_args: "check")
     executions: list[httpx.Request] = []
 
     def runner(request: httpx.Request) -> httpx.Response:

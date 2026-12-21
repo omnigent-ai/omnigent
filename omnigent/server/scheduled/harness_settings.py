@@ -465,7 +465,12 @@ def owned_project_continuation(
     ):
         return False
     harness = canonicalize_harness(_resolve_harness(target))
-    if harness is None or session_approval_skipping_mode(target) is not None:
+    # Only the server makes Pi ask, so a server without that guard would run the task unasked.
+    if (
+        harness is None
+        or harness in _HARNESSES_WITHOUT_APPROVAL
+        or session_approval_skipping_mode(target) is not None
+    ):
         return False
     mode = _launch_permission_mode(target, harness)
     reported = target.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
