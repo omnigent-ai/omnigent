@@ -204,7 +204,8 @@ def _required_approval_specs(
     gets the scheduled-task check instead of the review, so malformed changes are still
     refused. Native Claude Code and Codex sessions otherwise keep the review for
     everything but a reminder. A Pi session in ``ask`` mode also asks, on its native
-    tool hook before every tool but a read, and elsewhere before filing on another board.
+    tool hook before every tool but a read, and elsewhere before Pi's guarded bridged
+    tools: filing on another board, terminal commands and new sessions.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.
     :param harness: The harness the session runs, e.g. ``"claude-native"``.
@@ -908,7 +909,8 @@ def build_policy_engine(
         connection.
     :param native_tool_hook: Whether the engine evaluates the native CLI's own tool
         calls, as ``POST /policies/evaluate`` does; a Pi session in ``ask`` mode then
-        asks before every Pi tool but a read, and otherwise before filing on another board.
+        asks before every Pi tool but a read, and otherwise before Pi's guarded bridged
+        tools (:data:`PI_NATIVE_ASK_BRIDGED_TOOLS`).
     :returns: A :class:`PolicyEngine` ready for evaluation.
     """
     guardrails = spec.guardrails
