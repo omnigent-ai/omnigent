@@ -1,8 +1,10 @@
 // Exercises the real virtualizer, which the shared test setup replaces with a
 // pass-through that renders every row and would hide windowing bugs.
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { stubVirtualListLayout } from "@/test/virtualListLayout";
 
 import { VirtualSessionRows, virtualRowStyle } from "./VirtualSessionRows";
 
@@ -15,86 +17,17 @@ const ITEM_COUNT = 2_000;
 const scrollIntoView = vi.fn();
 const items = Array.from({ length: ITEM_COUNT }, (_, index) => ({ id: `session-${index}` }));
 
-const restorers: (() => void)[] = [];
-function stub<Key extends keyof HTMLElement>(key: Key, descriptor: PropertyDescriptor): void {
-  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, key);
-  Object.defineProperty(HTMLElement.prototype, key, { configurable: true, ...descriptor });
-  restorers.push(() => {
-    if (original) Object.defineProperty(HTMLElement.prototype, key, original);
-    else Reflect.deleteProperty(HTMLElement.prototype, key);
-  });
-}
-const isScroller = (element: HTMLElement) => element.dataset.testid === "scroller";
-
+let restoreLayout: () => void;
 beforeAll(() => {
-  // jsdom does no layout: give the scroller a viewport and every row a height.
-  stub("clientHeight", {
-    get(this: HTMLElement) {
-      return isScroller(this) ? VIEWPORT_HEIGHT : 0;
-    },
+  restoreLayout = stubVirtualListLayout({
+    isScroller: (element) => element.dataset.testid === "scroller",
+    viewportHeight: VIEWPORT_HEIGHT,
+    rowHeight: ROW_HEIGHT,
+    scrollIntoView,
   });
-  // The virtualizer measures rows by offsetHeight; keep it in step with their rects.
-  stub("offsetHeight", {
-    get(this: HTMLElement) {
-      if (isScroller(this)) return VIEWPORT_HEIGHT;
-      return this.tagName === "LI" ? ROW_HEIGHT : 0;
-    },
-  });
-  stub("offsetWidth", {
-    get(this: HTMLElement) {
-      return isScroller(this) ? 300 : 0;
-    },
-  });
-  stub("scrollHeight", {
-    get(this: HTMLElement) {
-      const list = this.querySelector<HTMLElement>("ul");
-      return Number.parseFloat(list?.style.height ?? "0") || 0;
-    },
-  });
-  stub("getBoundingClientRect", {
-    value(this: HTMLElement) {
-      if (isScroller(this)) {
-        return {
-          top: 0,
-          left: 0,
-          right: 300,
-          bottom: VIEWPORT_HEIGHT,
-          width: 300,
-          height: VIEWPORT_HEIGHT,
-          x: 0,
-          y: 0,
-        };
-      }
-      const height = this.tagName === "LI" ? ROW_HEIGHT : 0;
-      // Content moves up as its scroller scrolls; a row sits at its own offset in the list.
-      const scroller = this.closest<HTMLElement>("[data-testid=scroller]");
-      const scrolledBy = scroller?.scrollTop ?? 0;
-      const rowTop = this.tagName === "LI" ? Number.parseFloat(this.style.top || "0") : 0;
-      const top = (this.tagName === "UL" || this.tagName === "LI" ? -scrolledBy : 0) + rowTop;
-      return { top, left: 0, right: 300, bottom: top + height, width: 300, height, x: 0, y: top };
-    },
-  });
-  const scrollTops = new WeakMap<HTMLElement, number>();
-  stub("scrollTop", {
-    get(this: HTMLElement) {
-      return scrollTops.get(this) ?? 0;
-    },
-    set(this: HTMLElement, value: number) {
-      scrollTops.set(this, Math.max(0, value));
-    },
-  });
-  stub("scrollTo", {
-    value(this: HTMLElement, options: ScrollToOptions) {
-      this.scrollTop = options.top ?? this.scrollTop;
-      this.dispatchEvent(new Event("scroll"));
-    },
-  });
-  stub("scrollIntoView", { value: scrollIntoView });
 });
 
-afterAll(() => {
-  for (const restore of restorers.reverse()) restore();
-});
+afterAll(() => restoreLayout());
 
 afterEach(() => {
   cleanup();
@@ -106,33 +39,45 @@ function Harness({
   revealId = null,
   revealReady,
   scrollerRef,
+  listMounted = true,
+  restoreTop,
 }: {
   rows?: readonly { id: string }[];
   revealId?: string | null;
   revealReady?: boolean;
   scrollerRef?: (scroller: RefObject<HTMLElement | null>) => void;
+  listMounted?: boolean;
+  /** Offset the parent writes as the list mounts, the way a scroll restore does. */
+  restoreTop?: number;
 }) {
   const scroller = useRef<HTMLElement | null>(null);
   scrollerRef?.(scroller);
+  useLayoutEffect(() => {
+    if (listMounted && restoreTop !== undefined && scroller.current) {
+      scroller.current.scrollTop = restoreTop;
+    }
+  }, [listMounted, restoreTop]);
   return (
     <nav ref={scroller} data-testid="scroller" style={{ overflowY: "auto" }}>
-      <VirtualSessionRows
-        items={rows}
-        scrollElementRef={scroller}
-        revealId={revealId}
-        revealReady={revealReady}
-        renderRow={(item, placement) => (
-          <li
-            key={item.id}
-            ref={placement.measureRef}
-            data-index={placement.index}
-            data-session={item.id}
-            style={virtualRowStyle(placement.top)}
-          >
-            <button type="button">{item.id}</button>
-          </li>
-        )}
-      />
+      {listMounted && (
+        <VirtualSessionRows
+          items={rows}
+          scrollElementRef={scroller}
+          revealId={revealId}
+          revealReady={revealReady}
+          renderRow={(item, placement) => (
+            <li
+              key={item.id}
+              ref={placement.measureRef}
+              data-index={placement.index}
+              data-session={item.id}
+              style={virtualRowStyle(placement.top)}
+            >
+              <button type="button">{item.id}</button>
+            </li>
+          )}
+        />
+      )}
     </nav>
   );
 }
@@ -157,6 +102,23 @@ describe("VirtualSessionRows", () => {
     scrollTo(1_500 * (ROW_HEIGHT + 1));
     expect(row("session-1500")).not.toBeNull();
     expect(row("session-0")).toBeNull();
+  });
+
+  it("keeps the offset of an already scrolled scroller it mounts into", () => {
+    const { rerender } = render(<Harness listMounted={false} />);
+    scroller().scrollTop = 1_000 * (ROW_HEIGHT + 1);
+    rerender(<Harness />);
+    expect(scroller().scrollTop).toBe(1_000 * (ROW_HEIGHT + 1));
+    expect(row("session-1000")).not.toBeNull();
+    expect(row("session-0")).toBeNull();
+  });
+
+  it("keeps an offset the parent restores in the commit that mounts it", () => {
+    const { rerender } = render(<Harness listMounted={false} />);
+    scroller().scrollTop = 1_000 * (ROW_HEIGHT + 1);
+    rerender(<Harness restoreTop={0} />);
+    expect(scroller().scrollTop).toBe(0);
+    expect(row("session-0")).not.toBeNull();
   });
 
   it("keeps the row last pointed at mounted after scrolling it away", () => {

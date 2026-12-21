@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { ContentSearchPanel } from "./ContentSearchPanel";
@@ -10,6 +11,7 @@ import { MobilePanelDrawer } from "./MobilePanelDrawer";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { TasksPanel } from "./TasksPanel";
+import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TerminalsPanel } from "./TerminalsPanel";
 
 export interface AppShellWorkspacePanelsProps {
@@ -54,7 +56,7 @@ export interface AppShellWorkspacePanelsProps {
  * chat+workspace group: the desktop push panels and the mobile drawers for
  * rail tabs that have no push panel of their own.
  */
-export function AppShellWorkspacePanels({
+export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   conversationId,
   terminalFirst,
   panelOpen,
@@ -186,6 +188,9 @@ export function AppShellWorkspacePanels({
               onStartWorkflow={() => setTasksPanelOpen(false)}
               // And so the chat a task's click scrolls to shows.
               onShowInChat={() => setTasksPanelOpen(false)}
+              renderWorkflowRuns={(workflowId) => (
+                <SessionDescendantRuns sessionId={conversationId} workflowId={workflowId} />
+              )}
             />
           </RenderErrorBoundary>
         </MobilePanelDrawer>
@@ -207,4 +212,4 @@ export function AppShellWorkspacePanels({
       <div ref={setMobileFileTarget} className="md:hidden" />
     </>
   );
-}
+});

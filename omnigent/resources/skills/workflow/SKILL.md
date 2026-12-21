@@ -116,16 +116,18 @@ so nothing in the run may wait for a person:
 2. Use the current run's plan if one is already in the journal. Otherwise,
    write the plan with `sys_journal_write_plan` before executing its steps. Name
    the plan for its goal in a few words ("Cut GET /orders p95 by 20%"). Give
-   each step a short, stable ID (`profile`, `opt-pool`), a name, and its
-   dependencies. A new step needs an ID the journal hasn't used yet, since a
+   each step a short, stable ID (`profile`, `opt-pool`), a name, its
+   dependencies and a `goal` written for the user first (see "Step
+   descriptions"). A new step needs an ID the journal hasn't used yet, since a
    step's status is the newest one written under its ID.
 
    List the steps in the order you'll work on them. The Tasks tab numbers
    them in that order, so the user should see the work move steadily down the
    list. Put each step after the steps whose results it needs, and steps that
    can run at the same time next to each other. Steps that would change the
-   same files, or measure on the same machine, can't run at the same time:
-   make the later one depend on the earlier.
+   same files in one checkout, or measure on the same machine, can't run at
+   the same time: make the later one depend on the earlier, or give each its
+   own checkout or machine (see "Running a step in a nested agent").
 3. Include a discovery step when the run needs new information, such as which
    PRs to review or what causes today's failing tests. Name it for the result
    it must produce, and investigate deeply enough to make dependent work
@@ -141,6 +143,39 @@ so nothing in the run may wait for a person:
    "Before asking or declaring a blocker", ask it on a ready step with
    `sys_workflow_request_input`; don't turn routine uncertainty into a
    plan-review pause. In an unattended run, follow the automation rules.
+
+## Step descriptions
+
+A step's `goal`, in `sys_journal_write_plan`, is its description. The user
+reads it in the Tasks tab, and whoever runs the step, you or a nested agent,
+works from it. Write it for the user first, in plain language and short
+Markdown bullets, with these parts in this order:
+
+- **Inputs:** what the step reads and where it comes from, such as a Slack
+  channel, a pull request or another MCP server's tool.
+- **What it does:** a few short bullets.
+- **Outputs:** what it produces, such as a PR link or a report. This is what
+  done means for the step.
+- **Details:** the exact commands, paths, flags and checks the work needs,
+  last.
+
+Separate the parts with blank lines. A step simple enough for one sentence can
+be one sentence. For example:
+
+```markdown
+**Inputs:** the failing checks on the current branch's pull request.
+
+**What it does:**
+- Reproduces each failure locally.
+- Fixes its cause and pushes the fix.
+
+**Outputs:** the PR with passing checks.
+
+**Details:** list the checks with `gh pr checks <number>`, and run the suite with the repository's test command.
+```
+
+Saved workflows' steps use the same parts. Before you work on a step, read its
+whole goal: Details carries the commands, paths and checks it needs.
 
 ## Run a saved workflow
 
@@ -168,7 +203,8 @@ tests" (ID …)", or "run my triage workflow" in chat):
   `workflow_id` set to its ID, so the workflow's page lists this run. Put
   them in the order you'll work on them (see Plan), even if the saved order
   differs. Rename an ID only if this session's journal already used it. Fill
-  the run's details into the step names and goals.
+  the run's details into the step names and goals, keeping each goal's parts:
+  this run's inputs go in its Inputs, and their specifics in its Details.
 - Its description says what a run needs. Resolve missing details from the
   conversation, journal, current workspace and available tools, then use
   documented or reversible defaults. Any remaining missing input must meet
@@ -203,16 +239,17 @@ When the user asks to review the plan before the work starts:
   and say which step covered it. If one turned out unnecessary, replan without
   it.
 - Run ready steps that don't depend on each other at the same time when you
-  can, such as on sub-agents if you have them, and work on other ready steps
-  while one waits on something slow, such as CI or another session.
+  can, each in a nested agent (see "Running a step in a nested agent"), and
+  work on other ready steps while one waits on something slow, such as CI or
+  another session.
 - Write `done` when the step achieved its goal. Only `done` lets later steps
   start.
 - Don't write `done` while a later step still needs something that's on its
   way, such as a PR another session will open, CI on your push or a deploy
   you started, even if the step's own goal is met. Keep the step `started`,
   say what it waits for in its status ("Sync started; waiting for its PR"),
-  and check on it with a background timer, as for a session you start (see
-  "Running another workflow as a step"). Write `done` once it arrives.
+  and check on it each time your progress timer fires (see "Keep the run
+  going"). Write `done` once it arrives.
 - Keep going while any step is ready or started. Don't end your turn until
   everything left is done, failed, waiting for the user, running in another
   session, or waits on one of those, unless the user or your instructions say
@@ -222,8 +259,10 @@ When the user asks to review the plan before the work starts:
   Then ask with `sys_workflow_request_input`: the step, and everything you need
   in one call, each question with your options and your recommendation. It
   marks the step `needs_input`, puts the questions in the user's Inbox, and
-  waits for the answer. Use it, not your own question tool (such as
-  AskUserQuestion or request_user_input).
+  waits a few minutes for the answer. If it returns `still_open`, end your
+  turn once nothing else is ready; the answer arrives later as a message. Use
+  it, not your own question tool (such as AskUserQuestion or
+  request_user_input).
 - When the user answers a step that waits for them, in the Inbox, in the chat
   or with **Continue** in the Tasks tab, write `started` on it before you work
   on it again, or `done` if its work is already done, for example by another
@@ -236,12 +275,12 @@ When the user asks to review the plan before the work starts:
   repeating an external action, check whether it already succeeded so a
   retry cannot duplicate it. Don't skip required checks or broaden permissions
   to get past a failure.
-- Keep a step `started` while an external job or review is pending and arrange
-  a completion notification or background check. A slow service or exhausted
-  retry budget alone is not a reason to ask the user what to do. If recovery
-  is exhausted and no work is still progressing, write `failed` with the
-  evidence and continue independent steps. A question must meet "Before
-  asking or declaring a blocker", and the run must be attended.
+- Keep a step `started` while an external job or review is pending, and check
+  on it when your progress timer fires or with a completion notification. A
+  slow service or exhausted retry budget alone is not a reason to ask the user
+  what to do. If recovery is exhausted and no work is still progressing, write
+  `failed` with the evidence and continue independent steps. A question must
+  meet "Before asking or declaring a blocker", and the run must be attended.
 - Write `failed` when a step's own work failed. State the cause and what would
   allow a future retry. Don't mark blocked dependents done or remove required
   dependencies to pretend the workflow completed; report what remains blocked.
@@ -267,6 +306,30 @@ When the user asks to review the plan before the work starts:
 - Keep entries short, and point to files, PRs and sessions instead of pasting
   them.
 
+## Keep the run going
+
+A progress timer brings you back to the run if your turn ends with work still
+pending. When the server saves it, it also survives this session's runner
+restarting.
+
+- When a run starts, resumes or continues, call `sys_timer_set` with
+  `seconds: 180`, `repeat: true` and `note: "workflow progress"`, and record
+  its `timer_id` in a journal note. If the journal already names one, cancel
+  that one with `sys_timer_cancel` first, so the run keeps only one.
+- Each time it fires, a `[System: timer … fired]` message starts your turn.
+  Read the journal, check the work you wait on, such as CI, jobs and nested
+  agents, and go on with any step that can proceed. If nothing changed, end
+  your turn without a reply. A firing during your turn needs nothing.
+- Cancel it with `sys_timer_cancel` when every step left is done, failed or
+  waiting for the user, and when the run is stopped. The user's answer or
+  Continue starts your next turn, and you set it again then.
+- `durable: false` in its result means the timer is kept only in this runner's
+  memory, for example in a sub-agent or side chat, and is lost if the runner
+  restarts. Keep it anyway: it still brings you back while the runner runs.
+- Without `sys_timer_set`, use a background timer with your own tools, such as
+  a background shell that sleeps 3 minutes, and start it again each time it
+  fires.
+
 ## Stop and resume
 
 The workflow's Stop and Continue controls send you instructions. Stopping your
@@ -276,9 +339,10 @@ own turn is not enough: delegated work can keep running independently.
   handle and a way to cancel it. With Codex `exec_command`, use `tty=true` for
   long-running commands so `write_stdin` can send Ctrl+C later. Record the
   handle in the journal; a PID alone may belong to a private process sandbox.
-- On Stop, stop starting new work and cancel this run's timers, retries and
-  queued follow-ups that could restart it. Scope the stop to this workflow
-  run; leave unrelated work and the automation's recurring schedule alone.
+- On Stop, stop starting new work and cancel this run's timers, its progress
+  timer too, and the retries and queued follow-ups that could restart it.
+  Scope the stop to this workflow run; leave unrelated work and the
+  automation's recurring schedule alone.
 - Tell every subagent and other Omnigent session working on this run to stop
   its own background tasks, agents and sessions recursively. Use the harness's
   agent/task controls, `sys_session_send` for your child sessions and
@@ -304,34 +368,109 @@ own turn is not enough: delegated work can keep running independently.
   do the same recursively for its required descendants. Reuse live workers,
   preserve completed results and avoid duplicate work. If a worker cannot
   resume, start a replacement with the recorded context or do its remaining
-  work here. Restore the monitoring needed to finish the workflow.
+  work here. Set the progress timer again, and restore the monitoring needed
+  to finish the workflow.
 
-## Running another workflow as a step
+## Running a step in a nested agent
 
-When a step is a workflow of its own, such as getting one PR ready to merge,
-run it in its own session:
+Hand a step off to a nested agent: an Omnigent session of its own in the
+sidebar, where the user can follow its work and message it. Use one for each
+step you run at the same time as others, for long work, and for a step that
+is a workflow of its own, such as getting one PR ready to merge. Don't hand
+steps to your harness's own sub-agents (such as Claude Code's Agent or Task
+tool), which the user may not be able to message; keep those for quick
+lookups within work you do yourself.
 
-- Write `started` on the step, then start a session for it with
-  `sys_session_create`, using your own agent and `placement: same_host`.
-  For a saved workflow, also pass its ID as `workflow_id`: the session starts
-  with that workflow's plan, and the workflow's page lists the run.
-  `sys_session_get_info` with no arguments gives your session ID, and
-  `sys_agent_get` on that session gives your agent's ID. The first message
-  must:
-  - tell it to load the `workflow` skill and run the workflow, giving a saved
-    workflow's name and ID
-  - give it everything it needs, since it doesn't see this conversation
-  - include the relevant decisions, existing authorization and limits, and
-    whether this is an unattended run; tell it to resolve routine choices
-    itself and report any remaining blockers to you, passing this context
-    to its own workers
-  - say that this session (give its ID) started it for the step (give the
-    step ID), and that it must report back when its plan finishes
+Use the Omnigent tools named below. In a native harness such as Claude Code
+or Codex they come from the `omnigent` MCP server: in Claude Code,
+`sys_session_create` is `mcp__omnigent__sys_session_create`.
+
+1. Call `sys_session_get_info` with no arguments. It returns your session
+   ID, `agent_id`, `agent_name`, `model`, `reasoning_effort`, `host_id` and
+   `workspace`.
+2. Choose where the nested agent runs, its `placement`, to suit the step:
+   - `"same_host"`: your host and workspace. It has your checkout, files,
+     tools and credentials, and starts quickly. It also shares them: steps
+     that edit the same files can't run there at the same time, and heavy
+     work competes for one machine. Every server that allows nested agents
+     allows it.
+   - `"host"`: a directory on a host you own, given as `host_id` and an
+     absolute `workspace`. Add `git` (`branch_name`, and `base_branch` if
+     needed) to create a worktree of that repository on a new branch, so
+     parallel edits don't collide; its changes stay on that branch, so the
+     brief must say what to do with them, such as committing there or
+     opening a PR. Use your own `host_id` to stay on this machine. It needs
+     scripted sessions on the server, and the server may allow only your own
+     host.
+   - `"managed"`: a new sandbox from the server's sandbox provider, with its
+     own files and compute, for work that must be kept apart or is too heavy
+     for this machine. It starts without your checkout, files or
+     credentials, so the brief must say how to get the code, such as which
+     repository and branch to clone, and how to hand back the result, such
+     as pushing a branch or opening a PR. It is slower to start, and the
+     server may have no provider or may not allow it.
+
+   Leaving `placement` out makes a sub-agent session, not a nested agent.
+3. Choose its harness, model and reasoning effort for the step's
+   complexity. Start from your own and adjust from there: a lighter model or
+   lower effort for routine work, such as gathering data or making a
+   mechanical edit, and a stronger model or higher effort for hard work, such
+   as debugging or design. Keep yours when unsure. The `self` entry of
+   `sys_list_models` lists the models your agent can run. To use another
+   harness, pick its agent from `sys_agent_list`: one whose
+   `available_on_host` isn't false and that can run the `workflow` skill,
+   which needs Omnigent's journal tools. An agent whose spec turns those
+   tools off can't run the step as its workflow; if you can't tell, use your
+   own agent. Leave `model` out unless you know one the other agent runs.
+4. Start it with `sys_session_create`:
+   - `agent_id`: your `agent_id`, or the other harness's agent.
+   - `placement`, with the arguments it takes.
+   - `model` and `reasoning_effort`: the ones you chose, even when they
+     match yours, since a new session otherwise starts with its agent's
+     defaults. Leave out any that `sys_session_get_info` didn't report.
+   - `title`: the step's name.
+   - `workflow_id`: only for a step that runs a saved workflow, its ID. The
+     session starts with that workflow's plan, and the workflow's page lists
+     the run.
+   - `message`: the brief, at most 8000 characters; point to files for
+     more. It must:
+     - tell it to load the `workflow` skill and run the step as its
+       workflow: the step's name, its whole goal with its Details, and its
+       inputs, or a saved workflow's name and ID
+     - give it everything it needs, since it doesn't see this conversation
+     - include the relevant decisions, existing authorization and limits,
+       and whether this is an unattended run; tell it to resolve routine
+       choices itself and report any remaining blockers to you, passing
+       this context to its own workers
+     - say that this session (give its ID) started it for the step (give
+       the step ID), and that it must report back with
+       `sys_session_message` when its plan finishes
+
+   If the server refuses a choice as unavailable, such as a placement it
+   doesn't enable or allow, a missing sandbox provider, or a model or effort
+   the harness can't use, fall back to the next best option. `"same_host"`
+   with your own agent, model and effort works wherever nested agents do.
+   Falling back to it is fine when you wanted isolation only so parallel
+   edits don't collide: run those steps one after another instead. When a
+   step must not run on this machine, such as untrusted code or work the
+   user asked to keep in a sandbox, don't fall back; treat it as a blocker
+   (see "Before asking or declaring a blocker"). If the call says the
+   creation couldn't be confirmed, look for the session with
+   `sys_session_list` before starting another.
+5. Write `started` on the step with `sys_journal_write_status`, naming the
+   nested agent in its text, and record the `conversation_id` it returned in
+   a note on the step with `sys_journal_write_note`.
+6. Check on it each time your progress timer fires (see "Keep the run
+   going"): read its journal with `sys_journal_read` (`conversation_id`: its
+   session ID) and update the step.
+7. Send it anything it needs with `sys_session_message` (`session_id`: its
+   session ID): answers, missing context, and Stop or Continue.
+
+- Start one nested agent per step, not one per item a step covers: a
+  session's family holds at most 100 sessions.
+- Run steps that edit the same files one after another when they share a
+  checkout, such as after a fallback to `"same_host"` (see Plan).
 - If you can't start one, do the step's work in this session instead.
-- Check on it periodically. Start a background timer with your own tools,
-  such as a background shell that sleeps 5 minutes. Each time it fires, read
-  the other session's journal with `sys_journal_read`, update the step, and
-  start the timer again while that session is still working.
 - When its plan finishes or it reports back, verify the result and write
   `done` on the step if every required task is done. For failures or an
   unexpected stop with tasks left, read its journal and result: supply missing
@@ -362,9 +501,10 @@ For a goal you can measure, such as "cut p95 latency by 20%":
 
 ## Finish
 
-Before your final reply, write a status for every step you worked on. In the
-reply, lead with anything the user needs to decide, then summarize what was
-done and what is left. If another session started this workflow and your plan
+Before your final reply, write a status for every step you worked on, and
+cancel the progress timer once every step is done or failed. In the reply,
+lead with anything the user needs to decide, then summarize what was done and
+what is left. If another session started this workflow and your plan
 is finished, report back to it now (see "When another workflow started
 you").
 
