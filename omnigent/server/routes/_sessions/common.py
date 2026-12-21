@@ -224,6 +224,15 @@ _CLAUDE_NATIVE_TOOL_USE_ID_LABEL_KEY = "omnigent.claude_native.tool_use_id"
 _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY = "omnigent.claude_native.description"
 
 
+# Set when a forwarder registered the child before its harness named the agent
+# type, so ``sub_agent_name`` holds a placeholder rather than a reported type.
+_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY = "omnigent.claude_native.agent_type_unreported"
+
+
+# The agent type a forwarder reported after registering the child with a placeholder.
+_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY = "omnigent.claude_native.agent_type"
+
+
 _EXTERNAL_CODEX_SUBAGENT_START_TYPE: str = "external_codex_subagent_start"
 
 
@@ -1236,6 +1245,8 @@ __all__ = [
     "_BROWSER_ACTION_NO_RENDERER_RESULT",
     "_BROWSER_ACTION_TIMEOUT_RESULT",
     "_CHILD_PREVIEW_LIMIT",
+    "_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY",
+    "_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY",
     "_CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY",
     "_CLAUDE_NATIVE_EDIT_TOOLS",
     "_CLAUDE_NATIVE_HARNESS",

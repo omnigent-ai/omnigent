@@ -23,6 +23,7 @@ import { useSession } from "@/hooks/useSession";
 import type * as UseSessionDescendantsModule from "@/hooks/useSessionDescendants";
 import { useSubAgentParents } from "@/hooks/useSessionDescendants";
 import { setOmnigentHostConfig } from "@/lib/host";
+import type { Session } from "@/lib/types";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
@@ -186,6 +187,23 @@ const ICON_CASES: [string | null, ReturnType<typeof iconForAgentType>][] = [
   [null, BotIcon],
 ];
 
+const ROOT_SESSION: Session = {
+  id: "conv_root",
+  agentId: "ag_root",
+  agentName: null,
+  runnerId: null,
+  status: "idle",
+  createdAt: 0,
+  title: null,
+  labels: {},
+  items: [],
+  pendingElicitations: [],
+  permissionLevel: 4,
+  parentSessionId: null,
+  subAgentName: null,
+  kind: "default",
+};
+
 beforeEach(() => {
   agentCosts.current = undefined;
   useChildSessionsMock.mockReset();
@@ -193,26 +211,7 @@ beforeEach(() => {
   useSubAgentParentsMock.mockReturnValue({ ids: new Set(), incomplete: false });
   useSessionMock.mockReset();
   // Default: parent's status is idle. Tests override per-case.
-  useSessionMock.mockReturnValue({
-    session: {
-      id: "conv_root",
-      agentId: "ag_root",
-      agentName: null,
-      runnerId: null,
-      status: "idle",
-      createdAt: 0,
-      title: null,
-      labels: {},
-      items: [],
-      pendingElicitations: [],
-      permissionLevel: 4,
-      parentSessionId: null,
-      subAgentName: null,
-      kind: "default",
-    },
-    isLoading: false,
-    error: null,
-  });
+  useSessionMock.mockReturnValue({ session: ROOT_SESSION, isLoading: false, error: null });
 });
 
 afterEach(() => {
@@ -1739,6 +1738,99 @@ describe("SubagentsPanel", () => {
     expect(
       within(childRow(container, "conv_plain")).queryByTestId("subagent-routed-model"),
     ).toBeNull();
+  });
+
+  it("shows each sub-agent's type and model, marking a model its parent also runs", () => {
+    useSessionMock.mockReturnValue({
+      session: { ...ROOT_SESSION, llmModel: "databricks-claude-opus-4-8" },
+      isLoading: false,
+      error: null,
+    });
+    mockChildTree({
+      conv_root: [
+        childInfo({
+          id: "conv_haiku",
+          tool: "Find the auth flow",
+          agent_type: "Explore",
+          model: "claude-haiku-4-5",
+        }),
+        childInfo({
+          id: "conv_inherits",
+          tool: "Review the diff",
+          agent_type: "general-purpose",
+          model: "claude-opus-4-8",
+        }),
+        // A harness that reports neither shows no badges.
+        childInfo({ id: "conv_unknown", tool: "mathutils" }),
+        // A routed child keeps its routing chip instead of a second model badge.
+        childInfo({
+          id: "conv_routed",
+          tool: "researcher",
+          agent_type: "researcher",
+          model: "databricks-claude-sonnet-5",
+          routed_model: "databricks-claude-sonnet-5",
+        }),
+        // A child reporting a different model than the router picked shows both.
+        childInfo({
+          id: "conv_rerouted",
+          tool: "Summarize",
+          model: "claude-haiku-4-5",
+          routed_model: "databricks-claude-sonnet-5",
+        }),
+        // Routed, but its harness reported no model yet.
+        childInfo({
+          id: "conv_routed_only",
+          tool: "Plan",
+          routed_model: "databricks-claude-sonnet-5",
+        }),
+      ],
+      conv_routed_only: [
+        childInfo({ id: "conv_routed_grandchild", tool: "Draft", model: "claude-sonnet-5" }),
+      ],
+      conv_haiku: [
+        childInfo({
+          id: "conv_grandchild",
+          tool: "Scan tests",
+          agent_type: "Explore",
+          model: "claude-haiku-4-5",
+        }),
+      ],
+    });
+
+    const { container } = renderPanel({ rootSessionId: "conv_root" });
+
+    const haiku = within(childRow(container, "conv_haiku"));
+    expect(haiku.getByTestId("subagent-type-badge").textContent).toBe("Explore");
+    const haikuModel = haiku.getByTestId("subagent-model-badge");
+    expect(haikuModel.textContent).toBe("haiku");
+    expect(haikuModel).toHaveAttribute("title", "Model: claude-haiku-4-5");
+    expect(haikuModel).not.toHaveAttribute("data-inherited");
+
+    const inherits = within(childRow(container, "conv_inherits")).getByTestId(
+      "subagent-model-badge",
+    );
+    expect(inherits).toHaveAttribute("data-inherited", "true");
+    expect(inherits.textContent).toBe("opusinherited");
+
+    // A grandchild compares against its own parent row, not the root, and a
+    // routed parent's model is the one the router picked.
+    for (const grandchildId of ["conv_grandchild", "conv_routed_grandchild"]) {
+      expect(
+        within(childRow(container, grandchildId)).getByTestId("subagent-model-badge"),
+      ).toHaveAttribute("data-inherited", "true");
+    }
+
+    expect(
+      within(childRow(container, "conv_unknown")).queryByTestId("subagent-identity-badges"),
+    ).toBeNull();
+
+    // The type repeats the row label and the model is in the routing chip.
+    const routed = within(childRow(container, "conv_routed"));
+    expect(routed.getByTestId("subagent-routed-model").textContent).toBe("sonnet");
+    expect(routed.queryByTestId("subagent-identity-badges")).toBeNull();
+    const rerouted = within(childRow(container, "conv_rerouted"));
+    expect(rerouted.getByTestId("subagent-routed-model").textContent).toBe("sonnet");
+    expect(rerouted.getByTestId("subagent-model-badge").textContent).toBe("haiku");
   });
 
   it("highlights the active grandchild row", () => {

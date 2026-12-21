@@ -252,6 +252,28 @@ describe("ToolCard rendering", () => {
     expect(screen.getByText("Manage todo list")).toHaveClass("font-medium");
   });
 
+  it("shows the type and model a sub-agent spawn call requested", () => {
+    renderCard({
+      name: "Agent",
+      arguments: {
+        description: "Investigate the authentication flow",
+        prompt: "Trace the login request.",
+        subagent_type: "Explore",
+        model: "haiku",
+      },
+      output: "Done.",
+      state: "output-available",
+    });
+    expect(screen.getByTestId("subagent-type-badge")).toHaveTextContent("Explore");
+    expect(screen.getByTestId("subagent-model-badge")).toHaveTextContent("haiku");
+    // A request carries no parent comparison, so it is never marked inherited.
+    expect(screen.getByTestId("subagent-model-badge")).not.toHaveAttribute("data-inherited");
+    expect(screen.getByTestId("subagent-model-badge")).toHaveAttribute(
+      "title",
+      "Requested model: haiku",
+    );
+  });
+
   it("tags an MCP tool with its server and shows its failure only when expanded", () => {
     const { container } = renderCard({
       name: "mcp__github__create_pull_request",

@@ -49,7 +49,19 @@ describe("childSessionInfoFromWire", () => {
       last_message_preview: null,
       pending_elicitations_count: 0,
       routed_model: null,
+      agent_type: null,
+      model: null,
     });
+  });
+
+  it("carries the sub-agent's agent type and model", () => {
+    const info = childSessionInfoFromWire({
+      ...SPARSE,
+      agent_type: "explorer",
+      model: "gpt-5.4-mini",
+    });
+    expect(info.agent_type).toBe("explorer");
+    expect(info.model).toBe("gpt-5.4-mini");
   });
 
   it("keeps a whole error, drops a partial one, and leaves a descendant's position out", () => {

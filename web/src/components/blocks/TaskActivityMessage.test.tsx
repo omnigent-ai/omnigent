@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it } from "vitest";
@@ -45,19 +46,21 @@ function renderMarker(
 ) {
   const notice = <ActivityNotice data={data} />;
   return render(
-    <MemoryRouter>
-      <CapabilitiesProvider
-        info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { workflows: workflowsEnabled } }}
-      >
-        {taskIds ? (
-          <TaskMarkersProvider value={{ conversationId: "conv", taskIds: new Set(taskIds) }}>
-            {notice}
-          </TaskMarkersProvider>
-        ) : (
-          notice
-        )}
-      </CapabilitiesProvider>
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <CapabilitiesProvider
+          info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { workflows: workflowsEnabled } }}
+        >
+          {taskIds ? (
+            <TaskMarkersProvider value={{ conversationId: "conv", taskIds: new Set(taskIds) }}>
+              {notice}
+            </TaskMarkersProvider>
+          ) : (
+            notice
+          )}
+        </CapabilitiesProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 

@@ -1335,6 +1335,18 @@
             "description": "Agent type recorded on the latest task, e.g. `\"researcher\"`. Mirrors the `tool` prefix in `title` and is provided alongside it because the title is a denormalized string while `agent_name` is the durable per-task value.",
             "title": "Agent Name"
           },
+          "agent_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Agent type the harness launched this sub-agent as, e.g. `\"general-purpose\"` for a Claude Code Task or `\"explorer\"` for a Codex role. `None` when the harness reports no type.",
+            "title": "Agent Type"
+          },
           "busy": {
             "default": false,
             "description": "`True` when the child's session loop is live. Mirrors the algorithm used by `GET /v1/sessions/{id}` to compute `status`: read the live in-memory cache first (`\"running\"`/`\"waiting\"` \u2192 busy), and fall back to the latest task's status on cache miss (`\"queued\"` / `\"in_progress\"` \u2192 busy). For NO_DBOS sessions the tasks table is not populated during active runs, so the cache consult is what keeps the rail's \"Working\" badge correct.",
@@ -1429,6 +1441,18 @@
             ],
             "description": "Error details from the child's most recent failed run, e.g. `{\"code\": \"required_terminal_exited\", \"message\": \"...\"}`. `None` when the child has no durable failure detail. This is the typed projection of runner-owned failure labels; clients should not parse those labels directly.",
             "title": "Last Task Error"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model this sub-agent runs on, e.g. `\"claude-haiku-4-5\"`. The harness-reported model, else the explicit or parent-inherited `model_override`. `None` until either is known.",
+            "title": "Model"
           },
           "object": {
             "default": "child_session",
@@ -14141,6 +14165,18 @@
             "description": "Human-readable name of the bound agent, e.g. `\"research-agent\"`. Loaded from the agent row at snapshot-build time. `None` when the agent row cannot be found (deleted or orphaned session).",
             "title": "Agent Name"
           },
+          "agent_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For sub-agent sessions, the agent type the harness launched it as, e.g. `\"general-purpose\"`. Mirrors `ChildSessionSummary.agent_type`; `None` for top-level sessions or when the harness reports no type.",
+            "title": "Agent Type"
+          },
           "archived": {
             "default": false,
             "description": "Whether the session is archived. Archived sessions are hidden from the default sidebar listing and surface only behind the \"Show archived\" toggle. `False` for normal sessions. Toggled via `PATCH /v1/sessions/{id}`.",
@@ -14660,6 +14696,18 @@
             ],
             "description": "For sub-agent sessions, the sub-agent type name within the parent's spec tree, e.g. `\"summarizer\"`. `None` for top-level sessions.",
             "title": "Sub Agent Name"
+          },
+          "subagent_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For sub-agent sessions, the model the child runs on as far as the server knows it, e.g. `\"claude-haiku-4-5\"`. Mirrors `ChildSessionSummary.model`. Unlike `llm_model` it never falls back to the parent's configured model; `None` for top-level sessions or when unknown.",
+            "title": "Subagent Model"
           },
           "subagent_routing_override": {
             "anyOf": [

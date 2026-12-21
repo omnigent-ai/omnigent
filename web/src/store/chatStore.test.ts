@@ -25,6 +25,7 @@ import type {
 } from "@/lib/blocks";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
+import type { Session } from "@/lib/types";
 import type {
   McpServerStartup,
   SessionCreatedEvent,
@@ -2406,6 +2407,38 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(state.sessionModelOverride).toBe("sonnet");
     });
 
+    it("updates cached snapshots with each reported model", () => {
+      client.setQueryData<Partial<Session>>(["session", "conv_child1"], {
+        id: "conv_child1",
+        parentSessionId: "conv_parent",
+        llmModel: "claude-opus-4-8",
+        subagentModel: null,
+      });
+      client.setQueryData<Partial<Session>>(["session", "conv_root"], {
+        id: "conv_root",
+        parentSessionId: null,
+        llmModel: "claude-opus-4-8",
+      });
+      // A first report replaces the configured model; a later one replaces the first.
+      for (const model of ["claude-sonnet-5", "claude-haiku-4-5"]) {
+        for (const conversationId of ["conv_child1", "conv_root"]) {
+          handleSessionEvent({ type: "session_model", conversationId, model });
+        }
+      }
+      expect(client.getQueryData(["session", "conv_child1"])).toEqual({
+        id: "conv_child1",
+        parentSessionId: "conv_parent",
+        llmModel: "claude-haiku-4-5",
+        subagentModel: "claude-haiku-4-5",
+      });
+      // A top-level session has no sub-agent model.
+      expect(client.getQueryData(["session", "conv_root"])).toEqual({
+        id: "conv_root",
+        parentSessionId: null,
+        llmModel: "claude-haiku-4-5",
+      });
+    });
+
     it("ignores a model event from a different session", () => {
       useChatStore.setState({ conversationId: "conv_open", llmModel: "opus" });
       handleSessionEvent({
@@ -4293,6 +4326,19 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(parent.get().awaitingSideChatFor).toBeNull();
     });
 
+    it("refetches the child's own snapshot so a late-reported type shows", () => {
+      const spy = vi.spyOn(client, "invalidateQueries");
+      handleSessionEvent({
+        type: "session_created",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child",
+        agentId: "ag_xyz",
+        parentSessionId: "conv_parent",
+      } as SessionCreatedEvent);
+      expect(spy).toHaveBeenCalledWith({ queryKey: ["session", "conv_child"], exact: true });
+      spy.mockRestore();
+    });
+
     it("is a no-op (sub-agent rendering is future work — R8)", () => {
       useChatStore.setState({ awaitingSideChatFor: null });
       const before = useChatStore.getState();
@@ -4643,8 +4689,43 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
           last_message_preview: "looking…",
           // Insert path defaults the count to 0 when the delta omits it.
           pending_elicitations_count: 0,
+          agent_type: null,
+          model: null,
         },
       ]);
+    });
+
+    it("applies a sub-agent's type and model, keeping them through partial deltas", () => {
+      client.setQueryData<ChildSessionInfo[]>(childSessionsQueryKey("conv_parent"), []);
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: child({ agent_type: "general-purpose", model: "claude-opus-4-8" }),
+      });
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", busy: false, current_task_status: "completed" },
+      });
+      const afterPartial = client.getQueryData<ChildSessionInfo[]>(
+        childSessionsQueryKey("conv_parent"),
+      )?.[0];
+      expect(afterPartial?.agent_type).toBe("general-purpose");
+      expect(afterPartial?.model).toBe("claude-opus-4-8");
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        // The harness reported the model the sub-agent actually ran.
+        child: child({ agent_type: "general-purpose", model: "claude-haiku-4-5", busy: false }),
+      });
+      const row = client.getQueryData<ChildSessionInfo[]>(
+        childSessionsQueryKey("conv_parent"),
+      )?.[0];
+      expect(row?.agent_type).toBe("general-purpose");
+      expect(row?.model).toBe("claude-haiku-4-5");
     });
 
     it("merges an existing child in place on a status change", () => {

@@ -3,6 +3,7 @@ import { useRevealChromeBrowserOnMacChrome } from "./useRevealChromeBrowserOnMac
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
+import { sessionOwnModel } from "@/lib/subagentIdentity";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import {
   useLoadedConversation,
@@ -573,6 +574,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     boundAgent,
     permissionLevel,
     isChildSession,
+    parentModel: sessionOwnModel(parentSession),
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
@@ -3861,6 +3863,9 @@ function AppShellImpl() {
                     onOpenSidebar={handleSidebarOpen}
                     isChildSession={header.isChildSession}
                     subAgentName={header.activeSession?.subAgentName ?? null}
+                    subAgentType={header.activeSession?.agentType ?? null}
+                    subAgentModel={header.activeSession?.subagentModel ?? null}
+                    parentModel={header.parentModel}
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
                     // The switch reads the routed session's view, so it waits for the route.

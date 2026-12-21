@@ -40,6 +40,8 @@ import {
 } from "lucide-react";
 import { Link, useLocation } from "@/lib/routing";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { SubagentIdentityBadges } from "@/components/SubagentIdentityBadges";
+import { isSameModel, sessionOwnModel } from "@/lib/subagentIdentity";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
@@ -94,6 +96,8 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   const subAgentParents = useSubAgentParents(rootSessionId);
   // Loaded only with the session overview feature on.
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
+  // Shares MainRow's snapshot query; marks a sub-agent's model as inherited.
+  const rootModel = sessionOwnModel(useSession(rootSessionId).session);
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [collapsedRows, setCollapsedRows] = useState<Record<string, boolean>>({});
   const toggleCollapsedRow = (id: string) => {
@@ -165,6 +169,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             onToggleCollapsed={toggleCollapsedRow}
             subAgentParents={subAgentParents}
             costs={costs}
+            parentModel={rootModel}
           />
         ))}
       </ul>
@@ -487,6 +492,7 @@ function SubagentRow({
   onToggleCollapsed,
   subAgentParents,
   costs,
+  parentModel,
 }: {
   child: ChildSessionInfo;
   /** Levels below the root, 1 = direct child of "main". */
@@ -500,6 +506,8 @@ function SubagentRow({
   /** The rows the tree listing shows with sub-agents of their own. */
   subAgentParents: SubAgentParents;
   costs: AgentCosts | undefined;
+  /** The parent row's model, to mark this sub-agent's model as inherited. */
+  parentModel: string | null;
 }) {
   const collapsed = collapsedRows[child.id] ?? false;
   const status = childStatus(child);
@@ -644,6 +652,14 @@ function SubagentRow({
                 ) : null}
                 <AgentCostTag cost={costs?.get(child.id)} />
               </div>
+              <SubagentIdentityBadges
+                agentType={child.agent_type}
+                // The routing chip already shows the model when the child reports the same one.
+                model={isSameModel(child.model, child.routed_model) ? null : child.model}
+                parentModel={parentModel}
+                hideAgentType={child.agent_type?.toLowerCase() === primary.toLowerCase()}
+                className="mt-0.5 pl-[26px]"
+              />
               {child.last_message_preview && (
                 <p className="mt-0.5 truncate text-sm text-muted-foreground">
                   {child.last_message_preview}
@@ -665,6 +681,7 @@ function SubagentRow({
             onToggleCollapsed={onToggleCollapsed}
             subAgentParents={subAgentParents}
             costs={costs}
+            parentModel={child.model ?? child.routed_model ?? null}
           />
         ))}
     </>
