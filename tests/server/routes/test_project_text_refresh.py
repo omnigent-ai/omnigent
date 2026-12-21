@@ -36,6 +36,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import (
     build_agent_bundle,
     record_calling_threads,
@@ -52,8 +53,8 @@ _BACKGROUND_TASK_PREFIXES = ("project-text-refresh:", "relaunch-stale-runner:")
 MakeApp = Callable[[str], Awaitable[tuple[httpx.AsyncClient, Any]]]
 # Measured on one page of matches: the edit and its refresh reads, then the statements one
 # refresh-only request costs. Flat in the number of runners; a project with no candidates
-# costs the edit alone (21 statements).
-FIXED_STATEMENTS = 31
+# costs the edit alone (18 statements).
+FIXED_STATEMENTS = 28
 _UNLABELLED_PAST_CAP = 60
 PUSH_STATEMENTS = 9
 
@@ -198,7 +199,7 @@ async def _settle() -> None:
             for task in asyncio.all_tasks()
         )
 
-    await poll_until_async(lambda: not running(), timeout_s=10.0, interval_s=0.01)
+    await poll_until_async(lambda: not running(), timeout_s=budget(10.0), interval_s=0.01)
 
 
 @contextmanager

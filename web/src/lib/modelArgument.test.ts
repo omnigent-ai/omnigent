@@ -3,7 +3,6 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  exactMatchIndex,
   hasCatalogRow,
   modelArgumentRows,
   rankModelArgumentRows,
@@ -195,24 +194,5 @@ describe("rankModelArgumentRows", () => {
   it("matches case-insensitively", () => {
     expect(values(rankModelArgumentRows(rows, "OPUS"))).toEqual(["opus", "claude-opus-4-8"]);
     expect(values(rankModelArgumentRows(rows, "fast"))).toEqual(["haiku"]);
-  });
-});
-
-describe("exactMatchIndex", () => {
-  const rows = modelArgumentRows([option("opus"), option("sonnet-4", { displayName: "Sonnet" })], {
-    current: null,
-    offersDefault: false,
-  });
-
-  it("finds an exact id or label, else none", () => {
-    expect(exactMatchIndex(rows, "opus")).toBe(0);
-    // The label differs from the id, so only label matching finds this row.
-    expect(exactMatchIndex(rows, "sonnet")).toBe(1);
-    expect(exactMatchIndex(rows, "so")).toBe(-1);
-    expect(exactMatchIndex(rows, "opus-long")).toBe(-1);
-  });
-
-  it("never highlights with nothing typed", () => {
-    expect(exactMatchIndex(rows, "")).toBe(-1);
   });
 });

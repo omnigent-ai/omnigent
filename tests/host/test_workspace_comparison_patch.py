@@ -609,6 +609,38 @@ async def test_a_file_whose_path_a_folder_takes_is_read_alone_and_across_batches
     assert _joined(batched) == _joined(whole) == listed_only
 
 
+async def test_descendant_headers_are_rendered_once_per_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "replaced").write_text("old\n")
+    base = _commit_all(root, "base")
+    (root / "replaced").unlink()
+    (root / "replaced").mkdir()
+    names = [*(f"file-{index:04d}.txt" for index in range(128)), *_ODD_NAMES]
+    for name in names:
+        (root / "replaced" / name).write_text("new\n")
+    head = _commit_all(root, "head")
+    rendered: list[str | bytes] = []
+    real_header = comparison_patch.expected_header
+
+    def counted(path: str | bytes) -> bytes:
+        rendered.append(path)
+        return real_header(path)
+
+    monkeypatch.setattr(comparison_patch, "expected_header", counted)
+
+    files, cursor = await _page(
+        root, ReadComparisonPatchRequest(base=base, head=head, paths=["replaced"])
+    )
+
+    assert cursor == ""
+    assert [file.path for file in files] == ["replaced"]
+    assert files[0].patch.endswith(b"-old\n")
+    assert set(rendered) == {"replaced", *(f"replaced/{name}".encode() for name in names)}
+    assert len(rendered) == len(names) + 1
+
+
 async def test_the_page_output_limit_ends_a_page_before_a_file_under_its_own_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

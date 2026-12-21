@@ -36,7 +36,11 @@ import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  refreshChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import {
   isSessionArchiving,
   isSessionDeleting,
@@ -395,6 +399,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const sidebarData = useContext(SidebarDataContext);
   const identityReady = sidebarData?.identityReady ?? true;
   const sidebarIds = sidebarData?.watchedIds;
+  const summarySessionIds = sidebarData?.summarySessionIds;
+  const summarySessionIdsRef = useRef(summarySessionIds);
+  summarySessionIdsRef.current = summarySessionIds;
+  const summaryOnlyIdsRef = useRef(new Set<string>());
   const sidebarIdsRef = useRef(sidebarIds);
   sidebarIdsRef.current = sidebarIds;
 
@@ -405,10 +413,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // First sight of a session also invalidates: a mutation landing between
   // the comments query's fetch and the socket's first frame would otherwise
   // be swallowed as "baseline" and never surface (a real race on page load
-  // when the WS connects slowly). With no comments query mounted the
-  // invalidation is a no-op, so the extra firing is free. The map survives
-  // socket reconnects, so changes missed while disconnected are caught by
-  // the post-reconnect snapshot.
+  // when the WS connects slowly). The map survives reconnects so the next
+  // snapshot catches changes missed while disconnected.
   const commentsFingerprintsRef = useRef(new Map<string, string>());
 
   // Last streamed row (as JSON) per sub-agent and when it was recorded; snapshots
@@ -490,6 +496,16 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         }
       }
     }
+    // Roster-only rows receive updates without being discovered as new list members.
+    if (summarySessionIdsRef.current?.length) {
+      const listed = new Set(ids);
+      summaryOnlyIdsRef.current = new Set(
+        summarySessionIdsRef.current.filter((id) => !listed.has(id)),
+      );
+      ids.push(...summaryOnlyIdsRef.current);
+    } else {
+      summaryOnlyIdsRef.current.clear();
+    }
     sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
   }, [queryClient]);
 
@@ -499,7 +515,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // watch-set (and an already-watched id no-ops via setWatched).
   useEffect(() => {
     pushWatched();
-  }, [pushWatched, activeId, sidebarIds, reducedPolling]);
+  }, [pushWatched, activeId, sidebarIds, summarySessionIds, reducedPolling]);
 
   // Start on identity alone so a slow or failing list cannot delay pushes. The
   // first successful own list latches the modal host; routing refreshes only if
@@ -577,15 +593,25 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     // See commentsFingerprintsRef: invalidate `["comments", id]` (prefix —
     // covers the per-file variants too) when a session's fingerprint moves.
     const syncCommentsFingerprints = (items: SessionListWireItem[]) => {
+      const changedIds = new Set<string>();
       for (const item of items) {
         // `?? 0` folds the wire `null` (no comments) and an older server's
         // absent field into the same baseline shape.
         const fingerprint = `${item.comments_count ?? 0}:${item.comments_updated_at ?? 0}`;
         const previous = commentsFingerprintsRef.current.get(item.id);
         commentsFingerprintsRef.current.set(item.id, fingerprint);
-        if (previous !== fingerprint) {
-          void queryClient.invalidateQueries({ queryKey: ["comments", item.id] });
-        }
+        if (previous !== fingerprint) changedIds.add(item.id);
+      }
+      // Each invalidation scans the cache, even for sessions with no comments.
+      if (changedIds.size === 1) {
+        const [id] = changedIds;
+        void queryClient.invalidateQueries({ queryKey: ["comments", id] });
+      } else if (changedIds.size > 1) {
+        void queryClient.invalidateQueries({
+          queryKey: ["comments"],
+          predicate: ({ queryKey }) =>
+            typeof queryKey[1] === "string" && changedIds.has(queryKey[1]),
+        });
       }
     };
 
@@ -668,8 +694,13 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "snapshot":
         case "changed": {
-          noteStreamPendingState(frame.items);
-          syncCommentsFingerprints(frame.items);
+          const items = summaryOnlyIdsRef.current.size
+            ? frame.items.filter(
+                (item) => !summaryOnlyIdsRef.current.has(item.id) || discovered.includes(item.id),
+              )
+            : frame.items;
+          noteStreamPendingState(items);
+          syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
@@ -697,7 +728,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             queryClient
               .getQueryCache()
               .find({ queryKey: childSessionsQueryKey(parentId), exact: true });
-          for (const item of frame.items) {
+          for (const item of items) {
             if (!item.parent_session_id) continue;
             const fingerprint = JSON.stringify(item);
             fingerprints.set(item.id, fingerprint);
@@ -720,7 +751,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           }
           // A refetched list re-reads all its rows, so restamp them together. Invalidation
           // only marks an unmounted list stale and joins a first fetch, so wait for data.
-          for (const item of frame.items) {
+          for (const item of items) {
             if (!item.parent_session_id || !parentIds.has(item.parent_session_id)) continue;
             const parentList = findParentList(item.parent_session_id);
             if (parentList?.isActive() && parentList.state.data !== undefined) {
@@ -732,12 +763,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
               childRowFingerprintsRef.current.delete(item.id);
             }
           }
-          for (const parentId of parentIds) {
-            void queryClient.invalidateQueries({ queryKey: childSessionsQueryKey(parentId) });
-          }
+          for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
           const targets = applyItemsToCache(
             queryClient,
-            frame.items,
+            items,
             activeIdRef.current,
             getCurrentUserId(),
             snapshotArchivedRef.current,
@@ -750,7 +779,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           // activity update. The refetch is authoritative, so the keep-alive
           // must not re-inject the row over it.
           const active = activeIdRef.current;
-          const activeItem = active ? frame.items.find((item) => item.id === active) : undefined;
+          const activeItem = active ? items.find((item) => item.id === active) : undefined;
           let activePermissionChanged = false;
           if (active && activeItem) {
             const level = activeItem.permission_level ?? null;

@@ -3,9 +3,16 @@
 import { useMemo } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
+import {
+  idleStoppedGraceEndsAt,
+  isSessionIdleStopped,
+  markRunnerOnline,
+} from "@/hooks/sessionIdleStopped";
+import { useRenderWhenGraceEnds } from "@/hooks/useSessionLiveness";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { type SessionState, withUnreadState } from "@/hooks/useSessionState";
 import { useConversationReadState } from "@/hooks/useUnseenConversations";
+import { useHasSessionDraft } from "@/lib/sessionDrafts";
 import { isConversationMuted, showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import { useChatStore } from "@/store/chatStore";
 
@@ -17,6 +24,8 @@ export interface SessionIndicatorState {
   /** Whether the new-messages dot shows: unread and not muted. */
   hasUnseenMessages: boolean;
   isMuted: boolean;
+  /** Whether the row reads as the muted session style because its agent stopped after being idle. */
+  isIdleStopped: boolean;
 }
 
 /**
@@ -75,5 +84,12 @@ export function useSessionIndicatorState(
   ) {
     sessionState = { kind: "starting" };
   }
-  return { sessionState, unread, hasUnseenMessages, isMuted };
+  // Share one clock sample so crossing the deadline cannot lose the expiry update.
+  const hasDraft = useHasSessionDraft(conversation.id);
+  const now = Date.now();
+  useRenderWhenGraceEnds(idleStoppedGraceEndsAt(conversation), 0, now);
+  if (conversation.runner_online === true) markRunnerOnline(conversation.id);
+  const isIdleStopped =
+    sessionState === null && !isMuted && !hasDraft && isSessionIdleStopped(conversation, now);
+  return { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped };
 }

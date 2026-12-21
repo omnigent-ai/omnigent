@@ -59,12 +59,14 @@ import {
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
+  type FactoryWorkRules,
   type Ticket,
   type TicketEdit,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useSearchParams } from "@/lib/routing";
@@ -77,6 +79,7 @@ import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
 import { askCommentText } from "./factoryTicketEvents";
 import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
@@ -146,6 +149,7 @@ export function FactoryTicketPanel(props: ComponentProps<typeof FactoryTicketPan
 function FactoryTicketPanelBody({
   projectId,
   ticketId,
+  kinds,
   stages,
   stageSettingsFingerprint,
   canEdit,
@@ -158,6 +162,7 @@ function FactoryTicketPanelBody({
 }: {
   projectId: string;
   ticketId: string;
+  kinds?: FactoryWorkRules["kinds"];
   stages: FactoryStage[];
   stageSettingsFingerprint?: string;
   canEdit: boolean;
@@ -307,13 +312,21 @@ function FactoryTicketPanelBody({
     "description",
     updateDescriptionMedia,
   );
-  const accessLost =
-    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const accessLost = isLastingRefusal(ticketQuery.error);
   useEffect(() => {
     if (accessLost) setEditing(false);
   }, [accessLost, setEditing]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
+  const ask = ticket?.ask;
+  const loadedAskText =
+    typeof ask?.position === "number" ? askCommentText(loadedEvents, ask.position) : null;
+  const askKey = JSON.stringify([ticketKey, ask?.position, ask?.raised_at, ask?.question]);
+  // Retain only the readable ticket's current ask text when historical window pages expire.
+  const [retainedAsk, setRetainedAsk] = useState({ key: askKey, text: loadedAskText });
+  if (retainedAsk.key !== askKey || (loadedAskText !== null && loadedAskText !== retainedAsk.text))
+    setRetainedAsk({ key: askKey, text: loadedAskText });
+  const fullAskText = loadedAskText ?? (retainedAsk.key === askKey ? retainedAsk.text : null);
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
@@ -355,7 +368,13 @@ function FactoryTicketPanelBody({
   }
   const barPrefix = factoryTicketNumberWithFallback(ticket.number, stage?.name ?? ticket.stage_id);
   // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
-  const rowLabels = ticket.labels.filter((label) => label.key !== ASSIGNEE_LABEL);
+  const rowLabels = ticket.labels
+    .filter((label) => label.key !== ASSIGNEE_LABEL)
+    .map((label) => {
+      if (label.key !== "kind") return label;
+      const kind = kinds?.find((item) => item.id === label.value);
+      return kind ? { ...label, value: kind.name } : label;
+    });
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
@@ -493,8 +512,14 @@ function FactoryTicketPanelBody({
                 Labels
               </dt>
               <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
-                <TicketLabelChips labels={rowLabels} ask={ticket.ask} viewerId={viewerId} />
-                {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                <TicketLabelChips
+                  labels={rowLabels}
+                  ask={ticket.ask}
+                  viewerId={viewerId}
+                  fullTextTooltips
+                >
+                  {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                </TicketLabelChips>
               </dd>
             </div>
           )}
@@ -575,7 +600,7 @@ function FactoryTicketPanelBody({
             onStart={(field) => editor.start(ticket, field)}
             onCancel={() => editor.cancel("title")}
           />
-          <div className="w-full empty:hidden">
+          <div className="flex w-full flex-col gap-2 empty:hidden">
             {ticket.ask && (
               <FactoryTicketDecision
                 ask={ticket.ask}
@@ -587,11 +612,7 @@ function FactoryTicketPanelBody({
                 onReply={() => {
                   commentBox.current?.focus({ preventScroll: true });
                 }}
-                askText={
-                  typeof ticket.ask.position === "number"
-                    ? askCommentText(loadedEvents, ticket.ask.position)
-                    : null
-                }
+                askText={fullAskText}
                 onShowAsk={(position) => {
                   // The timeline seeks to, scrolls to and highlights the linked entry, and
                   // scrolls again on each request, even when that entry was already linked.
@@ -690,6 +711,7 @@ function FactoryTicketPanelBody({
               }
             }}
           />
+          <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
           {isEndStage(stages, stage) && (
             <FactoryTicketFinalResult
               projectId={projectId}

@@ -315,6 +315,92 @@ class _ScriptedRunnerClient:
         return _ScriptedStreamResponse(self._release, self._events)
 
 
+@pytest.mark.parametrize(
+    "wire",
+    [
+        "",
+        "\n",
+        "\n\n\n\n\n",
+        "data: first\n\ndata: second\n\nunfinished\n",
+        ": keepalive\n\nno data\n\ndata: {invalid}\n\n",
+        'data: {"text": "\\n\\n and \u03bb"}\n\n',
+        "data: first\r\n\r\ndata: second\n\n",
+    ],
+)
+def test_runner_relay_framing_preserves_chunk_boundaries(wire: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _runner_sse_frames
+
+    expected = wire.split("\n\n")
+    chunkings = [[wire[:split], "", wire[split:]] for split in range(len(wire) + 1)]
+    chunkings.append(list(wire))
+    for chunks in chunkings:
+        fragments: list[str] = []
+        frames = [frame for chunk in chunks for frame in _runner_sse_frames(chunk, fragments)]
+        assert frames == expected[:-1]
+        assert "".join(fragments) == expected[-1]
+
+
+@pytest.mark.parametrize("chunk_size", [128, 4096])
+@pytest.mark.asyncio
+async def test_runner_relay_framing_search_is_linear(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    """A fragmented large frame must not rescan its growing prefix on every chunk."""
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    searched_characters = 0
+
+    class SearchCountingText(str):
+        def __add__(self, other: str) -> SearchCountingText:
+            return SearchCountingText(super().__add__(other))
+
+        def __radd__(self, other: str) -> SearchCountingText:
+            return SearchCountingText(other + str(self))
+
+        def find(self, sub: str, start: int = 0) -> int:
+            nonlocal searched_characters
+            position = super().find(sub, start)
+            searched_characters += (
+                len(self) - start if position < 0 else position + len(sub) - start
+            )
+            return position
+
+        def __contains__(self, sub: str) -> bool:
+            return self.find(sub) >= 0
+
+        def partition(self, sep: str) -> tuple[str, str, str]:
+            self.find(sep)
+            before, separator, after = super().partition(sep)
+            return (
+                SearchCountingText(before),
+                SearchCountingText(separator),
+                SearchCountingText(after),
+            )
+
+    wire = (
+        "data: "
+        + json.dumps({"type": "session.heartbeat", "padding": "x" * (256 * 1024)})
+        + "\n\n"
+        + "data: [DONE]\n\n"
+    )
+
+    async def fragmented_text(self: _ScriptedStreamResponse) -> AsyncIterator[str]:
+        for offset in range(0, len(wire), chunk_size):
+            yield SearchCountingText(wire[offset : offset + chunk_size])
+
+    monkeypatch.setattr(_ScriptedStreamResponse, "aiter_text", fragmented_text)
+    ready = asyncio.Event()
+    await _relay_runner_stream_once(
+        "framing-search",
+        cast(httpx.AsyncClient, _ScriptedRunnerClient(asyncio.Event(), [])),
+        conversation_store=None,  # type: ignore[arg-type]
+        ready=ready,
+    )
+    assert ready.is_set()
+    print(f"chunk_size={chunk_size} input_chars={len(wire)} searched_chars={searched_characters}")
+    assert searched_characters <= 2 * len(wire)
+
+
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
 @pytest.mark.asyncio
 async def test_subagent_activity_waits_for_final_idle_after_buffered_turns(
@@ -4924,3 +5010,157 @@ async def test_relay_persists_recoverable_turn_and_terminal_fence(
         return
     assert state.response_id == "turn"
     assert state.phase == ("active" if outcome in {"unfinished", "idle"} else "stopped")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending", ["completed", "failed", "cancelled", "incomplete", "idle", "sticky-idle", "handoff"]
+)
+async def test_active_response_opener_is_immutable_and_cleared(db_uri: str, ending: str) -> None:
+    import uuid
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    opener = await _forward_user_input(store, session.id)
+    replacement = uuid.uuid4().hex
+    response_id = f"resp_{uuid.uuid4().hex}"
+    cache = getattr(common, "_session_response_opener_cache", {})
+    try:
+        with recorded_statements(db_uri) as statements:
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": opener,
+                    },
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": replacement,
+                    },
+                ],
+            )
+        assert cache.get(session.id) == (response_id, opener)
+        assert not statements, statements
+        if ending == "handoff":
+            _relinquish_session_live_state(session.id)
+        elif ending in {"idle", "sticky-idle"}:
+            if ending == "sticky-idle":
+                _publish_status(session.id, "failed", persist_live_status=False)
+                await _deliver_runner_events(
+                    store,
+                    session.id,
+                    [
+                        {
+                            "type": "response.in_progress",
+                            "response": {"id": response_id},
+                            "persisted_item_id": opener,
+                        }
+                    ],
+                )
+            _publish_status(session.id, "idle", persist_live_status=False)
+        else:
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": f"response.{ending}",
+                        "response": {"id": response_id, "status": ending},
+                    }
+                ],
+            )
+        assert cache.get(session.id) is None
+    finally:
+        _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo", [None, "not-an-id", "g" * 32, "a" * 33, 123])
+async def test_new_response_replaces_the_old_opener_without_inheriting_it(
+    db_uri: str, echo: Any
+) -> None:
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    opener = await _forward_user_input(store, session.id)
+    cache = getattr(common, "_session_response_opener_cache", {})
+    try:
+        await _deliver_runner_events(
+            store,
+            session.id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_first"},
+                    "persisted_item_id": opener,
+                }
+            ],
+        )
+        assert cache.get(session.id) == ("resp_first", opener)
+        await _forward_user_input(store, session.id, stable_id=opener)
+        await _deliver_runner_events(
+            store,
+            session.id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_next"},
+                    "persisted_item_id": echo,
+                },
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_next"},
+                    "persisted_item_id": opener,
+                },
+            ],
+        )
+        assert cache.get(session.id) == ("resp_next", None)
+    finally:
+        _relinquish_session_live_state(session.id)
+
+
+@pytest.mark.asyncio
+async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> None:
+    from omnigent.server.routes._sessions import common
+    from omnigent.server.routes._sessions.orchestration import _relinquish_session_live_state
+    from tests.server.test_factory_turn_actor import _deliver_runner_events, _forward_user_input
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    try:
+        ids = [await _forward_user_input(store, session.id) for _ in range(17)]
+        forwarded = getattr(common, "_session_forwarded_input_ids", {}).get(session.id)
+        assert forwarded is not None and list(forwarded) == ids[-16:]
+        for response_id, item_id, expected in (
+            ("resp_evicted", ids[0], None),
+            ("resp_accepted", ids[-1], ids[-1]),
+            ("resp_consumed", ids[-1], None),
+        ):
+            await _deliver_runner_events(
+                store,
+                session.id,
+                [
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": response_id},
+                        "persisted_item_id": item_id,
+                    }
+                ],
+            )
+            assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
+    finally:
+        _relinquish_session_live_state(session.id)

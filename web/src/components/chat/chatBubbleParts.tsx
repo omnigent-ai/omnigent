@@ -197,9 +197,12 @@ function userMarkdownText(content: MessageContentBlock[]): string {
 function SessionMessageOriginLine({
   sourceId,
   currentSessionId,
+  className,
 }: {
   sourceId: string;
   currentSessionId: string | null;
+  /** Label classes that let a long sender title truncate, as on the To row. */
+  className: string;
 }) {
   return (
     <SessionMessageLabel
@@ -208,6 +211,8 @@ function SessionMessageOriginLine({
       verb="From"
       icon={CornerDownRightIcon}
       testId="message-origin"
+      className={className}
+      pillClassName="min-w-0"
     />
   );
 }
@@ -236,11 +241,17 @@ function CollapsedSessionMessage({
       data-message-id={bubble.itemId}
       className="max-w-[640px]"
     >
+      {/* The sender keeps its width while it fits; the preview gives way first, down to the chevron. */}
       <div
         data-testid="collapsed-session-message"
-        className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
+        className="ml-auto grid w-fit max-w-full grid-cols-[minmax(0,max-content)_minmax(1rem,1fr)] items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
       >
-        <SessionMessageOriginLine sourceId={origin.sourceId} currentSessionId={currentSessionId} />
+        {/* Capped beside the preview, so a short sender stays whole and the preview truncates. */}
+        <SessionMessageOriginLine
+          sourceId={origin.sourceId}
+          currentSessionId={currentSessionId}
+          className="min-w-0 max-w-64"
+        />
         <button
           type="button"
           onClick={onExpand}
@@ -328,6 +339,8 @@ export function buildPendingBubbles(
       ...(p.sentMidTurn ? { awaitingAgent: true } : {}),
       ...(p.stillSending && p.posted !== true ? { stillSending: true } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
+      // Saved on the server and not yet taken: replayed from a reload, or still pending past a turn end.
+      ...(p.replayed === true || p.outlivedTurn === true ? { waiting: true } : {}),
       content: p.content,
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
@@ -832,9 +845,16 @@ export function useAgentTurnActive(): boolean {
   return computeIsTurnActive(sessionStatus, localSending);
 }
 
+const pendingElicitationByBlocks = new WeakMap<readonly AnyBlock[], boolean>();
+
 /** Whether any elicitation card still parks the turn on the user's answer. */
 function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
-  return blocks.some(isPendingBlockingElicitation);
+  const cached = pendingElicitationByBlocks.get(blocks);
+  if (cached !== undefined) return cached;
+  // Every bubble subscribes to this value; immutable snapshots share one scan.
+  const pending = blocks.some(isPendingBlockingElicitation);
+  pendingElicitationByBlocks.set(blocks, pending);
+  return pending;
 }
 
 /**
@@ -1403,7 +1423,8 @@ function UserBubble({
       )}
       {visibilityToggle}
       <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-        {awaitingAgent && (
+        {/* A waiting message shows only its delivery note. */}
+        {awaitingAgent && bubble.waiting !== true && (
           <span
             tabIndex={!text && !isMobile ? 0 : undefined}
             className={cn(
@@ -1413,6 +1434,14 @@ function UserBubble({
             data-testid="message-awaiting-agent"
           >
             The agent will read this after its current step
+          </span>
+        )}
+        {bubble.waiting === true && (
+          <span
+            className="max-w-full text-balance text-right text-sm leading-4 text-muted-foreground"
+            data-testid="message-waiting"
+          >
+            Will be delivered when the agent is ready
           </span>
         )}
         <div id={actionsId} className={cn("flex shrink-0 items-center gap-3", visibilityClassName)}>
@@ -1656,6 +1685,7 @@ function UserBubble({
                     <SessionMessageOriginLine
                       sourceId={origin.sourceId}
                       currentSessionId={sessionId ?? null}
+                      className="min-w-0 shrink"
                     />
                     {collapsesOrigin && (
                       <button
@@ -2946,7 +2976,7 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       // the safe-area inset, so add --omnigent-inset-top (0px off-shell).
       style={{ top: "calc(50px + var(--omnigent-inset-top))" }}
       className={cn(
-        "pointer-events-none absolute inset-x-0 z-40 flex justify-center transition-opacity duration-150 max-md:hidden",
+        "chat-jump-to-top pointer-events-none absolute inset-x-0 z-40 flex justify-center transition-opacity duration-150 max-md:hidden",
         visible ? "opacity-100" : "opacity-0",
       )}
     >

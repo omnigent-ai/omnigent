@@ -2149,8 +2149,9 @@ describe("chatStore — send (first-send ordering)", () => {
       conversationId: "conv_existing",
       waitingForHost: true,
     });
+    // A notice, not an error: the message is waiting, not lost.
     expect(state.blocks.filter((b) => b.type === "error")).toMatchObject([
-      { code: "host_offline" },
+      { code: "host_offline", level: "info", title: "Waiting for host" },
     ]);
 
     // Still held: an idle flush must not post it into the offline host.
