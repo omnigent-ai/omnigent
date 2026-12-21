@@ -377,9 +377,9 @@ class SysScheduledTaskUpdateTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Update a scheduled task's mutable fields. Only the fields you pass "
-            "change. For changes requiring review, get the task with "
-            "sys_scheduled_task_list and its scheduled_task_id, and resend its full "
-            "prompt and permission_mode even when unchanged. "
+            "change, except prompt and permission_mode: first get the task with "
+            "sys_scheduled_task_list and its scheduled_task_id, and resend those complete "
+            "review fields even when they are unchanged. "
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
@@ -544,7 +544,7 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                     },
-                    "required": ["scheduled_task_id"],
+                    "required": ["scheduled_task_id", "prompt", "permission_mode"],
                     "additionalProperties": False,
                 },
             },

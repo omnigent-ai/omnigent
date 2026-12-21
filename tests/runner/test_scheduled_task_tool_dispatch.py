@@ -1315,8 +1315,7 @@ def test_update_tool_schema_allows_connected_host_changes() -> None:
     assert "host_id" in properties
     # Switching which agent/harness a task runs is part of the update surface.
     assert "agent_id" in properties
-    # Reviewed calls still need the full prompt and mode at dispatch.
-    assert set(schema["required"]) == {"scheduled_task_id"}
+    assert set(schema["required"]) == {"scheduled_task_id", "prompt", "permission_mode"}
 
 
 def test_tools_in_dispatch_and_relay_sets() -> None:

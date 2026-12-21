@@ -897,14 +897,16 @@ def routine_task_update(task: ScheduledTask, args: dict[str, object], caller: st
     """Compare the actual task with the edit, including settings omitted from the PATCH."""
     if not args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS:
         return False
-    # A rename or pause does not authorize any new unattended instructions.
-    if (
-        args.keys() <= {"scheduled_task_id", "name", "state"}
-        and args.get("state", "paused") == "paused"
-    ):
-        return True
     if args.get("permission_mode", task.permission_mode) != task.permission_mode:
         return False
+    # A pause or rename adds no unattended work. Some clients must resend the
+    # review fields, so compare both with the locked row before treating them as unchanged.
+    if (
+        args.keys() <= {"scheduled_task_id", "name", "state", "prompt", "permission_mode"}
+        and args.get("state", "paused") == "paused"
+        and args.get("prompt", task.prompt) == task.prompt
+    ):
+        return True
     session_mode = args.get("session_mode") or task.session_mode
     target = args.get("session_id", None if session_mode == "new" else task.session_id)
     return _routine_task_target(session_mode, target, task.permission_mode, caller)

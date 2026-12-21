@@ -787,7 +787,9 @@ async def test_a_cancelled_create_after_its_commit_still_arms_the_task(
     assert auth_app.state.scheduled_task_scheduler.next_run_at(task_id) is not None
 
 
-@pytest.mark.parametrize("target", ["new", "caller", "other", "skip", "race"])
+@pytest.mark.parametrize(
+    "target", ["new", "caller", "other", "skip", "race", "pause", "pause_skip", "pause_race"]
+)
 async def test_guarded_partial_update_checks_the_stored_target(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -809,9 +811,13 @@ async def test_guarded_partial_update_checks_the_stored_target(
     SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
     other = _owned_session(db_uri)
     initial = _create_body(
-        session_mode="new" if target in {"new", "skip"} else "continue",
+        session_mode="new"
+        if target in {"new", "skip"} or target.startswith("pause")
+        else "continue",
         session_id={"caller": source, "other": other}.get(target),
-        permission_mode="bypassPermissions" if target == "skip" else None,
+        permission_mode="bypassPermissions"
+        if target in {"skip", "pause_skip", "pause_race"}
+        else None,
     )
     created = await auth_client.post("/v1/scheduled-tasks", json=initial, headers=_headers())
     assert created.status_code == 200, created.text
@@ -821,16 +827,25 @@ async def test_guarded_partial_update_checks_the_stored_target(
         url + "/guarded", json={"state": "paused"}, headers=_headers()
     )
     assert unbound.status_code == 403
-    if target == "race":
-        # Another writer picks a continuation between validation and the row lock.
+    arguments = {"scheduled_task_id": task_id, "prompt": "Summarize the queue."}
+    if target.startswith("pause"):
+        # Older clients require both review fields even for a pause. They omit the target.
+        arguments.update(
+            state="paused", prompt=initial["prompt"], permission_mode=initial["permission_mode"]
+        )
+    if target in {"race", "pause_race"}:
+        # Another writer changes the target or prompt between validation and the row lock.
         store = auth_app.state.scheduled_task_store
         update = store.update
 
-        def redirect_then_update(*args, **kwargs):
-            update(task_id, session_id=other)
+        def edit_then_update(*args, **kwargs):
+            if target == "race":
+                update(task_id, session_id=other)
+            else:
+                update(task_id, prompt="Another writer's instructions.")
             return update(*args, **kwargs)
 
-        monkeypatch.setattr(store, "update", redirect_then_update)
+        monkeypatch.setattr(store, "update", edit_then_update)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
         base_url="http://test",
@@ -849,10 +864,7 @@ async def test_guarded_partial_update_checks_the_stored_target(
                     "method": "tools/call",
                     "params": {
                         "name": "sys_scheduled_task_update",
-                        "arguments": {
-                            "scheduled_task_id": task_id,
-                            "prompt": "Summarize the queue.",
-                        },
+                        "arguments": arguments,
                     },
                 },
             )
@@ -866,14 +878,17 @@ async def test_guarded_partial_update_checks_the_stored_target(
                 assert "content" in reply.get("result", {}), reply
                 result = json.loads(reply["result"]["content"][0]["text"])
     saved = (await auth_client.get(url, headers=_headers())).json()
-    if target in {"new", "caller"}:
+    if target in {"new", "caller", "pause", "pause_skip"}:
         assert "error" not in result, result
-        assert saved["prompt"] == "Summarize the queue."
+        assert saved["prompt"] == arguments["prompt"]
+        assert saved["state"] == arguments.get("state", "active")
     else:
-        if target == "race":
+        if target in {"race", "pause_race"}:
             assert result["error"] == "server returned 409", result
-        assert saved["prompt"] == initial["prompt"]
-    assert saved["state"] == "active"
+        assert saved["prompt"] == (
+            "Another writer's instructions." if target == "pause_race" else initial["prompt"]
+        )
+        assert saved["state"] == "active"
     assert saved["permission_mode"] == initial["permission_mode"]
     assert saved["session_id"] == (other if target == "race" else initial["session_id"])
 
