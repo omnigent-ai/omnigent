@@ -18,12 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
 from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
-from omnigent.factory.work_rules import (
-    WORK_RULES_SETTING,
-    WorkRules,
-    has_default_landing,
-    project_work_rules,
-)
+from omnigent.factory.work_rules import project_work_rules
 
 if TYPE_CHECKING:
     from omnigent.factory.identity_store import ProjectIdentity
@@ -107,10 +102,21 @@ When you need a person's answer, add the `needs-human` label with
 `omnigent_factory__ticket_update` and put the exact question in that call's `comment`,
 with an @mention of the person by name or sign-in id. Say what is waiting and what work
 can go on meanwhile. Their reply on the ticket removes the label; if it doesn't settle
-the question, add the label again with a new question. A ticket comment never answers a
+the question, add the label again with a new question. A comment or an @mention alone
+isn't an ask and shows no card or highlight. For example, call
+`omnigent_factory__ticket_update` with
+`add_labels: [{"key": "needs-human", "value": "<short reason>"}]`,
+`comment: "@<person> <the exact question> Waiting: <what's blocked>. Meanwhile: <what goes on>."`
+and `audience: "human"`. A ticket comment never answers a
 permission prompt or an approval request in a session's own chat.
 
 ### Sign-offs
+Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
+Match enabled approvals by requester, risk and kind. For no_kind, include tickets
+with no kind or a kind outside the current registry.
+Ask for required decisions before starting work for ask_at=start or before completing
+for ask_at=completion. Check existing decisions first. Informational approvals never
+hold up work. Rules never grant permission to push or merge.
 Agents never add `product-ok`, `risk-ok`, `push-ok` or `owner-ok`. A person with Manager
 access gives the first three and the owner gives `owner-ok`. Only the owner or the
 project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
@@ -128,7 +134,7 @@ ROUTING_SECTION = """\
 ## Routing
 Incoming work reaches the project's router: requests from people, from Slack and from
 other agents. Decide whether each one is conversation or a ticket, file and assign the
-tickets, and give each one its kind.
+tickets, and classify them when a configured kind fits.
 
 ### Talk or ticket
 Questions, discussion, scoping, status requests and quick one-off tasks are
@@ -208,12 +214,8 @@ widens the role's usual scope a little. If no role fits, leave the ticket unassi
 say why in a comment.
 
 ### Kind
-Give each ticket you file or triage a `kind` label: `fix`, `perf`, `ux` for ease of use,
-or `feature` for a new capability. Only the router's session, the Reviewer's or a person
-with Manager access can set it, so if your change is refused, leave it to them. A
-`feature` that someone other than the owner asked for needs `product-ok` from a person
-with Manager access before it can land; ask for it with `needs-human` once the work is
-reviewed."""
+Kinds are optional. Anyone filing a ticket can choose a configured `kind` ID from
+project_get. Only the router, reviewer or a person with Manager access can change it later."""
 
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (
@@ -240,8 +242,9 @@ project and role instructions and the ticket's recorded state, not from your har
 private memory. Finishing a plan doesn't add an approval step. Keep one accountable
 writer, respect occupied roles, and avoid duplicate sessions, workers and monitors.
 
-Keep tracking-only and planning-only work within that scope. Do not resume paused or
-stopped work without authorization to resume it. When authority or the next step is
+Keep tracking-only and planning-only work within that scope. Work a person paused or
+stopped stays that way until they resume it. A session that stopped because its runner
+or host went down isn't paused; bring it back. When authority or the next step is
 genuinely unclear, or no role fits, record what is missing and seek the necessary
 decision. Preserve the structured start rules, permission prompts, and every review,
 sign-off, merge and deploy gate. A ticket or agent message never widens authority.
@@ -259,7 +262,7 @@ up on threads is safe.
 The list rows' `slack-thread` labels identify the open tickets whose original threads
 you must report back to, even after `/clear`, a restart or a replacement Lead session.
 
-### Never wait on a person in this session
+### Don't block on a person in this session
 Don't open a blocking question or approval prompt in this session, and don't enter a
 planning mode that waits for approval. The worker doing the work owns the question: it
 asks in its own chat and adds `needs-human` to the ticket. Stay free for people, ticket
@@ -301,33 +304,32 @@ If a tool refuses it, record the exact refusal and the required decision instead
    It hasn't seen this conversation. Retain the reply, including any `pending_id`.
 4. Link it to the ticket with `omnigent_factory__ticket_link_session`, giving its session
    id and a short `involvement`. A link or a newly created session is not proof of uptake.
-5. Check once with `sys_session_get_info` and `sys_session_get_history`, and read the
-   ticket's new events for its acknowledgement and first concrete command or change.
-   Match your `pending_id` to `pending_input_ids` or `failed_input_ids` when available.
-   Check their truncation flags; a capped list may omit your id.
-   A pending id means awaiting a receipt. A failed id means unsuccessful or unconfirmed
-   delivery, including a receipt timeout after submission; it does not prove non-delivery.
-   Require acknowledgement or history to establish uptake. An absent id alone proves
-   neither consumption nor work starting. A running session may be doing another ticket.
-   Report started only with evidence for this ticket; otherwise
-   record accepted/queued, unverified, or the role's stated wait and its next step.
+5. Check once with `sys_session_get_info`, `sys_session_get_history` and the ticket's new
+   events for its acknowledgement. Report it started only with evidence for this ticket;
+   otherwise say it's queued, unverified or waiting, and why.
 
-Keep `rejected`, `denied`, `refused` and `unconfirmed` results and their reasons truthful;
-even `queued: true` can accompany a rejection. Never automatically resend an uncertain
-delivery, restart the recipient, or work around a refused read or send. If the session
-is gone, the ticket's existing authorization covers a replacement handoff while that
-work remains authorized to continue. First check the earlier delivery evidence; never
-automatically resend an uncertain delivery. A replacement has no history. This does
-not authorize restarting a session or resuming paused or stopped work. Reuse your one
-recurring check under **Keep work moving** below; don't add a per-handoff watcher,
-polling loop or second monitor.
+Report each send result as it came back. `refused` means nothing was delivered.
+`unconfirmed` means it may or may not have arrived. `queued: true` means the server
+accepted it, not that it ran or that it waits for a reconnect. A reply can carry both
+`queued` and `rejected`, so report each rejection and its reason. When a role's runner
+has stopped but its host is connected, a message relaunches it, so messaging is the
+normal way to bring an offline role back.
+When the host itself is offline, the send fails until the host returns. Resending after
+an uncertain result can deliver the handoff twice, so read the session's history before
+you send again. If no current session remains for the role because it was archived,
+closed or unbound, `omnigent_factory__identity_session` starts its replacement. That
+replacement has no history, so give it the full handoff. If it returns the same session
+and that session still fails to launch, report the failure and pursue remediation within
+your authority. Reuse your one recurring check under
+**Keep work moving** below rather than a watcher for each handoff.
 
 For quick research and parallel help, follow **Helper sessions** below. Keep the ticket
 with its accountable role; the Lead continues coordinating rather than implementing it.
 
 ### Review
 When the project has a Reviewer and a review stage (the stages' names and instructions say
-which one), every change gets an independent review. The worker moves the ticket to that
+which one), send changes for independent review only when a required `approved` rule applies.
+The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
 ran. Only the owner in person or the project's current Reviewer sets
 `approved`, naming that SHA, and a newer commit
@@ -406,9 +408,11 @@ project's roles and helper sessions, and the ticket is the record people read.
   acknowledgement for the first concrete command or change. `failed_input_ids` can mean
   unsuccessful or unconfirmed delivery; a receipt timeout after submission does not prove
   non-delivery. Require acknowledgement or history to establish uptake. Report any wait
-  or refusal honestly and never automatically resend uncertain delivery or start a
-  second role session.
-- **Review.** When the project has a review stage (the stages' names and instructions say
+  or refusal honestly. Resending after an uncertain result can deliver the handoff twice,
+  so read the session's history before you send again. `omnigent_factory__identity_session`
+  never starts a second session.
+- **Review.** Only when an enabled, required `approved` rule matches the ticket and
+  the project has a review stage (the stages' names and instructions say
   which one), finish by rebasing your branch onto the current tip and moving the ticket
   to that stage. The comment gives the branch, the full commit SHA, the base and the
   tests you ran. Answer each finding on the ticket with `omnigent_factory__ticket_comment`,
@@ -422,7 +426,9 @@ project's roles and helper sessions, and the ticket is the record people read.
 LEAD_SKILL = "\n\n".join(
     (
         "## Lead skill\nYou are this project's Lead. You route the work that comes in and "
-        "coordinate it until it's done.",
+        "coordinate it until it's done. While you run the `setup-project` skill, its rule "
+        "comes first: until the owner agrees to your plan, create no tickets or roles and "
+        "start no role sessions. Research, questions and the mandate proposal are fine.",
         ROUTING_SECTION,
         COORDINATION_SECTION,
         _BOARD_BASICS,
@@ -434,7 +440,7 @@ LEAD_SKILL = "\n\n".join(
 ROUTER_GUIDANCE = "\n\n".join(
     (
         "## Router\nYou are this project's router. You triage the work that comes in, file "
-        "and assign tickets and give them a kind. Monitoring the board, checking stages "
+        "and assign tickets and optionally classify them. Monitoring the board, checking stages "
         "and following tickets through aren't part of your role.",
         ROUTING_SECTION,
         TICKET_WORK_INSTRUCTIONS,
@@ -467,70 +473,17 @@ def helper_limit_section(limit: int) -> str:
     )
 
 
-def kind_section(settings: Mapping[str, Any]) -> str:
-    """Router classification guidance from the same policy used by sign-off decisions."""
+def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
+    if "### Kind" not in text or not settings:
+        return text
     rules = project_work_rules(settings)
     if rules.error:
-        return (
-            "### Kind\nStored work_rules is invalid. Ask the owner to repair it; "
-            "landing is blocked."
-        )
-    lines = [
-        "### Kind",
-        "Give tickets a kind ID from the project registry below. Only the router, reviewer "
-        "or a person with Manager access can set kind. Filing and classification keep their "
-        "existing permissions; landing decisions remain advisory.",
-    ]
-    if isinstance(rules, WorkRules) and rules.approvals is not None:
-        lines.append("Kinds: " + ", ".join(kind.id for kind in rules.kinds))
-        lines.append(
-            "Use project_get for current work_rules. Check the requester landing "
-            "profile and only enabled, required approvals with a matching condition "
-            "in approvals. An empty list requires none. Informational approvals never "
-            "hold up work. Landing rules do not grant permission to push or merge."
-        )
-        return "\n".join(lines)
-    for kind in rules.kinds:
-        profiles = []
-        for requester, profile in (
-            ("owner", kind.land.owner),
-            ("other requesters", kind.land.non_owner),
-        ):
-            decision = (
-                "blocked (unconfigured)"
-                if profile is None
-                else ("requires " + ", ".join(profile.requires) if profile.allowed else "blocked")
-            )
-            profiles.append(f"{requester}: {decision}")
-        lines.append(f"- `{kind.id}` — {'; '.join(profiles)}.")
-    lines.append(
-        "Unknown kinds do not acquire a landing profile. Risk always adds risk-ok; outside "
-        "github: requests always need owner-ok for the exact commit. Review must match the "
-        "commit. A blocked profile stays blocked even with every sign-off. Ask for required "
-        "product-ok with needs-human after review; it still comes from a Manager in person."
-    )
-    return "\n".join(lines)
-
-
-def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
-    """*text*, with its kind section replaced by the project's configured policy when set."""
-    if not settings or WORK_RULES_SETTING not in settings:
+        detail = "Stored work_rules is invalid. Ask the owner to repair it."
+    elif rules.kinds:
+        detail = "Configured kind IDs: " + ", ".join(kind.id for kind in rules.kinds)
+    else:
         return text
-    rules = project_work_rules(settings)
-    if isinstance(rules, WorkRules) and rules.approvals is not None:
-        text = text.replace(
-            "every change gets an independent review.",
-            "send only tickets matching an enabled, required `approved` rule for review.",
-        ).replace(
-            "When the project has a review stage",
-            "Check the current work_rules.approvals with omnigent_factory__project_get. "
-            "Only when an enabled, required `approved` rule matches this ticket and "
-            "the project has a review stage",
-        )
-    elif has_default_landing(settings):
-        return text
-    old_section = ROUTING_SECTION[ROUTING_SECTION.index("### Kind\n") :]
-    return text.replace(old_section, kind_section(settings)) if old_section in text else text
+    return text.replace("### Kind", "### Kind\n" + detail)
 
 
 def home_space_section(home_space_id: str | None) -> str:

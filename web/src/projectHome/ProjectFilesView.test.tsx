@@ -1,7 +1,7 @@
 // Guards project document viewing and editing, comment permissions and HTTP lifecycle contracts.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { onlineManager } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -38,7 +38,12 @@ const click = (name: string | RegExp) => fireEvent.click(button(name));
 const fill = (label: string, value: string) =>
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 function URLState() {
-  return <output data-testid="url">{useLocation().search}</output>;
+  const { search, hash } = useLocation();
+  return (
+    <output data-testid="url" data-navigation={useNavigationType()}>
+      {search + hash}
+    </output>
+  );
 }
 
 afterEach(() => {
@@ -88,6 +93,36 @@ function stubIntersectionObservers() {
 }
 
 describe("Factory files", () => {
+  it("uses the shared empty state", async () => {
+    await serve();
+    mount(
+      <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
+      undefined,
+      ["/?folder=design%2Fresearch"],
+    );
+    expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
+  });
+
+  it.each(["files", "folders"])(
+    "does not call a folder empty while more %s remain to load",
+    async (source) => {
+      const state = await serve();
+      state.onRequest = ({ url }) => {
+        if (url.pathname.endsWith(`/${source}`))
+          return json(page(source === "files" ? [state.file] : [], "older"));
+        return undefined;
+      };
+      const client = mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />,
+        undefined,
+        ["/?folder=design%2Fresearch"],
+      );
+      await screen.findByRole("button", { name: `Load more ${source}` });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(screen.queryByText("This folder is empty.")).toBeNull();
+    },
+  );
+
   it("bounds automatic loading and preserves a fallback after a sparse page", async () => {
     const observer = stubIntersectionObservers();
     const state = await serve();
@@ -915,9 +950,10 @@ describe("Factory files", () => {
     state.onRequest = undefined;
     fireEvent.click(remove);
     click("Delete permanently");
-    await screen.findByText("No files loaded in this folder.");
+    await waitFor(() => expect(remove).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Open folder design" })).toBeInTheDocument();
+    expect(screen.queryByText("This folder is empty.")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(remove).not.toBeInTheDocument();
   });
 
   it("closes a hosted file opened while its row deletion was pending", async () => {
@@ -1297,7 +1333,7 @@ describe("Factory files", () => {
                 id: "saved",
                 type: "link",
                 title: "Saved review",
-                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other&${SLICE_KEY_PARAM}=project`,
               },
             ]),
           )
@@ -1310,6 +1346,10 @@ describe("Factory files", () => {
       </>,
     );
     const external = await screen.findByRole("link", { name: "Open link: Saved review" });
+    expect(external).toHaveAttribute(
+      "href",
+      `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+    );
     expect(external).toHaveAttribute("target", "_blank");
     expect(fireEvent.click(external)).toBe(true);
     expect(screen.getByTestId("url").textContent).toBe("");
@@ -1320,6 +1360,25 @@ describe("Factory files", () => {
     expect(fireEvent.click(external)).toBe(true);
     expect(screen.getByTestId("url").textContent).toBe("?artifact=file");
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  });
+
+  it("opens a legacy keyed viewer URL and replaces only its routing key", async () => {
+    const state = await serve();
+    const search = "?projectId=project&artifact=other&name=a%20b&name=a%2fb";
+    mount(
+      <>
+        <URLState />
+        <ProjectFileViewerHost projectId="project" level={2} />
+      </>,
+      undefined,
+      [`/projects/Example${search}&${SLICE_KEY_PARAM}=project#section`],
+    );
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(screen.getByTestId("url").textContent).toBe(`${search}#section`));
+    expect(screen.getByTestId("url")).toHaveAttribute("data-navigation", "REPLACE");
+    expect(state.requests.some((request) => request.url.pathname.endsWith("/files/other"))).toBe(
+      true,
+    );
   });
 
   // Authored links may already contain the deployment prefix, including absolute same-origin URLs.

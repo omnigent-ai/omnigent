@@ -154,9 +154,11 @@ implements them separately, so a fix for one harness does not reach the others.
   to `prompt`; it reads memory without a card but asks before `memory_write`.
   `sys_scheduled_task_delete` and `sys_session_update` keep the harness's prompt,
   since they can delete another automation or archive another session. In a
-  session a person started in auto or in a mode that skips approval, the
-  scheduled-task review allows some changes without asking (see
-  `docs/AUTOMATIONS.md`).
+  person-started automatic or full-access session, including Claude SDK with
+  a verified live worker, routine edits and continuations in another owned
+  session in the same project can proceed without a second prompt. Target
+  permissions and administrator policies still apply (see
+  [Automations](../docs/AUTOMATIONS.md)).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
@@ -389,7 +391,11 @@ and
 Real-provider history compatibility requires a separate live check.
 
 **CLI:** run `omnigent <name>` from the matrix below; add `--resume` with or
-without a session ID to resume.
+without a session ID to resume. `omnigent claude` and `omnigent codex` accept
+`--project NAME` to file the new session in that project when it is created,
+creating the project if none has that name; the launch directory stays the
+workspace. It cannot be combined with `--resume` or the deprecated `--session`,
+and it needs server 0.22.0 or later; an older server stops the launch before any write.
 
 **Picker visibility:** open Settings → Appearance → **Show in agent pickers**.
 The row summarizes what is shown ("Showing 15 of 17. Hidden: …"). Press

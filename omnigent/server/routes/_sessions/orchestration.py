@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
@@ -120,6 +121,7 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -240,6 +242,7 @@ from omnigent.server.routes._session_create_validation import (
 # ``__all__`` and the facade's explicit re-exports, preserving its real runtime
 # bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
+    _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
@@ -1411,6 +1414,9 @@ _VIEWER_FILTERED_LABEL_PREFIXES = (
     f"{PINNED_LABEL_KEY}.",
     f"{MUTED_LABEL_KEY}.",
     f"{MANAGED_REPO_LABEL_KEY}.",
+    # The Chrome browser's server-owned labels: the owner's desktop binding (read
+    # through its own owner-only route) and provenance, which no client reads.
+    SERVER_OWNED_LABEL_PREFIX,
 )
 
 
@@ -7070,7 +7076,10 @@ async def ensure_runner_connected(
     * host online, pinned runner still booting → wait the connect grace
       (``_HOST_BOUND_RUNNER_CONNECT_GRACE_S``, racing a ``host.runner_status``
       query) before treating it as dead, so a booting runner isn't orphaned
-      by an eager relaunch;
+      by an eager relaunch. While the host still reports it ``alive``, keep
+      waiting up to the acknowledged-relaunch budget (the same total as
+      message dispatch); a dead/unknown status or an exit report ends the
+      wait early;
     * host online, runner truly dead → ``_launch_runner_on_host`` + connect wait;
     * host tunnel gone but managed/resumable → ``_maybe_relaunch_managed_sandbox``
       / ``_maybe_wake_stale_resumable_managed_sandbox``.
@@ -7168,6 +7177,10 @@ async def ensure_runner_connected(
                     host_conn=host_conn,
                     host_registry=host_registry,
                     conversation_store=conversation_store,
+                    alive_timeout_s=(
+                        _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+                        * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
+                    ),
                 )
                 if runner_client is not None:
                     return runner_client, await _reread()
@@ -8705,6 +8718,7 @@ async def _forward_native_terminal_message(
     factory_capped_input: bool = False,
     name_sender: bool = False,
     sender: str | None = None,
+    user_authored: bool = False,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8733,6 +8747,7 @@ async def _forward_native_terminal_message(
     :param native_shell_authorized: Owner authorization for this shell delivery.
     :param name_sender: Add the sender beside the typed text, for Claude Code only.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
+    :param user_authored: Trusted dispatch provenance, independent of the stored sender.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8745,6 +8760,7 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    event["user_authored"] = user_authored
     if factory_capped_input:
         event["factory_capped_input"] = True
     if name_sender and isinstance(event.get("content"), list):
@@ -9388,13 +9404,33 @@ def _runner_reject_detail(response: httpx.Response) -> str:
 
 
 async def _record_turn_actor(
-    conversation_store: ConversationStore, session_id: str, created_by: str | None
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    created_by: str | None,
+    *,
+    user_authored: bool,
+    factory_live: bool | None = None,
+    factory: FactoryRuntime | None = None,
 ) -> None:
-    """Record the trusted author before forwarding; system inputs leave it alone."""
-    if created_by is not None:
-        await asyncio.to_thread(
-            conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
+    """Preserve a live Factory turn's actor across non-person inputs."""
+    if created_by is None:
+        return
+    if (
+        not user_authored
+        and _session_status_cache.get(conv.id, conv.live_status) in _MID_TURN_STATUSES
+        and conv.project_id is not None
+        and factory is not None
+        and factory.may_be_enabled()
+        and (
+            factory_live
+            if factory_live is not None
+            else await asyncio.to_thread(factory.session_events_open, conv.project_id)
         )
+    ):
+        return
+    await asyncio.to_thread(
+        conversation_store.set_labels, conv.id, {_TURN_ACTOR_LABEL: created_by}
+    )
 
 
 async def _forward_event_to_runner(
@@ -9412,6 +9448,10 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    *,
+    user_authored: bool,
+    factory: FactoryRuntime | None,
+    factory_live: bool | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9573,18 +9613,16 @@ async def _forward_event_to_runner(
         caller_user_id = RESERVED_USER_LOCAL
     if caller_user_id is not None:
         runner_body["caller_user_id"] = caller_user_id
-    # Persist the turn-initiating actor so /policies/evaluate and MCP
-    # tools/call can read it back on any server replica.  Skip system-driven
-    # forwards (sub-agent results, parent-wake carry created_by=None) — they
-    # must not stomp the in-flight turn's actor.
-    # Known gap: a queued message from user B can overwrite this label while
-    # user A's turn is still executing tool calls on a shared session.  The
-    # runner's _active_turns guard prevents two turns from running on the same
-    # session concurrently, but the label is written at server-forward time
-    # (before the runner queues the message), not at runner-turn-start time.
-    # For the common case (sequential users or single-user sessions) this is
-    # correct; strictly concurrent shared-session use is an accepted gap.
-    await _record_turn_actor(conversation_store, session_id, created_by)
+    # Queued person inputs can still change the fallback label before acceptance;
+    # verified opener proof takes precedence over it while the previous turn runs.
+    await _record_turn_actor(
+        conversation_store,
+        conv,
+        created_by,
+        user_authored=user_authored,
+        factory=factory,
+        factory_live=factory_live,
+    )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -10254,15 +10292,17 @@ def _list_status_with_starting(
     return status
 
 
-async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
+async def _dispatch_session_event_to_runner(
+    *args: Any, factory: FactoryRuntime | None, **kwargs: Any
+) -> Any:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
 
     session_id = kwargs.get("session_id", args[0] if args else None)
     if not isinstance(session_id, str):
-        return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
+        return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
     with _mark_dispatch_in_flight(session_id):
-        return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
+        return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
 
 
 def _codex_side_chat_thread_id(conv: Conversation) -> str | None:
@@ -10377,8 +10417,11 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
-    factory: FactoryRuntime | None = None,
+    factory: FactoryRuntime | None,
     sender_context: bool = False,
+    user_authored: bool = False,
+    factory_live: bool | None = None,
+    factory_project: Project | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10441,6 +10484,8 @@ async def _dispatch_session_event_to_runner_impl(
         to the item when the forwarder mirrors it back (see
         :func:`_persist_external_conversation_item`).
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param user_authored: Trusted person-input provenance from the entry point;
+        an attributed agent or automatic message still leaves this false.
     :param runner_router: Router used to resolve the runner for the
         native-terminal parent-wake forward when a sub-agent fails to
         boot (see :func:`_persist_native_terminal_failure`). ``None``
@@ -10594,6 +10639,11 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        user_authored = (
+            user_authored
+            and created_by is not None
+            and (startup_input is None or startup_input.user_authored)
+        )
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10740,16 +10790,32 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
-            # Native delivery bypasses the ordinary forwarder's actor recording.
+            # A non-person input changes the actor only when no turn is live.
             # Recheck Factory live before adding its per-input label write.
             if (
                 created_by is not None
                 and factory is not None
                 and conv.project_id is not None
                 and factory.may_be_enabled()
-                and await asyncio.to_thread(factory.session_events_open, conv.project_id)
+                and factory_live is not False
+                and (
+                    factory_project is not None
+                    or (
+                        factory_project := await asyncio.to_thread(
+                            factory.session_events_project, conv.project_id
+                        )
+                    )
+                    is not None
+                )
             ):
-                await _record_turn_actor(conversation_store, session_id, created_by)
+                await _record_turn_actor(
+                    conversation_store,
+                    conv,
+                    created_by,
+                    user_authored=user_authored,
+                    factory_live=True,
+                    factory=factory,
+                )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
@@ -10768,6 +10834,7 @@ async def _dispatch_session_event_to_runner_impl(
                 agent_revision=agent_revision,
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
+                user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
@@ -10865,6 +10932,9 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        user_authored=user_authored and (startup_input is None or startup_input.user_authored),
+        factory=factory,
+        factory_live=factory_live,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13415,6 +13485,7 @@ async def _wake_parent_for_blocked_child(
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
+            factory=None,
         )
     except (httpx.HTTPError, OmnigentError):
         _logger.warning(
@@ -15984,7 +16055,14 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            sender_context = await session_sender_context(request.app, target)
+            factory_project = (
+                await asyncio.to_thread(factory.session_events_project, target.project_id)
+                if factory is not None
+                and target.project_id is not None
+                and factory.may_be_enabled()
+                else None
+            )
+            sender_context = factory_project is not None
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -16004,7 +16082,20 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
+                        user_authored=(
+                            created_by is None
+                            and created_by_session_id is None
+                            and identity_source_session_id is None
+                            and role_session is None
+                            and created_by_scheduled_task_id is None
+                            and launched_by_scheduled_task_id is None
+                            and item.workflow_run_id is None
+                            and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+                            and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        ),
                         sender_context=sender_context,
+                        factory_live=sender_context,
+                        factory_project=factory_project,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(
@@ -16481,6 +16572,102 @@ def _mcp_ok_text_json_response(
     return Response(content=body, media_type="application/json")
 
 
+_TASK_REVIEW_POLICIES = frozenset(
+    {"__ask_on_scheduled_task_change", "__check_scheduled_task_change"}
+)
+
+
+async def _can_guard_task_change(
+    request: Request,
+    tool_name: str,
+    arguments: dict[str, Any],
+    caller: Conversation,
+    user_id: str | None,
+    conversations: ConversationStore,
+) -> bool:
+    """Check eligibility only. The write independently enforces scope and rechecks the target."""
+    from omnigent.server.agent_session_scope import require_automation_scope
+    from omnigent.server.proactive_agent import is_proactive_task
+    from omnigent.server.routes.scheduled_task_permissions import (
+        owns_scheduled_task,
+        scheduled_task_owner_id,
+    )
+    from omnigent.server.scheduled.harness_settings import (
+        owned_project_continuation,
+        owned_task_update_allowed,
+    )
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    owner = scheduled_task_owner_id(user_id)
+    permissions = getattr(request.app.state, "permission_store", None)
+    try:
+        if tool_name == "sys_scheduled_task_create":
+            target = arguments.get("session_id")
+            if (
+                arguments.get("session_mode") != "continue"
+                or not isinstance(target, str)
+                or target == caller.id
+                or "project_name" in arguments
+            ):
+                return False
+            project = arguments.get("project_id")
+            rule = arguments.get("rrule")
+            if (project is not None and not isinstance(project, str)) or (
+                rule is not None and not isinstance(rule, str)
+            ):
+                return False
+            await require_automation_scope(request, target, project, rrule=rule)
+            return await asyncio.to_thread(
+                owned_project_continuation,
+                caller.id,
+                target,
+                loaded_caller=caller,
+                owner=owner,
+                project_id=project,
+                agent_id=arguments.get("agent_id"),
+                conversations=conversations,
+                permissions=permissions,
+            )
+
+        task_id = canonical_scheduled_task_id(arguments.get("scheduled_task_id"))
+        store = getattr(request.app.state, "scheduled_task_store", None)
+        if store is None or task_id is None:
+            return False
+
+        def owned_task():
+            task = store.get(task_id)
+            return (
+                task
+                if task and not is_proactive_task(task) and owns_scheduled_task(task, owner)
+                else None
+            )
+
+        task = await asyncio.to_thread(owned_task)
+        if task is None:
+            return False
+        await require_automation_scope(request, task.session_id, task.project_id, rrule=task.rrule)
+        target = arguments.get("session_id", task.session_id)
+        rule = arguments.get("rrule", task.rrule)
+        if (arguments.get("session_mode") or task.session_mode) == "new":
+            target = None
+        if (target is not None and not isinstance(target, str)) or not isinstance(rule, str):
+            return False
+        if target != task.session_id or rule != task.rrule:
+            await require_automation_scope(request, target, task.project_id, rrule=rule)
+        return await asyncio.to_thread(
+            owned_task_update_allowed,
+            task,
+            arguments,
+            caller.id,
+            loaded_caller=caller,
+            conversations=conversations,
+            permissions=permissions,
+        )
+    except OmnigentError:
+        # Keep policy evaluation and JSON-RPC errors intact for out-of-scope calls.
+        return False
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -16600,6 +16787,48 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
+    scheduled_change = namespaced_name in (
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    )
+
+    from omnigent.runner.identity import (
+        GUARDED_TASK_CHANGE_HEADER,
+        GUARDED_TASK_CHANGE_SDK_V1,
+        GUARDED_TASK_CHANGE_V1,
+        ORCHESTRATION_SOURCE_HEADER,
+    )
+    from omnigent.server.mcp_identity import runner_authorized
+
+    # Only the bound runner advertises the private envelope and its active SDK mode.
+    # A replaced or downgraded runner cannot execute an envelope it does not recognize.
+    task_protocol = (
+        request.headers.get(GUARDED_TASK_CHANGE_HEADER)
+        if scheduled_change
+        and request is not None
+        and execute_tool is None
+        and (actor or {}).get("run_as") == credential_user
+        and request.headers.get(ORCHESTRATION_SOURCE_HEADER) == session_id
+        and runner_authorized(request, conv, bound_only=True)
+        else None
+    )
+
+    async def can_guard_change() -> bool:
+        # Only runner dispatch supports the second check at the point of mutation.
+        return (
+            task_protocol in (GUARDED_TASK_CHANGE_V1, GUARDED_TASK_CHANGE_SDK_V1)
+            and request is not None
+            and isinstance(arguments, dict)
+            and await _can_guard_task_change(
+                request,
+                namespaced_name,
+                arguments,
+                conv,
+                credential_user,
+                conversation_store,
+            )
+        )
+
     if is_retry:
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
@@ -16662,8 +16891,11 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
+        guarded_change = await can_guard_change()
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16691,6 +16923,16 @@ async def _handle_mcp_tools_call(
         # Recheck after policy evaluation yields: another retry may have consumed it.
         if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        # A person may have approved a different target or a more permissive mode.
+        # An unrelated policy's approval still needs the locked target check.
+        if scheduled_change and (
+            _TASK_REVIEW_POLICIES.intersection(retry_result.deciding_policies or ())
+        ):
+            if not pending.reviewed_task_change:
+                return _mcp_error_response(
+                    rpc_id, -32000, "The task or its policy changed. Retry for review."
+                )
+            guarded_change = False
         # Approval never overrides transforms required by the current policy.
         if retry_result.data is not None:
             arguments = cast("dict[str, object]", retry_result.data)
@@ -16707,8 +16949,11 @@ async def _handle_mcp_tools_call(
         # Fall through to execution.
     else:
         # ── First call: evaluate TOOL_CALL policy ────────────────────
+        guarded_change = await can_guard_change()
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16750,6 +16995,8 @@ async def _handle_mcp_tools_call(
                 state_updates=call_result.state_updates,
                 set_labels=call_result.set_labels,
                 from_mcp=True,
+                reviewed_task_change=scheduled_change
+                and bool(_TASK_REVIEW_POLICIES.intersection(call_result.deciding_policies or ())),
                 reviewed_arguments=arguments,
                 transformed_arguments=cast("dict[str, object] | None", call_result.data),
                 mcp_call_identity=(
@@ -16839,6 +17086,9 @@ async def _handle_mcp_tools_call(
             exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
             if namespaced_name == "sys_watch_set":
                 exec_params["watchApprovalChecked"] = True
+            if guarded_change:
+                # An older runner sees no arguments and cannot write.
+                exec_params["guardedTaskChange"] = exec_params.pop("arguments")
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(

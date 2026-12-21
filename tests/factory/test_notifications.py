@@ -95,6 +95,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -159,6 +160,7 @@ class _Board:
         db_uri: str,
         *,
         session_owner: Callable[[Conversation], str | None] | None = None,
+        permission_store: PermissionStore | None = None,
         ticket_numbers_ready: Callable[[], bool] | None = None,
     ) -> None:
         self.db_uri = db_uri
@@ -172,6 +174,7 @@ class _Board:
             enabled_for=self._enabled,
             access_provider=SqlProjectShareProvider(db_uri),
             conversation_store=self.conversations,
+            permission_store=permission_store,
             project_store=SqlAlchemyProjectStore(db_uri),
             session_owner=session_owner or (lambda session: self.owners.get(session.id, OWNER)),
             ticket_numbers_ready=ticket_numbers_ready,
@@ -1307,6 +1310,39 @@ async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
 
 
 @pytest.mark.asyncio
+async def test_one_projects_read_error_does_not_stall_other_projects(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project whose read raises is skipped for that pass and delivered once the error clears."""
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
+    broken = board.project("0" * 31 + "1")
+    active = board.project("f" * 32)
+    broken_lead = board.lead(broken)
+    active_lead = board.lead(active)
+    board.comment(broken, board.ticket(broken), "Broken project")
+    board.comment(active, board.ticket(active), "Active project")
+    real_scope = notifications.project_background_scope
+    failing = {"broken": True}
+
+    def flaky_scope(runtime: Any, workspace_id: int, project_id: str) -> Any:
+        if failing["broken"] and project_id == broken.id:
+            raise RuntimeError("no workspace request context is set")
+        return real_scope(runtime, workspace_id, project_id)
+
+    monkeypatch.setattr(notifications, "project_background_scope", flaky_scope)
+    await board.worker.run_pass()
+    assert board.sent.to() == [active_lead]
+    pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+    assert {event.project_id for event in pending} == {broken.id}
+    failing["broken"] = False
+    passes = 0
+    while broken_lead not in board.sent.to() and passes < 5:
+        await board.worker.run_pass()
+        passes += 1
+    assert board.sent.to() == [active_lead, broken_lead]
+
+
+@pytest.mark.asyncio
 async def test_delivered_text_is_fenced_and_cant_close_its_block(board: _Board) -> None:
     project = board.project()
     board.lead(project)
@@ -2431,8 +2467,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                     fault.setattr(
                         board.factory.tickets, "set_notification_state", crash_settlement
                     )
-                    with pytest.raises(SQLAlchemyError):
-                        await writer.run_pass()
+                    # The pass skips the failed project; the handoff must still recover.
+                    await writer.run_pass()
             pending = board.factory.tickets.first_event(project.id, ticket, "comment")
             assert pending is not None
             assert pending.notification_state == NOTIFICATION_HANDOFF_PENDING
@@ -6667,6 +6703,69 @@ async def test_a_closed_background_gate_skips_the_push_and_leaves_the_outbox_its
     assert board.states(project, ticket) == [NOTIFICATION_PENDING]
     await board.worker.run_pass()
     assert board.sent.to() == [lead]
+
+
+@pytest.mark.asyncio
+async def test_a_push_during_the_final_closed_read_keeps_the_outbox_from_retiring(
+    board: _Board,
+) -> None:
+    """The re-check after unsubscribing is held while a push reopens the gate."""
+    gate_open = False
+    reads = 0
+    read_held = threading.Event()
+    release_read = threading.Event()
+
+    def gate() -> bool:
+        nonlocal reads
+        reads += 1
+        value = gate_open
+        if reads == 2:
+            read_held.set()
+            release_read.wait(5)
+        return value
+
+    worker = FactoryNotifications(board.factory, board.sent)
+    worker._enabled = gate
+    worker._stop_when_closed = True
+    retiring = asyncio.create_task(worker._retire_when_closed())
+    await asyncio.wait_for(asyncio.to_thread(read_held.wait, 5), 5)
+    gate_open = True
+    board.factory.request_project_loop_restart()
+    release_read.set()
+    assert await retiring is False
+
+
+@pytest.mark.asyncio
+async def test_a_push_during_a_closed_retention_read_keeps_the_loop(board: _Board) -> None:
+    gate_open = False
+    reads = 0
+    read_held = threading.Event()
+    release_read = threading.Event()
+
+    def gate() -> bool:
+        nonlocal reads
+        reads += 1
+        value = gate_open
+        if reads == 1:
+            read_held.set()
+            release_read.wait(5)
+        return value
+
+    loop = asyncio.create_task(
+        board.factory.run_beta_retention(
+            enabled=gate, interval_seconds=0.01, stop_when_closed=True
+        )
+    )
+    try:
+        await asyncio.wait_for(asyncio.to_thread(read_held.wait, 5), 5)
+        gate_open = True
+        board.factory.request_project_loop_restart()
+        release_read.set()
+        await poll_until_async(lambda: loop.done() or reads >= 2)
+        assert not loop.done()
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
 
 
 @pytest.mark.asyncio

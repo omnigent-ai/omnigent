@@ -27,7 +27,12 @@ import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import {
+  askAttentionText,
+  askAudience,
+  askNeedsViewer,
+  waitingOnText,
+} from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
 import { useFactoryIdentities } from "./FactoryTicketRoles";
@@ -122,11 +127,11 @@ function waitText(
   ask: TicketAsk | null | undefined,
 ): string {
   if (wait.kind === "person") {
-    const audience = askAudience(
-      ask ?? { reason: "question", question: null, responders: wait.responders },
-      viewerId,
-    );
-    return audience.kind === "none" ? "Waiting on a response" : waitingOnText(audience);
+    const personAsk = ask ?? { reason: "question", question: null, responders: wait.responders };
+    const audience = askAudience(personAsk, viewerId);
+    return audience.kind === "none"
+      ? askAttentionText(personAsk, viewerId)
+      : waitingOnText(audience);
   }
   if (wait.kind === "sign_off") {
     if (wait.reason === "product-ok") return "Waiting on product approval";
