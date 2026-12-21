@@ -1347,7 +1347,39 @@ async def test_get_client_respawns_when_the_genie_permission_mode_changes(
 
         await manager.get_client("conv_a", "genie", env={mode_key: "full-access"})
         assert manager._entries["conv_a"] is not first
-        assert manager._entries["conv_a"].permission_mode == "full-access"
+        assert manager._entries["conv_a"].permission_identity == ("full-access", False)
+    finally:
+        await manager.shutdown()
+
+
+async def test_get_client_respawns_genie_when_an_automation_continues_the_session(
+    manager: HarnessProcessManager,
+) -> None:
+    """Genie decides at spawn whether Approve for me without a reviewer asks or refuses.
+
+    An automation that continues a live interactive session in the same mode must get a
+    Genie that refuses: the warm one would send its approvals to a person nobody is.
+    """
+    mode_key = "HARNESS_GENIE_PERMISSION_MODE"
+    source_key = "OMNIGENT_EXECUTION_SOURCE"
+    await manager.start()
+    try:
+        await manager.get_client(
+            "conv_a", "genie", env={mode_key: "approve-for-me", source_key: "interactive"}
+        )
+        interactive = manager._entries["conv_a"]
+
+        # A source that isn't an automation's changes nothing Genie reads.
+        await manager.get_client(
+            "conv_a", "genie", env={mode_key: "approve-for-me", source_key: "unknown"}
+        )
+        assert manager._entries["conv_a"] is interactive
+
+        await manager.get_client(
+            "conv_a", "genie", env={mode_key: "approve-for-me", source_key: "automation"}
+        )
+        assert manager._entries["conv_a"] is not interactive
+        assert manager._entries["conv_a"].permission_identity == ("approve-for-me", True)
     finally:
         await manager.shutdown()
 
