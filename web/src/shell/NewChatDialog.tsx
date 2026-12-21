@@ -6867,12 +6867,14 @@ function NewChatLandingContent({
       agentList.find((entry) => entry.id === effectiveAgentId),
     );
     const harness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
-    // Roles take only the modes Factory offers them; any other pick leaves the harness default.
-    const rolePermissionMode = identityPermissionModes(harness).some(
-      ({ value }) => value === selectedDirectMode,
-    )
-      ? selectedDirectMode
-      : undefined;
+    // Roles take only the modes Factory offers them, on a server that can save one;
+    // otherwise the project keeps the harness default.
+    const rolePermissionMode =
+      info !== "loading" &&
+      info.factory_project_permission_modes === true &&
+      identityPermissionModes(harness).some(({ value }) => value === selectedDirectMode)
+        ? selectedDirectMode
+        : undefined;
     return {
       brief: message.trim(),
       sandbox: sandboxSelected

@@ -15285,7 +15285,7 @@ describe("starter card project mode", () => {
         });
       },
     );
-    renderLanding(FACTORY_IDEAS_INFO);
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
     pickPermissionOption("acceptEdits");
     fireEvent.click(await screen.findByRole("button", { name: CARD }));
     const prompt = (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
@@ -15317,6 +15317,16 @@ describe("starter card project mode", () => {
         projectLeadHomePath("Codebase migration", "proj_1"),
       ),
     );
+  });
+
+  it("leaves the mode out on a server that can't save one for a project", async () => {
+    factoryProject.create.mockResolvedValue(null);
+    renderLanding(FACTORY_IDEAS_INFO);
+    pickPermissionOption("acceptEdits");
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
+    expect(factoryProject.create.mock.calls[0][0].launch).not.toHaveProperty("permissionMode");
   });
 
   it("shows a failed create with Try again and keeps the prompt", async () => {
