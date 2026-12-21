@@ -1353,11 +1353,16 @@ function SupportedForkSessionForm({
   const sameFamilyAsSource = !switching || (sourceFamily !== null && sourceFamily === targetFamily);
   const sameAgentAsSource = !switching;
   // A same-agent fork keeps the source's harness override, so its effective harness decides.
+  // An older server rejects the fork's mode, so the row shows only where it is accepted.
   const acpHarnessCandidate = switching
     ? targetAgent?.harness
     : (sourceSession?.harness ?? targetAgent?.harness);
   const acpPermissionHarness =
-    acpPermissionOptions(acpHarnessCandidate).length > 0 ? (acpHarnessCandidate ?? null) : null;
+    info !== "loading" &&
+    info.session_fork_permission_mode === true &&
+    acpPermissionOptions(acpHarnessCandidate).length > 0
+      ? (acpHarnessCandidate ?? null)
+      : null;
 
   // Default destination: a clone reproduces its source, so a sandbox source
   // gets a fresh sandbox from its own provider and any other source its own

@@ -491,6 +491,8 @@ class ServerInfoResponse(BaseModel):
     request_managed_sandbox_host_id: bool = True
     # A managed fork accepts ``workspaces``; older servers reject the field.
     session_fork_workspaces: bool = True
+    # A fork accepts an ACP ``permission_mode``; older servers reject the field.
+    session_fork_permission_mode: bool = True
     # A multipart create's metadata accepts ``model_override``; older servers
     # reject it.
     session_bundle_model_override: bool = True
@@ -5567,6 +5569,7 @@ def create_app(
                 "session_nest_moves": True,
                 "request_managed_sandbox_host_id": True,
                 "session_fork_workspaces": True,
+                "session_fork_permission_mode": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
                 "agent_install": agent_store.supports_user_agents,

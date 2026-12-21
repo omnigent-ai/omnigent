@@ -9468,6 +9468,11 @@
             "title": "Session Event Types",
             "type": "array"
           },
+          "session_fork_permission_mode": {
+            "default": true,
+            "title": "Session Fork Permission Mode",
+            "type": "boolean"
+          },
           "session_fork_workspaces": {
             "default": true,
             "title": "Session Fork Workspaces",
