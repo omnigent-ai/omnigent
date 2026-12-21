@@ -186,6 +186,13 @@ _APP_LINK_INTERVAL_S: Final[float] = 5.0
 # How often the shown page is checked for a sign-in this Chrome profile can't finish, while it
 # is on one of their sites: the identity provider shows it without navigating.
 _SIGN_IN_WALL_POLL_S: Final[float] = 2.0
+# How often a viewer of an operator's own Chrome renews its loopback grant, which Chrome takes
+# back whenever any client that granted it leaves, such as another viewer.
+_LOOPBACK_RENEW_S: Final[float] = 2.0
+_LOOPBACK_GRANT: Final[dict[str, Any]] = {
+    "permission": {"name": "loopback-network"},
+    "setting": "granted",
+}
 # Design requests a viewer may have running at once; it asks one at a time per kind.
 _MAX_DESIGN_REQUESTS: Final[int] = 4
 _DESIGN_DEADLINE_S: Final[float] = DESIGN_DEADLINE_S
@@ -817,9 +824,14 @@ class ChromeBrowserSession:
         ownership: TabOwnership | None = None,
         profile_setup: ChromeBrowserProfileSetup | None = None,
         profile_state: ProfileStateReader | None = None,
+        grant_loopback: bool = False,
     ) -> None:
+        """:param grant_loopback: Hold Chrome's loopback grant while this viewer is attached.
+        For an operator's own Chrome; a host that owns Chrome holds the grant itself.
+        """
         self._viewer = viewer
         self._cdp = cdp
+        self._grant_loopback = grant_loopback
         self._read_only = read_only
         self._ownership = ownership
         # This session's tabs; unused without ownership, where every tab is shown.
@@ -907,9 +919,11 @@ class ChromeBrowserSession:
         profile = asyncio.create_task(self._watch_profile_state())
         owned = asyncio.create_task(self._watch_owned())
         walls = asyncio.create_task(self._watch_sign_in_walls())
+        loopback = asyncio.create_task(self._hold_loopback())
         try:
             done, _pending = await asyncio.wait(
-                {events, inputs, profile, owned, walls}, return_when=asyncio.FIRST_COMPLETED
+                {events, inputs, profile, owned, walls, loopback},
+                return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
                 task.result()
@@ -920,6 +934,7 @@ class ChromeBrowserSession:
                 profile,
                 owned,
                 walls,
+                loopback,
                 self._reconcile_retry,
                 *self._design_requests,
             ):
@@ -1387,6 +1402,28 @@ class ChromeBrowserSession:
             return
         self._app_link_at = now
         await self._send_json({"type": "okta_verify", "url": url})
+
+    async def _hold_loopback(self) -> None:
+        """Let pages reach the loopback, as a sign-in's device check (Okta FastPass) needs.
+
+        Headless Chrome can't ask, so it refuses such a page. Chrome takes the grant back
+        when a client that gave it leaves, so it's renewed while this viewer stays.
+        """
+        if not self._grant_loopback:
+            await asyncio.Event().wait()
+        while True:
+            try:
+                await self._cdp.command("Browser.setPermission", _LOOPBACK_GRANT)
+            except (CdpCommandError, TimeoutError) as exc:
+                # A Chrome without the permission keeps refusing those pages; it still works.
+                _logger.info("Chrome browser loopback access not granted: %s", exc)
+                await asyncio.Event().wait()
+            except ConnectionError as exc:
+                raise ChromeBrowserError(
+                    "Chrome browser disconnected",
+                    close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+                ) from exc
+            await asyncio.sleep(_LOOPBACK_RENEW_S)
 
     async def _watch_sign_in_walls(self) -> None:
         """Tell the viewer when the shown page refuses this Chrome profile, and when it stops."""
@@ -1967,6 +2004,7 @@ async def bridge_chrome_browser_to_websocket(
             ownership=ownership,
             profile_setup=profile_setup,
             profile_state=ProfileStateReader(state_path),
+            grant_loopback=state_path is None,
         ).run()
     except ChromeBrowserError as exc:
         if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:

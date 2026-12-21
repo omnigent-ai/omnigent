@@ -138,6 +138,74 @@ async def test_start_prepares_a_private_profile_and_a_saved_port(
     ]
 
 
+_LOOPBACK_GRANT = {"permission": {"name": "loopback-network"}, "setting": "granted"}
+
+
+def _grants(profile: Path) -> list[dict[str, Any]]:
+    path = profile / PERMISSIONS_FILE
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+async def test_the_host_holds_chromes_loopback_grant_while_viewers_come_and_go(
+    host: ChromeBrowserHost, tmp_path: Path
+) -> None:
+    """Chrome takes a grant back when the client that gave it leaves, so the host keeps it."""
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    viewer = _FakeViewer()
+    bridge = await _bridge(viewer, host, "session-a")
+    await poll_until_async(lambda: viewer.of_type("state"), timeout_s=10)
+    viewer.disconnect()
+    await bridge
+
+    # Only the host granted, and a viewer leaving took nothing back.
+    assert _grants(tmp_path / "chrome-browser" / "profile") == [_LOOPBACK_GRANT]
+
+
+async def test_a_viewer_of_an_operators_own_chrome_holds_its_loopback_grant(
+    tmp_path: Path,
+) -> None:
+    """No host owns this Chrome, so its viewer gives the grant, browser-wide, while it stays."""
+    profile = tmp_path / "own-chrome"
+    profile.mkdir()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    chrome = subprocess.Popen(
+        [
+            sys.executable,
+            str(_FAKE_CHROME),
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile}",
+        ]
+    )
+    try:
+
+        def answers() -> bool:
+            try:
+                return httpx.get(
+                    f"http://127.0.0.1:{port}/json/version", trust_env=False
+                ).is_success
+            except httpx.HTTPError:
+                return False
+
+        await poll_until_async(answers, timeout_s=15)
+        viewer = _FakeViewer()
+        bridge = asyncio.create_task(
+            bridge_chrome_browser_to_websocket(
+                viewer, read_only=False, cdp_url=f"http://127.0.0.1:{port}", state_file=None
+            )
+        )
+        await poll_until_async(lambda: _grants(profile), timeout_s=10)
+        assert _grants(profile)[0] == _LOOPBACK_GRANT
+        viewer.disconnect()
+        await bridge
+        await poll_until_async(lambda: _grants(profile)[-1] == {"revoked": True}, timeout_s=5)
+    finally:
+        chrome.terminate()
+        chrome.wait(timeout=10)
+
+
 async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reattaches(
     host: ChromeBrowserHost,
 ) -> None:

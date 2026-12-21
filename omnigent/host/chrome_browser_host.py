@@ -37,6 +37,7 @@ from pydantic import ValidationError
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
     MAX_DEVICE_SCALE_FACTOR,
+    CdpConnection,
     configured_cdp_url,
     connect_cdp,
     resolve_browser_websocket_url,
@@ -485,6 +486,8 @@ class ChromeBrowserHost:
         # The supervisor's loop, so a stop signal's thread can wake it.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready_pid: int | None = None
+        # Holds Chrome's loopback grant: Chrome drops a DevTools client's grants when it leaves.
+        self._loopback_holder: CdpConnection | None = None
 
     @property
     def mode(self) -> ChromeBrowserMode:
@@ -873,8 +876,11 @@ class ChromeBrowserHost:
         Headless Chrome can't ask, so it refuses public pages that call a local agent, such as
         a sign-in's device check (Okta FastPass). The agent's tabs are held to the host's watch
         as before, which allows loopback; Chrome keeps its checks for other private addresses.
-        A Chrome without the permission keeps refusing those pages; it still runs.
+        A Chrome without the permission keeps refusing those pages; it still runs. The
+        connection that granted it stays open while Chrome runs, since Chrome takes the grant
+        back when that client leaves.
         """
+        await self._release_loopback()
         try:
             cdp = await asyncio.wait_for(
                 connect_cdp(await resolve_browser_websocket_url(self.cdp_url)),
@@ -893,9 +899,16 @@ class ChromeBrowserHost:
             )
         except Exception as exc:  # noqa: BLE001
             _logger.info("Chrome browser loopback access not granted: %s", exc)
-        finally:
             with contextlib.suppress(Exception):
                 await cdp.close()
+            return
+        self._loopback_holder = cdp
+
+    async def _release_loopback(self) -> None:
+        holder, self._loopback_holder = self._loopback_holder, None
+        if holder is not None:
+            with contextlib.suppress(Exception):
+                await holder.close()
 
     async def _wait_until_answering(self, process: asyncio.subprocess.Process, port: int) -> None:
         deadline = time.monotonic() + self._startup_timeout_s
@@ -946,6 +959,7 @@ class ChromeBrowserHost:
             _logger.warning("Could not record why Chrome didn't start", exc_info=True)
 
     async def _stop_process(self) -> None:
+        await self._release_loopback()
         async with self._process_lock:
             process, self._process = self._process, None
             if process is not None:

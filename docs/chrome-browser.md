@@ -343,7 +343,10 @@ a signed-in profile.
 
 The host's headless Chrome grants Chrome's own loopback permission to every
 page in it, so a sign-in's device check that calls a local agent (such as Okta
-FastPass) can work. That holds for any site, not just a sign-in's: a page you
+FastPass) can work. Chrome takes the grant back when the DevTools client that gave
+it leaves, so the host keeps that client while Chrome runs. With your own Chrome
+(`OMNIGENT_CHROME_BROWSER_CDP_URL`, no host-owned Chrome), the tab's viewer gives
+and renews the grant while it's open. That holds for any site, not just a sign-in's: a page you
 or an agent open there can reach services on the host's loopback that don't
 check who's calling, as on the Mac's Chrome. Chrome keeps refusing other private
 addresses. When a page opens Okta Verify by its own app link
