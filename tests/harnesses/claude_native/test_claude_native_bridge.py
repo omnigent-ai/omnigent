@@ -6678,30 +6678,47 @@ def test_an_accepted_skill_runs_once_its_arguments_pasted_after_its_name(
     ]
 
 
-def test_a_skill_command_that_never_shows_is_pasted_whole_after_the_budget(
+@pytest.mark.parametrize(
+    ("unrendered", "before_clear"),
+    [
+        (b"/setup-project ", [("load", "/setup-project ")]),
+        (
+            b"Triage escalations.",
+            [
+                ("load", "/setup-project "),
+                ("shown", "/setup-project "),
+                ("load", "Triage escalations."),
+            ],
+        ),
+    ],
+    ids=["command-never-shows", "arguments-never-show"],
+)
+def test_a_split_paste_that_never_shows_is_pasted_whole_after_the_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    unrendered: bytes,
+    before_clear: list[tuple[str, str]],
 ) -> None:
     """
-    A ``/name `` that never renders ends its wait with the paste budget, then goes in whole.
+    A ``/name `` or its arguments that never render end the wait with the paste budget.
 
-    An older Claude Code or a stalled redraw may not show the command. The
-    box is cleared and the message pasted at once, as before the split, so
-    the arguments never land in a box that may not hold the command.
+    An older Claude Code or a stalled redraw may not show them. The box is
+    cleared and the message pasted at once, as before the split, so the
+    arguments never land in a box that may not hold the command, and a box
+    holding only the command is never submitted without its arguments.
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_COMMIT_TIMEOUT_S", 0.3)
     timeline: list[tuple[str, str]] = []
-    payloads = _run_unknown_command_injection(
+    _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
         content="/setup-project Triage escalations.",
         reject_name=None,
-        unrendered=b"/setup-project ",
+        unrendered=unrendered,
         timeline=timeline,
     )
-    assert payloads == [b"/setup-project ", b"/setup-project Triage escalations."]
     assert timeline == [
-        ("load", "/setup-project "),
+        *before_clear,
         ("clear", ""),
         ("load", "/setup-project Triage escalations."),
         ("shown", "/setup-project Triage escalations."),

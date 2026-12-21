@@ -5913,10 +5913,11 @@ def _paste_draft(
     Paste the draft, sending a skill command's ``/name `` and its arguments separately.
 
     The arguments go in only once the command shows in the box, so the two
-    pastes can't arrive as one that collapses into a placeholder. A command
-    that doesn't show within the paste budget is cleared, and the whole
-    draft is pasted at once as before, rather than adding arguments to a
-    box that may not hold the command.
+    pastes can't arrive as one that collapses into a placeholder. When the
+    command, or then its arguments, doesn't show within the paste budget,
+    the box is cleared and the whole draft pasted at once as before. A box
+    that may hold only the command is never submitted, which would run the
+    skill without its arguments.
 
     :param bridge_dir: Bridge directory whose temp paste file is written here.
     :param socket_path: Absolute path to the tmux socket.
@@ -5928,8 +5929,8 @@ def _paste_draft(
     :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
         arguments' wait skips it when the command alone contains it.
     :returns: The last paste's :func:`_paste_and_await_draft` result.
-    :raises ClaudeComposerNotCleared: If a command that never showed could not
-        be cleared; nothing more was pasted.
+    :raises ClaudeComposerNotCleared: If a split draft that didn't show could
+        not be cleared; nothing more was pasted.
     :raises RuntimeError: If a ``tmux`` invocation fails.
     """
     if command_lead:
@@ -5943,12 +5944,22 @@ def _paste_draft(
         )[0]
         delivery_diagnostics.record_details(command_lead_seen=lead_seen)
         if lead_seen:
-            payload = payload.removeprefix(lead_payload)
             # A tail found in the command already showing can't tell the arguments arrived.
+            arguments_tail = tail_needle
             if _comparable_draft_text(tail_needle) in _comparable_draft_text(command_lead):
-                tail_needle = ""
-        else:
-            _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+                arguments_tail = ""
+            arguments = _paste_and_await_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                payload=payload.removeprefix(lead_payload),
+                needle=needle,
+                tail_needle=arguments_tail,
+            )
+            delivery_diagnostics.record_details(command_arguments_seen=arguments[0])
+            if arguments[0]:
+                return arguments
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     return _paste_and_await_draft(
         bridge_dir,
         socket_path,
