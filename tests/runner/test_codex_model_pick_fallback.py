@@ -1000,6 +1000,54 @@ async def test_default_resume_keeps_the_reported_model(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_model", "listed_ids", "expected_model"),
+    [
+        # The reported id moves across the system.ai boundary to its unique namesake.
+        (
+            "system.ai.gpt-6-2-sol",
+            ["main.default.gpt-6-2-sol"],
+            "main.default.gpt-6-2-sol",
+        ),
+        ("main.default.gpt-6-2-sol", ["system.ai.gpt-6-2-sol"], "system.ai.gpt-6-2-sol"),
+        # Two custom namespaces make the namesake ambiguous, so the catalog default runs.
+        (
+            "system.ai.gpt-6-2-sol",
+            ["main.default.gpt-6-2-sol", "other.schema.gpt-6-2-sol"],
+            "gpt-6-astra",
+        ),
+        ("system.ai.gpt-6-2-sol", ["system.ai.gpt-6-2-sol"], "system.ai.gpt-6-2-sol"),
+    ],
+    ids=["system-to-custom", "custom-to-system", "conflicting-custom", "same-model"],
+)
+async def test_default_resume_keeps_the_reported_model_across_the_catalog_boundary(
+    reported_model: str,
+    listed_ids: list[str],
+    expected_model: str,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Default resume keeps its reported model under the other catalog namespace."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.seed_catalog(
+        [{"id": "gpt-6-astra", "isDefault": True}] + [{"id": i} for i in listed_ids]
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await _launch_from_init_envelope(
+        harness, pick=None, reported_model=reported_model, external_session_id=_RESUMED_THREAD
+    )
+
+    assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
+    assert harness.resets == []
+
+
+@pytest.mark.asyncio
 async def test_default_resume_on_a_stale_list_launches_bare(
     codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
