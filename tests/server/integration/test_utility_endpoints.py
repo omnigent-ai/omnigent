@@ -104,6 +104,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,

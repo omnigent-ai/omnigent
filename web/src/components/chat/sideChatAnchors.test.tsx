@@ -24,6 +24,12 @@ vi.mock("@/lib/sideChatAnchors", async (importOriginal) => ({
   fetchSideChats: vi.fn(),
 }));
 
+// The real flag reader runs against this server info, so the tests flip the actual gate.
+let mockFeatures: Record<string, boolean> = { side_chat_anchors: true };
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => ({ features: mockFeatures }),
+}));
+
 vi.mock("@/hooks/useSession", () => ({
   useSession: () => ({ session: mockSession, isLoading: false, error: null }),
 }));
@@ -81,6 +87,7 @@ function listSideChats(rows: SideChatRow[]) {
 
 beforeEach(() => {
   mockSession = { id: PARENT };
+  mockFeatures = { side_chat_anchors: true };
   useChatStore.setState({ ...initialStoreState, conversationId: PARENT, sideChatToOpen: null });
   vi.mocked(createSideChat).mockReset();
   vi.mocked(fetchSideChats).mockReset();
@@ -164,6 +171,20 @@ describe("side chat from a response", () => {
       expect(fetchSideChats).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["the flag is off", { side_chat_anchors: false }],
+    ["the server doesn't advertise the flag", {}],
+  ])("is not offered, with no links or list read, when %s", async (_name, features) => {
+    mockFeatures = features;
+    listSideChats([{ id: "conv_side_1", title: "Side chat", source_response_id: "resp_1" }]);
+    renderTranscript();
+
+    await Promise.resolve();
+    expect(screen.queryByTestId("side-chat-from-response")).toBeNull();
+    expect(screen.queryByTestId("side-chat-link")).toBeNull();
+    expect(fetchSideChats).not.toHaveBeenCalled();
+  });
 
   it("is not offered outside the transcript provider", () => {
     render(

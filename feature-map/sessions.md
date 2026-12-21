@@ -448,7 +448,7 @@ the header menu), and each place is a separate entry point.
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
   Live side chats accept pasted images in every reply text field.
-- `side-chat-anchors`: Side chat from here, in a response's hover actions, starts a
+- `side-chat-anchors`: Behind the `side_chat_anchors` release flag (off by default), Side chat from here, in a response's hover actions, starts a
   side chat whose copied history ends at that response; other entry points copy the
   whole history. Each side chat records the response it branched from (the last
   assistant reply when none is chosen), and the parent shows "1 side chat" or "N side

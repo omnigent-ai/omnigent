@@ -1196,6 +1196,12 @@ def live_server(
         compat_server_python() is None or meets_min_server_version(compat_version, "0.25.0")
     ):
         features = ",".join(filter(None, (features, "terminal_file_upload")))
+    # The side-chat anchor scenarios need the web action and link; visual baselines stub
+    # server info, so they keep the flag off.
+    if "side_chat_anchors" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.27.0")
+    ):
+        features = ",".join(filter(None, (features, "side_chat_anchors")))
     env["OMNIGENT_FEATURES"] = features
     if "automations_v2" not in features and (
         compat_server_python() is None or meets_min_server_version(compat_version, "0.22.0")
