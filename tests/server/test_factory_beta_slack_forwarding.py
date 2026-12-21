@@ -949,22 +949,32 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     removed. A claimed forward, a forward from another manager that's still linked, and an
     ordinary message that imitates a forward are left alone, and the Lead's transcript
     says what was dropped."""
+    from dataclasses import replace
+
     from starlette.datastructures import Headers
 
+    from omnigent.factory.beta.kinds import DOC_KINDS
     from omnigent.server.factory_turn_cap import entries, terminal_input
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import session_inputs
     from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
     from tests._helpers.polling import poll_until_async
+    from tests.factory.test_beta_claims import _link as seed_link
     from tests.server.helpers import register_test_runner
 
     env = manager
     env.app.state.factory_forwarded_caps_enabled = lambda: True
-    linked = await env.client.post(
-        f"/v1/projects/{env.project}/slack/links", json={"channel_id": "C0STILLLINKED"}
+    # The second link models data from before the one-link limit.
+    other_binding = uuid.uuid4().hex
+    with monkeypatch.context() as legacy:
+        kind = slack_link.BINDING_KIND
+        legacy.setitem(DOC_KINDS, kind, replace(DOC_KINDS[kind], cap=50))
+        seed_link(env.beta, env.project, other_binding, "C0STILLLINKED")
+    repaired = await env.client.post(
+        f"/v1/projects/{env.project}/slack/links/{other_binding}/repair"
     )
-    assert linked.status_code == 200, linked.text
-    other = env.tasks.get(linked.json()["manager_task_id"]).session_id
+    assert repaired.status_code == 200, repaired.text
+    other = env.tasks.get(repaired.json()["manager_task_id"]).session_id
     other_headers = {**_bind_runner(env.db_uri, other), ORCHESTRATION_SOURCE_HEADER: other}
     sent: list[dict[str, Any]] = []
     runner = _fake_runner(monkeypatch, sent)
@@ -1361,7 +1371,12 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
             },
         )
         assert forwarded.is_success, forwarded.text
-        saved = env.conversations.list_pending_inputs(env.router)
+        # The ticket's own turn can be held ahead of the forward for the sleeping Lead.
+        saved = [
+            item
+            for item in env.conversations.list_pending_inputs(env.router)
+            if "SLACK_REQUEST" in item.data.model_dump_json()
+        ]
         assert saved and saved[0].data.startup_options.factory_level_cap == 2
         saved_text = saved[0].data.model_dump_json()
         assert "SLACK_REQUEST" in saved_text
@@ -1579,9 +1594,9 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
         decode_host_frame,
     )
     from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server import session_wake
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.routes import sessions
-    from omnigent.server.routes.sessions import routes_events
     from tests.server.helpers import register_test_runner
     from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
     from tests.server.integration.test_sessions_permissions import _register_online_host
@@ -1630,14 +1645,14 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
     monkeypatch.setattr(sessions, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.05)
     monkeypatch.setattr(sessions, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
     clock = [1000.0]
-    monkeypatch.setattr(routes_events, "_forward_clock", lambda: clock[0])
+    monkeypatch.setattr(session_wake, "wake_clock", lambda: clock[0])
     event = {"type": "session_message", "data": {"message": "Please investigate."}}
 
     async def poll() -> httpx.Response:
         return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
 
     async def settled() -> None:
-        while routes_events._forward_starts.get(env.router) is not None:
+        while session_wake.wake_starts.get(env.router) is not None:
             await asyncio.sleep(0.01)
 
     def refused(response: httpx.Response) -> bool:
@@ -1663,7 +1678,7 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
                 env.conversations.set_labels(env.router, {REQUESTED_HOST_ID_LABEL_KEY: managed})
                 if lead == "off-slice-backing-off":
                     # A start that's backing off needs no routing check: the refusal is plain.
-                    routes_events._forward_start_failures[env.router] = (1, clock[0] + 900)
+                    session_wake.wake_start_failures[env.router] = (1, clock[0] + 900)
                 response = await poll()
                 code = response.json()["error"]["code"]
                 assert code == (
@@ -1687,11 +1702,11 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
             if lead == "exited":
                 assert len(launches) == 1 and not delivered()
                 assert (await poll()).is_success and delivered() == 1
-                assert routes_events._forward_start_failures.get(env.router) is None
+                assert session_wake.wake_start_failures.get(env.router) is None
                 return
             # The relaunched runner never came up: the next polls wait out the backoff.
             assert len(launches) == 1
-            assert routes_events._forward_start_failures.get(env.router) is not None
+            assert session_wake.wake_start_failures.get(env.router) is not None
             assert refused(await poll()) and len(launches) == 1, "no relaunch every poll"
             if lead == "person-recovers":
                 # The Lead comes up some other way, here its runner connecting late: the forward
@@ -1707,6 +1722,6 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
                 await settled()
                 assert len(launches) == 2
             assert (await poll()).is_success and delivered() == 1
-            assert routes_events._forward_start_failures.get(env.router) is None
+            assert session_wake.wake_start_failures.get(env.router) is None
     finally:
         await runner.aclose()

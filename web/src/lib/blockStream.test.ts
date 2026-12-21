@@ -1977,6 +1977,21 @@ describe("BlockStream — interrupt (Stop) finalizes in-flight content", () => {
     expect(dones[0]!.ctx.responseId).toBe("resp_1");
   });
 
+  it("leaves the newer turn's live text open for a stop that names an older turn", () => {
+    const blocks = reduce([
+      {
+        type: "response_in_progress",
+        response: makeResponse({ responseId: "resp_2", status: "in_progress" }),
+      },
+      { type: "text_delta", delta: "answer B" },
+      { type: "session_interrupted", requestedAt: 0, responseId: "resp_1" },
+      { type: "text_delta", delta: " continues" },
+      { type: "response_completed", response: makeResponse({ responseId: "resp_2" }) },
+    ]);
+    const dones = blocks.filter((b): b is TextDone => b.type === "text_done");
+    expect(dones.map((d) => d.fullText)).toEqual(["answer B continues"]);
+  });
+
   it("seals the interrupted turn BEFORE the next turn's content begins", () => {
     const blocks = reduce([
       {
