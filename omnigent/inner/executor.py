@@ -13,7 +13,7 @@ import json
 import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 
@@ -191,12 +191,14 @@ class NativeTurnAcceptance:
     """Native RPC acceptance, scoped to the real session and thread.
 
     ``response_id`` uses the native status identity, independently of the
-    generic harness request's response ID.
+    generic harness request's response ID. Older harnesses omit ``kind``;
+    only an explicit start can prove opener attribution.
     """
 
     session_id: str
     thread_id: str
     response_id: str
+    kind: Literal["start", "steer"] | None = None
 
 
 @dataclass

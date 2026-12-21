@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -967,22 +968,26 @@ async def test_native_status_with_a_different_response_always_publishes(
 async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> None:
     case = turn_session
     session_id = case.conversation.id
-    await case.forward(SessionEventInput(**_message("Person dispatch")), BOB)
+    first = SessionEventInput(**_message("Person dispatch"))
+    input_id = first.data["stable_id"] = uuid.uuid4().hex
+    await case.forward(first, BOB)
     state = _session_native_turn_actors[session_id]
-    pending = next(iter(state.candidates.values()))
+    retained_id = None
     if hole == "stale-pending":
-        state.candidates[pending.input_id] = replace(
+        pending = state.candidates[input_id]
+        state.candidates[input_id] = replace(
             pending, created_at=pending.created_at - _NATIVE_PENDING_ACTOR_TTL_S - 1
         )
     elif hole == "evicted-pending":
         for index in range(8):
-            state.add_candidate(f"later-input-{index}", BOB)
-        assert len(state.candidates) == 8
-        assert pending.input_id not in state.candidates
+            later = SessionEventInput(**_message(f"Later person input {index}"))
+            later.data["stable_id"] = uuid.uuid4().hex
+            if index == 0:
+                retained_id = later.data["stable_id"]
+            await case.forward(later, BOB if index == 0 else ALICE)
     await case.forward(
         SessionEventInput(**_message("Notification starts a turn")), ALICE, person=False
     )
-    # A matching but expired input and a fresh but untied input both prove nothing.
     await _deliver_runner_events(
         case.store,
         session_id,
@@ -991,7 +996,7 @@ async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> No
                 "type": "session.status",
                 "status": "running",
                 "response_id": "unbound_turn",
-                **({"opened_by_input_id": pending.input_id} if hole != "untied-turn" else {}),
+                **({"opened_by_input_id": input_id} if hole != "untied-turn" else {}),
             }
         ],
     )
@@ -1002,8 +1007,31 @@ async def test_unbound_native_turn_uses_the_label(turn_session, hole: str) -> No
     failed, events = await _call(case.client, case.agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     assert events["data"][0]["user_id"] == ALICE
-    assert state.author is None
-    assert (pending.input_id in state.candidates) is (hole == "untied-turn")
+    if hole == "evicted-pending":
+        await _deliver_runner_events(
+            case.store,
+            session_id,
+            [
+                {
+                    "type": "session.status",
+                    "status": "running",
+                    "response_id": "retained_turn",
+                    "opened_by_input_id": retained_id,
+                }
+            ],
+        )
+        failed, retained_ticket = await _call(
+            case.client, case.agent, "ticket_create", title="Retained input's write"
+        )
+        assert not failed, retained_ticket
+        failed, events = await _call(
+            case.client, case.agent, "ticket_events", ticket_id=retained_ticket["id"]
+        )
+        assert not failed, events
+        assert events["data"][0]["user_id"] == BOB
+    else:
+        assert state.author is None
+        assert (input_id in state.candidates) is (hole == "untied-turn")
 
 
 @pytest.mark.asyncio
@@ -1078,8 +1106,15 @@ async def test_idle_native_dispatches_keep_the_matching_candidate(turn_session, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("turn_session", ["claude-native", "codex-native"], indirect=True)
-async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("turn_session", "post_fails"),
+    [("claude-native", False), ("codex-native", False), ("codex-native", True)],
+    ids=["claude-native", "codex-native", "codex-status-post-failed"],
+    indirect=["turn_session"],
+)
+async def test_native_factory_writes_keep_the_opening_sender(
+    turn_session, tmp_path: Path, post_fails: bool
+) -> None:
     case = turn_session
     session_id = case.conversation.id
     harness = case.conversation.harness_override
@@ -1088,11 +1123,30 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
         mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
     )
-    native = _ScriptedHarnessClient([])
+
+    class OrderedHarness(_ScriptedHarnessClient):
+        started_turn: str | None = None
+
+        @asynccontextmanager
+        async def stream(self, *args: Any, **kwargs: Any):
+            async with super().stream(*args, **kwargs) as response:
+                if self.started_turn is not None:
+                    await status("running", self.started_turn)
+                yield response
+
+    native = OrderedHarness([])
     tool_headers: list[dict[str, str]] = []
+    tagged_posts: dict[str, int] = {}
 
     async def capture_headers(request: httpx.Request) -> None:
-        if request.method == "POST" and json.loads(request.content).get("method") == "tools/call":
+        body = json.loads(request.content) if request.method == "POST" else {}
+        data = body.get("data", {})
+        if body.get("type") == "external_session_status" and "opened_by_input_id" in data:
+            input_id = data["opened_by_input_id"]
+            tagged_posts[input_id] = tagged_posts.get(input_id, 0) + 1
+            if post_fails:
+                raise httpx.ConnectError("Status transport unavailable", request=request)
+        if body.get("method") == "tools/call":
             tool_headers.append(
                 {
                     key: value
@@ -1133,7 +1187,12 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     ),
                 )
 
-            async def send(text: str, author: str, turn: str, *, person: bool = True) -> None:
+            async def send(
+                text: str, author: str, turn: str, *, person: bool = True, kind: str = "start"
+            ) -> None:
+                native.started_turn = (
+                    turn if harness == "codex-native" and kind == "start" else None
+                )
                 native._sse_frames[:] = [
                     _sse({"type": "response.created", "response": {"id": f"delivery_{turn}"}}),
                     _sse({"type": "response.in_progress", "response": {"id": f"delivery_{turn}"}}),
@@ -1143,9 +1202,14 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                             "response": {"id": f"delivery_{turn}", "status": "completed"},
                             **(
                                 {
-                                    "native_acceptance": asdict(
-                                        NativeTurnAcceptance(session_id, "thread", f"codex_{turn}")
-                                    )
+                                    "native_acceptance": {
+                                        **asdict(
+                                            NativeTurnAcceptance(
+                                                session_id, "thread", f"codex_{turn}"
+                                            )
+                                        ),
+                                        "kind": kind,
+                                    }
                                 }
                                 if harness == "codex-native"
                                 else {}
@@ -1195,26 +1259,32 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
 
             try:
                 await send("Open the native turn", BOB, "first")
-                await status("running", "first")
+                if harness != "codex-native":
+                    await status("running", "first")
                 old_response = _session_active_response_cache[session_id]
-                await send("Another person's notification", ALICE, "first", person=False)
-                await send("Mid-turn steering", ALICE, "first")
+                await send(
+                    "Another person's notification", ALICE, "first", person=False, kind="steer"
+                )
+                await send("Mid-turn steering", ALICE, "first", kind="steer")
                 ticket = await tool("ticket_create", {"title": "Attributed native write"})
                 await tool("ticket_comment", {"ticket_id": ticket["id"], "text": "Native comment"})
-                assert await authors(ticket["id"]) == [BOB, BOB], (
+                expected_author = ALICE if post_fails else BOB
+                assert await authors(ticket["id"]) == [expected_author, expected_author], (
                     f"bound_response_id={_session_native_turn_actors[session_id].response_id!r} "
                     f"active_response_id={_session_active_response_cache.get(session_id)!r}"
                 )
                 await status("idle", "first")
 
                 await send("Notification starts a turn", ALICE, "second", person=False)
-                await status("running", "second")
+                if harness != "codex-native":
+                    await status("running", "second")
                 notification = await tool("ticket_create", {"title": "Notification write"})
                 assert await authors(notification["id"]) == [ALICE]
                 await status("idle", "second")
 
                 await send("Single-user turn", BOB, "third")
-                await status("running", "third")
+                if harness != "codex-native":
+                    await status("running", "third")
                 for late_status in ("idle", "failed"):
                     late = await server.post(
                         f"/v1/sessions/{session_id}/events",
@@ -1227,13 +1297,19 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     assert _session_status_cache[session_id] == late_status
                     assert _session_active_response_cache.get(session_id) is None
                     assert _session_native_turn_actors[session_id].author is None
-                await send("The same user's notification", BOB, "third", person=False)
+                await send(
+                    "The same user's notification", BOB, "third", person=False, kind="steer"
+                )
                 single = await tool("ticket_create", {"title": "Single-user write"})
                 await tool("ticket_comment", {"ticket_id": single["id"], "text": "Same author"})
                 assert await authors(single["id"]) == [BOB, BOB]
                 assert tool_headers and all(headers == {} for headers in tool_headers), (
                     tool_headers
                 )
+                if harness == "codex-native":
+                    assert len(tagged_posts) == 2 and all(
+                        count == 1 for count in tagged_posts.values()
+                    ), tagged_posts
                 await status("idle", "third")
             finally:
                 await runner.delete(f"/v1/sessions/{session_id}")

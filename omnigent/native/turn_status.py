@@ -29,10 +29,23 @@ def begin_delivery(session_id: str, input_id: object, *, codex: bool) -> object:
     return delivery
 
 
-def accept_delivery(session_id: str, delivery: object, response_id: str) -> None:
+def accept_delivery(
+    session_id: str, delivery: object, response_id: str, *, kind: str | None
+) -> bool:
+    """Return whether an accepted start needs its one additional running post."""
     state = _deliveries.get(session_id)
-    if state is not None and state.delivery is delivery:
-        state.accepted_response_id = response_id
+    if state is None or state.delivery is not delivery:
+        return False
+    if kind != "start":
+        state.input_id = state.accepted_response_id = None
+        return False
+    state.accepted_response_id = response_id
+    return (
+        state.codex
+        and state.input_id is not None
+        and state.active
+        and state.response_id == response_id
+    )
 
 
 def discard_delivery(session_id: str, delivery: object) -> None:

@@ -1308,6 +1308,7 @@ async def test_native_refusal_recovers_with_real_client(
         session_id=state.session_id,
         thread_id=state.thread_id,
         response_id="codex_turn_accepted",
+        kind="steer" if active_turn_id and refusal_kind == "draining" else "start",
     )
 
 
@@ -1374,6 +1375,7 @@ def test_codex_delivery_records_input_and_accepted_native_turn(
             session_id=state.session_id,
             thread_id=state.thread_id,
             response_id=f"codex_{attrs['native_turn_id']}",
+            kind="steer" if active_turn_id else "start",
         )
     else:
         assert attrs["native_turn_id"] is None
@@ -3086,6 +3088,7 @@ def test_stale_completed_turn_steer_retries_once_as_new_turn(
         session_id=state.session_id,
         thread_id=state.thread_id,
         response_id="codex_turn_1",
+        kind="start",
     )
 
 
@@ -3415,7 +3418,7 @@ def test_steer_ack_does_not_restore_a_turn_completed_meanwhile(
 
     assert [type(event) for event in events] == [TurnComplete]
     assert events[0].native_acceptance == NativeTurnAcceptance(
-        session_id="conv_123", thread_id="thread_123", response_id="codex_turn_a"
+        session_id="conv_123", thread_id="thread_123", response_id="codex_turn_a", kind="steer"
     )
     state = read_bridge_state(tmp_path)
     assert state is not None

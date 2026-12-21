@@ -2723,6 +2723,23 @@ def create_runner_app(
             # this pane, so the runner keeps counting the session as busy.
             _record_native_pane_status(session_id, status, blocked_on, inferred=inferred)
 
+    async def _post_accepted_native_running(session_id: str, response_id: str) -> None:
+        from omnigent.harnesses.codex_native.forwarder import _post_status
+
+        try:
+            await _post_status(
+                server_client,
+                session_id,
+                "running",
+                response_id=response_id,
+                max_attempts=1,
+                timeout=5.0,
+            )
+        except (httpx.HTTPError, DatabricksAuthError, RuntimeError):
+            _logger.debug(
+                "Could not post accepted native turn status for %s", session_id, exc_info=True
+            )
+
     resource_registry.set_session_status_publisher(
         _publish_session_status,
         accepts_inferred_status=lambda: _server_accepts_inferred_status,
@@ -8554,15 +8571,6 @@ def create_runner_app(
                                         except ValidationError:
                                             _native_acceptance = None
                                         if (
-                                            native_delivery is not None
-                                            and _native_acceptance is not None
-                                        ):
-                                            native_turn_status.accept_delivery(
-                                                conv_id,
-                                                native_delivery,
-                                                _native_acceptance.response_id,
-                                            )
-                                        if (
                                             harness_name == "codex-native"
                                             and body.get("factory_capped_input") is True
                                             and _native_acceptance is not None
@@ -8577,6 +8585,20 @@ def create_runner_app(
                                                 conv_id, _native_acceptance, capped_input_id
                                             )
                                             _arm_native_completion(conv_id)
+                                        if (
+                                            native_delivery is not None
+                                            and _native_acceptance is not None
+                                        ):
+                                            report_running = native_turn_status.accept_delivery(
+                                                conv_id,
+                                                native_delivery,
+                                                _native_acceptance.response_id,
+                                                kind=_native_acceptance.kind,
+                                            )
+                                            if report_running:
+                                                await _post_accepted_native_running(
+                                                    conv_id, _native_acceptance.response_id
+                                                )
                                 if (
                                     _evt_type == "response.compaction.in_progress"
                                     and conv_id in _sdk_compact_inprogress
