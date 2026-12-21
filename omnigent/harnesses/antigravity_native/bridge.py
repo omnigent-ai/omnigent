@@ -38,6 +38,7 @@ ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR"
 ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID"
 
 _STATE_FILE = "state.json"
+_TURN_COMPLETION_FILE = "turn_completion.json"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
 # the tmux/TUI section at the end of this module). Written by the runner after
@@ -1611,7 +1612,13 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE, _LAUNCH_ID_FILE):
+        for runtime_file in (
+            _STATE_FILE,
+            _TURN_COMPLETION_FILE,
+            _TMUX_FILE,
+            _TRUST_PENDING_FILE,
+            _LAUNCH_ID_FILE,
+        ):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1656,6 +1663,40 @@ def read_bridge_state(bridge_dir: Path) -> AntigravityNativeBridgeState | None:
         conversation_id=conversation_id,
         active_turn_id=parsed_active_turn_id,
     )
+
+
+def record_completed_agy_turn(
+    bridge_dir: Path, *, cascade_id: str, last_user_input_time: str
+) -> None:
+    """Record the reader's completed cascade input for the web-turn observer."""
+    if not cascade_id or not last_user_input_time:
+        return
+    with _STATE_UPDATE_LOCK:
+        try:
+            _write_private_json(
+                bridge_dir / _TURN_COMPLETION_FILE,
+                {"cascade_id": cascade_id, "last_user_input_time": last_user_input_time},
+            )
+        except OSError:
+            _logger.warning("Could not record agy turn completion for %s", bridge_dir, exc_info=True)
+
+
+def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
+    """Read the last completed cascade id and its user-input timestamp."""
+    path = bridge_dir / _TURN_COMPLETION_FILE
+    try:
+        data = _read_owned_json_object(path)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    cascade_id = data.get("cascade_id")
+    last_user_input_time = data.get("last_user_input_time")
+    if not isinstance(cascade_id, str) or not cascade_id:
+        return None
+    if not isinstance(last_user_input_time, str) or not last_user_input_time:
+        return None
+    return cascade_id, last_user_input_time
 
 
 def update_conversation_id(

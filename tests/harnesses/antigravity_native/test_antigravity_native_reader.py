@@ -3292,6 +3292,46 @@ async def test_a_streamed_tool_turn_stays_running_until_the_answer(
     assert answer_index < idle_index
 
 
+@pytest.mark.asyncio
+async def test_clean_turn_close_records_reader_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A clean reader close records its cascade and input time for the executor."""
+    bridge_dir = _bridge_dir(tmp_path)
+    user_input_at = "2026-06-01T12:00:01Z"
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda port: {
+            "trajectorySummaries": {
+                _CASCADE_ID: {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastUserInputTime": user_input_at,
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                }
+            }
+        },
+    )
+
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=_PostSink(),
+        stream=_FrameScript(
+            [
+                _frame([_load("user_input")]),
+                _frame([_load("stream_planner_text_done")]),
+            ]
+        ),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+    assert bridge.read_completed_agy_turn(bridge_dir) == (_CASCADE_ID, user_input_at)
+
+
 def test_turn_close_false_for_streamed_planner_that_dispatched_a_tool() -> None:
     """
     REGRESSION: a STREAMED tool dispatch must not fire the IDLE edge.

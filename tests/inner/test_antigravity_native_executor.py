@@ -29,6 +29,7 @@ import omnigent.inner.antigravity_native_executor as executor_mod
 from omnigent.harnesses.antigravity_native.bridge import (
     AgyMessageNotSentError,
     AntigravityNativeBridgeState,
+    record_completed_agy_turn,
     write_bridge_state,
 )
 from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
@@ -43,6 +44,7 @@ from omnigent.runtime.harnesses import _scaffold
 from tests._helpers.polling import poll_until_async
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
+_NEXT_CASCADE_ID = "5d9a5a0e-00ad-4bd3-97f1-f09ddb08635b"
 _PLACEHOLDER_ID = "agy_conv_placeholder123"
 _PORT = 52548
 _ECHOED_MODEL = "MODEL_PLACEHOLDER_M20"
@@ -123,7 +125,11 @@ def _summary(status: str, user_input_at: str = _STALE_INPUT_AT) -> dict[str, obj
     :param user_input_at: The summary's ``lastUserInputTime``.
     :returns: One ``trajectorySummaries`` entry.
     """
-    return {"status": f"CASCADE_RUN_STATUS_{status}", "lastUserInputTime": user_input_at}
+    return {
+        "status": f"CASCADE_RUN_STATUS_{status}",
+        "lastUserInputTime": user_input_at,
+        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+    }
 
 
 @dataclass
@@ -139,6 +145,8 @@ class _AgyStatusScript:
         or ``None`` when it cannot be read. The last entry repeats.
     :param screen_reads: How many pane reads the executor made.
     :param before_read: Called with each read's index before it is answered.
+    :param cascade_id: Key used for the current cascade in trajectory summaries.
+    :param other_summaries: Other trajectories returned by agy.
     """
 
     entries: list[dict[str, object] | Exception] = field(
@@ -149,6 +157,8 @@ class _AgyStatusScript:
     screens: list[bool | None] = field(default_factory=lambda: [None])
     screen_reads: int = 0
     before_read: Callable[[int], None] | None = None
+    cascade_id: str = _CONVERSATION_ID
+    other_summaries: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 @pytest.fixture
@@ -169,7 +179,9 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
         script.reads += 1
         if isinstance(entry, Exception):
             raise entry
-        return {"trajectorySummaries": {_CONVERSATION_ID: entry}}
+        summaries = dict(script.other_summaries)
+        summaries[script.cascade_id] = entry
+        return {"trajectorySummaries": summaries}
 
     monkeypatch.setattr(
         executor_mod,
@@ -540,6 +552,31 @@ def test_run_turn_completes_once_agy_reports_the_turn_finished(
     assert events[0].response is None
 
 
+def test_run_turn_uses_the_latest_root_cascade_after_a_new_turn(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+) -> None:
+    """A later turn may have a cascade id different from bridge conversation state."""
+    _seed_state(tmp_path, conversation_id=_CONVERSATION_ID)
+    agy_status.cascade_id = _NEXT_CASCADE_ID
+    agy_status.other_summaries = {
+        _CONVERSATION_ID: _summary("IDLE", _STALE_INPUT_AT),
+    }
+    agy_status.entries = [
+        _summary("RUNNING", _FRESH_INPUT_AT),
+        _summary("IDLE", _FRESH_INPUT_AT),
+        _summary("IDLE", _FRESH_INPUT_AT),
+    ]
+
+    events = asyncio.run(_run(_executor(tmp_path), "second turn"))
+
+    assert agy_status.reads == 3
+    assert len(_injected(injected)) == 1
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+
+
 @pytest.mark.parametrize("started", [True, False], ids=["agy-still-runs", "agy-never-started"])
 def test_run_turn_waits_out_a_running_turn_until_its_budget(
     tmp_path: Path,
@@ -552,8 +589,8 @@ def test_run_turn_waits_out_a_running_turn_until_its_budget(
     A turn agy keeps running, including one parked on a permission prompt, stays open.
 
     agy reports a cascade RUNNING while a permission prompt waits, so the turn stays
-    open until its budget. It then ends without failing, since agy's reader still
-    mirrors the reply and closes the turn. A message agy never started still fails.
+    open until its budget and then fails as unconfirmed. A message agy never started
+    still fails with a distinct start-timeout error.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING" if started else "IDLE")]
@@ -562,10 +599,10 @@ def test_run_turn_waits_out_a_running_turn_until_its_budget(
     events = asyncio.run(_run(_executor(tmp_path), "run the tests"))
     assert len(_injected(injected)) == 1
     assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
     if started:
-        assert isinstance(events[0], TurnComplete)
+        assert "still running" in events[0].message
     else:
-        assert isinstance(events[0], ExecutorError)
         assert "did not start a turn" in events[0].message
 
 
@@ -594,6 +631,61 @@ def test_run_turn_fails_when_agy_cannot_be_observed(
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert expected in events[0].message
+
+
+def test_run_turn_keeps_an_observed_idle_when_agy_exits(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal teardown after agy reports idle does not turn completion into failure."""
+    _seed_state(tmp_path)
+    agy_status.entries = [
+        _summary("RUNNING"),
+        _summary("IDLE", _FRESH_INPUT_AT),
+        httpx.ConnectError("connection refused"),
+    ]
+    agy_status.alive = False
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.0)
+
+    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+
+    assert agy_status.reads == 3
+    assert len(_injected(injected)) == 1
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+
+
+@pytest.mark.parametrize(
+    ("user_input_at", "expected_complete"),
+    [(_FRESH_INPUT_AT, True), (_STALE_INPUT_AT, False)],
+    ids=["reader-closed-current-turn", "reader-closed-previous-turn"],
+)
+def test_run_turn_uses_reader_completion_only_for_its_input(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    user_input_at: str,
+    expected_complete: bool,
+) -> None:
+    """A reader close confirms this turn only when its input timestamp is fresh."""
+    _seed_state(tmp_path)
+    agy_status.entries = [httpx.ConnectError("connection refused")]
+    agy_status.alive = False
+    agy_status.before_read = lambda _index: record_completed_agy_turn(
+        tmp_path, cascade_id=_CONVERSATION_ID, last_user_input_time=user_input_at
+    )
+
+    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+
+    assert len(_injected(injected)) == 1
+    assert len(events) == 1
+    if expected_complete:
+        assert isinstance(events[0], TurnComplete)
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert "terminal exited before" in events[0].message
 
 
 def test_run_turn_fails_when_agy_never_starts_the_turn(
@@ -703,7 +795,7 @@ def test_run_turn_budget_counts_the_time_spent_delivering(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A slow delivery spends the wait budget, so the turn still ends before the idle watchdog.
+    A slow delivery that exhausts the budget leaves completion unconfirmed.
     """
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
@@ -722,7 +814,8 @@ def test_run_turn_budget_counts_the_time_spent_delivering(
     events = asyncio.run(_run(_executor(tmp_path), "long task"))
     assert agy_status.reads == 1
     assert len(events) == 1
-    assert isinstance(events[0], TurnComplete)
+    assert isinstance(events[0], ExecutorError)
+    assert "still running" in events[0].message
 
 
 def test_run_turn_reads_agy_idle_twice_a_poll_apart(
