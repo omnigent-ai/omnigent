@@ -12969,8 +12969,9 @@ describe("Config contents", () => {
       return { client, rules, click, change };
     }
 
-    it("imports only selected missing ticket kinds with guidance in one conditional save", async () => {
+    it("offers the template only when there are no ticket kinds", async () => {
       const { server, writes, preconditions } = serveWorkRules(true);
+      server.saved = { ...template, kinds: [] };
       renderHome(true, entry);
       const kinds = within(await screen.findByRole("region", { name: "Ticket kinds" }));
       const preview = () =>
@@ -12978,7 +12979,7 @@ describe("Config contents", () => {
           kinds.getByRole("button", { name: "Preview software development template" }),
         );
       preview();
-      expect(kinds.queryByRole("checkbox", { name: "Feature" })).toBeNull();
+      expect(kinds.getByRole("checkbox", { name: "Feature" })).toBeChecked();
       fireEvent.click(kinds.getByText("Cancel"));
       expect(writes()).toEqual([]);
       preview();
@@ -12988,7 +12989,9 @@ describe("Config contents", () => {
       expect(kinds.getByText("Apply template")).toBeDisabled();
       fireEvent.click(kinds.getByText("Cancel"));
       preview();
-      fireEvent.click(kinds.getByRole("checkbox", { name: "Design" }));
+      for (const name of ["Feature", "Bug", "Design"]) {
+        fireEvent.click(kinds.getByRole("checkbox", { name }));
+      }
       fireEvent.click(kinds.getByText("Apply template"));
       await kinds.findByRole("heading", { name: "Performance" });
       expect(preconditions).toEqual(['"0"', '"1"']);
@@ -13001,7 +13004,15 @@ describe("Config contents", () => {
           ],
         },
       });
-      expect(server.saved?.approvals).toEqual(template.approvals);
+      async function deleteKind(name: string) {
+        expect(kinds.queryByRole("button", { name: /Preview software/ })).toBeNull();
+        fireEvent.click(kinds.getByRole("button", { name: "Delete " + name }));
+        fireEvent.click(await kinds.findByRole("button", { name: "Delete kind" }));
+        await waitFor(() => expect(kinds.queryByRole("heading", { name })).toBeNull());
+      }
+      await deleteKind("Performance");
+      await deleteKind("Documentation");
+      expect(kinds.getByRole("button", { name: /Preview software/ })).toBeVisible();
     });
 
     it("discards a cancelled draft without writing settings", async () => {

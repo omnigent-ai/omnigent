@@ -191,11 +191,9 @@ export function FactoryWorkRulesEditor({
       </fieldset>
     );
   }
-  const suggestions = softwareKinds.filter(
-    (item) =>
-      !rules.kinds.some((kind) => kind.name.trim().toLowerCase() === item.name.toLowerCase()),
-  );
-  if (preview && canEdit && slots !== undefined) {
+  const canPreview = canEdit && rules.kinds.length === 0 && slots !== undefined && slots > 0;
+  if (preview && !canPreview) setPreview(null);
+  if (preview && canPreview) {
     const stale = preview.revision !== currentRevision;
     const { selected } = preview;
     return (
@@ -203,8 +201,8 @@ export function FactoryWorkRulesEditor({
         <div className="space-y-1">
           <h4 className="font-medium">Software development ticket kinds</h4>
           <p className="text-muted-foreground">
-            Select kinds to add. You can edit or clear the suggested instructions later. Existing
-            kinds and approvals stay unchanged.
+            Select kinds to add. You can edit or clear the suggested instructions later. Approvals
+            stay unchanged.
           </p>
         </div>
         {stale ? (
@@ -213,7 +211,7 @@ export function FactoryWorkRulesEditor({
           </p>
         ) : (
           <div className="divide-y rounded-lg border">
-            {suggestions.map((kind) => (
+            {softwareKinds.map((kind) => (
               <label key={kind.name} className="flex items-start gap-3 p-3">
                 <Checkbox
                   className="mt-0.5"
@@ -262,7 +260,7 @@ export function FactoryWorkRulesEditor({
       {canEdit && (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            {!draft && currentRevision && !!slots && !!suggestions.length && (
+            {!draft && currentRevision && canPreview && (
               <Button
                 size="sm"
                 variant="outline"
@@ -270,7 +268,7 @@ export function FactoryWorkRulesEditor({
                 onClick={() => {
                   setRetry(null);
                   save.reset();
-                  setPreview({ revision: currentRevision, selected: suggestions });
+                  setPreview({ revision: currentRevision, selected: softwareKinds });
                 }}
               >
                 Preview software development template
