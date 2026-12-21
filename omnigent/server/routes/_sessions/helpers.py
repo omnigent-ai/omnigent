@@ -282,7 +282,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
-    _ErrorLabelWriteLock,
+    _KeyedWriteLock,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -296,6 +296,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _read_explicit_unread,
     _read_last_seen,
     _read_state_revision,
+    _read_state_write_locks,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -792,62 +793,86 @@ def _stored_read_states(
         return {}
 
 
-async def _store_read_state(
+async def _write_read_state(
     conversation_store: object,
     user_id: str | None,
     session_id: str,
     *,
     last_seen: int,
     unread: bool,
-    revision: int,
 ) -> int:
     """
-    Write the caller's read state to the database when durable read state is on.
+    Set the caller's read state, and store it when durable read state is on.
 
-    A storage failure is logged and leaves the write in this replica's memory.
+    Durable writes for one viewer and session run one at a time, so the database
+    keeps the order this replica accepted them in. A storage failure is logged
+    and leaves the write in this replica's memory.
 
     :param conversation_store: The server's conversation store.
     :param user_id: Authenticated user id, or ``None`` in single-user mode.
     :param session_id: Session/conversation identifier.
     :param last_seen: Wall-clock baseline in seconds.
     :param unread: Whether the session is explicitly flagged unread.
-    :param revision: The revision :func:`_set_read_state` assigned in memory.
-    :returns: The stored revision, or ``revision`` when nothing was stored.
+    :returns: The stored revision, or the in-memory one when nothing was stored.
     :raises OmnigentError: The caller's account was revoked.
     """
     if not durable_read_state_enabled():
-        return revision
-    store = open_session_read_state_store(conversation_store)
-    if store is None:
-        return revision
-    try:
-        stored = await asyncio.to_thread(
-            store.put, user_id, session_id, last_seen=last_seen, unread=unread, revision=revision
+        return _set_read_state(user_id, session_id, last_seen, unread)
+
+    def store(revision: int) -> int | None:
+        read_states = open_session_read_state_store(conversation_store)
+        if read_states is None:
+            return None
+        return read_states.put(
+            user_id, session_id, last_seen=last_seen, unread=unread, revision=revision
         )
-    except OmnigentError:
-        raise
-    except Exception:  # noqa: BLE001 - the write is kept in memory
-        _logger.warning("Could not store session read state", exc_info=True)
-        return revision
-    return revision if stored is None else stored
+
+    key = (_discovery_key(user_id), session_id)
+    write_lock = _read_state_write_locks.get(key)
+    if write_lock is None:
+        write_lock = _read_state_write_locks[key] = _KeyedWriteLock()
+    write_lock.writers += 1
+    try:
+        async with write_lock.lock:
+            revision = _set_read_state(user_id, session_id, last_seen, unread)
+            try:
+                # Joined, so a cancelled caller still holds the lock until its write lands.
+                stored = await to_thread_joined(store, revision)
+            except OmnigentError:
+                raise
+            except Exception:  # noqa: BLE001 - the write is kept in memory
+                _logger.warning("Could not store session read state", exc_info=True)
+                return revision
+            return revision if stored is None else stored
+    finally:
+        write_lock.writers -= 1
+        if not write_lock.writers:
+            _read_state_write_locks.pop(key, None)
 
 
-async def _delete_stored_read_state(conversation_store: object, session_id: str) -> None:
+async def _delete_stored_read_state(
+    conversation_store: object, session_ids: Sequence[str]
+) -> None:
     """
-    Delete every user's durable read state for a session that left the default view.
+    Delete every user's durable read state for sessions that left the default view.
 
     Best effort, like :func:`_prune_session_read_state`: a failure is logged.
 
     :param conversation_store: The server's conversation store.
-    :param session_id: Session/conversation identifier.
+    :param session_ids: Session/conversation identifiers, e.g. a deleted
+        session and its sub-agents.
     """
-    if not durable_read_state_enabled():
+    if not session_ids or not durable_read_state_enabled():
         return
-    store = open_session_read_state_store(conversation_store)
-    if store is None:
-        return
+
+    def delete() -> None:
+        read_states = open_session_read_state_store(conversation_store)
+        if read_states is not None:
+            for session_id in session_ids:
+                read_states.delete_session(session_id)
+
     try:
-        await asyncio.to_thread(store.delete_session, session_id)
+        await asyncio.to_thread(delete)
     except Exception:  # noqa: BLE001 - best effort, like the in-memory prune
         _logger.warning("Could not delete stored session read state", exc_info=True)
 
@@ -6392,7 +6417,7 @@ async def _persist_session_status_error_labels(
         status_intake = _next_status_intake()
     write_lock = _session_error_label_locks.get(session_id)
     if write_lock is None:
-        write_lock = _session_error_label_locks[session_id] = _ErrorLabelWriteLock()
+        write_lock = _session_error_label_locks[session_id] = _KeyedWriteLock()
     write_lock.writers += 1
     try:
         async with write_lock.lock:
@@ -14811,7 +14836,6 @@ __all__ = [
     "_stop_session_host_runner",
     "_stop_session_via_runner",
     "_stop_superseded_loops",
-    "_store_read_state",
     "_stored_file_to_resource",
     "_stored_read_states",
     "_stream_live_events",
@@ -14831,6 +14855,7 @@ __all__ = [
     "_validated_subagent_routing_override",
     "_wait_for_managed_runner_tunnel",
     "_wait_for_runner_client",
+    "_write_read_state",
     "announce_hosts_changed",
     "cancel_managed_launch_tasks",
     "cost_display_hidden",

@@ -254,17 +254,16 @@ from omnigent.server.routes._sessions.helpers import (
     _scope_muted_label_seed,
     _session_status_cache,
     _session_status_from_cache,
-    _set_read_state,
     _spec_harness,
     _start_managed_launch_task,
     _stop_superseded_loops,
-    _store_read_state,
     _stored_read_states,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_terminal_launch_args,
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
+    _write_read_state,
     reconcile_orphaned_running_status,
     tunnel_is_local,
 )
@@ -3521,14 +3520,8 @@ def register_core_routes(
         await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
-        revision = _set_read_state(user_id, session_id, body.last_seen, body.unread)
-        revision = await _store_read_state(
-            conversation_store,
-            user_id,
-            session_id,
-            last_seen=body.last_seen,
-            unread=body.unread,
-            revision=revision,
+        revision = await _write_read_state(
+            conversation_store, user_id, session_id, last_seen=body.last_seen, unread=body.unread
         )
         return Response(
             status_code=204,
@@ -4958,7 +4951,7 @@ def register_core_routes(
 
             forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
-            await _delete_stored_read_state(conversation_store, session_id)
+            await _delete_stored_read_state(conversation_store, [session_id])
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
             # A session that archives itself is still mid-turn, so its teardown also

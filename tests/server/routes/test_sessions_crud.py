@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation
@@ -940,19 +941,31 @@ async def test_delete_session(
 
 @pytest.mark.parametrize("removal", ["delete", "archive"])
 async def test_removing_a_session_deletes_its_stored_read_state(
+    app: FastAPI,
     client: httpx.AsyncClient,
     session_id: str,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     removal: str,
 ) -> None:
-    """With durable read state on, every viewer's stored state goes with the session."""
-    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
-    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    """With durable read state on, every viewer's stored state goes with the session.
+
+    Deleting also removes its sub-agents' state; archiving leaves them.
+    """
+    app.state.feature_flags = feature_flags.resolve_feature_flags(
+        {feature_flags.FEATURES_ENV_VAR: "durable_read_state"}
+    )
+    child_id = (
+        SqlAlchemyConversationStore(db_uri)
+        .create_conversation(
+            kind="sub_agent", title="worker:notes", parent_conversation_id=session_id
+        )
+        .id
+    )
     store = SessionReadStateStore(db_uri)
     other_id = uuid.uuid4().hex
     for viewer in (None, "viewer@example.test"):
-        store.put(viewer, session_id, last_seen=100, unread=True, revision=1)
+        for viewed in (session_id, child_id):
+            store.put(viewer, viewed, last_seen=100, unread=True, revision=1)
     store.put(None, other_id, last_seen=200, unread=False, revision=2)
 
     if removal == "delete":
@@ -960,8 +973,9 @@ async def test_removing_a_session_deletes_its_stored_read_state(
     else:
         resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
     assert resp.status_code == 200, resp.text
+    kept = [child_id] if removal == "archive" else []
     for viewer in (None, "viewer@example.test"):
-        assert store.get_many(viewer, [session_id]) == {}
+        assert list(store.get_many(viewer, [session_id, child_id])) == kept
     assert list(store.get_many(None, [other_id])) == [other_id]
 
 

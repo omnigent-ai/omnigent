@@ -2885,30 +2885,68 @@ def test_a_late_draft_or_space_session_write_is_still_cleaned_up(
         files.list_page("spaces", after=None, limit=1)
 
 
-@pytest.mark.parametrize("durable", [True, False], ids=["on", "off"])
 def test_deletion_removes_read_state_only_for_user_in_workspace(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, durable: bool
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Deletion removes the account's read state in bounded batches, with the flag off too."""
     from omnigent.db.db_models import workspace_scope
-    from omnigent.server import feature_flags
     from omnigent.stores.session_read_state_store import SessionReadStateStore
 
-    enabled = frozenset({feature_flags.Feature.DURABLE_READ_STATE} if durable else ())
-    monkeypatch.setattr(
-        feature_flags, "_serving_feature_flags", lambda: feature_flags.FeatureFlags(enabled)
-    )
     accounts = SqlAlchemyAccountStore(db_uri)
+    monkeypatch.setattr(accounts, "_cleanup_batch_size", 1)
     read_states = SessionReadStateStore(db_uri)
-    session_id = uuid.uuid4().hex
+    session_ids = sorted(uuid.uuid4().hex for _ in range(2))
     for workspace_id in (101, 102):
         with workspace_scope(workspace_id):
             for user_id in ("alice", "bob"):
                 accounts.create_user_with_password(user_id, "test-password-hash")
-                read_states.put(user_id, session_id, last_seen=1, unread=True, revision=1)
+                for session_id in session_ids:
+                    read_states.put(
+                        user_id,
+                        session_id,
+                        last_seen=1,
+                        unread=True,
+                        revision=time.time_ns() // 1_000,
+                    )
 
     with workspace_scope(101):
         assert accounts.delete_user("alice") is True
-        assert bool(read_states.get_many("alice", [session_id])) is not durable
-        assert list(read_states.get_many("bob", [session_id])) == [session_id]
+        assert read_states.get_many("alice", session_ids) == {}
+        assert sorted(read_states.get_many("bob", session_ids)) == session_ids
     with workspace_scope(102):
-        assert list(read_states.get_many("alice", [session_id])) == [session_id]
+        assert sorted(read_states.get_many("alice", session_ids)) == session_ids
+
+
+def test_a_reregistered_name_never_reads_read_state_its_deleted_account_left(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows an older replica's deletion left behind stay hidden from the next account."""
+    from omnigent.stores.session_read_state_store import SessionReadStateStore, StoredReadState
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    read_states = SessionReadStateStore(db_uri)
+    left_over, rewritten = uuid.uuid4().hex, uuid.uuid4().hex
+    first = accounts.create_user_with_password("alice", "test-password-hash")
+    assert first.created_at is not None
+    for session_id in (left_over, rewritten):
+        read_states.put(
+            "alice",
+            session_id,
+            last_seen=1,
+            unread=True,
+            revision=first.created_at * 1_000_000 + 999_999,
+        )
+    monkeypatch.setattr(accounts, "_delete_deleted_read_states", lambda user_id: None)
+    assert accounts.delete_user("alice") is True
+
+    second = accounts.create_user_with_password("alice", "test-password-hash")
+    assert second.created_at is not None
+    assert read_states.get_many("alice", [left_over, rewritten]) == {}
+    registered_at_us = second.created_at * 1_000_000
+    assert (
+        read_states.put("alice", rewritten, last_seen=2, unread=False, revision=registered_at_us)
+        == registered_at_us
+    )
+    assert read_states.get_many("alice", [left_over, rewritten]) == {
+        rewritten: StoredReadState(last_seen=2, unread=False, revision=registered_at_us)
+    }

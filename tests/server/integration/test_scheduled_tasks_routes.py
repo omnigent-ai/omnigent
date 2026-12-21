@@ -3957,47 +3957,9 @@ def clean_session_read_state() -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("clean_session_read_state")
-async def test_list_runs_reads_stored_read_state_while_durable(
-    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Run rows carry read state another replica stored, with durable read state on."""
-    import uuid
-
-    from omnigent.server import feature_flags
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from omnigent.stores.session_read_state_store import SessionReadStateStore
-
-    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
-    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
-    _make_user(db_uri)
-    created = (
-        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
-    ).json()
-    conv = SqlAlchemyConversationStore(db_uri).create_conversation(
-        conversation_id=uuid.uuid4().hex
-    )
-    SessionReadStateStore(db_uri).put(
-        "alice@example.com", conv.id, last_seen=conv.updated_at - 1, unread=True, revision=1
-    )
-    run_id = uuid.uuid4().hex
-    _seed_run(
-        db_uri,
-        created["id"],
-        run_id,
-        scheduled_at=1000,
-        status="succeeded",
-        conversation_id=conv.id,
-    )
-
-    resp = await auth_client.get(f"/v1/scheduled-tasks/{created['id']}/runs", headers=_headers())
-    assert resp.status_code == 200, resp.text
-    [run] = [r for r in resp.json()["runs"] if r["id"] == run_id]
-    assert (run["viewer_last_seen"], run["viewer_unread"]) == (conv.updated_at - 1, True)
-
-
-@pytest.mark.usefixtures("clean_session_read_state")
+@pytest.mark.parametrize("durable", [False, True], ids=["memory", "durable"])
 async def test_list_runs_includes_conversation_read_state_fields(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, durable: bool
 ) -> None:
     """Run rows include batched conversation read-state fields; skipped runs get nulls.
 
@@ -4005,16 +3967,19 @@ async def test_list_runs_includes_conversation_read_state_fields(
     ``conversation_updated_at``, ``conversation_status``, and ``viewer_unread``
     so the frontend can compute the unread dot without per-row session GETs.
     Runs with no conversation (skipped/failed host-less) get null for all three.
+    With durable read state on, the rows carry state another replica stored.
     """
     import time
     import uuid
 
     from omnigent.runtime import pending_elicitations
+    from omnigent.server import feature_flags
     from omnigent.stores.conversation_store import (
         RUNNER_LIVENESS_TTL_S,
         SCHEDULED_TASK_RUN_LABEL_KEY,
     )
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.session_read_state_store import SessionReadStateStore
 
     _make_user(db_uri)
     created = (
@@ -4024,12 +3989,30 @@ async def test_list_runs_includes_conversation_read_state_fields(
 
     from omnigent.server.routes._sessions.helpers import _set_read_state
 
+    def set_read_state(session_id: str, last_seen: int, unread: bool) -> None:
+        if not durable:
+            _set_read_state("alice@example.com", session_id, last_seen, unread)
+            return
+        SessionReadStateStore(db_uri).put(
+            "alice@example.com",
+            session_id,
+            last_seen=last_seen,
+            unread=unread,
+            revision=time.time_ns() // 1_000,
+        )
+
+    if durable:
+        flags = auth_app.state.feature_flags
+        auth_app.state.feature_flags = dataclasses.replace(
+            flags,
+            enabled_features=flags.enabled_features | {feature_flags.Feature.DURABLE_READ_STATE},
+        )
     # Create a real conversation in the store so the batch-fetch can hydrate it.
     conv_store = SqlAlchemyConversationStore(db_uri)
     conv = conv_store.create_conversation(conversation_id=uuid.uuid4().hex)
     conv_store.set_session_live_status(conv.id, "idle")
     conv_store.set_session_usage(conv.id, {"total_cost_usd": 1.234})
-    _set_read_state("alice@example.com", conv.id, conv.updated_at - 1, True)
+    set_read_state(conv.id, conv.updated_at - 1, True)
     # A known session the viewer saw but never flagged, waiting on its harness.
     waiting = conv_store.create_conversation(conversation_id=uuid.uuid4().hex)
     conv_store.set_session_live_status(waiting.id, "waiting")
@@ -4037,7 +4020,7 @@ async def test_list_runs_includes_conversation_read_state_fields(
     runner_id = f"runner_{uuid.uuid4().hex}"
     conv_store.set_runner_id(waiting.id, runner_id)
     conv_store.touch_runner_liveness([runner_id], now=int(time.time()))
-    _set_read_state("alice@example.com", waiting.id, 1_700_000_100, False)
+    set_read_state(waiting.id, 1_700_000_100, False)
 
     in_process = conv_store.create_conversation(conversation_id=uuid.uuid4().hex)
     elicitation_id = uuid.uuid4().hex

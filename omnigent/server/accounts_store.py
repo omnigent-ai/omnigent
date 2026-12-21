@@ -60,7 +60,6 @@ from omnigent.db.utils import (
 from omnigent.entities import Account, AccountToken
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
-from omnigent.server.feature_flags import durable_read_state_enabled
 from omnigent.spaces.access import workspace_registration
 from omnigent.stores.permission_store.sqlalchemy_store import (
     delete_deleted_account_grants,
@@ -319,6 +318,11 @@ class SqlAlchemyAccountStore:
         self._delete_deleted_workflows(user_id)
         self._delete_deleted_inbox_items(user_id)
         try:
+            # Best effort: reads skip rows written before this registration.
+            self._delete_deleted_read_states(user_id)
+        except Exception:
+            _logger.exception("Read state cleanup deferred for a deleted account")
+        try:
             # Best effort: the new registration never reaches the deleted one's spaces.
             self._delete_deleted_spaces(user_id)
         except Exception:
@@ -551,8 +555,7 @@ class SqlAlchemyAccountStore:
         refusing to remove the last admin.
 
         In the same transaction as the tombstone this also removes
-        the user's ``session_permissions`` rows (and ``session_read_states``
-        rows while durable read state is on), marks their scheduled
+        the user's ``session_permissions`` rows, marks their scheduled
         tasks ``deleted`` (so the scheduler never fires them again),
         revokes their device/refresh grants (so no further access tokens
         can be minted), and deletes or tombstones their hosts (so an
@@ -560,10 +563,10 @@ class SqlAlchemyAccountStore:
         one transaction, a partial failure rolls back the whole delete
         rather than leaving authority behind. After it commits, the
         scheduled task grants the user held, those on their tasks, saved
-        workflows and Inbox items are deleted in bounded batches, and then their
-        spaces when :meth:`attach_spaces` was called.
-        Re-registration finishes any interrupted workflow or Inbox cleanup
-        before reusing the username.
+        workflows, Inbox items and session read state are deleted in bounded
+        batches, and then their spaces when :meth:`attach_spaces` was called.
+        Re-registration finishes any interrupted workflow, Inbox or read-state
+        cleanup before reusing the username.
 
         The admin-invariant check and the delete run in the same locked
         transaction (see :meth:`_locked_admin_ids`), so this is atomic
@@ -578,8 +581,6 @@ class SqlAlchemyAccountStore:
             ``user_id`` is the last remaining admin, ``None`` if no such
             user exists.
         """
-
-        delete_read_states = durable_read_state_enabled()
 
         def write(session: Session) -> bool | None:
             # Acquire the complete lock set in username order, including the
@@ -608,13 +609,6 @@ class SqlAlchemyAccountStore:
                     SqlPreference.user_id == user_id,
                 )
             )
-            if delete_read_states:
-                session.execute(
-                    delete(SqlSessionReadState).where(
-                        SqlSessionReadState.workspace_id == current_workspace_id(),
-                        SqlSessionReadState.user_id == user_id,
-                    )
-                )
             target.deleted_at = int(time.time())
             target.password_hash = None
             target.is_admin = False
@@ -644,6 +638,10 @@ class SqlAlchemyAccountStore:
                 self._delete_deleted_inbox_items(user_id)
             except Exception:
                 _logger.exception("Inbox cleanup deferred for a deleted account")
+            try:
+                self._delete_deleted_read_states(user_id)
+            except Exception:
+                _logger.exception("Read state cleanup deferred for a deleted account")
             try:
                 self._delete_deleted_spaces(user_id)
             except Exception:
@@ -762,6 +760,46 @@ class SqlAlchemyAccountStore:
         while (
             run_write_transaction(
                 self._session_immediate, "delete_deleted_account_inbox_batch", delete_batch
+            )
+            == self._cleanup_batch_size
+        ):
+            pass
+
+    def _delete_deleted_read_states(self, user_id: str) -> None:
+        """Delete a tombstoned account's session read state, one bounded batch per transaction.
+
+        Each batch re-checks the tombstone under the account lock, so cleanup
+        that runs late never deletes a re-registered account's new state.
+        """
+
+        def delete_batch(session: Session) -> int:
+            account = lock_account(session, user_id)
+            if account is None or account.deleted_at is None:
+                return 0
+            session_ids = list(
+                session.scalars(
+                    select(SqlSessionReadState.session_id)
+                    .where(
+                        SqlSessionReadState.workspace_id == current_workspace_id(),
+                        SqlSessionReadState.user_id == user_id,
+                    )
+                    .order_by(SqlSessionReadState.session_id)
+                    .limit(self._cleanup_batch_size)
+                )
+            )
+            if session_ids:
+                session.execute(
+                    delete(SqlSessionReadState).where(
+                        SqlSessionReadState.workspace_id == current_workspace_id(),
+                        SqlSessionReadState.user_id == user_id,
+                        SqlSessionReadState.session_id.in_(session_ids),
+                    )
+                )
+            return len(session_ids)
+
+        while (
+            run_write_transaction(
+                self._session_immediate, "delete_deleted_account_read_state_batch", delete_batch
             )
             == self._cleanup_batch_size
         ):

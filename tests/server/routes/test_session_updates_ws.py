@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import event as sa_event
+from sqlalchemy import exc as sa_exc
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import omnigent.db.utils as db_utils
@@ -471,15 +473,14 @@ def test_read_state_put_pushes_changed_frame(app: FastAPI, stores, fast_rescan: 
 
 
 def test_read_state_is_served_by_a_replica_that_did_not_take_the_write(
-    app: FastAPI, stores, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI, stores, db_uri: str
 ) -> None:
-    """Durable read state reaches a replica without the write in memory, and stops when off."""
+    """Durable read state reaches a replica without the write in memory.
+
+    A storage failure leaves the write in memory, and turning the flag off stops all its SQL.
+    """
     enabled = {feature_flags.Feature.DURABLE_READ_STATE}
-    monkeypatch.setattr(
-        feature_flags,
-        "_serving_feature_flags",
-        lambda: feature_flags.FeatureFlags(frozenset(enabled)),
-    )
+    feature_flags.serve_feature_flags(lambda: feature_flags.FeatureFlags(frozenset(enabled)))
     s1 = _seed_session(stores, owner=ALICE, title="read on another device")
     stores[2].grant(BOB, s1, LEVEL_READ)
     client = TestClient(app)
@@ -514,9 +515,27 @@ def test_read_state_is_served_by_a_replica_that_did_not_take_the_write(
             item["viewer_read_state_revision"],
         ) == (4_999, True, revision)
 
+        def unavailable(_conn, _cursor, statement, parameters, *_args) -> None:
+            if "session_read_states" in statement:
+                raise sa_exc.OperationalError(statement, parameters, RuntimeError("unavailable"))
+
+        engine = get_or_create_engine(db_uri)
+        sa_event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            response = client.put(
+                f"/v1/sessions/{s1}/read-state",
+                json={"last_seen": 5_000, "unread": False},
+                headers=alice,
+            )
+            assert response.status_code == 204, response.text
+            in_memory = (5_000, False, int(response.headers["X-Omnigent-Read-State-Revision"]))
+            assert listed(ALICE) == in_memory
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", unavailable)
+
         enabled.clear()
         with recorded_statements(db_uri) as statements:
-            assert listed(ALICE) == (None, False, None)
+            assert listed(ALICE) == in_memory
             response = client.put(
                 f"/v1/sessions/{s1}/read-state",
                 json={"last_seen": 6_000, "unread": False},

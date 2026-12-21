@@ -7,7 +7,9 @@ import pytest
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import OmnigentError
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.stores import session_read_state_store
 from omnigent.stores.session_read_state_store import SessionReadStateStore, StoredReadState
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture
@@ -37,6 +39,18 @@ def test_state_is_read_back_per_user_and_workspace_in_the_callers_spelling(
         assert store.get_many("alice", [str(session)])[str(session)].last_seen == 30
 
 
+def test_reading_more_than_500_sessions_reads_500_a_query(
+    db_uri: str, store: SessionReadStateStore
+) -> None:
+    sessions = sorted(uuid.uuid4().hex for _ in range(501))
+    for session in (sessions[0], sessions[-1]):
+        store.put("alice", session, last_seen=1, unread=True, revision=1)
+
+    with recorded_statements(db_uri) as statements:
+        assert sorted(store.get_many("alice", sessions)) == [sessions[0], sessions[-1]]
+    assert len([sql for sql in statements if "session_read_states" in sql]) == 2
+
+
 def test_values_the_table_cannot_hold_are_not_stored(store: SessionReadStateStore) -> None:
     session = str(uuid.uuid4())
     long_reader = "a" * 129
@@ -64,8 +78,9 @@ def test_a_rewrite_always_raises_the_revision(
 
 
 def test_deleting_a_session_removes_only_its_rows_in_the_current_workspace(
-    store: SessionReadStateStore,
+    store: SessionReadStateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(session_read_state_store, "_BATCH_SIZE", 1)
     session, kept = str(uuid.uuid4()), str(uuid.uuid4())
     for reader in ("alice", "bob"):
         store.put(reader, session, last_seen=1, unread=True, revision=1)

@@ -15,7 +15,11 @@ PUT's access check short-circuits.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, Request
@@ -25,10 +29,11 @@ from starlette.testclient import TestClient
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
+from omnigent.server import feature_flags
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes.sessions import create_sessions_router
-from omnigent.stores.session_read_state_store import StoredReadState
+from omnigent.stores.session_read_state_store import SessionReadStateStore, StoredReadState
 
 
 class _ConversationStore:
@@ -192,6 +197,46 @@ def test_list_item_prefers_the_newer_of_memory_and_stored_read_state(
     )
     assert from_storage_only.viewer_last_seen == 7_000  # type: ignore[attr-defined]
     assert from_storage_only.viewer_unread is True  # type: ignore[attr-defined]
+
+
+async def test_durable_writes_land_in_the_order_they_were_accepted(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write accepted second waits for the first to land, so the database keeps it."""
+    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
+    feature_flags.serve_feature_flags(lambda: flags)
+    session_id = uuid.uuid4().hex
+    first_landing, release_first = threading.Event(), threading.Event()
+    put = SessionReadStateStore.put
+
+    def held_first_put(self: SessionReadStateStore, *args: object, **values: object) -> object:
+        if values["unread"]:
+            first_landing.set()
+            assert release_first.wait(10)
+        return put(self, *args, **values)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SessionReadStateStore, "put", held_first_put)
+    conversation_store = SimpleNamespace(storage_location=db_uri)
+
+    def write(last_seen: int, unread: bool) -> asyncio.Task[int]:
+        return asyncio.create_task(
+            session_helpers._write_read_state(
+                conversation_store, "alice", session_id, last_seen=last_seen, unread=unread
+            )
+        )
+
+    first = write(1_000, True)
+    assert await asyncio.to_thread(first_landing.wait, 10)
+    second = write(2_000, False)
+    done, _ = await asyncio.wait({second}, timeout=0.5)
+    release_first.set()
+    first_revision, second_revision = await asyncio.gather(first, second)
+
+    assert not done
+    assert first_revision < second_revision
+    assert SessionReadStateStore(db_uri).get_many("alice", [session_id]) == {
+        session_id: StoredReadState(last_seen=2_000, unread=False, revision=second_revision)
+    }
 
 
 def test_list_item_reports_a_booting_session_as_running() -> None:
