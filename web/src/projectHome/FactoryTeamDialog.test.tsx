@@ -563,7 +563,7 @@ describe("a role's session settings", () => {
         recorded.find(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
-      ).toBe(`${PROJECT}/identities?limit=100`);
+      ).toBe(`${PROJECT}/identities?limit=100&include_sessions=true`);
       if (legacyAgent) {
         expect(dialog).toHaveTextContent("Set by owner: Agent, Permission mode, Workspace.");
       } else {
@@ -1636,7 +1636,7 @@ describe("the Factory Team", () => {
     const dialog = await screen.findByTestId("factory-team-dialog");
     expect(await within(dialog).findByText("Couldn’t load this project’s team.")).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
-    expect(within(dialog).queryByText(/Rules are unavailable/)).toBeNull();
+    expect(within(dialog).queryByText(/Config is unavailable/)).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {

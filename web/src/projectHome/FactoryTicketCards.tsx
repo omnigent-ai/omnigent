@@ -389,7 +389,9 @@ function AskAttentionMark({
             data-testid={needsYou ? "factory-card-needs-you" : "factory-card-waiting"}
             className={cn(
               "inline-flex max-w-full items-center gap-1.5 self-start rounded-md px-2 py-1 text-xs font-medium",
-              needsYou ? "bg-brand-accent/15 text-brand-accent" : "bg-muted text-muted-foreground",
+              needsYou
+                ? "bg-brand-accent/15 text-brand-accent"
+                : "bg-brand-accent/[0.06] text-foreground dark:bg-brand-accent/10",
             )}
           >
             <HandIcon aria-hidden className="size-3.5 shrink-0" />
