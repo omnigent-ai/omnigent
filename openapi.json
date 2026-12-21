@@ -1538,6 +1538,11 @@
       "ChromeBrowserCopySignInsRequest": {
         "description": "Optional body for copying sign-ins.",
         "properties": {
+          "all_sites": {
+            "default": false,
+            "title": "All Sites",
+            "type": "boolean"
+          },
           "domains": {
             "anyOf": [
               {
