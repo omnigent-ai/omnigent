@@ -100,7 +100,10 @@ describe("inline loader", () => {
       url.endsWith("/react19.js") ? { default: setup } : {},
     );
     const running = runInlineLoader(load, reloadOnReact18, false);
-    await Promise.resolve();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(load).toHaveBeenCalledOnce();
     expect(document.querySelector('script[type="module"][src$="/app.js"]')).toBeNull();
     finishSetup();
     await running;
@@ -114,6 +117,9 @@ describe("inline loader", () => {
     });
     void runInlineLoader(load, reloadOnReact18, false);
     await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
     expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
     expect(load).toHaveBeenCalledOnce();
     expect(insertedScripts).toHaveLength(0);

@@ -235,7 +235,12 @@
     {
       "files": ["src/reactOverride/**"],
       "rules": {
-        "no-underscore-dangle": "off",
+        "no-underscore-dangle": "off"
+      }
+    },
+    {
+      "files": ["src/reactOverride/react19.cjs", "src/reactOverride/react19Entry.ts"],
+      "rules": {
         "no-restricted-imports": "off"
       }
     },

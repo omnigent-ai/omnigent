@@ -1,4 +1,4 @@
-// Test React shims without a window.
+// Shims run before setup and outside the DOM, so they must not touch window.
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 

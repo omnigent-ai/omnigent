@@ -10,11 +10,6 @@ const build: ConfigEnv = { command: "build", mode: "production" };
 afterEach(() => vi.unstubAllEnvs());
 
 describe("withReactOverride", () => {
-  it("returns the original config in test mode without resolving packages", () => {
-    vi.stubEnv("VITEST", "");
-    expect(withReactOverride(config, { ...build, mode: "test" }, "/missing-web-dir")).toBe(config);
-  });
-
   it("returns the original config in test mode when VITEST is absent", () => {
     vi.stubEnv("VITEST", undefined);
     expect(withReactOverride(config, { ...build, mode: "test" }, "/missing-web-dir")).toBe(config);

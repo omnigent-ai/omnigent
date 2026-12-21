@@ -139,9 +139,13 @@ describe("setupReactOverride", () => {
 
 describe("reloadOnReact18", () => {
   it("stores a session marker before reloading", () => {
+    let markerAtReload: string | null = null;
+    reload.mockImplementation(() => {
+      markerAtReload = sessionStorage.getItem("omnigent:react19-failed");
+    });
     reloadOnReact18();
-    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
     expect(reload).toHaveBeenCalledOnce();
+    expect(markerAtReload).toBe("1");
   });
   it("uses the URL escape hatch if sessionStorage throws", () => {
     vi.stubGlobal("sessionStorage", {
