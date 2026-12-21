@@ -12394,6 +12394,32 @@ def test_composer_box_reads_draft_under_row_filling_title() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("pane_rows", "expected"),
+    [
+        (["─" * 42, "❯ fix the bug", "  in foo.py", "─" * 42], "fixthebuginfoo.py"),
+        (["─" * 42, "❯ ", "─" * 42], ""),
+        (["❯ fix the bug", "─" * 42], None),
+        (["─" * 42, "❯ [Pasted text #1 +40 lines]", "─" * 42], None),
+        (["─" * 42, "! git status", "─" * 42], None),
+        (["  Search prompts: fix"], None),
+    ],
+    ids=["draft", "empty", "clipped-box", "collapsed-paste", "shell-mode", "dialog"],
+)
+def test_read_composer_draft_reads_only_a_whole_chat_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pane_rows: list[str],
+    expected: str | None,
+) -> None:
+    """The draft is read only when the whole input box is a visible chat prompt."""
+    write_tmux_target(tmp_path, socket_path=tmp_path / "tmux.sock", tmux_target="main")
+    pane = "\n".join([*pane_rows, "  ? for shortcuts"])
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *_args: pane)
+
+    assert claude_native_bridge.read_composer_draft(tmp_path) == expected
+
+
 def test_claude_prompt_rendered_sees_prompt_over_pasted_tree_output() -> None:
     """
     Box glyphs inside a multi-line draft do not hide the input box.

@@ -237,6 +237,21 @@ def test_normalize_status_payload_keeps_a_short_claude_code_version(
     assert record.get("claude_code_version") == (version if kept else None)
 
 
+@pytest.mark.parametrize(
+    ("prompt_id", "kept"),
+    [("3c611ba9-1e11-447b-902b-86b556616e1b", True), ("", False), (7, False), ("p" * 65, False)],
+)
+def test_normalize_status_payload_keeps_the_prompt_id(prompt_id: object, kept: bool) -> None:
+    """The statusLine's prompt id is kept so the forwarder can see a terminal rewind."""
+    from omnigent.harnesses.claude_native.status import normalize_status_payload
+
+    record = normalize_status_payload(
+        {"context_window": {"context_window_size": 200_000}, "prompt_id": prompt_id}
+    )
+    assert record is not None
+    assert record.get("prompt_id") == (prompt_id if kept else None)
+
+
 def test_sync_raw_status_context_normalizes_and_retries(tmp_path: Path) -> None:
     """The forwarder-side sync normalizes raw captures and tolerates junk.
 

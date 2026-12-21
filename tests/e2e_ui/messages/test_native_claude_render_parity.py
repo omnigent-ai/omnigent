@@ -910,3 +910,150 @@ def test_native_claude_lost_message_does_not_duplicate_the_next_one(
     finally:
         fresh.close()
     _log.info("lost message surfaced once as undelivered; next message rendered once")
+
+
+# --- Journey 4: Claude Code's own /rewind, run in the embedded terminal. -----
+
+_REWIND_PICKER_MARKER = "Enter to continue"
+_RESTORE_CONVERSATION_MARKER = "Restore conversation"
+
+
+def _wait_for_pane(
+    page: Page, base_url: str, session_id: str, ready: Callable[[str], bool], what: str
+) -> None:
+    """Block until the TUI pane satisfies *ready*.
+
+    :param page: The Playwright page (used for its polling sleep).
+    :param base_url: Spawned server base URL.
+    :param session_id: The session/conversation id.
+    :param ready: Predicate over the pane's visible text.
+    :param what: The awaited state, for the failure message.
+    :raises AssertionError: If the pane never reaches that state.
+    """
+    deadline = time.monotonic() + _TUI_SURFACE_TIMEOUT_S
+    pane = ""
+    while time.monotonic() < deadline:
+        pane = _pane_text(base_url, session_id)
+        if ready(pane):
+            return
+        page.wait_for_timeout(500)
+    raise AssertionError(f"TUI never showed {what}. Pane was:\n{pane}")
+
+
+def _shown_session_id(page: Page) -> str:
+    """Return the session id in the page URL, which a rewind may redirect.
+
+    :param page: The Playwright page, on a ``/c/<id>`` session route.
+    :returns: The session id, e.g. ``"41ace945..."``.
+    """
+    return page.url.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0]
+
+
+@pytest.mark.nightly
+@pytest.mark.timeout(600)
+def test_native_claude_terminal_rewind_rewinds_the_chat_transcript(
+    page: Page,
+    native_claude_mock_session: tuple[str, str],
+    mock_llm_server_url: str,
+) -> None:
+    """Restoring the conversation with ``/rewind`` in the TUI rewinds Chat too.
+
+    Chat must drop turns 2 and 3, in place or by following to a rewound
+    session, and the restored prompt resent from the TUI must follow turn 1.
+    """
+    base_url, session_id = native_claude_mock_session
+    page.goto(f"{base_url}/c/{session_id}")
+    _open_terminal_view(page)
+    _wait_terminal_connected(page)
+    _ensure_chat_view(page)
+    reset_mock_llm(mock_llm_server_url)
+
+    nonces = [uuid.uuid4().hex[:8] for _ in range(3)]
+    turns = [(f"usr-{i + 1}-{nonce}", f"ast-{i + 1}-{nonce}") for i, nonce in enumerate(nonces)]
+    for index, (user_marker, assistant_token) in enumerate(turns, start=1):
+        _send_composer_turn(
+            page,
+            mock_llm_server_url,
+            base_url=base_url,
+            session_id=session_id,
+            index=index,
+            user_marker=user_marker,
+            assistant_token=assistant_token,
+            expected_user_bubbles=index,
+        )
+    (kept_marker, kept_token), (restored_marker, _), (dropped_marker, _) = turns
+    rewound_tokens = [token for _, token in turns[1:]]
+
+    _open_terminal_view(page)
+    _wait_terminal_connected(page)
+    _focus_tui(page)
+    page.keyboard.type("/rewind", delay=15)
+    page.keyboard.press("Enter")
+    _wait_for_pane(
+        page,
+        base_url,
+        session_id,
+        lambda pane: _marker_rendered(pane, _REWIND_PICKER_MARKER),
+        "the /rewind picker",
+    )
+    # The picker opens on "(current)"; two rows up is the turn-2 prompt.
+    for key in ("ArrowUp", "ArrowUp", "Enter"):
+        page.keyboard.press(key)
+        page.wait_for_timeout(300)
+    _wait_for_pane(
+        page,
+        base_url,
+        session_id,
+        lambda pane: (
+            _RESTORE_CONVERSATION_MARKER in pane
+            and any("│" in line and restored_marker in line for line in pane.splitlines())
+        ),
+        "the restore confirmation quoting turn 2",
+    )
+    page.keyboard.press("Enter")
+    _wait_for_pane(
+        page,
+        base_url,
+        session_id,
+        lambda pane: (
+            _RESTORE_CONVERSATION_MARKER not in pane
+            and dropped_marker not in pane
+            and restored_marker in pane
+        ),
+        "the conversation restored to turn 1 with the turn-2 prompt back in its input",
+    )
+
+    _ensure_chat_view(page)
+    expect(page.locator(_USER)).to_have_count(1, timeout=30_000)
+    for token in rewound_tokens:
+        expect(page.locator(_ASSISTANT, has_text=token)).to_have_count(0)
+    page.reload()
+    _ensure_chat_view(page)
+    expect(page.locator(_USER, has_text=kept_marker)).to_be_visible(timeout=30_000)
+    _assert_no_duplicate_render(page, [kept_marker], [kept_token])
+    for token in rewound_tokens:
+        expect(page.locator(_ASSISTANT, has_text=token)).to_have_count(0)
+    shown_session_id = _shown_session_id(page)
+    _assert_transcript_parity(base_url, shown_session_id, [kept_marker], [kept_token])
+    transcript = " ".join(
+        _item_text(item) for item in _ordered_message_items(base_url, shown_session_id)
+    )
+    assert restored_marker not in transcript and dropped_marker not in transcript
+
+    resend_token = f"ast-2b-{nonces[1]}"
+    set_fallback_mock_llm(mock_llm_server_url, "default", resend_token)
+    set_fallback_mock_llm(mock_llm_server_url, _CLAUDE_MOCK_MODEL, resend_token)
+    _open_terminal_view(page)
+    _wait_terminal_connected(page)
+    _focus_tui(page)
+    page.keyboard.press("Enter")
+    _ensure_chat_view(page)
+    expect(page.locator(_ASSISTANT, has_text=resend_token).first).to_be_visible(
+        timeout=_MOCK_TURN_TIMEOUT_MS
+    )
+    expect(page.locator(_WORKING)).to_have_count(0, timeout=_MOCK_TURN_TIMEOUT_MS)
+    _assert_no_duplicate_render(page, [kept_marker, restored_marker], [kept_token, resend_token])
+    _wait_for_transcript_message(page, base_url, shown_session_id, resend_token, role="assistant")
+    _assert_transcript_parity(
+        base_url, shown_session_id, [kept_marker, restored_marker], [kept_token, resend_token]
+    )

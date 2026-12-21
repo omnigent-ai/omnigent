@@ -25,6 +25,7 @@ _CONTEXT_FILE = "context.json"
 # normalizes it into ``context.json`` via :func:`sync_raw_status_context`.
 CONTEXT_RAW_FILE = "context_raw.json"
 _MAX_VERSION_CHARS = 32
+_MAX_PROMPT_ID_CHARS = 64
 
 
 def normalize_status_payload(payload: dict[str, object]) -> dict[str, object] | None:
@@ -85,6 +86,10 @@ def normalize_status_payload(payload: dict[str, object]) -> dict[str, object] | 
     version = payload.get("version")
     if isinstance(version, str) and 0 < len(version) <= _MAX_VERSION_CHARS:
         record["claude_code_version"] = version
+    # A terminal ``/rewind`` restore changes only this id; no hook or transcript record says so.
+    prompt_id = payload.get("prompt_id")
+    if isinstance(prompt_id, str) and 0 < len(prompt_id) <= _MAX_PROMPT_ID_CHARS:
+        record["prompt_id"] = prompt_id
     return record
 
 
