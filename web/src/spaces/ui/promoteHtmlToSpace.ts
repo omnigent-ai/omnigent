@@ -118,14 +118,12 @@ function buildFullRevision(
   }
   const observed = normalizeObservedCollections(observedCollections);
   const collections: Record<string, Record<string, unknown>> = Object.create(null);
-  let anyWrite = false;
-  for (const [name, write] of observed) {
+  for (const name of observed.keys()) {
     collections[name] = PERMISSIVE_COLLECTION_SCHEMA;
-    if (write) anyWrite = true;
   }
-  const capabilities: SpaceCapability[] = [];
-  if (observed.size > 0) capabilities.push("data.read");
-  if (anyWrite) capabilities.push("data.write");
+  // Initial promotion of a manifest-free page that touched Data API grants both read and write
+  // so interactive pages published right after an initial list() can still write records.
+  const capabilities: SpaceCapability[] = observed.size > 0 ? ["data.read", "data.write"] : [];
   return {
     html,
     sdk_version: 1,

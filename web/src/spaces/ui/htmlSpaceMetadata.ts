@@ -21,14 +21,15 @@ const KNOWN_CAPABILITIES = new Set<string>([
   "tickets.read",
 ]);
 
-const NON_EXECUTABLE_SCRIPT_TYPES = new Set([
-  "application/json",
-  "application/ld+json",
-  "importmap",
-  "speculationrules",
-  "text/plain",
-  "text/template",
-  "text/html",
+// Only classic/module JavaScript script types execute in the browser.
+const EXECUTABLE_SCRIPT_TYPES = new Set([
+  "",
+  "module",
+  "text/javascript",
+  "application/javascript",
+  "text/ecmascript",
+  "application/ecmascript",
+  "text/jscript",
 ]);
 
 // HTML elements whose content is raw text, RCDATA, or inert (trailing `/>` does NOT close them).
@@ -320,6 +321,73 @@ export function deriveHtmlSpaceName(html: string, path: string, manifestName?: s
   return (stem || "Untitled space").slice(0, MAX_SPACE_NAME_LENGTH);
 }
 
+// Strips JS comments and string/template literal text so `"window.omnigent"` or commented-out
+// examples in ordinary HTML pages do not switch the file viewer into Space preview mode.
+function stripJsCommentsAndStrings(source: string): string {
+  let out = "";
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < len && source[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i = Math.min(len, i + 2);
+      out += " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i += 1;
+      while (i < len && source[i] !== ch) {
+        i += source[i] === "\\" ? 2 : 1;
+      }
+      i = Math.min(len, i + 1);
+      out += " ";
+      continue;
+    }
+    if (ch === "`") {
+      i += 1;
+      let exprDepth = 0;
+      while (i < len) {
+        if (exprDepth === 0) {
+          if (source[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (source[i] === "`") {
+            i += 1;
+            break;
+          }
+          if (source[i] === "$" && source[i + 1] === "{") {
+            exprDepth = 1;
+            out += " ";
+            i += 2;
+            continue;
+          }
+          i += 1;
+        } else {
+          if (source[i] === "{") exprDepth += 1;
+          else if (source[i] === "}") exprDepth -= 1;
+          if (exprDepth > 0) out += source[i];
+          else out += " ";
+          i += 1;
+        }
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 /** Whether the HTML uses the Space SDK or carries a Space manifest script. */
 export function htmlUsesSpaceSdk(html: string): boolean {
   const lower = html.toLowerCase();
@@ -327,9 +395,10 @@ export function htmlUsesSpaceSdk(html: string): boolean {
   const doc = parseDocument(html);
   if (doc.getElementById(SPACE_MANIFEST_SCRIPT_ID)) return true;
   for (const script of doc.querySelectorAll("script")) {
-    const type = script.getAttribute("type")?.trim().toLowerCase() ?? "";
-    if (type && NON_EXECUTABLE_SCRIPT_TYPES.has(type)) continue;
-    if (SDK_USAGE_PATTERN.test(script.textContent ?? "")) return true;
+    const rawType = script.getAttribute("type")?.trim().toLowerCase() ?? "";
+    const mimeType = rawType.split(";")[0].trim();
+    if (!EXECUTABLE_SCRIPT_TYPES.has(mimeType)) continue;
+    if (SDK_USAGE_PATTERN.test(stripJsCommentsAndStrings(script.textContent ?? ""))) return true;
   }
   return false;
 }

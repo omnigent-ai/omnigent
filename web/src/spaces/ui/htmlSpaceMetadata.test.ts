@@ -133,15 +133,29 @@ describe("htmlSpaceMetadata", () => {
     expect(deriveHtmlSpaceName("<p>No title</p>", ".html")).toBe("Untitled space");
   });
 
-  it("detects Space SDK usage only in executable scripts or manifest tags, not prose", () => {
+  it("detects Space SDK usage only in executable JS references or manifest tags, not strings, comments, or inert scripts", () => {
     expect(htmlUsesSpaceSdk("<p>Mentioning window.omnigent in docs prose</p>")).toBe(false);
     expect(
       htmlUsesSpaceSdk('<script type="application/json">{"hint":"window.omnigent"}</script>'),
     ).toBe(false);
     expect(
+      htmlUsesSpaceSdk('<script type="text/x-example">window.omnigent.connect()</script>'),
+    ).toBe(false);
+    expect(
+      htmlUsesSpaceSdk('<script>document.body.textContent = "window.omnigent";</script>'),
+    ).toBe(false);
+    expect(
+      htmlUsesSpaceSdk(
+        "<script>// window.omnigent.connect()\n/* omnigent.connect() */\nconst msg = `window.omnigent`;</script>",
+      ),
+    ).toBe(false);
+    expect(
       htmlUsesSpaceSdk(
         "<script>async function init(){ await window.omnigent.connect(); }</script>",
       ),
+    ).toBe(true);
+    expect(
+      htmlUsesSpaceSdk('<script type="module">const c = await window.omnigent.connect();</script>'),
     ).toBe(true);
     expect(
       htmlUsesSpaceSdk(

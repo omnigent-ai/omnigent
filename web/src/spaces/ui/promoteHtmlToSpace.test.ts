@@ -113,16 +113,19 @@ describe("promoteHtmlToSpace", () => {
       throw new Error(`Unexpected ${method} ${path}`);
     });
 
-    await promoteHtmlToSpace({
+    // Initial promotion grants both read and write even when preview only ran an initial list().
+    const result = await promoteHtmlToSpace({
       html: "<html><body><script>window.omnigent.connect()</script></body></html>",
       path: "tracker.html",
       observedCollections: [
-        { name: "tasks", write: true },
+        { name: "tasks", write: false },
         { name: "invalid name!", write: true },
       ],
       queryClient,
     });
 
+    expect(result.created).toBe(true);
+    expect(result.space.published_revision).toBe("rev_1");
     const revBody = requests.find((r) => r.path === "/v1/spaces/sp_sdk/revisions")?.body;
     expect(revBody?.capabilities).toEqual(["data.read", "data.write"]);
     expect(revBody?.collections).toEqual({
