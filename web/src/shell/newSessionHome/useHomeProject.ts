@@ -48,7 +48,9 @@ export interface HomeProjectRequest {
 }
 
 // New project's wording for a taken name, which trying again can't fix.
-export const DUPLICATE_PROJECT_MESSAGE = friendlyProjectError(new Error("already exists"));
+function duplicateProjectMessage(): string {
+  return friendlyProjectError(new Error("already exists"));
+}
 
 const ONE_REPOSITORY_MESSAGE =
   "A project works in one repository. Keep one in the sandbox's repositories to create it.";
@@ -124,7 +126,7 @@ export function useHomeProject({
       setError({ message: failure.message, retryable: false });
     } else {
       const message = friendlyProjectError(failure);
-      setError({ message, retryable: message !== DUPLICATE_PROJECT_MESSAGE });
+      setError({ message, retryable: message !== duplicateProjectMessage() });
     }
   };
 
@@ -154,7 +156,7 @@ export function useHomeProject({
       const name = draft.name.trim();
       if (projects.some((project) => project.id !== null && project.name === name)) {
         setPhase(null);
-        return setError({ message: DUPLICATE_PROJECT_MESSAGE, retryable: false });
+        return setError({ message: duplicateProjectMessage(), retryable: false });
       }
       if ((request.sandbox?.repositories.length ?? 0) > 1) {
         setPhase(null);
