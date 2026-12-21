@@ -176,15 +176,54 @@ def test_ask_before_pi_changes_lets_reads_and_the_task_list_run(tool: str) -> No
     assert ask_before_pi_changes({"type": "request", "data": {}})["result"] == "ALLOW"
 
 
-def test_ask_before_pi_bridged_changes_asks_only_before_filing_on_another_board() -> None:
-    filing = tc("_omnigent_factory__project_ticket_file", {"project_id": "p2", "title": "Fix"})
-    assert ask_before_pi_bridged_changes(filing) == {
-        "result": "ASK",
-        "reason": "Pi wants to file a ticket on another board, project 'p2'. Approve?",
-    }
-    # Board work and a foreign read follow Omnigent policy only.
-    for tool in ("_omnigent_factory__ticket_comment", "_omnigent_factory__project_board_read"):
-        assert ask_before_pi_bridged_changes(tc(tool, {"project_id": "p2"}))["result"] == "ALLOW"
+@pytest.mark.parametrize(
+    ("tool", "args", "reason"),
+    [
+        (
+            "_omnigent_factory__project_ticket_file",
+            {"project_id": "p2", "title": "Fix"},
+            "Pi wants to file a ticket on another board, project 'p2'. Approve?",
+        ),
+        # Terminal commands ask like Pi's own bash, with the OS-tool card's preview.
+        (
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "Agent wants to call sys_terminal_launch('bash/s1'). Approve?",
+        ),
+        (
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": "make"},
+            "Agent wants to call sys_terminal_send("
+            "\"bash/s1 text='make' keys='Enter'\"). Approve?",
+        ),
+        # A new session doesn't take Pi's mode, so it would run unasked.
+        (
+            "sys_session_create",
+            {"agent_id": "pi"},
+            "Pi wants to start a session of 'pi'. Approve?",
+        ),
+        ("sys_session_create", {}, "Pi wants to start a session of ''. Approve?"),
+    ],
+)
+def test_ask_before_pi_bridged_changes_asks_before_what_runs_unasked_or_off_board(
+    tool: str, args: dict[str, str], reason: str
+) -> None:
+    assert ask_before_pi_bridged_changes(tc(tool, args)) == {"result": "ASK", "reason": reason}
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        # Board work and a foreign read follow Omnigent policy only.
+        "_omnigent_factory__ticket_comment",
+        "_omnigent_factory__project_board_read",
+        # Reading or closing a terminal runs no command.
+        "sys_terminal_read",
+        "sys_terminal_close",
+    ],
+)
+def test_ask_before_pi_bridged_changes_lets_other_bridged_tools_follow_policy(tool: str) -> None:
+    assert ask_before_pi_bridged_changes(tc(tool, {"project_id": "p2"}))["result"] == "ALLOW"
 
 
 # ── ask_on_os_tools: Goose native tools (developer__ namespace) ───────────────

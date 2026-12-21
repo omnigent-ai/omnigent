@@ -548,7 +548,8 @@ the header menu), and each place is a separate entry point.
   it, as its arguments. A terminal Lead gets it in its own syntax:
   `$setup-project` in Codex, `/skill:setup-project` in Pi, `/setup-project`
   elsewhere. A Pi Lead starts in Omnigent's `ask` mode: the server asks before
-  Pi's own tools but reads, and before `project_ticket_file` files on another
+  Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
+  and `sys_session_create`, and before `project_ticket_file` files on another
   board. Other Factory tools follow Omnigent policy only.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.

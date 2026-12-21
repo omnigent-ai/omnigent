@@ -527,14 +527,19 @@ def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
     }
 
 
-# The one Factory tool that writes outside its project: a request on another board.
+_PI_FILING_TOOL = f"{FACTORY_MCP_SERVICE}__project_ticket_file"
+# Terminal tools that run commands, like Pi's ``bash``.
+_PI_TERMINAL_COMMAND_TOOLS = frozenset({"sys_terminal_launch", "sys_terminal_send"})
+_PI_SESSION_CREATE_TOOL = "sys_session_create"
+# Bridged tools that ask in Pi's ``ask`` mode: filing on another board, terminal
+# commands, and a new session, which doesn't take Pi's mode.
 PI_NATIVE_ASK_BRIDGED_TOOLS: frozenset[str] = frozenset(
-    {f"{FACTORY_MCP_SERVICE}__project_ticket_file"}
+    {_PI_FILING_TOOL, _PI_SESSION_CREATE_TOOL} | _PI_TERMINAL_COMMAND_TOOLS
 )
 
 
 def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
-    """ASK before a Pi session in its ``ask`` mode files a ticket on another board.
+    """ASK before a Pi session in its ``ask`` mode runs one of the bridged tools above.
 
     The builder adds this guard for such a session where the server runs Omnigent's
     bridged tools, so an agent policy's ask on the same call shares its one card.
@@ -548,8 +553,14 @@ def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
     tool = data.get("name") if isinstance(data, dict) else None
     if tool not in PI_NATIVE_ASK_BRIDGED_TOOLS:
         return _ALLOW
+    if tool in _PI_TERMINAL_COMMAND_TOOLS:
+        return ask_on_os_tools(event)
     args = data.get("arguments") if isinstance(data, dict) else None
-    project_id = args.get("project_id", "") if isinstance(args, dict) else ""
+    args = args if isinstance(args, dict) else {}
+    if tool == _PI_SESSION_CREATE_TOOL:
+        agent = args.get("agent_id") or args.get("config_path") or ""
+        return {"result": "ASK", "reason": f"Pi wants to start a session of {agent!r}. Approve?"}
+    project_id = args.get("project_id", "")
     return {
         "result": "ASK",
         "reason": f"Pi wants to file a ticket on another board, project {project_id!r}. Approve?",

@@ -539,7 +539,7 @@ describe("a role's session settings", () => {
     expect(identityPermissionModes("pi-native")).toEqual([]);
     expect(identityPermissionModes("pi-native", { "claude-native": "default" })).toEqual([]);
     expect(identityPermissionModes("native-pi", { "pi-native": "ask" })).toEqual([
-      { value: "ask", label: "Ask before Pi's changes" },
+      { value: "ask", label: "Ask before Pi’s changes" },
     ]);
   });
 

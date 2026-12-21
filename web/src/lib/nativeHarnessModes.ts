@@ -200,16 +200,14 @@ export const DEVIN_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
-// Pi has no approval of its own. In Omnigent's ask mode, which only Factory roles
-// offer, the server asks a person before every Pi tool but a read, and before filing
-// on another board. Other Factory tools follow Omnigent policy only. Keep aligned
-// with PERMISSION_LAUNCH_ARGS in omnigent/native/permission_modes.py.
+// Pi has no approval of its own; Omnigent's ask mode (Factory roles only) adds it.
+// Keep aligned with PERMISSION_LAUNCH_ARGS in omnigent/native/permission_modes.py.
 export const PI_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
   {
     value: "ask",
-    label: "Ask before Pi's changes",
+    label: "Ask before Pi’s changes",
     description:
-      "Asks before Pi's own tools but reads, each shell command too; Factory tools follow policy",
+      "Asks before Pi’s tools that change things, every shell command, new sessions and filing on another board; other Factory tools follow Omnigent policy",
     args: ["--omnigent-approval=ask"],
   },
 ];

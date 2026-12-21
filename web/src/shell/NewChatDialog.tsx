@@ -5148,7 +5148,8 @@ function NewChatLandingContent({
               : undefined;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
-  const factoryRoleModes = useFactoryRoleModes();
+  // Only project mode reads role modes, so the plain composer doesn't fetch them.
+  const factoryRoleModes = useFactoryRoleModes(homeProjectDraft !== null);
   // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
   const projectFallbackMode =
     homeProjectDraft !== null &&

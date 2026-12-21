@@ -156,7 +156,7 @@ _ASK_BEFORE_PI_CHANGES_SPEC = FunctionPolicySpec(
         arguments=None,
     ),
 )
-# Where the server runs Omnigent's bridged tools, it asks before filing on another board.
+# Where the server runs Omnigent's bridged tools, it asks before the ones Pi's hook skips.
 _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC = FunctionPolicySpec(
     name="__ask_before_pi_bridged_changes",
     # Its callable allows every event but a tool call.

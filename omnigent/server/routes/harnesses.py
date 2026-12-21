@@ -27,11 +27,11 @@ def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> API
         # declare — native wrappers (``codex-native``) and installable ids that
         # aren't picker rows (``opencode``/``qwen``) — so the setup dialog can
         # resolve steps by the harness it actually holds without the picker
-        # list gaining non-pickable rows. ``factory_role_modes`` names each native
-        # harness's default Factory role mode, keyed the same way.
+        # list gaining non-pickable rows.
         return {
             "data": harness_catalog(),
             "setup_steps": harness_setup_steps_by_spelling(),
+            # Each native harness's default Factory role mode, keyed by harness.
             "factory_role_modes": factory_role_modes(),
         }
 

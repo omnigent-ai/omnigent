@@ -115,8 +115,11 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
   const setupSteps =
     body.setup_steps && typeof body.setup_steps === "object" ? body.setup_steps : {};
   const factoryRoleModes: Record<string, string> = {};
-  for (const [harness, mode] of Object.entries(body.factory_role_modes ?? {})) {
-    if (typeof mode === "string") factoryRoleModes[harness] = mode;
+  const roleModesWire = body.factory_role_modes;
+  if (roleModesWire && typeof roleModesWire === "object" && !Array.isArray(roleModesWire)) {
+    for (const [harness, mode] of Object.entries(roleModesWire)) {
+      if (typeof mode === "string") factoryRoleModes[harness] = mode;
+    }
   }
   return {
     labels,
