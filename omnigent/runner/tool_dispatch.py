@@ -8704,7 +8704,8 @@ async def _session_get_history_via_rest(
     Mirrors :class:`SysSessionGetHistoryTool`: returns
     ``{"conversation_id", "agent", "title", "items"}`` with items in
     chronological order. The target's ``agent``/``title`` come from its
-    session snapshot. Maps a 404 to ``session_not_found`` and a
+    session snapshot; when that read fails, a ``warning`` key says they are
+    unknown rather than unset. Maps a 404 to ``session_not_found`` and a
     403/401 to ``session_out_of_tree`` (the server denied read access,
     so from the caller's vantage the target is outside the sessions it
     may read).
