@@ -35,10 +35,21 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useProjectConfig, useProjects } from "@/hooks/useConversations";
+import {
+  PROJECT_HEADER_RENAME_KEY,
+  useProjectConfig,
+  useProjectRenames,
+  useProjects,
+  useProjectNameResolution,
+  useRenameProject,
+} from "@/hooks/useConversations";
+import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
+import { showToast } from "@/components/ui/toast";
+import { InlineRenameInput } from "@/shell/InlineRenameInput";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { ENABLED_COMPOSER_INPUT_SELECTOR } from "@/components/composer/engine/composerInput";
-import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import { useLocation, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canManageShares, type FactoryStage } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
@@ -51,6 +62,7 @@ import {
   PROJECT_ID_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
   projectHomePath,
+  projectNameFromHomePath,
   projectToolSearch,
 } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
@@ -106,30 +118,151 @@ export const useProjectBoardSearchStore = create<ProjectBoardSearchState>((set) 
 }));
 
 export function useProjectHomeConfig(projectName: string, enabled = true) {
-  const { data: projects, isLoading: projectsLoading } = useProjects({
+  const {
+    data: projects,
+    isLoading: projectsLoading,
+    isSuccess: projectsLoaded,
+    isFetching: projectsFetching,
+    isError: projectsFailed,
+  } = useProjects({
     enabled,
     subscribed: enabled,
   });
   const [searchParams] = useSearchParams();
   const requestedId = searchParams.get(PROJECT_ID_PARAM);
+  const namedProject = useProjectNameResolution(projectName, projects);
   const project = enabled
-    ? projects?.find((candidate) =>
-        requestedId ? candidate.id === requestedId : candidate.name === projectName,
-      )
+    ? requestedId
+      ? projects?.find((candidate) => candidate.id === requestedId)
+      : namedProject
     : undefined;
   const projectId = project?.id ?? null;
   const { data: config } = useProjectConfig(projectId);
-  return { projectId, projectName: project?.name ?? projectName, config, projectsLoading };
+  return {
+    projects,
+    projectsFetching,
+    projectsFailed,
+    projectId,
+    projectName: project?.name ?? projectName,
+    config,
+    projectsLoading,
+    projectsLoaded,
+  };
 }
 
 /** The project icon and name, with the desktop actions kept mounted beside them. */
 export function ProjectHomeTitle({ projectName: routeName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const { projectId, projectName, config, projectsLoading } = useProjectHomeConfig(routeName);
+  const {
+    projects,
+    projectsFetching,
+    projectsFailed,
+    projectId,
+    projectName,
+    config,
+    projectsLoading,
+    projectsLoaded,
+  } = useProjectHomeConfig(routeName);
+  const renames = useProjectRenames();
+  const [searchParams] = useSearchParams();
   const factoryFeature = useFactoryFeature();
   const serverInfo = useServerInfo();
   const { owner, projectId: factoryProjectId, betaAvailable } = useFactoryProject(projectName);
-  const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const restoreTitleFocus = useRef(false);
+  const rename = useRenameProject({
+    mutationKey: PROJECT_HEADER_RENAME_KEY,
+  });
+  const currentProjectId = searchParams.get(PROJECT_ID_PARAM) ?? projectId;
+  const projectRenames = renames.filter((operation) => {
+    const target = operation.target;
+    if (!target) return false;
+    if (
+      operation.status === "error" &&
+      !(operation.error instanceof ProjectMembersNotMovedError) &&
+      projectName !== target.oldName
+    )
+      return false;
+    if (currentProjectId !== null && operation.projectId !== null)
+      return currentProjectId === operation.projectId;
+    return (
+      projectName === target.oldName ||
+      ((operation.status === "success" || operation.error instanceof ProjectMembersNotMovedError) &&
+        projectName === target.newName)
+    );
+  });
+  const latestRename = projectRenames.at(-1);
+  const [, setReconciliationVersion] = useState(0);
+  const renaming = projectRenames.some(
+    (operation) =>
+      operation.status === "pending" ||
+      ((operation.status === "success" || operation.error instanceof ProjectMembersNotMovedError) &&
+        !operation.navigationHandled.current),
+  );
+  const renameError = latestRename?.status === "error" ? latestRename.error : null;
+  const savedRename =
+    latestRename?.status === "success" ||
+    latestRename?.error instanceof ProjectMembersNotMovedError;
+  useLayoutEffect(() => {
+    const target = latestRename?.target;
+    const requestedId = searchParams.get(PROJECT_ID_PARAM);
+    const currentName = projects?.find((project) => project.id === latestRename?.projectId)?.name;
+    const savedNameInCache = currentName === target?.newName;
+    if (
+      !savedRename ||
+      !target ||
+      latestRename.navigationHandled.current ||
+      (latestRename.error instanceof ProjectMembersNotMovedError && projectsFetching) ||
+      (!savedNameInCache && ((!projectsLoaded && !projectsFailed) || projectsFetching))
+    )
+      return;
+    latestRename.navigationHandled.current = true;
+    // Refresh the title after consuming the outcome, even when no navigation is needed.
+    setReconciliationVersion((version) => version + 1);
+    const currentRouteName = projectNameFromHomePath(location.pathname);
+    if (
+      currentRouteName !== target.oldName ||
+      (requestedId !== null && requestedId !== latestRename.projectId)
+    )
+      return;
+    if (!currentName || currentName === target.oldName) return;
+    void navigate(
+      { pathname: projectHomePath(currentName), search: location.search },
+      { replace: true },
+    );
+  }, [
+    latestRename,
+    savedRename,
+    projects,
+    projectsLoaded,
+    projectsFetching,
+    projectsFailed,
+    searchParams,
+    location.pathname,
+    location.search,
+    navigate,
+  ]);
+  const renameProject = async (oldName: string, newName: string) => {
+    if (
+      factoryProjectId === null ||
+      (!projectsLoaded && !projectsFailed) ||
+      renaming ||
+      currentProjectId === null
+    )
+      return false;
+    const id = currentProjectId;
+    try {
+      await rename.mutateAsync({ id, oldName, newName });
+      return true;
+    } catch (error) {
+      if (error instanceof ProjectMembersNotMovedError) {
+        showToast(error.message);
+        return true;
+      }
+      return false;
+    }
+  };
   const canEditIcon =
     (serverInfo !== "loading" && !factoryFeature && !searchParams.has(PROJECT_ID_PARAM)) || owner;
   if (isMobile) return <h1 className="sr-only">{projectName}</h1>;
@@ -149,11 +282,26 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         }
         small
       />
-      <div className={cn("flex-1", factoryProjectId !== null ? "min-w-24" : "min-w-0")}>
-        <h1 title={projectName} className="min-w-0 truncate text-xl font-medium text-foreground">
-          {projectName}
-        </h1>
-      </div>
+      <ProjectHomeName
+        key={`${projectId}:${projectName}`}
+        projectName={projectName}
+        canRename={
+          factoryProjectId !== null &&
+          canEditIcon &&
+          (projectsLoaded || projectsFailed) &&
+          currentProjectId !== null
+        }
+        renaming={renaming}
+        renameError={renameError}
+        draftName={
+          latestRename?.status === "error"
+            ? (latestRename.target?.newName ?? projectName)
+            : projectName
+        }
+        onRename={renameProject}
+        restoreFocus={restoreTitleFocus}
+        factory={factoryProjectId !== null}
+      />
       <div
         className={cn(
           "flex items-center gap-2",
@@ -165,6 +313,88 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         )}
         <ProjectHomeActions projectName={projectName} />
       </div>
+    </div>
+  );
+}
+
+function ProjectHomeName({
+  projectName,
+  canRename,
+  renaming,
+  renameError,
+  draftName,
+  onRename,
+  restoreFocus,
+  factory,
+}: {
+  projectName: string;
+  canRename: boolean;
+  renaming: boolean;
+  renameError: Error | null;
+  draftName: string;
+  onRename: (oldName: string, newName: string) => Promise<boolean>;
+  restoreFocus: { current: boolean };
+  /** A Factory board's title keeps a readable width beside its header actions. */
+  factory: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [savedName, setSavedName] = useState(projectName);
+  const titleButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!restoreFocus.current || editing || renaming || !titleButton.current) return;
+    restoreFocus.current = false;
+    if (document.activeElement === document.body) titleButton.current.focus();
+  });
+  const commit = async (value: string) => {
+    setEditing(false);
+    const newName = value.trim();
+    if (!canRename || !newName || newName === savedName || renaming) return;
+    if (await onRename(savedName, newName)) setSavedName(newName);
+  };
+  return (
+    <div className={cn("flex-1", factory ? "min-w-24" : "min-w-0")}>
+      <h1 title={savedName} className="min-w-0 truncate text-xl font-medium text-foreground">
+        {canRename && editing ? (
+          <InlineRenameInput
+            initialValue={draftName}
+            ariaLabel="Project name"
+            onCommit={(value, via) => {
+              restoreFocus.current = via === "enter";
+              void commit(value);
+            }}
+            onCancel={() => {
+              restoreFocus.current = true;
+              setEditing(false);
+            }}
+            className="w-full min-w-0 rounded-sm bg-transparent outline-none focus-visible:ring-1 focus-visible:ring-ring/60"
+          />
+        ) : canRename ? (
+          <button
+            ref={(button) => {
+              if (button === null && document.activeElement === titleButton.current)
+                restoreFocus.current = true;
+              titleButton.current = button;
+            }}
+            type="button"
+            disabled={renaming}
+            onClick={() => {
+              setEditing(true);
+            }}
+            className="max-w-full cursor-pointer truncate rounded text-left hover:underline focus-visible:underline focus-visible:outline-none"
+          >
+            {savedName}
+          </button>
+        ) : (
+          savedName
+        )}
+      </h1>
+      {renameError &&
+        !isSupersededWrite(renameError) &&
+        !(renameError instanceof ProjectMembersNotMovedError) && (
+          <p className="text-ui text-destructive" role="alert">
+            {renameError.message}
+          </p>
+        )}
     </div>
   );
 }
