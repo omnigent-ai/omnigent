@@ -35,6 +35,15 @@ from tests.harnesses.claude_native._settings_validation_helpers import (
 from tests.harnesses.claude_native._settings_validation_helpers import validator_policy
 
 
+def _gone(process: psutil.Process | int) -> bool:
+    try:
+        if isinstance(process, int):
+            process = psutil.Process(process)
+        return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
 def _instance(tmp_path: Path) -> TerminalInstance:
     workspace, private_dir = tmp_path / "workspace", tmp_path / "terminal"
     workspace.mkdir()
@@ -746,11 +755,11 @@ async def test_validator_closes_process_tree_on_completion_or_failure(
         assert processes[0].returncode is not None
         assert not psutil.pid_exists(processes[0].pid)
         assert processes[0]._transport.is_closing()
-        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        assert _gone(pid)
         if failure in {"double-cancel", "closed-pipes-descendant"}:
             assert descendant is not None
             await poll_until_async(
-                lambda: not descendant.is_running() or descendant.status() == psutil.STATUS_ZOMBIE,
+                lambda: _gone(descendant),
                 timeout_s=5,
             )
         if failure in {"double-cancel", "cleanup-cancel", "closed-pipes-descendant"}:

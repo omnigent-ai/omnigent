@@ -1,4 +1,4 @@
-import { StrictMode, useState } from "react";
+import { StrictMode, useLayoutEffect, useRef, useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ResponsiveViewerSlot } from "./ResponsiveViewerSlot";
@@ -52,6 +52,34 @@ it("preserves the editor, draft, focus, and backward selection across layout cha
   expect(mobileTarget).toBeEmptyDOMElement();
   mobileTarget.remove();
 });
+
+it.each([false, true])(
+  "keeps its content in the page until the content's own cleanup has run (mobile: %s)",
+  (mobile) => {
+    const mobileTarget = document.body.appendChild(document.createElement("div"));
+    const connectedAtCleanup: boolean[] = [];
+    function Leaving() {
+      const ref = useRef<HTMLSpanElement>(null);
+      useLayoutEffect(() => {
+        const element = ref.current;
+        return () => void connectedAtCleanup.push(element?.isConnected ?? false);
+      }, []);
+      return <span ref={ref} />;
+    }
+    const { unmount } = render(
+      <ResponsiveViewerSlot mobile={mobile} mobileTarget={mobileTarget}>
+        <Leaving />
+      </ResponsiveViewerSlot>,
+    );
+
+    unmount();
+
+    // A space's frame moves to the frame cache from there; off the page it would be lost.
+    expect(connectedAtCleanup).toEqual([true]);
+    expect(mobileTarget).toBeEmptyDOMElement();
+    mobileTarget.remove();
+  },
+);
 
 it("attaches an initially mobile viewer when its target becomes available", () => {
   const { rerender } = render(

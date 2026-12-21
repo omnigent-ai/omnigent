@@ -683,8 +683,14 @@ already uploaded or registered an agent. The response is the full
     immediately with `host_id` / `workspace` null, and they appear
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
-    reports the launch failure as 503 if it failed) instead of
-    failing with "no runner bound". 400 when the server has no
+    reports a settled launch failure as 409 `managed_launch_failed`,
+    including its recorded cause) instead of
+    failing with "no runner bound". A message that waits out a launch
+    still running (at create, or when a stopped sandbox is woken) gets
+    503 `sandbox_starting` if it sent
+    `x-omnigent-hold-when-host-offline: on`, otherwise 503
+    `runner_unavailable`. Neither case records the message, so it can
+    be sent again. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.
@@ -1131,9 +1137,18 @@ Request body matches `SessionEventInput`:
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
                                   spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
-                                  on the session snapshot as `total_cost_usd`
-                                  (`null` when unpriced). With
+                                  omitted when unpriced. A context-only report
+                                  publishes the event without cost fields. A
+                                  cost report that lands while its spawn tree's
+                                  roll-up runs, or within about a second (longer
+                                  for large trees) after one, publishes only its
+                                  context fields at once, or nothing if it has
+                                  none; the tree's next roll-up publishes the
+                                  cost, and a failed deferred roll-up is logged
+                                  and dropped. Clients keep their cached cost
+                                  while the fields are absent. The priced total is
+                                  also seeded on the session snapshot as
+                                  `total_cost_usd` (`null` when unpriced). With
                                   `OMNIGENT_HIDE_COST=1` both omit the cost and
                                   carry `cost_hidden: true`, so clients clear a
                                   cached cost.
@@ -1306,6 +1321,18 @@ Request body matches `SessionForkRequest`:
     its transcript from the truncated items instead of resuming the
     source's full native transcript. When null or omitted, the full
     history is copied.
+
+  side_chat (boolean, default false)
+    Creates the fork as a side chat: hidden from the session list,
+    listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
+    only for the owner of the source's root session (403 otherwise).
+    The fork records the source response it branched from in the
+    `omnigent.side_chat.source_response_id` label only when
+    `up_to_response_id` is given (a side chat from that response, copying
+    history only up to it). The list endpoint returns it as
+    `source_response_id` on each entry (null when the side chat was not
+    started from a response), so clients can link a response to its side
+    chats. Only the owner gets any entries.
 
   host_type (string, "external" | "managed", default "external")
     How the fork's host is obtained. `"external"` (the default, and
