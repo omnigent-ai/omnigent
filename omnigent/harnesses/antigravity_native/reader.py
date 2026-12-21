@@ -77,6 +77,8 @@ from omnigent.harnesses.antigravity_native.bridge import (
     agy_conversation_db,
     is_placeholder_conversation_id,
     read_bridge_state,
+    read_confirmed_agy_interrupt,
+    read_pending_agy_interrupt,
     read_tmux_info,
     record_completed_agy_turn,
     update_conversation_id,
@@ -102,10 +104,13 @@ from omnigent.harnesses.antigravity_native.steps import (
     OutboundEvent,
     PendingInteraction,
     _execution_discriminator,
+    _is_cancelled_planner_error,
+    _is_tool_step,
     _step_index,
     _tool_call_block,
     _tool_call_id,
     _trajectory_id,
+    _user_message_event,
     map_step_to_events,
     output_reasoning_delta_event,
     output_text_delta_event,
@@ -197,6 +202,7 @@ _STATUS_IDLE = "idle"
 # while working AND for the whole time a permission gate is parked (75s observed),
 # so IDLE never means "waiting for the human".
 _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
+_CASCADE_RUN_STATUS_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
 # Consecutive idle observations required before the backstop closes a turn. One
 # reading can catch the gap between delivering a turn and agy starting it.
 _QUIESCENT_TICKS_TO_CLOSE = 2
@@ -238,7 +244,8 @@ _STATUS_GENERATING = "CORTEX_STEP_STATUS_GENERATING"
 # early would dedup and drop the eventual DONE output.
 _STATUS_DONE = "CORTEX_STEP_STATUS_DONE"
 _STATUS_ERROR = "CORTEX_STEP_STATUS_ERROR"
-_TERMINAL_STATUSES = frozenset({_STATUS_DONE, _STATUS_ERROR})
+_STATUS_CANCELED = "CORTEX_STEP_STATUS_CANCELED"
+_TERMINAL_STATUSES = frozenset({_STATUS_DONE, _STATUS_ERROR, _STATUS_CANCELED})
 
 # Dedup key for a step within a run. ``step_index`` is ``None`` for USER_INPUT
 # (no trajectory slot) and proto-omitted (treated as ``None`` here) for step 0;
@@ -664,6 +671,25 @@ def _typed_root_cascade(summaries: dict[str, object]) -> str | None:
     return best_id
 
 
+def _running_root_cascade_id(summaries: dict[str, object]) -> str | None:
+    """Return the most recently active root cascade agy currently reports running."""
+    selected_id: str | None = None
+    selected_activity: datetime | None = None
+    for cascade_id, summary in summaries.items():
+        if not cascade_id.strip() or not isinstance(summary, dict):
+            continue
+        if not _is_root_cascade(cascade_id, summary):
+            continue
+        if summary.get("status") != _CASCADE_RUN_STATUS_RUNNING:
+            continue
+        activity = _summary_activity(summary)
+        if selected_id is None or (
+            activity is not None and (selected_activity is None or activity > selected_activity)
+        ):
+            selected_id, selected_activity = cascade_id, activity
+    return selected_id
+
+
 def _is_cascade_uuid(cascade_id: str) -> bool:
     """Return whether *cascade_id* parses as a UUID (agy mints UUIDs for cascades)."""
     try:
@@ -806,7 +832,7 @@ def _is_turn_close_step(step: dict[str, object], *, close_on_reply: bool = True)
     return step.get("status") == _STATUS_ERROR
 
 
-def _status_event(status: str) -> OutboundEvent:
+def _status_event(status: str, *, cancelled: bool = False) -> OutboundEvent:
     """
     Build an ``external_session_status`` edge.
 
@@ -820,7 +846,7 @@ def _status_event(status: str) -> OutboundEvent:
     """
     return OutboundEvent(
         event_type="external_session_status",
-        data={"status": status},
+        data={"status": status, **({"turn_outcome": "cancelled"} if cancelled else {})},
         step_index=0,
     )
 
@@ -856,25 +882,21 @@ async def _post_event(
 
 
 def _resolve_cascade_id(bridge_dir: Path) -> str | None:
-    """
-    Return agy's real cascade id from bridge state, or ``None`` if not ready.
-
-    The launcher seeds bridge state's ``conversation_id`` with an ``agy_conv_*``
-    placeholder until the forwarder/executor discovers and persists agy's real
-    UUID; a placeholder means "not ready yet" (it never names a live cascade), so
-    it is rejected here. agy uses one UUID for both the conversation and the
-    cascade, so the resolved conversation id IS the cascade id.
-
-    :param bridge_dir: Native Antigravity bridge directory.
-    :returns: The real cascade id, or ``None`` when bridge state is missing or
-        still holds the placeholder.
-    """
+    """Return agy's current root cascade id, or ``None`` while state is a placeholder."""
     state = read_bridge_state(bridge_dir)
-    if state is None:
+    if state is None or is_placeholder_conversation_id(state.conversation_id):
         return None
-    if is_placeholder_conversation_id(state.conversation_id):
-        return None
-    return state.conversation_id
+    port = _resolve_rpc_port(state.conversation_id)
+    if port is None:
+        return state.conversation_id
+    try:
+        body = get_all_cascade_trajectories(port)
+    except (httpx.HTTPError, ValueError):
+        return state.conversation_id
+    summaries = body.get("trajectorySummaries") if isinstance(body, dict) else None
+    if not isinstance(summaries, dict):
+        return state.conversation_id
+    return _running_root_cascade_id(summaries) or state.conversation_id
 
 
 def _resolve_rpc_port(cascade_id: str) -> int | None:
@@ -1267,6 +1289,7 @@ async def supervise_reader(
         port=port,
         active_turn_cascade_id=cascade_id,
         turn_completion_recorder=_record_turn_completion,
+        bridge_dir=bridge_dir,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1304,8 +1327,23 @@ async def supervise_reader(
         # and Omnigent still believes a turn is open — i.e. the close was missed.
         # Reconciliation rather than edge detection, so a missed/unknown/reordered
         # step costs one detector interval instead of stranding the session.
-        if not state.turn_active:
+        if not state.turn_active or state.interrupt_resolution_in_progress:
             return
+        completion_cascade_id = state.active_turn_cascade_id or cascade_id
+        user_input_at = state.active_turn_input_at or await asyncio.to_thread(
+            _cascade_last_user_input_time, port, completion_cascade_id
+        )
+        pending = await asyncio.to_thread(read_pending_agy_interrupt, bridge_dir)
+        if pending is not None and pending[:2] == (completion_cascade_id, user_input_at):
+            expires = _parse_activity_timestamp(pending[3])
+            if expires is not None and datetime.now(UTC) < expires:
+                return
+        confirmed = await asyncio.to_thread(read_confirmed_agy_interrupt, bridge_dir)
+        cancelled = state.cancelled_tool_for_turn or (
+            not state.planner_seen_for_turn
+            and confirmed is not None
+            and confirmed[:2] == (completion_cascade_id, user_input_at)
+        )
         state.turn_active = False
         _logger.info(
             "agy reader closing a turn agy reports finished but Omnigent still had "
@@ -1313,17 +1351,19 @@ async def supervise_reader(
             session_id,
             cascade_id,
         )
-        await _post_event(client, session_id, _status_event(_STATUS_IDLE))
-        completion_cascade_id = state.active_turn_cascade_id or cascade_id
-        user_input_at = state.active_turn_input_at or await asyncio.to_thread(
-            _cascade_last_user_input_time, port, completion_cascade_id
-        )
-        if user_input_at is not None and state.turn_completion_recorder is not None:
+        await _post_event(client, session_id, _status_event(_STATUS_IDLE, cancelled=cancelled))
+        if (
+            not cancelled
+            and user_input_at is not None
+            and state.turn_completion_recorder is not None
+        ):
             await asyncio.to_thread(
                 state.turn_completion_recorder, completion_cascade_id, user_input_at
             )
         state.active_turn_cascade_id = None
         state.active_turn_input_at = None
+        state.planner_seen_for_turn = False
+        state.cancelled_tool_for_turn = False
 
     def _body_should_stop() -> bool:
         # The reader body stops either on the caller's stop OR once a rotation was
@@ -1527,6 +1567,7 @@ class _ReaderState:
     :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
     :param active_turn_input_at: Its ``lastUserInputTime`` for completion correlation.
     :param turn_completion_recorder: Callback that records a cleanly completed root turn.
+    :param bridge_dir: Bridge directory used to correlate a confirmed interrupt with a turn.
     """
 
     seen: set[_StepKey]
@@ -1538,6 +1579,10 @@ class _ReaderState:
     active_turn_cascade_id: str | None = None
     active_turn_input_at: str | None = None
     turn_completion_recorder: Callable[[str, str], None] | None = None
+    bridge_dir: Path | None = None
+    planner_seen_for_turn: bool = False
+    cancelled_tool_for_turn: bool = False
+    interrupt_resolution_in_progress: bool = False
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1725,6 +1770,25 @@ def _frame_steps(frame: dict[str, object]) -> list[dict[str, object]]:
     return [step for step in steps if isinstance(step, dict)]
 
 
+async def _needs_standalone_cancel_marker(cascade_id: str, state: _ReaderState) -> bool:
+    """Let the runner own its confirmed stop marker; render TUI-only cancels here."""
+    if state.bridge_dir is None or state.active_turn_input_at is None:
+        return True
+    turn = (cascade_id, state.active_turn_input_at)
+    pending = await asyncio.to_thread(read_pending_agy_interrupt, state.bridge_dir)
+    if pending is not None and pending[:2] == turn:
+        expires = _parse_activity_timestamp(pending[3])
+        while expires is not None and datetime.now(UTC) < expires:
+            confirmed = await asyncio.to_thread(read_confirmed_agy_interrupt, state.bridge_dir)
+            if confirmed is not None and confirmed[:2] == turn and confirmed[2] == pending[2]:
+                return False
+            if await asyncio.to_thread(read_pending_agy_interrupt, state.bridge_dir) != pending:
+                break
+            await asyncio.sleep(0.05)
+    confirmed = await asyncio.to_thread(read_confirmed_agy_interrupt, state.bridge_dir)
+    return confirmed is None or confirmed[:2] != turn
+
+
 async def _process_committed_step(
     step: dict[str, object],
     *,
@@ -1764,7 +1828,9 @@ async def _process_committed_step(
     key = _step_key(step)
     if key not in state.seen:
         was_turn_active = state.turn_active
-        if _is_user_turn_step(step) and not was_turn_active:
+        if _is_user_turn_step(step):
+            state.planner_seen_for_turn = False
+            state.cancelled_tool_for_turn = False
             state.active_turn_cascade_id = cascade_id
             state.active_turn_input_at = await asyncio.to_thread(
                 _cascade_last_user_input_time, state.port, cascade_id
@@ -1776,22 +1842,38 @@ async def _process_committed_step(
         # through this same function: closing in only one path leaves every
         # poll-committed step permanently in-flight, and the server then
         # replays it to each later subscriber as a stale duplicate.
-        await _close_planner_delta_stream(
-            step,
-            client=client,
-            session_id=session_id,
-            cascade_id=cascade_id,
-            prefixes=state.prefixes,
-            delta_chunks=state.delta_chunks,
-        )
-        state.turn_active = await _emit_step(
-            step,
-            client=client,
-            session_id=session_id,
-            cascade_id=cascade_id,
-            turn_active=state.turn_active,
-            close_on_reply=close_on_reply,
-        )
+        interrupted = _is_cancelled_planner_error(step)
+        if state.turn_active and step.get("type") == _TYPE_PLANNER_RESPONSE:
+            state.planner_seen_for_turn = True
+        if state.turn_active and _is_tool_step(step) and step.get("status") == _STATUS_CANCELED:
+            state.cancelled_tool_for_turn = True
+        if interrupted:
+            state.interrupt_resolution_in_progress = True
+        try:
+            standalone_cancel = interrupted and await _needs_standalone_cancel_marker(
+                cascade_id, state
+            )
+            await _close_planner_delta_stream(
+                step,
+                client=client,
+                session_id=session_id,
+                cascade_id=cascade_id,
+                prefixes=state.prefixes,
+                delta_chunks=state.delta_chunks,
+            )
+            state.turn_active = await _emit_step(
+                step,
+                client=client,
+                session_id=session_id,
+                cascade_id=cascade_id,
+                turn_active=state.turn_active,
+                close_on_reply=close_on_reply,
+                interrupted=interrupted,
+                standalone_cancel=standalone_cancel,
+            )
+        finally:
+            if interrupted:
+                state.interrupt_resolution_in_progress = False
         if was_turn_active and not state.turn_active:
             completion_cascade_id = state.active_turn_cascade_id or cascade_id
             user_input_at = state.active_turn_input_at
@@ -1809,6 +1891,8 @@ async def _process_committed_step(
                 )
             state.active_turn_cascade_id = None
             state.active_turn_input_at = None
+            state.planner_seen_for_turn = False
+            state.cancelled_tool_for_turn = False
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -2264,6 +2348,8 @@ async def _process_stream_step(
     :returns: None.
     """
     if _is_generating_planner(step):
+        if state.turn_active:
+            state.planner_seen_for_turn = True
         # Reasoning precedes the response (§10.2), so emit its delta first.
         await _emit_partial_reasoning_delta(
             step,
@@ -2588,6 +2674,8 @@ async def _emit_step(
     cascade_id: str,
     turn_active: bool,
     close_on_reply: bool = True,
+    interrupted: bool = False,
+    standalone_cancel: bool = False,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2603,13 +2691,17 @@ async def _emit_step(
     :param cascade_id: agy cascade id (namespaces response/call ids).
     :param turn_active: Whether a turn is currently considered open on entry.
     :param close_on_reply: Whether a text reply can close the turn without a status check.
+    :param interrupted: Whether agy explicitly reported a user cancellation.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
         turn_active = True
         await _post_event(client, session_id, _status_event(_STATUS_RUNNING))
 
-    for event in map_step_to_events(step, conversation_id=cascade_id):
+    events = map_step_to_events(step, conversation_id=cascade_id)
+    if standalone_cancel:
+        events.append(_user_message_event(text="[Request interrupted by user]"))
+    for event in events:
         # The server deduplicates replayed items across reader/process restarts.
         # Include item type so a tool call and its result remain separate items.
         identity = json.dumps([cascade_id, _step_key(step), event.data["item_type"]])
@@ -2622,8 +2714,10 @@ async def _emit_step(
         # safety-policy / rate-limit / provider-overload error must surface as a
         # failed turn (alongside the error item the mapper now emits), not a
         # silent empty success that looks identical to a normal reply (#6).
-        close_status = _STATUS_FAILED if _step_is_error_planner(step) else _STATUS_IDLE
-        await _post_event(client, session_id, _status_event(close_status))
+        close_status = (
+            _STATUS_FAILED if _step_is_error_planner(step) and not interrupted else _STATUS_IDLE
+        )
+        await _post_event(client, session_id, _status_event(close_status, cancelled=interrupted))
 
     return turn_active
 

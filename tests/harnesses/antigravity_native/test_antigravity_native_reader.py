@@ -52,6 +52,7 @@ import copy
 import json
 import logging
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -3332,6 +3333,237 @@ async def test_clean_turn_close_records_reader_completion(
     assert bridge.read_completed_agy_turn(bridge_dir) == (_CASCADE_ID, user_input_at)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [True, False])
+@pytest.mark.parametrize(
+    ("short_error", "full_error", "cancelled"),
+    [
+        ("context canceled by user", None, True),
+        ("permission denied", "The tool was denied", False),
+        ("stream disconnected", None, False),
+        ("context canceled by user unexpectedly", None, False),
+    ],
+)
+async def test_planner_error_is_suppressed_only_for_its_confirmed_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    marker: bool,
+    short_error: str,
+    full_error: str | None,
+    cancelled: bool,
+) -> None:
+    """The explicit agy error shape is authoritative, regardless of stop markers."""
+    bridge_dir = _bridge_dir(tmp_path)
+    input_at = "2026-06-01T12:00:01Z"
+    if marker:
+        assert bridge.record_confirmed_agy_interrupt(
+            bridge_dir,
+            cascade_id=_CASCADE_ID,
+            last_user_input_time=input_at,
+            interrupted_at="2026-06-01T12:00:04Z",
+        )
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {
+                _CASCADE_ID: {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "lastUserInputTime": input_at,
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                }
+            }
+        },
+    )
+    error_step = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_ERROR",
+        "metadata": {
+            "completedAt": "2026-06-01T12:00:03Z",
+            "executionId": "execution-1",
+            "sourceTrajectoryStepInfo": {"trajectoryId": _CASCADE_ID, "stepIndex": 2},
+        },
+        "error": {"shortError": short_error, "errorCode": 2},
+        "plannerResponse": {
+            "thinking": "",
+            "messageId": "message-1",
+            "thinkingDuration": "0s",
+            "stopReason": "STOP_REASON_CLIENT_STREAM_ERROR",
+        },
+    }
+    if full_error is not None:
+        error_step["error"]["fullError"] = full_error
+    sink = _PostSink()
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=_FrameScript([_frame([_load("user_input")]), _frame([error_step])]),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert sink.statuses() == ["running", "idle" if cancelled else "failed"]
+    status_events = [data for kind, data in sink.posts if kind == "external_session_status"]
+    assert status_events[-1].get("turn_outcome") == ("cancelled" if cancelled else None)
+    assert any("[Request interrupted by user]" in str(data) for _, data in sink.posts) is (
+        cancelled and not marker
+    )
+    assert (
+        any(
+            "status ERROR" in str(data.get("item_data"))
+            for kind, data in sink.posts
+            if kind == "external_conversation_item"
+        )
+        is not cancelled
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_pending_stop_does_not_duplicate_standalone_cancel_marker(
+    tmp_path: Path, confirmed: bool
+) -> None:
+    now = datetime.now(UTC)
+    input_at = (now - timedelta(seconds=10)).isoformat()
+    requested_at = (now - timedelta(seconds=1)).isoformat()
+    assert bridge.record_pending_agy_interrupt(
+        tmp_path,
+        cascade_id=_CASCADE_ID,
+        last_user_input_time=input_at,
+        interrupted_at=requested_at,
+        expires_at=(now + timedelta(seconds=2)).isoformat(),
+    )
+    state = reader._ReaderState(
+        seen=set(),
+        interacted=set(),
+        bridge_dir=tmp_path,
+        active_turn_input_at=input_at,
+    )
+    result = asyncio.create_task(reader._needs_standalone_cancel_marker(_CASCADE_ID, state))
+    await asyncio.sleep(0.1)
+    assert not result.done()
+    if confirmed:
+        assert bridge.record_confirmed_agy_interrupt(
+            tmp_path,
+            cascade_id=_CASCADE_ID,
+            last_user_input_time=input_at,
+            interrupted_at=requested_at,
+        )
+    bridge.clear_pending_agy_interrupt(tmp_path)
+    assert await asyncio.wait_for(result, 1) is not confirmed
+
+
+@pytest.mark.asyncio
+async def test_cancelled_planner_blocks_idle_backstop_until_status_is_emitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reached, release = asyncio.Event(), asyncio.Event()
+    state = reader._ReaderState(seen=set(), interacted=set(), turn_active=True)
+    step = _load("stream_planner_text_done")
+    step["status"] = "CORTEX_STEP_STATUS_ERROR"
+    step["error"] = {"shortError": "context canceled by user", "errorCode": 2}
+
+    async def marker(_cascade_id: str, _state: Any) -> bool:
+        assert state.interrupt_resolution_in_progress
+        return False
+
+    async def emit(_step: Any, **_kwargs: Any) -> bool:
+        assert state.interrupt_resolution_in_progress
+        reached.set()
+        await release.wait()
+        return False
+
+    async def pending(_cascade: str, _port: int, _interaction: PendingInteraction) -> None:
+        return None
+
+    monkeypatch.setattr(reader, "_needs_standalone_cancel_marker", marker)
+    monkeypatch.setattr(reader, "_emit_step", emit)
+    task = asyncio.create_task(
+        reader._process_committed_step(
+            step,
+            client=cast(httpx.AsyncClient, object()),
+            session_id=_SESSION_ID,
+            cascade_id=_CASCADE_ID,
+            state=state,
+            on_pending_interaction=pending,
+        )
+    )
+    await asyncio.wait_for(reached.wait(), timeout=1)
+    assert state.interrupt_resolution_in_progress
+    release.set()
+    await asyncio.wait_for(task, timeout=1)
+    assert not state.interrupt_resolution_in_progress
+    assert not state.turn_active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled_tool", [True, False])
+async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    cancelled_tool: bool,
+) -> None:
+    """A stopped turn with no terminal planner closes with a cancelled outcome."""
+    bridge_dir = _bridge_dir(tmp_path)
+    input_at = "2026-06-01T12:00:01Z"
+    if not cancelled_tool:
+        assert bridge.record_confirmed_agy_interrupt(
+            bridge_dir,
+            cascade_id=_CASCADE_ID,
+            last_user_input_time=input_at,
+            interrupted_at="2026-06-01T12:00:04Z",
+        )
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {
+                _CASCADE_ID: {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastUserInputTime": input_at,
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                }
+            }
+        },
+    )
+    sink = _PostSink()
+    opened = asyncio.Event()
+    ended = asyncio.Event()
+
+    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+        yield _frame([_load("user_input")])
+        if cancelled_tool:
+            step = _running_run_command()
+            step["status"] = "CORTEX_STEP_STATUS_CANCELED"
+            step["error"] = None
+            yield _frame([step])
+        opened.set()
+        await ended.wait()
+
+    async def watch(**kwargs: Any) -> None:
+        await opened.wait()
+        await kwargs["on_quiescent"]()
+        ended.set()
+
+    monkeypatch.setattr(reader, "_watch_for_rotation", watch)
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=stream,
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert sink.statuses() == ["running", "idle"]
+    status_events = [data for kind, data in sink.posts if kind == "external_session_status"]
+    assert status_events[-1]["turn_outcome"] == "cancelled"
+    assert not any("status ERROR" in str(data) for _, data in sink.posts)
+    if cancelled_tool:
+        assert any("Cancelled" in str(data) for _, data in sink.posts)
+
+
 def test_turn_close_false_for_streamed_planner_that_dispatched_a_tool() -> None:
     """
     REGRESSION: a STREAMED tool dispatch must not fire the IDLE edge.
@@ -3771,6 +4003,54 @@ def test_typed_root_cascade_picks_newest_user_input_root() -> None:
         _OTHER_CASCADE: _summary(last_user_input_time="2026-06-23T17:50:29.232919Z"),
     }
     assert reader._typed_root_cascade(summaries) == _OTHER_CASCADE
+
+
+def test_running_root_cascade_selects_the_active_root_not_its_child() -> None:
+    """Only a RUNNING root is a cancellation target; child work is not a turn stop."""
+    summaries = {
+        _BOUND_CASCADE: {
+            **_summary(last_user_input_time="2026-06-23T17:34:54.152668Z"),
+            "status": "CASCADE_RUN_STATUS_IDLE",
+        },
+        _OTHER_CASCADE: {
+            **_summary(last_user_input_time="2026-06-23T17:50:29.232919Z"),
+            "status": "CASCADE_RUN_STATUS_RUNNING",
+        },
+        "d44e1272-887b-4337-9ed9-d50d67516155": {
+            **_child_summary(parent_cascade_id=_OTHER_CASCADE),
+            "status": "CASCADE_RUN_STATUS_RUNNING",
+        },
+    }
+
+    assert reader._running_root_cascade_id(summaries) == _OTHER_CASCADE
+
+
+def test_resolve_cascade_id_uses_the_running_root_after_conversation_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bridge conversation state may lag the root cascade agy is currently running."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "state.json").write_text(
+        json.dumps({"session_id": _SESSION_ID, "conversation_id": _BOUND_CASCADE}),
+        encoding="utf-8",
+    )
+    summaries = {
+        _BOUND_CASCADE: {
+            **_summary(last_user_input_time="2026-06-23T17:34:54.152668Z"),
+            "status": "CASCADE_RUN_STATUS_IDLE",
+        },
+        _OTHER_CASCADE: {
+            **_summary(last_user_input_time="2026-06-23T17:50:29.232919Z"),
+            "status": "CASCADE_RUN_STATUS_RUNNING",
+        },
+    }
+    monkeypatch.setattr(reader, "_resolve_rpc_port", lambda conversation_id: _PORT)
+    monkeypatch.setattr(
+        reader, "get_all_cascade_trajectories", lambda port: {"trajectorySummaries": summaries}
+    )
+
+    assert reader._resolve_cascade_id(bridge_dir) == _OTHER_CASCADE
 
 
 def test_typed_root_cascade_ignores_never_typed_cascades() -> None:

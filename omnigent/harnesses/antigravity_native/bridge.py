@@ -39,6 +39,8 @@ ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_REQU
 
 _STATE_FILE = "state.json"
 _TURN_COMPLETION_FILE = "turn_completion.json"
+_INTERRUPT_CONFIRMATION_FILE = "interrupt_confirmation.json"
+_INTERRUPT_PENDING_FILE = "interrupt_pending.json"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
 # the tmux/TUI section at the end of this module). Written by the runner after
@@ -1615,6 +1617,8 @@ def clear_bridge_state(bridge_dir: Path) -> None:
         for runtime_file in (
             _STATE_FILE,
             _TURN_COMPLETION_FILE,
+            _INTERRUPT_CONFIRMATION_FILE,
+            _INTERRUPT_PENDING_FILE,
             _TMUX_FILE,
             _TRUST_PENDING_FILE,
             _LAUNCH_ID_FILE,
@@ -1678,7 +1682,9 @@ def record_completed_agy_turn(
                 {"cascade_id": cascade_id, "last_user_input_time": last_user_input_time},
             )
         except OSError:
-            _logger.warning("Could not record agy turn completion for %s", bridge_dir, exc_info=True)
+            _logger.warning(
+                "Could not record agy turn completion for %s", bridge_dir, exc_info=True
+            )
 
 
 def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
@@ -1697,6 +1703,102 @@ def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
     if not isinstance(last_user_input_time, str) or not last_user_input_time:
         return None
     return cascade_id, last_user_input_time
+
+
+def record_confirmed_agy_interrupt(
+    bridge_dir: Path,
+    *,
+    cascade_id: str,
+    last_user_input_time: str,
+    interrupted_at: str,
+) -> bool:
+    """Record the cascade and request time only after its RPC stop is confirmed."""
+    if not cascade_id or not last_user_input_time or not interrupted_at:
+        return False
+    with _STATE_UPDATE_LOCK:
+        try:
+            _write_private_json(
+                bridge_dir / _INTERRUPT_CONFIRMATION_FILE,
+                {
+                    "cascade_id": cascade_id,
+                    "last_user_input_time": last_user_input_time,
+                    "interrupted_at": interrupted_at,
+                },
+            )
+        except OSError:
+            _logger.warning(
+                "Could not record agy interrupt confirmation for %s", bridge_dir, exc_info=True
+            )
+            return False
+    return True
+
+
+def record_pending_agy_interrupt(
+    bridge_dir: Path,
+    *,
+    cascade_id: str,
+    last_user_input_time: str,
+    interrupted_at: str,
+    expires_at: str,
+) -> bool:
+    """Let the reader defer a planner error while this cancellation is confirmed."""
+    try:
+        _write_private_json(
+            bridge_dir / _INTERRUPT_PENDING_FILE,
+            {
+                "cascade_id": cascade_id,
+                "last_user_input_time": last_user_input_time,
+                "interrupted_at": interrupted_at,
+                "expires_at": expires_at,
+            },
+        )
+    except OSError:
+        _logger.warning("Could not record pending agy interrupt for %s", bridge_dir, exc_info=True)
+        return False
+    return True
+
+
+def read_pending_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str, str] | None:
+    """Return the pending cancellation and its expiration, if readable."""
+    try:
+        data = _read_owned_json_object(bridge_dir / _INTERRUPT_PENDING_FILE)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    values = tuple(
+        data.get(key)
+        for key in ("cascade_id", "last_user_input_time", "interrupted_at", "expires_at")
+    )
+    if len(values) != 4 or any(not isinstance(value, str) or not value for value in values):
+        return None
+    return cast("tuple[str, str, str, str]", values)
+
+
+def clear_pending_agy_interrupt(bridge_dir: Path) -> None:
+    """Finish a pending cancellation after its result has been recorded."""
+    with contextlib.suppress(FileNotFoundError):
+        (bridge_dir / _INTERRUPT_PENDING_FILE).unlink()
+
+
+def read_confirmed_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str] | None:
+    """Read the confirmed cascade id, input time, and interrupt request time."""
+    try:
+        data = _read_owned_json_object(bridge_dir / _INTERRUPT_CONFIRMATION_FILE)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    cascade_id = data.get("cascade_id")
+    last_user_input_time = data.get("last_user_input_time")
+    interrupted_at = data.get("interrupted_at")
+    if not isinstance(cascade_id, str) or not cascade_id:
+        return None
+    if not isinstance(last_user_input_time, str) or not last_user_input_time:
+        return None
+    if not isinstance(interrupted_at, str) or not interrupted_at:
+        return None
+    return cascade_id, last_user_input_time, interrupted_at
 
 
 def update_conversation_id(
@@ -1851,9 +1953,6 @@ _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
 _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
-# A menu choice row Escape would answer: numbered (``> 1. Yes``), or one of agy's approval
-# answers, which start "Yes, " or "No, " (``No, reject this change``).
-_AGY_CANCEL_KEY_MENU_CHOICE_RE = re.compile(r"^(?:>\s*)?(?:\d+\.\s|(?:Yes|No)(?:,|$))")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -1911,10 +2010,6 @@ _AGY_PLUGIN_SUBCOMMANDS = frozenset(
 )
 # ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
 _AGY_SIDE_QUESTION_COMMAND = "btw"
-# The key agy's running footer offers to stop the turn (``esc to cancel``).
-_AGY_CANCEL_KEY = "Escape"
-# How long a cancel key is given to bring back agy's idle footer.
-_INTERRUPT_VERIFY_TIMEOUT_S = 2.0
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -2754,26 +2849,6 @@ def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
     *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
     """
     return _agy_composer_ready(pane, pasted=pasted) and _agy_input_box_rows(pane) is not None
-
-
-def _agy_cancel_key_reaches_composer(pane: str) -> bool:
-    """Return whether Escape would land in agy's input box, not in a menu it would answer.
-
-    agy's input box must show with no menu in or under it (:func:`_agy_composer_ready`).
-    Escape would also answer an approval whose choices are unnumbered, so a choice row in
-    or under the prompt box, or from an unboxed prompt row down, means a menu is up. Draft
-    rows, and activity, task or status rows under the box, are fine.
-    """
-    if not _agy_composer_ready(pane):
-        return False
-    lines = pane.splitlines()
-    box = _agy_prompt_box_bounds(lines)
-    if box is not None:
-        rows = lines[box[0] + 1 :]
-    else:
-        prompt_rows = _agy_unframed_prompt_rows(lines)
-        rows = lines[prompt_rows[-1] :] if prompt_rows else []
-    return not any(_AGY_CANCEL_KEY_MENU_CHOICE_RE.match(row.strip()) for row in rows)
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -3713,57 +3788,24 @@ def send_interaction_keys_via_tui(
 def interrupt_turn_via_tui(
     bridge_dir: Path,
     *,
-    timeout_s: float = _INTERRUPT_VERIFY_TIMEOUT_S,
+    timeout_s: float = 2.0,
     should_send: Callable[[], bool] | None = None,
-) -> bool | None:
-    """
-    Stop agy's running turn with its cancel key, and wait until agy shows it stopped.
+    interrupted_at: str | None = None,
+    deadline: float | None = None,
+) -> bool:
+    """Cancel the bridge's running cascade over RPC, never through terminal keys."""
+    from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
 
-    The key is typed only into a running turn whose input box sits right on agy's
-    running footer, and never into agy's trust menu or a pane that could not be read.
-    A menu such as a tool approval gets no key: the interaction bridge answers it, and
-    agy's turn stays parked on it meanwhile.
-
-    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
-    :param timeout_s: How long agy has to show its idle footer after the key.
-    :param should_send: Asked right before the key, after the blocking pane read;
-        ``False`` (a newer turn owns agy now) types nothing and returns ``None``.
-    :returns: ``None`` when no agy terminal is running or *should_send* declines;
-        ``True`` once agy shows no running turn, whether it stopped or was already idle;
-        ``False`` when its turn still runs after *timeout_s*, or a menu is up instead of
-        agy's composer.
-    :raises RuntimeError: When the pane cannot be read, agy's trust menu is up, or
-        the key cannot be sent.
-    """
-    info = read_tmux_info(bridge_dir)
-    if info is None or not _session_alive(info["socket_path"], info["tmux_target"]):
-        return None
-    socket_path = info["socket_path"]
-    tmux_target = info["tmux_target"]
-    # Not _pane_before_typing: a menu over agy's input box means not stopped, not an error.
-    pane = _capture_pane(socket_path, tmux_target)
-    if pane is None:
-        raise RuntimeError(_UNREADABLE_BEFORE_TYPING)
-    _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
-    if not _agy_turn_running(pane):
-        return _agy_composer_ready(pane)
-    if not _agy_cancel_key_reaches_composer(pane):
-        # A tool approval drawn above agy's running footer would take Escape as its answer.
-        return False
-    if should_send is not None and not should_send():
-        return None
-    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_CANCEL_KEY)
-    deadline = time.monotonic() + timeout_s
-    while True:
-        pane = _capture_pane(socket_path, tmux_target)
-        if pane is not None and not _agy_turn_running(pane):
-            return True
-        if time.monotonic() >= deadline:
-            _logger.warning(
-                "agy still showed a running turn %.1fs after its cancel key", timeout_s
-            )
-            return False
-        time.sleep(_TMUX_POLL_INTERVAL_S)
+    return (
+        stop_running_agy_turn(
+            bridge_dir,
+            deadline=deadline if deadline is not None else time.monotonic() + max(0.0, timeout_s),
+            wait_for_running=True,
+            interrupted_at=interrupted_at,
+            should_cancel=should_send,
+        )
+        is not None
+    )
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
