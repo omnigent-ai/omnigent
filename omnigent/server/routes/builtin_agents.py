@@ -35,6 +35,7 @@ from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.native.native_coding_agents import SDK_CODING_AGENT_NAMES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -515,7 +516,9 @@ def create_builtin_agents_router(
                         _to_agent_object(a, agent_cache)
                         for a in page.data
                         # The proactive agent runs only from its hidden tasks.
-                        if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
+                        if a.name not in suppressed
+                        and a.name not in SDK_CODING_AGENT_NAMES
+                        and a.id not in PROACTIVE_AGENT_IDS
                     ]
                 ),
                 first_id=page.first_id,

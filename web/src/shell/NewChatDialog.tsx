@@ -334,10 +334,9 @@ import {
   isNativeCodingAgent,
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
-  isSdkCodingAgent,
   nativeCodingAgentForAvailableAgent,
   nativeWrapperLabelsForAgent,
-  sdkCodingAgentFor,
+  sdkCodingAgentIdFor,
 } from "@/lib/nativeCodingAgents";
 import { useCodingAgentMode } from "@/lib/codingAgentModeApi";
 import {
@@ -2810,10 +2809,12 @@ function NewChatLandingContent({
   // user's own agents stay under "Agents" even on a native harness, so one never
   // passes for a harness row (or for the Claude Code wrapper Smart Routing binds).
   const { harnesses: harnessEntries, agents: agentEntries } = useMemo(
-    () => partitionPickerEntries(agentList.filter((agent) => !isSdkCodingAgent(agent))),
+    () => partitionPickerEntries(agentList),
     [agentList],
   );
-  const { data: codingAgentMode } = useCodingAgentMode();
+  const { data: codingAgentMode } = useCodingAgentMode(
+    info !== "loading" && info.coding_agent_mode === true,
+  );
 
   // "Create custom agent" dialog state and pending bundle. When the user
   // creates a custom agent via the dialog, the bundle input is stored
@@ -7059,9 +7060,9 @@ function NewChatLandingContent({
       const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
       const sdkCodingAgent =
         codingAgentMode === "sdk" && !smartRoutingHarnessSelected && !siblingSource
-          ? sdkCodingAgentFor(agent, agents ?? [])
+          ? sdkCodingAgentIdFor(agent)
           : undefined;
-      const createAgentId = sdkCodingAgent?.id ?? effectiveAgentId;
+      const createAgentId = sdkCodingAgent ?? effectiveAgentId;
       const nativeLabels = sdkCodingAgent ? null : nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
       const agentSupportsApprovalMode =

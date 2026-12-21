@@ -424,27 +424,17 @@ export function nativeCodingAgentForAvailableAgent(
   return nativeCodingAgentForHarness(agent.harness) ?? nativeCodingAgentForAgentName(agent.name);
 }
 
-/** Built-in SDK agents that stand in for a native row when the user's coding agent mode is SDK. */
-const SDK_CODING_AGENT_NAMES: Partial<Record<NativeCodingAgentIconKind, string>> = {
-  claude: "claude-code-sdk",
-  codex: "codex-sdk",
+/** Ids of the built-in SDK agents that stand in for a native row in SDK coding agent mode. */
+const SDK_CODING_AGENT_IDS: Partial<Record<NativeCodingAgentIconKind, string>> = {
+  claude: "080114a60eb9c712ebf9c964e4e8ba78",
+  codex: "84502080af017af13626be168df7ef46",
 };
-const SDK_CODING_AGENT_NAME_SET = new Set(Object.values(SDK_CODING_AGENT_NAMES));
 
-export function isSdkCodingAgent(agent: Pick<AvailableAgent, "name" | "builtin">): boolean {
-  return agent.builtin === true && SDK_CODING_AGENT_NAME_SET.has(agent.name);
-}
-
-/** The built-in SDK agent for a native Claude Code or Codex row, if the server seeds one. */
-export function sdkCodingAgentFor<T extends Pick<AvailableAgent, "name" | "harness" | "builtin">>(
-  agent: T | null | undefined,
-  agents: readonly T[],
-): T | undefined {
-  const key = nativeCodingAgentForAvailableAgent(agent)?.key;
-  const name = key === undefined ? undefined : SDK_CODING_AGENT_NAMES[key];
-  return name === undefined
-    ? undefined
-    : agents.find((candidate) => candidate.name === name && isSdkCodingAgent(candidate));
+export function sdkCodingAgentIdFor(
+  agent: Pick<AvailableAgent, "name" | "harness" | "builtin"> | null | undefined,
+): string | undefined {
+  const key = agent?.builtin ? nativeCodingAgentForAvailableAgent(agent)?.key : undefined;
+  return key === undefined ? undefined : SDK_CODING_AGENT_IDS[key];
 }
 
 export function isNativeCodingAgent(

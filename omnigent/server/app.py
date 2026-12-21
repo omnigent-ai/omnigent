@@ -1962,7 +1962,7 @@ def _ensure_default_agents(
         | _ensure_default_debby_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_polly_agent(agent_store, artifact_store, agent_cache, allowlist)
         | _ensure_default_genie_agent(agent_store, artifact_store, agent_cache, allowlist)
-        | _ensure_default_sdk_coding_agents(agent_store, artifact_store, agent_cache, allowlist)
+        | _ensure_default_sdk_coding_agents(agent_store, artifact_store, agent_cache)
     )
     extras = _ensure_extra_builtin_agents(agent_store, artifact_store, agent_cache)
     # Outside the allowlist: only hidden tasks run it, and GET /v1/agents never lists it.
@@ -2242,8 +2242,6 @@ _SDK_CODING_AGENT_PROMPT = (
     "a task, tell the user how to verify it."
 )
 
-# The SDK counterparts of the Claude Code and Codex picker rows, started when a
-# user's coding agent mode is ``sdk``.
 _SDK_CODING_AGENTS: dict[str, dict[str, str]] = {
     "claude-code-sdk": {
         "harness": "claude-sdk",
@@ -2258,20 +2256,16 @@ def _ensure_default_sdk_coding_agents(
     agent_store: AgentStore,
     artifact_store: ArtifactStore,
     agent_cache: Any,
-    allowlist: frozenset[str] | None = None,
 ) -> frozenset[str]:
     """
-    Register the SDK Claude Code and Codex agents.
+    Register the SDK Claude Code and Codex agents, which ``GET /v1/agents`` never lists.
 
     :param agent_store: Store for agent metadata.
     :param artifact_store: Store for agent bundles.
     :param agent_cache: Cache for loaded agent specs.
-    :param allowlist: Packaged names to seed, or ``None`` to seed all.
     :returns: The packaged names this helper owns.
     """
     for name, executor_config in _SDK_CODING_AGENTS.items():
-        if not seeded_agent_allowed(name, allowlist):
-            continue
         _ensure_builtin_agent(
             agent_store,
             artifact_store,

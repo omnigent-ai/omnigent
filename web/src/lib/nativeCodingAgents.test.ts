@@ -10,7 +10,7 @@ import {
   isNativePolicyName,
   isNativeTerminalSession,
   isNativeWrapper,
-  sdkCodingAgentFor,
+  sdkCodingAgentIdFor,
   isRecentHarness,
   nativeAgentHasCapability,
   nativeCodingAgentForHarness,
@@ -292,16 +292,15 @@ describe("isNativePolicyName", () => {
   });
 });
 
-describe("sdkCodingAgentFor", () => {
-  const claude = { name: "claude-native-ui", harness: "claude-native", builtin: true };
-  const claudeSdk = { name: "claude-code-sdk", harness: "claude-sdk", builtin: true };
-  const codex = { name: "codex-native-ui", harness: "codex-native", builtin: true };
-  const pi = { name: "pi-native-ui", harness: "pi-native", builtin: true };
-
-  it("pairs a native row with its seeded built-in SDK agent only", () => {
-    expect(sdkCodingAgentFor(claude, [claude, claudeSdk])).toBe(claudeSdk);
-    expect(sdkCodingAgentFor(codex, [codex, claudeSdk])).toBeUndefined();
-    expect(sdkCodingAgentFor(pi, [pi, claudeSdk])).toBeUndefined();
-    expect(sdkCodingAgentFor(claude, [{ ...claudeSdk, builtin: false }])).toBeUndefined();
+describe("sdkCodingAgentIdFor", () => {
+  it("maps only built-in Claude Code and Codex rows to their SDK agents", () => {
+    const claude = { name: "claude-native-ui", harness: "claude-native", builtin: true };
+    const codex = { name: "codex-native-ui", harness: "codex-native", builtin: true };
+    expect(sdkCodingAgentIdFor(claude)).toBe("080114a60eb9c712ebf9c964e4e8ba78");
+    expect(sdkCodingAgentIdFor(codex)).toBe("84502080af017af13626be168df7ef46");
+    expect(sdkCodingAgentIdFor({ ...claude, builtin: false })).toBeUndefined();
+    expect(
+      sdkCodingAgentIdFor({ name: "pi-native-ui", harness: "pi-native", builtin: true }),
+    ).toBeUndefined();
   });
 });
