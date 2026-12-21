@@ -250,6 +250,7 @@ from omnigent.server.routes._sessions.helpers import (
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
     _same_provider_family,
+    _save_mode_for_native_launch,
     _scope_muted_label_seed,
     _session_status_cache,
     _session_status_from_cache,
@@ -6128,7 +6129,22 @@ def register_core_routes(
                 _codex_plan_enabled,
                 _runner_result,
             )
-        if requested_permission_mode is not None and live_forward:
+        if (
+            requested_permission_mode is not None
+            and live_forward
+            and not (
+                updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+                == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+                and await _save_mode_for_native_launch(
+                    session_id,
+                    updated,
+                    "claude-native",
+                    requested_permission_mode,
+                    runner_router,
+                    conversation_store,
+                )
+            )
+        ):
             _mode_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
@@ -6162,7 +6178,21 @@ def register_core_routes(
                     session_id,
                     terminal_launch_args=_merged_permission_args,
                 )
-        if requested_codex_approval_mode is not None and live_forward:
+        if (
+            requested_codex_approval_mode is not None
+            and live_forward
+            and not (
+                updated.labels.get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) != "1"
+                and await _save_mode_for_native_launch(
+                    session_id,
+                    updated,
+                    "codex-native",
+                    requested_codex_approval_mode,
+                    runner_router,
+                    conversation_store,
+                )
+            )
+        ):
             _approval_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
