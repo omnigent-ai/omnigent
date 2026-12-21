@@ -4,8 +4,10 @@ Run as ``python fake_chrome.py --remote-debugging-port=N --user-data-dir=DIR ...
 Like Chrome it refuses a profile another process has locked, holds
 ``SingletonLock`` while running, and serves ``/json/version``,
 ``/json/close/<id>`` and a browser-level DevTools WebSocket that answers the
-Target and Page commands the runner bridge sends. It opens one ``about:blank``
-tab at startup, as Chrome does.
+Target and Page commands the runner bridge sends, and records
+``Browser.setPermission`` grants in :data:`PERMISSIONS_FILE`, with a revocation
+when a client that granted one leaves, as Chrome takes its grants back then. It
+opens one ``about:blank`` tab at startup, as Chrome does.
 
 With ``--remote-debugging-pipe`` it is the visible setup window instead: DevTools
 on fds 3 and 4, one tab on the start URL, and once the host enables target
@@ -44,6 +46,12 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.http11 import Request, Response
 
 DONE_URL = "https://done.example.com/home"
+# Each ``Browser.setPermission`` the headless browser took, one JSON line per grant, and
+# ``{"revoked": true}`` when a client that granted leaves.
+PERMISSIONS_FILE = "fake-permissions.jsonl"
+# While this file is in the profile folder, ``Browser.setPermission`` gets no answer and is
+# recorded as ``{"withheld": true}``, as from a Chrome that's slow to answer.
+PERMISSIONS_HOLD_FILE = "fake-permissions-hold"
 SWITCH_DELAY_S = 0.3
 WINDOW_CLOSED_MARKER = "fake-window-closed"
 
@@ -57,8 +65,9 @@ def _flag(name: str, default: str | None = None) -> str:
 
 
 class _Browser:
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, profile: Path) -> None:
         self.port = port
+        self.profile = profile
         self.targets: dict[str, dict[str, Any]] = {}
         self.connections: set[ServerConnection] = set()
         self._next = 0
@@ -91,13 +100,25 @@ class _Browser:
 
     async def devtools(self, connection: ServerConnection) -> None:
         self.connections.add(connection)
+        granted = False
         try:
             async for raw in connection:
                 command = json.loads(raw)
+                if (
+                    command["method"] == "Browser.setPermission"
+                    and (self.profile / PERMISSIONS_HOLD_FILE).exists()
+                ):
+                    with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as held:
+                        held.write(json.dumps({"withheld": True}) + "\n")
+                    continue
+                granted = granted or command["method"] == "Browser.setPermission"
                 result = self._result(command["method"], command.get("params", {}))
                 await connection.send(json.dumps({"id": command["id"], "result": result}))
         finally:
             self.connections.discard(connection)
+            if granted:
+                with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as revoked:
+                    revoked.write(json.dumps({"revoked": True}) + "\n")
 
     def _result(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "Target.getTargets":
@@ -114,6 +135,9 @@ class _Browser:
             return {"frameTree": {"frame": {"id": "main"}}}
         if method == "Page.getNavigationHistory":
             return {"currentIndex": 0, "entries": [{"id": 1, "url": "about:blank", "title": ""}]}
+        if method == "Browser.setPermission":
+            with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as granted:
+                granted.write(json.dumps(params) + "\n")
         return {}
 
 
@@ -255,7 +279,7 @@ async def _main() -> None:
             window.write_local_state()
             return
         port = int(_flag("remote-debugging-port"))
-        browser = _Browser(port)
+        browser = _Browser(port, profile)
         async with serve(browser.devtools, "127.0.0.1", port, process_request=browser.http):
             await stop.wait()
     finally:
