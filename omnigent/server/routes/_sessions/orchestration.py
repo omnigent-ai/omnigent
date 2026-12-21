@@ -3099,8 +3099,8 @@ def _running_child_conversations(
     :returns: The ``running``/``waiting`` children among the newest page,
         oldest first.
     """
-    # Archived rows are skipped here, not in SQL, so the read stays on the
-    # parent index.
+    # Archived rows are skipped here, not in SQL, so the planner keeps the
+    # parent index instead of choosing the archived/updated one.
     page = conversation_store.list_conversations(
         limit=_FORK_RUNNING_CHILD_SCAN_LIMIT,
         kind="sub_agent",
@@ -3298,8 +3298,9 @@ def _fork_running_subagents_notice(source_id: str, children: list[Conversation])
 
 
 #: Native harnesses whose fork launch rebuilds the CLI transcript from the
-#: fork's items when no clone directive is set. Hermes and others only carry
-#: history by cloning the source session, so they keep the directive.
+#: fork's items when no clone directive is set. Hermes and opencode-native
+#: only carry history by cloning the source session, so they keep the
+#: directive and their agent never sees the note.
 _NOTE_REBUILD_NATIVE_HARNESSES: frozenset[str] = frozenset(
     {"claude-native", "native-claude", "codex-native", "native-codex"}
 )

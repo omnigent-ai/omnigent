@@ -7233,8 +7233,12 @@ def register_core_routes(
                     conversation_store,
                 )
                 if noted_children:
-                    fork_harness = continuation_harness or await asyncio.to_thread(
-                        _agent_canonical_harness, base_agent
+                    # The harness the fork launches: a copied per-session
+                    # override wins over the bound agent's, as at launch.
+                    fork_harness = (
+                        new_conv.harness_override
+                        or continuation_harness
+                        or await asyncio.to_thread(_agent_canonical_harness, base_agent)
                     )
                     await _persist_fork_running_subagents_note(
                         new_conv.id,

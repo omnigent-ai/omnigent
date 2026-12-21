@@ -3494,6 +3494,7 @@ async def _fork_with_native_source(
     *,
     child_running: bool,
     harness: str = "claude-native",
+    harness_override: str | None = None,
 ) -> tuple[str, str, Conversation, SqlAlchemyConversationStore]:
     """
     Fork a source that owns a native CLI session and one sub-agent child.
@@ -3502,6 +3503,8 @@ async def _fork_with_native_source(
     :param db_uri: Per-test SQLite database URI.
     :param child_running: Whether the child's turn is in flight at fork time.
     :param harness: The source agent's native harness, e.g. ``"hermes-native"``.
+    :param harness_override: Optional per-session harness the source (and its
+        fork) launches instead of the agent's, e.g. ``"claude-native"``.
     :returns: ``(source_id, fork_id, child, store)``.
     """
     from omnigent.server.routes import sessions as sessions_module
@@ -3516,6 +3519,8 @@ async def _fork_with_native_source(
     source = created.json()
     conv_store = SqlAlchemyConversationStore(db_uri)
     conv_store.set_external_session_id(source["id"], "native-source-session")
+    if harness_override is not None:
+        conv_store.update_conversation(source["id"], harness_override=harness_override)
     child = _seed_child(
         conv_store=conv_store,
         parent_id=source["id"],
@@ -3547,18 +3552,22 @@ async def _fork_with_native_source(
 
 
 @pytest.mark.parametrize(
-    ("harness", "child_running", "drops_directive"),
+    ("harness", "harness_override", "child_running", "drops_directive"),
     [
-        ("claude-native", True, True),
-        ("codex-native", True, True),
-        ("claude-native", False, False),
-        ("hermes-native", True, False),
+        ("claude-native", None, True, True),
+        ("codex-native", None, True, True),
+        ("claude-native", None, False, False),
+        ("hermes-native", None, True, False),
+        # The fork launches its copied override, not the agent's harness.
+        ("claude-native", "hermes-native", True, False),
+        ("hermes-native", "claude-native", True, True),
     ],
 )
 async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_children(
     client: httpx.AsyncClient,
     db_uri: str,
     harness: str,
+    harness_override: str | None,
     child_running: bool,
     drops_directive: bool,
 ) -> None:
@@ -3573,7 +3582,11 @@ async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_
     from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
 
     _source_id, fork_id, child, conv_store = await _fork_with_native_source(
-        client, db_uri, child_running=child_running, harness=harness
+        client,
+        db_uri,
+        child_running=child_running,
+        harness=harness,
+        harness_override=harness_override,
     )
     fork = conv_store.get_conversation(fork_id)
     assert fork is not None
