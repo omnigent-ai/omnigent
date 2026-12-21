@@ -1122,7 +1122,9 @@ async def test_post_delete_failure_keeps_success_and_removes_sql_read_markers(
     assert "private failure details" not in caplog.text
 
 
-@pytest.mark.parametrize("owner_state", ["external-owner", "deleted-owner", "reader"])
+@pytest.mark.parametrize(
+    "owner_state", ["external-owner", "deleted-owner", "reader", "queued-callback"]
+)
 def test_bounded_session_reads_restore_the_default_policy(db_uri: str, owner_state: str) -> None:
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -1141,7 +1143,7 @@ def test_bounded_session_reads_restore_the_default_policy(db_uri: str, owner_sta
                 .where(SqlUser.workspace_id == current_workspace_id(), SqlUser.id == OWNER)
                 .values(deleted_at=1)
             )
-    expected_owner = OWNER if owner_state == "external-owner" else None
+    expected_owner = None if owner_state in {"deleted-owner", "reader"} else OWNER
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
@@ -1163,6 +1165,22 @@ def test_bounded_session_reads_restore_the_default_policy(db_uri: str, owner_sta
                 assert len(owner_reads) == 1
                 assert "ORDER BY session_permissions.user_id" in owner_reads[0]
                 assert "LIMIT" in owner_reads[0]
+                if owner_state == "queued-callback":
+                    from omnigent.factory.beta.usage import UsageDelivery
+
+                    delivery = UsageDelivery()
+                    try:
+                        observed = []
+                        delivery.submit(
+                            lambda: observed.append(factory.session_conversation(child.id))
+                        )
+                        assert delivery.flush()
+                        assert observed[0].labels == child.labels
+                        assert factory.session_conversation(child.id).labels == {
+                            "needed": "projected"
+                        }
+                    finally:
+                        delivery.close()
                 raise RuntimeError("End operation")
         with recorded_statements(db_uri) as statements:
             complete = factory.session_conversation(child.id)
