@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from omnigent.errors import OmnigentError
+from omnigent.factory import project_settings
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -37,6 +38,7 @@ from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEV
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STARTED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -372,6 +374,17 @@ async def test_tools_call_the_board_in_process_as_the_session(
     }
     assert "source_ticket_id" not in json.dumps(create_schema)
     assert "follow_up_for" not in json.dumps(create_schema)
+    # Tool discovery preserves the structured-ask examples from the edit model.
+    update_schema = next(
+        tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_update"
+    )["inputSchema"]["properties"]
+    assert update_schema["add_labels"]["examples"] == [
+        [{"key": "needs-human", "value": "Choose the wording"}]
+    ]
+    assert update_schema["comment"]["examples"] == [
+        "@owner@example.com Which wording should we use? Waiting: release notes. "
+        "Meanwhile: review the tests."
+    ]
     failed, follow_up = await _call(
         client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]
     )
@@ -440,9 +453,16 @@ async def test_ticket_events_pages_since_position(
     [
         ("ticket_create", {"title": "Receipt"}),
         ("ticket_update", {"title": "Receipt renamed"}),
+        (
+            "ticket_update",
+            {
+                "add_labels": [{"key": "needs-human"}],
+                "comment": f"@{ALICE} Which wording should we use?",
+            },
+        ),
         ("ticket_comment", {"text": "Checked the receipt."}),
     ],
-    ids=["create", "update", "comment"],
+    ids=["create", "update", "update-ask", "comment"],
 )
 async def test_write_tools_return_a_receipt_without_the_ticket_body(
     client_for: Any,  # noqa: F811
@@ -473,6 +493,74 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
         assert {"id", "position"} <= result["comment"].keys(), result
     failed, full = await _call(client, agent, "ticket_get", ticket_id=receipt["id"])
     assert not failed and full["description"] == body, full
+    # Update receipts expose routing from the write without returning the question text.
+    if tool == "ticket_update":
+        if "add_labels" in arguments:
+            assert receipt["ask"] == {"reason": "question", "responders": [ALICE]}
+            assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
+        else:
+            assert receipt["ask"] is None
+
+
+async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = await _created_session(client, db_uri, project_id, LEVEL_EDIT)
+    creator = _agent_in(db_uri, project_id)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        _session_of(agent)[0], {CREATED_BY_SESSION_LABEL_KEY: _session_of(creator)[0]}
+    )
+    failed, ticket = await _call(client, agent, "ticket_create", title="Draft")
+    assert not failed, ticket
+    edit = {
+        "stages": [
+            {"id": "draft", "name": "Draft", "instructions": "Write the first draft."},
+            {"id": "review", "name": "Review"},
+            {"id": "done", "name": "Published"},
+        ],
+        "moves": {"open": "draft", "in_progress": "draft"},
+    }
+    url = f"/v1/projects/{project_id}/factory"
+    with monkeypatch.context() as limited:
+        limited.setattr(project_settings, "STAGE_EDIT_TICKET_MAX", 0)
+        refused = await client.put(f"{url}/stages", json=edit, headers=agent)
+        assert refused.status_code == 400, refused.text
+        failed, output = await _call(client, agent, "stages_set", **edit)
+        assert failed and output == refused.json()["error"]["message"], output
+    with recorded_statements(db_uri, own_work_only=True) as baseline:
+        failed, output = await _call(client, agent, "project_get")
+    assert not failed, output
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        failed, saved = await _call(client, agent, "stages_set", **edit)
+    assert not failed, saved
+    baseline_labels = [query for query in baseline if "FROM conversation_labels" in query]
+    label_reads = [query for query in statements if "FROM conversation_labels" in query]
+    for query in baseline_labels:
+        label_reads.remove(query)
+    # Reuse the gateway's source; only its creator needs a projected label read.
+    assert len(label_reads) == 1 and "conversation_labels.key IN" in (
+        label_reads[0].replace('"', "").replace("`", "")
+    ), label_reads
+    settings = (await client.get(url, headers=HEADERS)).json()
+    assert saved == settings["stages"] and settings["review_stage"] == "review"
+    assert saved["stages"][0]["instructions"] == "Write the first draft."
+    assert saved["stages"][-1]["outcome"] == "done"
+    failed, moved = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
+    assert not failed and moved["stage_id"] == "draft", moved
+
+    # With its owner, these grants exceed the creator root's ownership-read cap.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for index in range(100):
+        permissions.grant(f"reader{index}@example.com", _session_of(creator)[0], LEVEL_READ)
+    edit["stages"][0]["name"] = "Ready"
+    failed, output = await _call(client, agent, "stages_set", stages=edit["stages"])
+    assert failed and output == "The session owner cannot be resolved within the grant limit"
+    assert (await client.get(url, headers=HEADERS)).json()["stages"] == saved
 
 
 async def test_tools_use_session_authority_independently_of_the_askers_grant(
@@ -1817,6 +1905,7 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
             ("ticket_update", {"ticket_id": ticket["id"], "title": "Renamed"}),
             ("identity_session", {"identity_id": identity_id}),
             ("identity_create", {"name": "Helper"}),
+            ("stages_set", {"stages": [{"id": "open", "name": "Open"}]}),
         ):
             failed, output = await _call(client, chat, name, **arguments)
             assert failed and "role's own session" in output, (session.title, name, output)
@@ -2001,6 +2090,8 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
         client, viewer, "ticket_comment", ticket_id=ticket["id"], text="Viewer must not write."
     )
     assert failed and "Editor" in output, output
+    failed, output = await _call(client, viewer, "stages_set", stages=project["stages"]["stages"])
+    assert failed and "Editor" in output, output
     failed, after_comment = await _call(client, viewer, "ticket_get", ticket_id=ticket["id"])
     assert not failed and after_comment == before_comment, after_comment
 
@@ -2014,6 +2105,11 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
         client, agent, "mandate_propose", text="Ship it.", parse_json=False
     )
     assert not failed, output
+    project["stages"]["stages"][0]["instructions"] = "Triage new work."
+    failed, saved = await _call(client, agent, "stages_set", stages=project["stages"]["stages"])
+    assert not failed, saved
+    failed, current = await _call(client, agent, "project_get")
+    assert not failed and current["stages"] == saved, current
     failed, output = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
     assert not failed, output
 

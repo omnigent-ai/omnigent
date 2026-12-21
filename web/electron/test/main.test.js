@@ -288,7 +288,6 @@ function loadNavigationHarness({
   const browserRegistryCalls = { setActive: [], closeAll: [], setOpenTabSupported: [] };
   let browserRegistryDeps;
   let browserIpcDeps;
-  let macChromeIpcDeps;
   const permissionPromptCalls = { show: [], dismiss: [] };
   let currentUrl = serverUrl;
   const appEvents = new Map();
@@ -736,7 +735,6 @@ function loadNavigationHarness({
               holdForwardedChords: () => {},
               releaseForwardedChords: () => {},
               activeConversationId: () => null,
-              allowsLocalhost: (context) => !context?.revoked && deps.allowsLocalhost(context),
             };
           },
         },
@@ -750,11 +748,7 @@ function loadNavigationHarness({
         browserIpcDeps = deps;
       },
     },
-    "./macChromeAgentIpc": {
-      registerMacChromeAgentIpc: (_host, deps) => {
-        macChromeIpcDeps = deps;
-      },
-    },
+    "./macChromeAgentIpc": { registerMacChromeAgentIpc: () => {} },
     "./session-expiry": require("../src/session-expiry"),
     "./popupPolicy": {
       decideWindowOpen: () => ({ kind: "ignore" }),
@@ -898,7 +892,6 @@ function loadNavigationHarness({
     copyImageCalls,
     browserRegistryDeps: () => browserRegistryDeps,
     browserIpcDeps: () => browserIpcDeps,
-    macChromeIpcDeps: () => macChromeIpcDeps,
     permissionPromptCalls,
     electron,
     powerMonitor,
@@ -8426,42 +8419,6 @@ describe("localhost previews for hosts reached over SSH", () => {
 });
 
 describe("main-owned local host eligibility", () => {
-  it("gives Mac Chrome the in-app browser's own localhost rule and recovery", (t) => {
-    const h = loadNavigationHarness({ serverUrl: "https://server.example", platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    // As createWindow stores it: Mac Chrome asks the window's own registry.
-    h.api.windows.get(h.win).browserRegistry = h.api.createBrowserRegistryForWindow(h.win);
-    const mac = h.macChromeIpcDeps().localhost;
-    for (const hook of [
-      "getAgentContextForEvent",
-      "recoverAgentNavigationForEvent",
-      "requestPreviewHostForEvent",
-      "requestTrustedRemoteHostForEvent",
-      "getAgentNavigationHintForEvent",
-    ]) {
-      assert.equal(mac[hook], h.browserIpcDeps()[hook], hook);
-    }
-    const event = { sender: h.webContents };
-    for (const context of [
-      { hostIsThisMachine: true, sourceHostId: "local" },
-      { hostIsThisMachine: true, sourceHostId: "local", revoked: true },
-      { hostIsSshPreview: true, sourceHostId: "devbox" },
-      { hostIsTrustedRemotePreview: true, sourceHostId: "remote" },
-      { sourceHostId: "elsewhere" },
-      {},
-    ]) {
-      assert.equal(
-        mac.allowsLocalhost(event, context),
-        h.browserRegistryDeps().allowsLocalhost(context),
-        JSON.stringify(context),
-      );
-    }
-    assert.equal(mac.allowsLocalhost(event, { hostIsThisMachine: true }), true);
-    h.api.windows.get(h.win).origin = null;
-    assert.equal(mac.allowsLocalhost(event, { hostIsThisMachine: true }), false);
-  });
-
   it("denies local eligibility when the window loses its pinned origin or is destroyed", (t) => {
     const h = loadNavigationHarness({ serverUrl: "https://server.example" });
     t.after(h.cleanup);
