@@ -107,11 +107,21 @@ def test_a_new_profile_gets_a_free_name_from_the_host(
         ("https://work.example.com/browse?o=1", "https://work.example.com", "work"),
         ("work.example.com", "https://work.example.com", "work"),
         ("https://new.example.com", "https://new.example.com", None),
+        ("alice:s3cret@work.example.com", "https://work.example.com", "work"),
         ("https://[bad", None, None),
         ("https://", None, None),
         ("my workspace", None, None),
     ],
-    ids=["case", "path-and-query", "no-scheme", "new", "malformed", "no-host", "spaces"],
+    ids=[
+        "case",
+        "path-and-query",
+        "no-scheme",
+        "credentials",
+        "new",
+        "malformed",
+        "no-host",
+        "spaces",
+    ],
 )
 def test_a_typed_workspace_url_finds_its_profile(
     entered: str, url: str | None, profile: str | None
@@ -122,12 +132,21 @@ def test_a_typed_workspace_url_finds_its_profile(
         assert genie_setup.profile_for_workspace(url, [_TEAM, _WORK]) == profile
 
 
-def test_a_profile_with_a_malformed_host_still_lists() -> None:
-    """A ``~/.databrickscfg`` host urlparse rejects shows as written and matches nothing."""
-    broken = GenieProfile("broken", "https://[")
+@pytest.mark.parametrize(
+    ("host", "label"),
+    [
+        ("https://work.example.com/", "work.example.com · profile work"),
+        ("https://alice:s3cret@work.example.com", "work.example.com · profile work"),
+        ("https://alice:s3cret@[", "[ · profile work"),
+    ],
+    ids=["plain", "credentials", "malformed-with-credentials"],
+)
+def test_a_profile_row_shows_its_host_without_credentials(host: str, label: str) -> None:
+    """A ``~/.databrickscfg`` host may hold a password or be malformed; neither reaches the row."""
+    profile = GenieProfile("work", host)
 
-    assert genie_setup.profile_label(broken, {}) == "https://[ · profile broken"
-    assert genie_setup.profile_for_workspace("https://work.example.com", [broken, _WORK]) == "work"
+    assert genie_setup.profile_label(profile, {}) == label
+    assert genie_setup.profile_for_workspace("https://new.example.com", [profile]) is None
 
 
 def test_profiles_other_harnesses_use_come_first() -> None:
