@@ -86,3 +86,61 @@ def test_sdk_harnesses_remain_available_on_windows(
 
     for sdk_harness in ("claude-sdk", "claude_sdk", "openai-agents", "openai-agents-sdk"):
         assert result.get(sdk_harness) is True
+
+
+def _isolate_claude_windows_sdk_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Clear ambient anthropic/databricks credentials so only CLI login can satisfy claude-sdk."""
+    import omnigent._platform as _plat
+    from omnigent.onboarding import ambient, databricks_config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for var in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "DATABRICKS_HOST",
+        "DATABRICKS_TOKEN",
+        "DATABRICKS_CLIENT_ID",
+        "DATABRICKS_CLIENT_SECRET",
+        "DATABRICKS_CONFIG_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv(f"OMNIGENT_{var}", raising=False)
+    monkeypatch.setattr(ambient, "CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (tmp_path / "absent.json",))
+    monkeypatch.setattr(databricks_config, "list_databricks_profiles", list)
+    monkeypatch.setattr(
+        databricks_config, "_DATABRICKSCFG_PATH", tmp_path / "databrickscfg-absent"
+    )
+    monkeypatch.setattr(_plat, "IS_WINDOWS", True)
+    monkeypatch.setattr(readiness, "IS_WINDOWS", True)
+    monkeypatch.setattr(ambient.sys, "platform", "win32")
+
+
+@pytest.mark.parametrize(
+    ("cli_logged_in", "expected"),
+    [
+        (True, True),
+        (False, "needs-auth"),
+    ],
+)
+def test_claude_sdk_readiness_on_windows_uses_cli_login_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cli_logged_in: bool,
+    expected: bool | str,
+) -> None:
+    """On Windows with no credentials file, claude-sdk readiness follows ``claude auth status``."""
+    _all_clis_installed(monkeypatch)
+    _isolate_claude_windows_sdk_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        hi,
+        "harness_cli_logged_in",
+        lambda key, **_kw: cli_logged_in if key == "anthropic" else False,
+    )
+
+    result = readiness.configured_harness_map()
+
+    for sdk_harness in ("claude", "claude-sdk", "claude_sdk"):
+        assert result.get(sdk_harness) == expected
+    assert result.get("claude-native") is False
