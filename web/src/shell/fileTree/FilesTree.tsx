@@ -470,6 +470,8 @@ function FilesTreeRows(props: FilesTreeProps) {
   const pending = loadingFolders.find(
     (folder) => directories.get(folder)?.isLoading && !directories.get(folder)?.data,
   );
+  const pendingRowPath =
+    pending === undefined ? undefined : displayedRowPath(model, folderTreePath(pending));
   const cutOffListings = rawListings.filter(({ entries }) => listingCutOff(entries));
   // Only a cut-off folder whose entries show is named; one status line has room for one.
   const shownCutOffFolder = useShownFolder(
@@ -497,6 +499,8 @@ function FilesTreeRows(props: FilesTreeProps) {
         model={model}
         aria-label={props.label}
         className={WORKSPACE_FILE_TREE_CLASS}
+        // The folder being listed says so on its own row, as the classic tree does.
+        renderRowDecoration={(row) => (row.path === pendingRowPath ? { text: "Loading…" } : null)}
         // The panel's own menu opens, with the row's file actions.
         onRowMenu={(row, anchor) =>
           setMenu({

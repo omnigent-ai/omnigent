@@ -273,6 +273,28 @@ describe("FilesTree", () => {
     );
   });
 
+  it("says a folder is loading until its listing arrives", async () => {
+    let release: (response: Response) => void = () => {};
+    vi.mocked(authenticatedFetch).mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        }),
+    );
+    // A folder no other case opens: the tree remembers open folders per session.
+    renderTree([folder("slowpoke"), file("README.md")]);
+
+    fireEvent.click(await screen.findByRole("treeitem", { name: "slowpoke" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Loading slowpoke…");
+    expect(screen.getByRole("treeitem", { name: /slowpoke/ })).toHaveTextContent("Loading…");
+
+    const entry = { id: "slowpoke/a.txt", ...file("slowpoke/a.txt") };
+    release(Response.json({ object: "list", data: [entry], has_more: false, last_id: entry.id }));
+    expect(await screen.findByRole("treeitem", { name: "a.txt" })).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
   it("says why a folder couldn't be listed", async () => {
     const reason = "This folder is outside what this session can open.";
     // The real workspace API routing, which finds no route here and lists through REST.
