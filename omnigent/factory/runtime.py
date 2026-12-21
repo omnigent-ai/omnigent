@@ -523,6 +523,7 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        self._project_loop_restarts = 0
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
@@ -2132,6 +2133,15 @@ class FactoryRuntime:
         if tools.TOOLS:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
+    @property
+    def project_loop_restarts(self) -> int:
+        """Count of project pushes that found the gate open; retiring loops compare it."""
+        return self._project_loop_restarts
+
+    def request_project_loop_restart(self) -> None:
+        """Mark that a project push saw the gate open; a loop that read closed keeps running."""
+        self._project_loop_restarts += 1
+
     def start_beta_hooks(self) -> None:
         """Join the beta features' session callbacks once, even while Factory is off.
 
@@ -2378,10 +2388,12 @@ class FactoryRuntime:
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
+            restarts_before_read = self.project_loop_restarts
             # The project plane's gate may do I/O, so its read stays off the event loop.
             gate_open = await asyncio.to_thread(enabled) if stop_when_closed else enabled()
             if not gate_open:
-                if stop_when_closed:
+                # A push during the read keeps the loop; nothing awaits before the return.
+                if stop_when_closed and restarts_before_read == self.project_loop_restarts:
                     return
                 continue
             filter_projects = (

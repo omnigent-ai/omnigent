@@ -6673,6 +6673,69 @@ async def test_a_closed_background_gate_skips_the_push_and_leaves_the_outbox_its
 
 
 @pytest.mark.asyncio
+async def test_a_push_during_the_final_closed_read_keeps_the_outbox_from_retiring(
+    board: _Board,
+) -> None:
+    """The re-check after unsubscribing is held while a push reopens the gate."""
+    gate_open = False
+    reads = 0
+    read_held = threading.Event()
+    release_read = threading.Event()
+
+    def gate() -> bool:
+        nonlocal reads
+        reads += 1
+        value = gate_open
+        if reads == 2:
+            read_held.set()
+            release_read.wait(5)
+        return value
+
+    worker = FactoryNotifications(board.factory, board.sent)
+    worker._enabled = gate
+    worker._stop_when_closed = True
+    retiring = asyncio.create_task(worker._retire_when_closed())
+    await asyncio.wait_for(asyncio.to_thread(read_held.wait, 5), 5)
+    gate_open = True
+    board.factory.request_project_loop_restart()
+    release_read.set()
+    assert await retiring is False
+
+
+@pytest.mark.asyncio
+async def test_a_push_during_a_closed_retention_read_keeps_the_loop(board: _Board) -> None:
+    gate_open = False
+    reads = 0
+    read_held = threading.Event()
+    release_read = threading.Event()
+
+    def gate() -> bool:
+        nonlocal reads
+        reads += 1
+        value = gate_open
+        if reads == 1:
+            read_held.set()
+            release_read.wait(5)
+        return value
+
+    loop = asyncio.create_task(
+        board.factory.run_beta_retention(
+            enabled=gate, interval_seconds=0.01, stop_when_closed=True
+        )
+    )
+    try:
+        await asyncio.wait_for(asyncio.to_thread(read_held.wait, 5), 5)
+        gate_open = True
+        board.factory.request_project_loop_restart()
+        release_read.set()
+        await poll_until_async(lambda: loop.done() or reads >= 2)
+        assert not loop.done()
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_after_creation_still_publishes_its_events(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:

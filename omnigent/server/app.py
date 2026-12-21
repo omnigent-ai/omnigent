@@ -3150,16 +3150,16 @@ def create_app(
             ensure_project_factory_loops()
 
     def ensure_project_factory_loops() -> None:
-        """Project plane: start the outbox and retention loops. Idempotent, with no gate read.
+        """Project plane: start the outbox and retention loops unless running. No gate read.
 
         Callers check the project gate first, off the event loop. Each loop runs in its own
-        copy of the startup context, not a push's request context, so ContextVars one loop
-        sets stay private to it. Each loop ends once the gate closes, and the next call with
-        the gate open starts it again.
+        copy of the startup context, so ContextVars one loop sets stay private to it. A call
+        with the gate open marks each loop, so one that read the gate closed keeps running.
         """
         outbox = getattr(app.state, "project_factory_notifications", None)
         if outbox is None:
             return
+        app.state.factory.request_project_loop_restart()
         startup_context = app.state.project_loop_context
         if not outbox.running:
             outbox.start(

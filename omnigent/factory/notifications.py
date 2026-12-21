@@ -583,15 +583,24 @@ class FactoryNotifications:
     async def _retire_when_closed(self) -> bool:
         """Project plane: end the loop once the gate is closed; True when it ended.
 
-        The gate is read again after unsubscribing, so a reopen keeps the loop running. Once
-        the loop commits to exit nothing awaits before it returns, so the task is done before
-        any push sees it running. A reopen after that last read stops the loop until the next
-        push or startup; that push's own delivery still runs, and only the loop restart is lost.
+        A push that sees the gate open during a closed read marks the loop, and the loop keeps
+        running. The mark check and the return have no await between them, so each push either
+        marks a loop that is still running or finds its task done and starts a new one.
         """
-        if not self._stop_when_closed or await asyncio.to_thread(self._enabled):
+        if not self._stop_when_closed:
+            return False
+        restarts_before_read = self._runtime.project_loop_restarts
+        if (
+            await asyncio.to_thread(self._enabled)
+            or restarts_before_read != self._runtime.project_loop_restarts
+        ):
             return False
         self._unsubscribe()
-        if await asyncio.to_thread(self._enabled):
+        restarts_before_read = self._runtime.project_loop_restarts
+        if (
+            await asyncio.to_thread(self._enabled)
+            or restarts_before_read != self._runtime.project_loop_restarts
+        ):
             self._subscribe()
             self.wake()
             return False
