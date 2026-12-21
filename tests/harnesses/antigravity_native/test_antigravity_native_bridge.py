@@ -2674,7 +2674,9 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
         assert _mod.native_input_ready("conv", terminal) is True
     _mod._add_to_host_trust_record(str(repo))
-    notices = [record.getMessage() for record in caplog.records if "will remember" in record.message]
+    notices = [
+        record.getMessage() for record in caplog.records if "will remember" in record.message
+    ]
     assert notices == [
         "Omnigent will remember that you trusted "
         f"{repo} for later Antigravity sessions on this host. Run `omni agy "
