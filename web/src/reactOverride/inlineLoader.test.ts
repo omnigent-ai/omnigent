@@ -1,12 +1,20 @@
+// Test the inline loader's gating and recovery outcomes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runInlineLoader } from "./inlineLoader";
+import { reloadOnReact18 } from "./reloadOnReact18";
 
 let scriptEvent: "load" | "error";
 let appendToHead: typeof document.head.append;
 let insertedScripts: HTMLScriptElement[];
+let reload: ReturnType<typeof vi.fn>;
+let replace: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  sessionStorage.clear();
+  reload = vi.fn();
+  replace = vi.fn();
+  vi.stubGlobal("location", { href: "https://example.com/path?keep=1", reload, replace });
   scriptEvent = "load";
   insertedScripts = [];
   appendToHead = document.head.append.bind(document.head);
@@ -33,6 +41,8 @@ afterEach(() => {
   delete window.__OMNIGENT_REACT_VERSION;
   delete window.__OMNIGENT_REACT_OVERRIDE;
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  sessionStorage.clear();
 });
 
 describe("inline loader", () => {
@@ -46,7 +56,7 @@ describe("inline loader", () => {
       expect(script?.crossOrigin).toBe("anonymous");
       return {};
     });
-    const running = runInlineLoader(load, vi.fn(), false);
+    const running = runInlineLoader(load, reloadOnReact18, false);
     expect(document.querySelector('script[type="module"][src$="/app.js"]')).not.toBeNull();
     expect(insertedScripts).toHaveLength(1);
     expect(load).toHaveBeenCalledOnce();
@@ -72,7 +82,7 @@ describe("inline loader", () => {
       }
     });
     try {
-      await runInlineLoader(importModule, vi.fn(), false);
+      await runInlineLoader(importModule, reloadOnReact18, false);
       expect(insertedScripts).toHaveLength(1);
       expect(importModule).toHaveBeenCalledOnce();
       expect(importModule).toHaveBeenCalledWith(insertedScripts[0]!.src);
@@ -89,7 +99,7 @@ describe("inline loader", () => {
     const load = vi.fn(async (url: string) =>
       url.endsWith("/react19.js") ? { default: setup } : {},
     );
-    const running = runInlineLoader(load, vi.fn(), false);
+    const running = runInlineLoader(load, reloadOnReact18, false);
     await Promise.resolve();
     expect(document.querySelector('script[type="module"][src$="/app.js"]')).toBeNull();
     finishSetup();
@@ -97,30 +107,25 @@ describe("inline loader", () => {
     expect(document.querySelector('script[type="module"][src$="/app.js"]')).not.toBeNull();
   });
   it("never registers the app when committed setup reloads and remains pending", async () => {
-    const reload = vi.fn();
     const load = vi.fn(async () => {
       window.__OMNIGENT_REACT_OVERRIDE = { version: "19.3.1" };
-      reload();
+      reloadOnReact18();
       return { default: new Promise<void>(() => {}) };
     });
-    void runInlineLoader(load, reload, false);
+    void runInlineLoader(load, reloadOnReact18, false);
     await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
     expect(load).toHaveBeenCalledOnce();
     expect(insertedScripts).toHaveLength(0);
   });
-  it("does not import React 19 on the default path", async () => {
-    delete window.__OMNIGENT_REACT_VERSION;
+  it.each(["default", "early import"] as const)("starts on 18 for %s", async (scenario) => {
+    if (scenario === "default") delete window.__OMNIGENT_REACT_VERSION;
+    else window.__OMNIGENT_REACT_OVERRIDE = { version: "18.3.1" };
     const load = vi.fn(async (_url: string) => ({}));
-    await runInlineLoader(load, vi.fn(), false);
+    await runInlineLoader(load, reloadOnReact18, false);
     expect(load).toHaveBeenCalledTimes(1);
     expect(load.mock.calls[0][0]).toMatch(/\/app\.js$/);
-  });
-  it("does not fetch React 19 after an early import", async () => {
-    window.__OMNIGENT_REACT_OVERRIDE = { version: "18.3.1" };
-    const load = vi.fn(async (_url: string) => ({}));
-    await runInlineLoader(load, vi.fn(), false);
-    expect(load).toHaveBeenCalledTimes(1);
-    expect(load.mock.calls[0][0]).toMatch(/\/app\.js$/);
+    expect(reload).not.toHaveBeenCalled();
   });
   it("reports an early import even when fetching the entry fails", async () => {
     const load = vi.fn(async (url: string) => {
@@ -130,35 +135,30 @@ describe("inline loader", () => {
       }
       return {};
     });
-    await expect(runInlineLoader(load, vi.fn(), true)).rejects.toThrow(
+    await expect(runInlineLoader(load, reloadOnReact18, true)).rejects.toThrow(
       "React loaded before the override",
     );
     expect(load).toHaveBeenCalledTimes(2);
   });
-  it("starts the app when the meta is missing", async () => {
-    document.querySelector('meta[name="omnigent-react19-entry"]')?.remove();
+  it.each(["missing meta", "missing export"] as const)("starts on 18 for %s", async (scenario) => {
+    if (scenario === "missing meta")
+      document.querySelector('meta[name="omnigent-react19-entry"]')?.remove();
     const load = vi.fn(async (_url: string) => ({}));
-    await runInlineLoader(load, vi.fn(), false);
-    expect(load).toHaveBeenCalledTimes(1);
-    expect(load.mock.calls[0][0]).toMatch(/\/app\.js$/);
-  });
-  it("starts the app when the entry has no setup promise", async () => {
-    const load = vi.fn(async (_url: string) => ({}));
-    await runInlineLoader(load, vi.fn(), false);
-    expect(load).toHaveBeenCalledTimes(2);
+    await runInlineLoader(load, reloadOnReact18, false);
+    expect(load).toHaveBeenCalledTimes(scenario === "missing meta" ? 1 : 2);
+    expect(load.mock.calls.at(-1)?.[0]).toMatch(/\/app\.js$/);
+    expect(reload).not.toHaveBeenCalled();
   });
   it("propagates a module script error before commit", async () => {
     delete window.__OMNIGENT_REACT_VERSION;
     scriptEvent = "error";
-    const reload = vi.fn();
-    await expect(runInlineLoader(async () => ({}), reload, false)).rejects.toThrow(
+    await expect(runInlineLoader(async () => ({}), reloadOnReact18, false)).rejects.toThrow(
       "App entry script failed to load",
     );
     expect(reload).not.toHaveBeenCalled();
   });
   it("reloads on a module script error after commit", async () => {
     scriptEvent = "error";
-    const reload = vi.fn();
     const load = vi.fn(async (url: string) => {
       if (url.endsWith("/react19.js")) {
         window.__OMNIGENT_REACT_OVERRIDE = { version: "19.3.1" };
@@ -166,35 +166,74 @@ describe("inline loader", () => {
       }
       return {};
     });
-    await runInlineLoader(load, reload, false);
+    await runInlineLoader(load, reloadOnReact18, false);
+    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
     expect(reload).toHaveBeenCalledOnce();
   });
+  it.each(["before commit", "after commit"] as const)(
+    "handles a missing app entry %s",
+    async (when) => {
+      document.getElementById("omnigent-app-entry")?.remove();
+      if (when === "before commit") delete window.__OMNIGENT_REACT_VERSION;
+      const load = vi.fn(async () => {
+        window.__OMNIGENT_REACT_OVERRIDE = { version: "19.3.1" };
+        return { default: Promise.resolve() };
+      });
+      const running = runInlineLoader(load, reloadOnReact18, false);
+      if (when === "before commit") {
+        await expect(running).rejects.toThrow("Missing app entry");
+        expect(reload).not.toHaveBeenCalled();
+      } else {
+        await running;
+        expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
+        expect(reload).toHaveBeenCalledOnce();
+      }
+      expect(insertedScripts).toHaveLength(0);
+    },
+  );
+  it("uses the URL escape hatch when recovery storage throws", async () => {
+    scriptEvent = "error";
+    vi.stubGlobal("sessionStorage", {
+      setItem: () => {
+        throw new Error("blocked");
+      },
+    });
+    const load = vi.fn(async (url: string) => {
+      if (url.endsWith("/react19.js")) {
+        window.__OMNIGENT_REACT_OVERRIDE = { version: "19.3.1" };
+        return { default: Promise.resolve() };
+      }
+      return {};
+    });
+    await runInlineLoader(load, reloadOnReact18, false);
+    expect(replace).toHaveBeenCalledWith("https://example.com/path?keep=1&react=18");
+    expect(reload).not.toHaveBeenCalled();
+  });
   it("propagates an app-entry failure before commit", async () => {
-    const reload = vi.fn();
     const load = vi.fn(async (url: string) => {
       if (url.endsWith("/app.js")) throw new Error("app failed");
       return { default: Promise.resolve() };
     });
-    await expect(runInlineLoader(load, reload, false)).rejects.toThrow("app failed");
+    await expect(runInlineLoader(load, reloadOnReact18, false)).rejects.toThrow("app failed");
     expect(reload).not.toHaveBeenCalled();
   });
   it("reloads when the app entry fails after commit", async () => {
-    const reload = vi.fn();
     const load = vi.fn(async (url: string) => {
       if (url.endsWith("/app.js")) throw new Error("app failed");
       window.__OMNIGENT_REACT_OVERRIDE = { version: "19.3.1" };
       return { default: Promise.resolve() };
     });
-    await runInlineLoader(load, reload, false);
+    await runInlineLoader(load, reloadOnReact18, false);
+    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
     expect(reload).toHaveBeenCalledOnce();
   });
   it("reloads and does not start the app when setup fails after commit", async () => {
-    const reload = vi.fn();
     const load = vi.fn(async () => {
       window.__OMNIGENT_REACT_OVERRIDE = { version: "19.3.1" };
       throw new Error("evaluation");
     });
-    await runInlineLoader(load, reload, false);
+    await runInlineLoader(load, reloadOnReact18, false);
+    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
     expect(reload).toHaveBeenCalledOnce();
     expect(load).toHaveBeenCalledOnce();
     expect(document.querySelector('script[type="module"][src$="/app.js"]')).toBeNull();

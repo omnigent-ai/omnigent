@@ -1,40 +1,70 @@
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { mergeConfig, type ConfigEnv, type Plugin, type UserConfig } from "vite";
+import {
+  mergeConfig,
+  type ConfigEnv,
+  type IndexHtmlTransformContext,
+  type Plugin,
+  type UserConfig,
+} from "vite";
 import { runInlineLoader } from "./src/reactOverride/inlineLoader";
 import { reloadOnReact18 } from "./src/reactOverride/reloadOnReact18";
 
-const nodeRequire = createRequire(import.meta.url);
+function normalizeModuleId(id: string): string {
+  return id.replaceAll("\\", "/");
+}
 
-export function checkReactChunks(webDir: string): Plugin {
+export function isWithinPath(id: string, root: string): boolean {
+  return normalizeModuleId(id).startsWith(`${normalizeModuleId(root)}/`);
+}
+
+function resolveReactPaths(webDir: string) {
   const requireFromWeb = createRequire(path.join(webDir, "package.json"));
-  const shimDir = path.join(webDir, "src/reactOverride/shims");
-  const react18Entry = realpathSync(requireFromWeb.resolve("react"));
-  const roots18 = ["react", "react-dom", "react-is-18"].map((name) =>
-    path.dirname(realpathSync(requireFromWeb.resolve(name))),
+  const resolvePackage = (name: string) =>
+    normalizeModuleId(realpathSync(requireFromWeb.resolve(name)));
+  const packageRoot = (name: string) => normalizeModuleId(path.dirname(resolvePackage(name)));
+  const shimDir = normalizeModuleId(path.join(webDir, "src/reactOverride/shims"));
+  const roots19Internal = [packageRoot("react-19"), packageRoot("react-dom-19")];
+  return {
+    resolvePackage,
+    shimDir,
+    srcDir: normalizeModuleId(path.join(webDir, "src")),
+    overrideDir: normalizeModuleId(path.join(webDir, "src/reactOverride")),
+    react18Entry: resolvePackage("react"),
+    roots18: [packageRoot("react"), packageRoot("react-dom"), packageRoot("react-is-18")],
+    roots19Internal,
+    roots19: [...roots19Internal, packageRoot("react-is-19")],
+    proxies: ["react19-internal.cjs", "react19-dom-internal.cjs"].map((name) =>
+      normalizeModuleId(path.join(shimDir, name)),
+    ),
+  };
+}
+
+type ReactPaths = ReturnType<typeof resolveReactPaths>;
+
+function findEntryChunks(bundle: IndexHtmlTransformContext["bundle"]) {
+  const chunks = Object.values(bundle ?? {}).filter((item) => item.type === "chunk");
+  const app = chunks.find(
+    (chunk) =>
+      chunk.isEntry && normalizeModuleId(chunk.facadeModuleId ?? "").endsWith("/index.html"),
   );
-  const roots19 = ["react-19", "react-dom-19", "react-is-19"].map((name) =>
-    path.dirname(realpathSync(requireFromWeb.resolve(name))),
+  const react19 = chunks.find(
+    (chunk) =>
+      chunk.isEntry &&
+      normalizeModuleId(chunk.facadeModuleId ?? "").endsWith("/src/reactOverride/react19Entry.ts"),
   );
-  const proxies = ["react19-internal.cjs", "react19-dom-internal.cjs"].map((name) =>
-    path.join(shimDir, name),
-  );
-  const srcDir = path.resolve(webDir, "src") + "/";
-  const overrideDir = path.resolve(webDir, "src/reactOverride") + "/";
-  const isInside = (id: string, root: string) => id.startsWith(root + "/");
+  if (!app || !react19) throw new Error("Missing app or React 19 entry");
+  return { chunks, app, react19 };
+}
+
+function createReactChunkCheck(paths: ReactPaths): Plugin {
+  const { shimDir, srcDir, overrideDir, react18Entry, roots18, roots19Internal, roots19, proxies } =
+    paths;
   return {
     name: "check-react-chunks",
     generateBundle(_, bundle) {
-      const chunks = Object.values(bundle).filter((item) => item.type === "chunk");
-      const app = chunks.find(
-        (chunk) => chunk.isEntry && chunk.facadeModuleId?.endsWith("/index.html"),
-      );
-      const react19 = chunks.find(
-        (chunk) =>
-          chunk.isEntry && chunk.facadeModuleId?.endsWith("/src/reactOverride/react19Entry.ts"),
-      );
-      if (!app || !react19) this.error("Missing app or React 19 entry");
+      const { chunks, app, react19 } = findEntryChunks(bundle);
       const byName = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
       const closure = (first: string, includeDynamic: boolean) => {
         const seen = new Set<string>(),
@@ -60,55 +90,64 @@ export function checkReactChunks(webDir: string): Plugin {
       for (const proxy of proxies) {
         const info = this.getModuleInfo(proxy);
         for (const importer of [...(info?.importers ?? []), ...(info?.dynamicImporters ?? [])])
-          if (!roots19.slice(0, 2).some((root) => isInside(importer, root)))
+          if (!roots19Internal.some((root) => isWithinPath(importer, root)))
             errors.push(`19 proxy imported from outside 19 packages: ${importer} -> ${proxy}`);
       }
       for (const chunk of chunks)
-        for (const id of Object.keys(chunk.modules)) {
+        for (const moduleId of Object.keys(chunk.modules)) {
+          const id = normalizeModuleId(moduleId);
           if (
-            roots19.some((root19) => isInside(id, root19)) &&
+            roots19.some((root) => isWithinPath(id, root)) &&
             (!react19Graph.has(chunk.fileName) || appGraph.has(chunk.fileName))
           )
             errors.push(`19 outside isolated loader graph: ${id} in ${chunk.fileName}`);
-          const root = roots18.find((packageRoot) => isInside(id, packageRoot));
+          const root = roots18.find((packageRoot) => isWithinPath(id, packageRoot));
           if (root)
             for (const importer of [
               ...(this.getModuleInfo(id)?.importers ?? []),
               ...(this.getModuleInfo(id)?.dynamicImporters ?? []),
             ]) {
-              if (!isInside(importer, root) && !isInside(importer, shimDir))
+              if (!isWithinPath(importer, root) && !isWithinPath(importer, shimDir))
                 errors.push(`unshimmed installed React import: ${importer} -> ${id}`);
             }
           if (react19Graph.has(chunk.fileName)) {
-            if (root || (isInside(id, shimDir) && !proxies.includes(id)))
+            if (root || (isWithinPath(id, shimDir) && !proxies.includes(id)))
               errors.push(`18 code in 19 loader graph: ${id}`);
-            if (id.startsWith(srcDir) && !id.startsWith(overrideDir))
+            if (isWithinPath(id, srcDir) && !isWithinPath(id, overrideDir))
               errors.push(`app code in 19 loader graph: ${id}`);
           }
         }
       if (
-        ![...appStatic].some((name) => Object.hasOwn(byName.get(name)?.modules ?? {}, react18Entry))
+        ![...appStatic].some((name) =>
+          Object.keys(byName.get(name)?.modules ?? {}).some(
+            (id) => normalizeModuleId(id) === react18Entry,
+          ),
+        )
       )
         errors.push("React 18 missing from app entry static closure");
-      if (errors.length) this.error(errors.slice(0, 20).join("\n"));
+      if (errors.length) {
+        const omitted = errors.length > 20 ? `\n(+${errors.length - 20} more)` : "";
+        this.error(errors.slice(0, 20).join("\n") + omitted);
+      }
     },
   };
 }
 
-function react19InternalAliases(webDir: string): Plugin {
-  const shimDir = path.join(webDir, "src/reactOverride/shims");
-  const roots = ["react-19", "react-dom-19"].map(
-    (name) => path.dirname(realpathSync(nodeRequire.resolve(name))) + "/",
-  );
+export function checkReactChunks(webDir: string): Plugin {
+  return createReactChunkCheck(resolveReactPaths(webDir));
+}
+
+function react19InternalAliases(paths: ReactPaths): Plugin {
+  const reactShim = normalizeModuleId(path.join(paths.shimDir, "react.cjs"));
+  const domShim = normalizeModuleId(path.join(paths.shimDir, "react-dom.cjs"));
   return {
     name: "react19-internal-aliases",
     enforce: "pre",
     resolveId(source, importer) {
-      if (!importer || !roots.some((root) => importer.startsWith(root))) return;
-      if (source === "react" || source === path.join(shimDir, "react.cjs"))
-        return path.join(shimDir, "react19-internal.cjs");
-      if (source === "react-dom" || source === path.join(shimDir, "react-dom.cjs"))
-        return path.join(shimDir, "react19-dom-internal.cjs");
+      if (!importer || !paths.roots19Internal.some((root) => isWithinPath(importer, root))) return;
+      const id = normalizeModuleId(source);
+      if (id === "react" || id === reactShim) return paths.proxies[0];
+      if (id === "react-dom" || id === domShim) return paths.proxies[1];
       return undefined;
     },
   };
@@ -138,15 +177,7 @@ function holdAppInHtml(command: "build" | "serve"): Plugin {
         let appUrl = "/src/main.tsx",
           react19Url = "/src/reactOverride/react19Entry.ts";
         if (command === "build") {
-          const chunks = Object.values(ctx.bundle ?? {}).filter((item) => item.type === "chunk");
-          const app = chunks.find(
-            (chunk) => chunk.isEntry && chunk.facadeModuleId?.endsWith("/index.html"),
-          );
-          const react19 = chunks.find(
-            (chunk) =>
-              chunk.isEntry && chunk.facadeModuleId?.endsWith("/src/reactOverride/react19Entry.ts"),
-          );
-          if (!app || !react19) throw new Error("Missing app or React 19 entry");
+          const { app, react19 } = findEntryChunks(ctx.bundle);
           appUrl = `./${app.fileName}`;
           react19Url = `./${react19.fileName}`;
         }
@@ -162,31 +193,34 @@ function holdAppInHtml(command: "build" | "serve"): Plugin {
 }
 
 function reactOverrideConfig(webDir: string, command: "build" | "serve") {
-  const shimDir = path.join(webDir, "src/reactOverride/shims");
-  const shim = (name: string) => path.join(shimDir, name + ".cjs");
+  const paths = resolveReactPaths(webDir);
+  const shim = (name: string) => normalizeModuleId(path.join(paths.shimDir, name + ".cjs"));
   const aliases = [
-    { find: /^react-19-loader$/, replacement: path.join(webDir, "src/reactOverride/react19.cjs") },
+    {
+      find: /^react-19-loader$/,
+      replacement: normalizeModuleId(path.join(webDir, "src/reactOverride/react19.cjs")),
+    },
     { find: /^react$/, replacement: shim("react") },
     { find: /^react\/jsx-runtime$/, replacement: shim("jsx-runtime") },
     { find: /^react\/jsx-dev-runtime$/, replacement: shim("jsx-dev-runtime") },
     { find: /^react-dom$/, replacement: shim("react-dom") },
     { find: /^react-dom\/client$/, replacement: shim("react-dom-client") },
     { find: /^react-is$/, replacement: shim("react-is") },
-    { find: /^react-is-18$/, replacement: nodeRequire.resolve("react-is-18") },
-    { find: /^react-18$/, replacement: nodeRequire.resolve("react") },
-    { find: /^react-18\/jsx-runtime$/, replacement: nodeRequire.resolve("react/jsx-runtime") },
+    { find: /^react-is-18$/, replacement: paths.resolvePackage("react-is-18") },
+    { find: /^react-18$/, replacement: paths.resolvePackage("react") },
+    { find: /^react-18\/jsx-runtime$/, replacement: paths.resolvePackage("react/jsx-runtime") },
     {
       find: /^react-18\/jsx-dev-runtime$/,
-      replacement: nodeRequire.resolve("react/jsx-dev-runtime"),
+      replacement: paths.resolvePackage("react/jsx-dev-runtime"),
     },
-    { find: /^react-dom-18$/, replacement: nodeRequire.resolve("react-dom") },
-    { find: /^react-dom-18\/client$/, replacement: nodeRequire.resolve("react-dom/client") },
+    { find: /^react-dom-18$/, replacement: paths.resolvePackage("react-dom") },
+    { find: /^react-dom-18\/client$/, replacement: paths.resolvePackage("react-dom/client") },
   ];
   return {
     aliases,
     plugins: [
-      react19InternalAliases(webDir),
-      ...(command === "build" ? [checkReactChunks(webDir)] : []),
+      react19InternalAliases(paths),
+      ...(command === "build" ? [createReactChunkCheck(paths)] : []),
       holdAppInHtml(command),
     ],
     optimizeDeps: {
@@ -199,13 +233,13 @@ function reactOverrideConfig(webDir: string, command: "build" | "serve") {
         "react-dom/client",
         "react-is",
       ],
-      rolldownOptions: { plugins: [react19InternalAliases(webDir)] },
+      rolldownOptions: { plugins: [react19InternalAliases(paths)] },
     },
     rollupOptions: {
       preserveEntrySignatures: "allow-extension" as const,
       input: {
-        index: path.join(webDir, "index.html"),
-        react19: path.join(webDir, "src/reactOverride/react19Entry.ts"),
+        index: normalizeModuleId(path.join(webDir, "index.html")),
+        react19: normalizeModuleId(path.join(webDir, "src/reactOverride/react19Entry.ts")),
       },
     },
   };

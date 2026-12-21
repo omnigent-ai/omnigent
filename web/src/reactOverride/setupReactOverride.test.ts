@@ -1,3 +1,4 @@
+// Test React override setup and recovery outcomes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { reloadOnReact18 } from "./reloadOnReact18";
@@ -13,6 +14,8 @@ const names = [
 ];
 const globals = globalThis as unknown as Record<string, unknown>;
 const fragment = Symbol("fragment");
+let reload: ReturnType<typeof vi.fn>;
+let replace: ReturnType<typeof vi.fn>;
 function loaders(): ReactLoaders {
   return {
     react: () => ({ version: "19.3.1", Fragment: fragment, createElement: (type) => ({ type }) }),
@@ -25,6 +28,10 @@ function loaders(): ReactLoaders {
 }
 
 beforeEach(() => {
+  sessionStorage.clear();
+  reload = vi.fn();
+  replace = vi.fn();
+  vi.stubGlobal("location", { href: "https://example.com/path?keep=1", reload, replace });
   window.__OMNIGENT_REACT_VERSION = 19;
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
@@ -33,6 +40,7 @@ afterEach(() => {
   delete window.__OMNIGENT_REACT_VERSION;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  sessionStorage.clear();
 });
 
 describe("setupReactOverride", () => {
@@ -47,18 +55,21 @@ describe("setupReactOverride", () => {
     expect(globals.__OMNIGENT_REACT_OVERRIDE).toMatchObject({ version: "19.3.1" });
     expect(names.every((name) => globals[name])).toBe(true);
   });
-  it("falls back when fetching rejects", async () => {
-    await setupReactOverride(Promise.reject(new Error("network")));
-    expect(globals.__OMNIGENT_REACT_OVERRIDE).toBeUndefined();
-  });
-  it("falls back on a React mismatch before commit", async () => {
-    const bad = loaders();
-    bad.react = () => ({ version: "18.3.1", Fragment: fragment, createElement: () => null });
-    const reload = vi.fn();
-    await setupReactOverride(bad, reload);
-    expect(reload).not.toHaveBeenCalled();
-    expect(globals.__OMNIGENT_REACT_OVERRIDE).toBeUndefined();
-  });
+  it.each(["fetch rejection", "React mismatch"] as const)(
+    "falls back before commit on %s",
+    async (failure) => {
+      const bad = loaders();
+      if (failure === "React mismatch") {
+        bad.react = () => ({ version: "18.3.1", Fragment: fragment, createElement: () => null });
+      }
+      await setupReactOverride(
+        failure === "fetch rejection" ? Promise.reject(new Error("network")) : bad,
+      );
+      expect(globals.__OMNIGENT_REACT_OVERRIDE).toBeUndefined();
+      expect(sessionStorage.getItem("omnigent:react19-failed")).toBeNull();
+      expect(reload).not.toHaveBeenCalled();
+    },
+  );
   it("rejects an early import before loading", async () => {
     globals.__OMNIGENT_REACT_OVERRIDE = { version: "18.3.1" };
     await expect(setupReactOverride(loaders())).rejects.toThrow("React loaded before the override");
@@ -83,46 +94,62 @@ describe("setupReactOverride", () => {
     reject(new Error("network"));
     await expect(result).rejects.toThrow("React loaded before the override");
   });
-  it.each(["evaluation", "dom", "client", "reactIs", "jsx", "jsxDev"] as const)(
-    "reloads after a committed %s failure",
-    async (failure) => {
-      const bad = loaders();
-      if (failure === "evaluation")
-        bad.jsx = () => {
-          throw new Error("evaluation");
-        };
-      if (failure === "dom") bad.dom = () => ({ version: "18.3.1" });
-      if (failure === "client") bad.client = () => ({ version: "18.3.1" });
-      if (failure === "reactIs") bad.reactIs = () => ({ isFragment: () => false });
-      if (failure === "jsx") bad.jsx = () => ({ jsx: null, Fragment: fragment });
-      if (failure === "jsxDev") bad.jsxDev = () => ({ Fragment: fragment });
-      const reload = vi.fn();
-      void setupReactOverride(bad, reload);
-      await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
-      expect(globals.__OMNIGENT_REACT_OVERRIDE).toMatchObject({ version: "19.3.1" });
-    },
-  );
-});
-
-describe("reloadOnReact18", () => {
-  it("stores a session marker before reloading", () => {
-    const setItem = vi.fn();
-    const reload = vi.fn();
-    vi.stubGlobal("sessionStorage", { setItem });
-    vi.stubGlobal("location", { href: "https://example.com/path", reload });
-    reloadOnReact18();
-    expect(setItem).toHaveBeenCalledWith("omnigent:react19-failed", "1");
-    expect(reload).toHaveBeenCalledOnce();
+  it.each([
+    "evaluation",
+    "dom",
+    "dom-prefix",
+    "client",
+    "client-prefix",
+    "reactIs",
+    "jsx",
+    "jsxDev",
+  ] as const)("reloads after a committed %s failure", async (failure) => {
+    const bad = loaders();
+    if (failure === "evaluation")
+      bad.jsx = () => {
+        throw new Error("evaluation");
+      };
+    if (failure === "dom") bad.dom = () => ({ version: "18.3.1" });
+    if (failure === "dom-prefix") bad.dom = () => ({ version: "19.3.10" });
+    if (failure === "client") bad.client = () => ({ version: "18.3.1" });
+    if (failure === "client-prefix") bad.client = () => ({ version: "19.3.10" });
+    if (failure === "reactIs") bad.reactIs = () => ({ isFragment: () => false });
+    if (failure === "jsx") bad.jsx = () => ({ jsx: null, Fragment: fragment });
+    if (failure === "jsxDev") bad.jsxDev = () => ({ Fragment: fragment });
+    void setupReactOverride(bad);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
+    expect(globals.__OMNIGENT_REACT_OVERRIDE).toMatchObject({ version: "19.3.1" });
   });
-  it("uses the URL escape hatch if sessionStorage throws", () => {
-    const replace = vi.fn();
+  it("uses the URL escape hatch when recovery storage throws", async () => {
     vi.stubGlobal("sessionStorage", {
       setItem: () => {
         throw new Error("blocked");
       },
     });
-    vi.stubGlobal("location", { href: "https://example.com/path?other=1", replace });
+    const bad = loaders();
+    bad.dom = () => ({ version: "19.3.10" });
+    void setupReactOverride(bad);
+    await vi.waitFor(() =>
+      expect(replace).toHaveBeenCalledWith("https://example.com/path?keep=1&react=18"),
+    );
+    expect(reload).not.toHaveBeenCalled();
+  });
+});
+
+describe("reloadOnReact18", () => {
+  it("stores a session marker before reloading", () => {
     reloadOnReact18();
-    expect(replace).toHaveBeenCalledWith("https://example.com/path?other=1&react=18");
+    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
+    expect(reload).toHaveBeenCalledOnce();
+  });
+  it("uses the URL escape hatch if sessionStorage throws", () => {
+    vi.stubGlobal("sessionStorage", {
+      setItem: () => {
+        throw new Error("blocked");
+      },
+    });
+    reloadOnReact18();
+    expect(replace).toHaveBeenCalledWith("https://example.com/path?keep=1&react=18");
   });
 });

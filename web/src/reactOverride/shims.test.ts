@@ -1,3 +1,4 @@
+// Test React shims without a window.
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 
@@ -37,15 +38,5 @@ describe("React shims without window", () => {
     };
     runInNewContext(code, alreadySet);
     expect(alreadySet.module.exports).toBe(value);
-  });
-  it.each([
-    ["react19-internal", "__OMNIGENT_REACT_OVERRIDE"],
-    ["react19-dom-internal", "__OMNIGENT_REACT_DOM_OVERRIDE"],
-  ])("reads %s without a fallback", (file, key) => {
-    const code = shims[`./shims/${file}.cjs`];
-    const value = {};
-    const context = { module: { exports: {} }, [key]: value };
-    runInNewContext(code, context);
-    expect(context.module.exports).toBe(value);
   });
 });

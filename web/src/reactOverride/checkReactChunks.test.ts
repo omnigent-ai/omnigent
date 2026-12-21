@@ -1,8 +1,20 @@
+// Test React bundle isolation and the generated startup path.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const web = process.cwd();
 const react18 = realpathSync(path.join(web, "node_modules/react/index.js"));
@@ -13,26 +25,34 @@ function build(breakRule?: number): string {
   const appImport = `import React from "./reactOverride/shims/react.cjs"; globalThis.appReact = React.version;`;
   const entryImport = `import React from ${JSON.stringify(react19)}; globalThis.loaderReact = React.version;`;
   const app = breakRule === 2 ? "globalThis.appStarted = true;" : appImport;
-  const badApp =
-    breakRule === 1
-      ? `import Bad from ${JSON.stringify(react19)}; globalThis.bad = Bad.version;`
-      : breakRule === 3
-        ? `import Bad from ${JSON.stringify(react18)}; globalThis.bad = Bad.version;`
-        : breakRule === 4
-          ? 'import Bad from "./reactOverride/shims/react19-internal.cjs"; globalThis.bad = Bad;'
-          : breakRule === 8
-            ? 'import Bad from "./other/reactOverride/shims/fake.cjs"; globalThis.bad = Bad.version;'
-            : "";
-  const badEntry =
-    breakRule === 5
-      ? `import Bad from ${JSON.stringify(react18)}; globalThis.bad = Bad.version;`
-      : breakRule === 6
-        ? 'import { value } from "../appOnly.js"; globalThis.bad = value;'
-        : "";
-  writeFileSync(path.join(root, "src/app.js"), `${app}\n${badApp}`);
+  const badApp: Record<number, string> = {
+    1: `import Bad from ${JSON.stringify(react19)}; globalThis.bad = Bad.version;`,
+    3: `import Bad from ${JSON.stringify(react18)}; globalThis.bad = Bad.version;`,
+    4: 'import Bad from "./reactOverride/shims/react19-internal.cjs"; globalThis.bad = Bad;',
+    8: 'import Bad from "./other/reactOverride/shims/fake.cjs"; globalThis.bad = Bad.version;',
+  };
+  const badEntry: Record<number, string> = {
+    5: `import Bad from ${JSON.stringify(react18)}; globalThis.bad = Bad.version;`,
+    6: 'import { value } from "../appOnly.js"; globalThis.bad = value;',
+  };
+  const extraImports =
+    breakRule === 9
+      ? Array.from({ length: 25 }, (_, index) => {
+          const filename = `unshimmed-${index}.js`;
+          writeFileSync(
+            path.join(root, "src", filename),
+            `import React from ${JSON.stringify(react18)}; globalThis.fixture${index} = React.version;`,
+          );
+          return `import "./${filename}";`;
+        }).join("\n")
+      : "";
+  writeFileSync(
+    path.join(root, "src/app.js"),
+    `${app}\n${badApp[breakRule ?? 0] ?? ""}\n${extraImports}`,
+  );
   writeFileSync(
     path.join(root, "src/reactOverride/react19Entry.ts"),
-    `${entryImport}\n${badEntry}\n${breakRule === 7 ? "" : "export default Promise.resolve();"}`,
+    `${entryImport}\n${badEntry[breakRule ?? 0] ?? ""}\n${breakRule === 7 ? "" : "export default Promise.resolve();"}`,
   );
   try {
     execFileSync(
@@ -52,45 +72,49 @@ function build(breakRule?: number): string {
   }
 }
 
-describe("React bundle check", () => {
+function createFixture(directory: string) {
+  mkdirSync(path.join(directory, "src/reactOverride/shims"), { recursive: true });
+  mkdirSync(path.join(directory, "src/other/reactOverride/shims"), { recursive: true });
+  writeFileSync(
+    path.join(directory, "src/other/reactOverride/shims/fake.cjs"),
+    `module.exports = require(${JSON.stringify(react18)});`,
+  );
+  const modules = path.join(directory, "node_modules");
+  mkdirSync(modules);
+  for (const name of ["react", "react-dom", "react-19", "react-dom-19"]) {
+    symlinkSync(
+      realpathSync(path.join(web, "node_modules", name)),
+      path.join(modules, name),
+      "dir",
+    );
+  }
+  for (const name of ["react-is-18", "react-is-19"]) {
+    const packageDir = path.join(modules, name);
+    mkdirSync(packageDir);
+    writeFileSync(path.join(packageDir, "index.js"), "module.exports = {};\n");
+  }
+  writeFileSync(
+    path.join(directory, "index.html"),
+    '<script type="module" src="/src/app.js"></script>',
+  );
+  writeFileSync(
+    path.join(directory, "src/appOnly.js"),
+    'globalThis.fixtureLoaded = true; export const value = "app";',
+  );
+  writeFileSync(
+    path.join(directory, "src/reactOverride/shims/react.cjs"),
+    `module.exports = require(${JSON.stringify(react18)});`,
+  );
+  writeFileSync(
+    path.join(directory, "src/reactOverride/shims/react19-internal.cjs"),
+    "module.exports = globalThis.__OMNIGENT_REACT_OVERRIDE;",
+  );
+}
+
+describe("React bundle check", { timeout: 30_000 }, () => {
   beforeAll(() => {
     root = mkdtempSync(path.join(os.tmpdir(), "react-chunks-"));
-    mkdirSync(path.join(root, "src/reactOverride/shims"), { recursive: true });
-    mkdirSync(path.join(root, "src/other/reactOverride/shims"), { recursive: true });
-    writeFileSync(
-      path.join(root, "src/other/reactOverride/shims/fake.cjs"),
-      `module.exports = require(${JSON.stringify(react18)});`,
-    );
-    const modules = path.join(root, "node_modules");
-    mkdirSync(modules);
-    for (const name of ["react", "react-dom", "react-19", "react-dom-19"]) {
-      symlinkSync(
-        realpathSync(path.join(web, "node_modules", name)),
-        path.join(modules, name),
-        "dir",
-      );
-    }
-    for (const name of ["react-is-18", "react-is-19"]) {
-      const directory = path.join(modules, name);
-      mkdirSync(directory);
-      writeFileSync(path.join(directory, "index.js"), "module.exports = {};\n");
-    }
-    writeFileSync(
-      path.join(root, "index.html"),
-      '<script type="module" src="/src/app.js"></script>',
-    );
-    writeFileSync(
-      path.join(root, "src/appOnly.js"),
-      'globalThis.fixtureLoaded = true; export const value = "app";',
-    );
-    writeFileSync(
-      path.join(root, "src/reactOverride/shims/react.cjs"),
-      `module.exports = require(${JSON.stringify(react18)});`,
-    );
-    writeFileSync(
-      path.join(root, "src/reactOverride/shims/react19-internal.cjs"),
-      "module.exports = globalThis.__OMNIGENT_REACT_OVERRIDE;",
-    );
+    createFixture(root);
     writeFileSync(
       path.join(root, "vite.config.ts"),
       `import { checkReactChunks } from ${JSON.stringify(path.join(web, "vite.reactOverride.ts"))};
@@ -103,6 +127,9 @@ describe("React bundle check", () => {
   it("rejects React 18 imported outside the shim directory", () => {
     expect(build(8)).toContain("unshimmed installed React import");
   });
+  it("reports how many bundle errors were omitted", () => {
+    expect(build(9)).toMatch(/\(\+\d+ more\)/);
+  });
   it.each([
     [1, "19 outside isolated loader graph"],
     [2, "React 18 missing from app entry static closure"],
@@ -111,11 +138,86 @@ describe("React bundle check", () => {
     [5, "18 code in 19 loader graph"],
     [6, "app code in 19 loader graph"],
     [7, "React 19 entry missing setup promise export"],
-  ])(
-    "rejects broken graph rule %i",
-    (rule, message) => {
-      expect(build(rule)).toContain(message);
-    },
-    30_000,
-  );
+  ])("rejects broken graph rule %i", (rule, message) => {
+    expect(build(rule)).toContain(message);
+  });
+
+  it("builds and runs the default startup path through the real override config", async () => {
+    const fixture = path.join(root, "startup");
+    createFixture(fixture);
+    const source = path.join(web, "src/reactOverride");
+    const destination = path.join(fixture, "src/reactOverride");
+    cpSync(path.join(source, "shims"), path.join(destination, "shims"), { recursive: true });
+    for (const name of [
+      "react19.cjs",
+      "react19Entry.ts",
+      "setupReactOverride.ts",
+      "reloadOnReact18.ts",
+    ]) {
+      copyFileSync(path.join(source, name), path.join(destination, name));
+    }
+    writeFileSync(
+      path.join(fixture, "src/main.tsx"),
+      'import React from "react"; globalThis.fixtureReact = React.version;',
+    );
+    writeFileSync(
+      path.join(fixture, "index.html"),
+      '<html><head></head><body><script type="module" src="/src/main.tsx"></script></body></html>',
+    );
+    writeFileSync(
+      path.join(fixture, "vite.config.ts"),
+      `import { withReactOverride } from ${JSON.stringify(path.join(web, "vite.reactOverride.ts"))};
+      export default withReactOverride({ root: ${JSON.stringify(fixture)}, base: "./", logLevel: "silent" }, { command: "build", mode: "production" }, ${JSON.stringify(fixture)});`,
+    );
+    const env = { ...process.env };
+    delete env.VITEST;
+    execFileSync(
+      process.execPath,
+      [
+        path.join(web, "node_modules/vite/bin/vite.js"),
+        "build",
+        "--config",
+        path.join(fixture, "vite.config.ts"),
+      ],
+      { cwd: fixture, env, encoding: "utf8", stdio: "pipe" },
+    );
+
+    const html = readFileSync(path.join(fixture, "dist/index.html"), "utf8");
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const app = doc.querySelector<HTMLLinkElement>('#omnigent-app-entry[rel="modulepreload"]');
+    const react19Meta = doc.querySelector<HTMLMetaElement>('meta[name="omnigent-react19-entry"]');
+    const inline = doc.querySelector<HTMLScriptElement>("script[data-omnigent-loader]");
+    expect(app?.getAttribute("href")).toMatch(/^\.\/assets\/.*\.js$/);
+    expect(react19Meta?.content).toMatch(/^\.\/assets\/.*\.js$/);
+    expect(inline).not.toBeNull();
+    expect(doc.querySelector('script[type="module"][src]')).toBeNull();
+    if (!app || !inline) throw new Error("Missing generated loader elements");
+    const sourceText = inline.textContent ?? "";
+    expect(sourceText).toContain("url => import(url)");
+    const importModule = vi.fn(async (_url: string) => ({}));
+    const append = doc.head.append.bind(doc.head);
+    const appendSpy = vi.spyOn(doc.head, "append").mockImplementation((...nodes) => {
+      append(...nodes);
+      for (const node of nodes) {
+        if (node instanceof HTMLScriptElement)
+          queueMicrotask(() => node.dispatchEvent(new Event("load")));
+      }
+    });
+    try {
+      delete window.__OMNIGENT_REACT_VERSION;
+      await runInNewContext(sourceText.replace("url => import(url)", "importModule"), {
+        window,
+        document: doc,
+        importModule,
+        URL,
+        console,
+      });
+      const scripts = doc.querySelectorAll<HTMLScriptElement>('script[type="module"][src]');
+      expect(scripts).toHaveLength(1);
+      expect(scripts[0]?.src).toBe(app.href);
+      expect(importModule).toHaveBeenCalledExactlyOnceWith(app.href);
+    } finally {
+      appendSpy.mockRestore();
+    }
+  });
 });

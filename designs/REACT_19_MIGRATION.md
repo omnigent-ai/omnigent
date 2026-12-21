@@ -344,7 +344,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - **React already imported:** any override global already set → stay on 18 (warn; throw in dev). The HTML loader checks before fetching the entry; setup checks before and after awaiting its injected loaders.
   - **Loading `react`:** call `loaders.react()`, check `version.startsWith("19.")`, and commit its global.
   - **Loading the rest:** `jsx` must export `jsx`. `jsxDev` must export `jsxDEV` in dev; production React 19 has none. Both runtimes must share React's `Fragment`.
-  - **Version checks after commit:** `dom.version` and `client.version` must start with `react.version`; renderers may add a `-next-…` suffix.
+  - **Version checks after commit:** `dom.version` and `client.version` must equal `react.version`.
   - **`react-is` check:** `reactIs.isFragment(react.createElement(react.Fragment))` must be true.
   - **Failure handling:** any throw before `react` is committed → return (18). After commit → the marker + reload path.
 - Build check: a `generateBundle` plugin that fails the build if:

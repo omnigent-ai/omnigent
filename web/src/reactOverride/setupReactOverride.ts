@@ -27,7 +27,6 @@ const overrideNames = [
 
 export async function setupReactOverride(
   loaders: ReactLoaders | Promise<ReactLoaders>,
-  reload = reloadOnReact18,
 ): Promise<void> {
   if (window.__OMNIGENT_REACT_VERSION !== 19) return;
   const globals = globalThis as unknown as Record<string, unknown>;
@@ -65,11 +64,10 @@ export async function setupReactOverride(
       throw new Error("Invalid development JSX runtime");
     globals.__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE = jsxDev;
     const dom = loaded.dom();
-    if (!dom.version.startsWith(react.version)) throw new Error("Wrong React DOM version");
+    if (dom.version !== react.version) throw new Error("Wrong React DOM version");
     globals.__OMNIGENT_REACT_DOM_OVERRIDE = dom;
     const client = loaded.client();
-    if (!client.version.startsWith(react.version))
-      throw new Error("Wrong React DOM client version");
+    if (client.version !== react.version) throw new Error("Wrong React DOM client version");
     globals.__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE = client;
     const reactIs = loaded.reactIs();
     if (!reactIs.isFragment(react.createElement(react.Fragment)))
@@ -78,7 +76,7 @@ export async function setupReactOverride(
   } catch (error) {
     console.warn("React 19 setup failed; falling back to React 18", error);
     if (!committed) return;
-    reload();
+    reloadOnReact18();
     return new Promise<void>(() => {});
   }
 }

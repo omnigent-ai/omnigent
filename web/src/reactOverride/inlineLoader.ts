@@ -8,9 +8,8 @@ export async function runInlineLoader(
     __OMNIGENT_REACT_VERSION?: number;
     __OMNIGENT_REACT_OVERRIDE?: { version: string };
   };
-  const app = document.getElementById("omnigent-app-entry") as HTMLLinkElement;
   const committed = () => reactWindow.__OMNIGENT_REACT_OVERRIDE?.version?.startsWith("19.");
-  let earlyError: Error | undefined;
+  let rethrowEarlyError: (() => never) | undefined;
   if (reactWindow.__OMNIGENT_REACT_VERSION === 19) {
     const globals = globalThis as unknown as Record<string, unknown>;
     const reactAlreadyLoaded = () =>
@@ -39,13 +38,20 @@ export async function runInlineLoader(
       }
       if (reactAlreadyLoaded()) {
         console.warn("React loaded before the override; staying on React 18", error);
-        if (dev) earlyError = new Error("React loaded before the override");
+        if (dev) {
+          const earlyError = new Error("React loaded before the override");
+          rethrowEarlyError = () => {
+            throw earlyError;
+          };
+        }
       } else {
         console.warn("React 19 entry failed; falling back to React 18", error);
       }
     }
   }
   try {
+    const app = document.getElementById("omnigent-app-entry") as HTMLLinkElement | null;
+    if (!app) throw new Error("Missing app entry");
     // The module script keeps the document load event pending for the app graph.
     const appScript = document.createElement("script");
     appScript.type = "module";
@@ -62,5 +68,5 @@ export async function runInlineLoader(
     reloadOnReact18();
     return;
   }
-  if (earlyError) throw new Error(earlyError.message);
+  rethrowEarlyError?.();
 }
