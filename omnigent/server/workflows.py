@@ -88,7 +88,6 @@ from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
-    SESSION_FAMILY_MEMBERS_CEILING,
 )
 from omnigent.stores.permission_store import MAX_SHARED_WORKFLOWS_PAGE_SIZE, PermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -697,9 +696,7 @@ def create_workflows_router(
         """
         sessions = conversation_store.get_conversations(list(session_ids))
         family_member_limit = (
-            SESSION_FAMILY_MEMBERS_CEILING
-            if large_session_families_enabled()
-            else MAX_SESSION_FAMILY_MEMBERS
+            None if large_session_families_enabled() else MAX_SESSION_FAMILY_MEMBERS
         )
         families = conversation_store.get_session_families(
             list(dict.fromkeys(s.family_id for s in sessions.values() if s.family_id)),

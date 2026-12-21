@@ -810,10 +810,10 @@ max_session_family_members: 300  # integer from 2 to 500; default 100
 ```
 
 The independent family-read ceiling is 500. Lowering the admission cap does not
-remove members from an existing family, and sessions and workflows on this
-release can continue to read larger existing families. With
-`large_session_families` off (the default), sibling admission and workflow
-family discovery remain bounded at 100 even if the configured cap is higher.
+remove members from an existing family. Session-list reads on this release can
+read existing families up to 500 members. Workflow family discovery is bounded
+at 100 members while `large_session_families` is off (the default); sibling
+admission is also capped at 100 even if the configured value is higher.
 The flag is evaluated live on each sibling admission and workflow run or
 descendant-run request. When enabled, those paths can use the configured cap;
 each additional workflow traversal batch of up to 100 visited descendants can

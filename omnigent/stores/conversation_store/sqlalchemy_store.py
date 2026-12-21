@@ -3488,21 +3488,33 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         strict = max_members_per_family is None
         for family_batch in batched(families, _FAMILY_READ_BATCH_SIZE):
-            per_family = []
-            for family_id in family_batch:
-                page = (
-                    select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.family_id == family_id,
+            if strict:
+                with self._session("read_session_families") as session:
+                    rows = session.execute(
+                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.family_id.in_(family_batch),
+                        )
+                        .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
+                        .limit(len(family_batch) * limit + 1)
+                    ).all()
+            else:
+                per_family = []
+                for family_id in family_batch:
+                    page = (
+                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.family_id == family_id,
+                        )
+                        .order_by(SqlConversationMetadata.id)
+                        .limit(limit)
+                        .subquery()
                     )
-                    .order_by(SqlConversationMetadata.id)
-                    .limit(limit + 1 if strict else limit)
-                    .subquery()
-                )
-                per_family.append(select(page.c.id, page.c.family_id))
-            with self._session("read_session_families") as session:
-                rows = session.execute(union_all(*per_family)).all()
+                    per_family.append(select(page.c.id, page.c.family_id))
+                with self._session("read_session_families") as session:
+                    rows = session.execute(union_all(*per_family)).all()
             ids_by_family: dict[str, list[str]] = {family_id: [] for family_id in family_batch}
             for row in rows:
                 ids_by_family[row.family_id].append(row.id)
