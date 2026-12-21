@@ -428,7 +428,10 @@ function flowHarness({ workArea } = {}) {
     preloadPath: "/bundle/src/arca_connect_preload.js",
     commandLine: (url) => `arca ssh isaac omni host --server ${url} …`,
     loginCommandLine: (url) => `arca ssh isaac omni login ${url}`,
-    attachContextMenu: (win) => world.contextMenuWindows.push(win),
+    attachContextMenu: (win) => {
+      world.contextMenuWindows.push(win);
+      win.webContents.on("context-menu", () => {});
+    },
     startLogin: (serverUrl) => {
       const login = {
         serverUrl,
