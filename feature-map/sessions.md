@@ -170,7 +170,9 @@ the header menu), and each place is a separate entry point.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
-  `web/src/shell/NewProjectButton.test.tsx`).
+  `web/src/shell/NewProjectButton.test.tsx`). A Factory project can also start
+  from a starter card on the new-session home; see
+  [project mode](composer.md#how-to-get-to-it-user-pov).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
