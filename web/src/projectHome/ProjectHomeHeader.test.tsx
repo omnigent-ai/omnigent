@@ -104,6 +104,35 @@ function renderButton() {
   );
 }
 
+function serveProject({
+  leadSession = null,
+  level = 4,
+}: { leadSession?: string | null; level?: number } = {}) {
+  const state = { leadSession };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "https://example.test");
+      if (url.pathname === "/v1/projects/project-1/factory")
+        return Response.json({ permission_level: level, stages: { stages: [] } });
+      if (url.pathname === "/v1/projects/project-1/identities")
+        return Response.json({
+          data: [
+            {
+              id: "lead",
+              name: "Coordinator",
+              is_lead: true,
+              active_session_id: state.leadSession,
+            },
+          ],
+          next_cursor: null,
+        });
+      return Response.json({}, { status: 404 });
+    }),
+  );
+  return state;
+}
+
 beforeEach(() => {
   mocks.isMobile = false;
   mocks.projects = [{ id: "project-1", name: "Payments" }];
@@ -119,7 +148,10 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("ProjectHomeTitle", () => {
   function ProjectIdentity() {
@@ -131,7 +163,13 @@ describe("ProjectHomeTitle", () => {
     sharedLevel,
     factoryAvailable = false,
     loading = false,
-  }: { sharedLevel?: number; factoryAvailable?: boolean; loading?: boolean } = {}) {
+    showActions = false,
+  }: {
+    sharedLevel?: number;
+    factoryAvailable?: boolean;
+    loading?: boolean;
+    showActions?: boolean;
+  } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["projects"], mocks.projects);
     if (sharedLevel !== undefined) {
@@ -157,6 +195,7 @@ describe("ProjectHomeTitle", () => {
           <MemoryRouter initialEntries={["/projects/Payments"]}>
             <TooltipProvider>
               <ProjectHomeTitle projectName="Payments" />
+              {showActions && <ProjectHomeHeaderActions projectName="Payments" />}
             </TooltipProvider>
             <LocationProbe />
             <ProjectIdentity />
@@ -166,6 +205,65 @@ describe("ProjectHomeTitle", () => {
     );
     return client;
   }
+
+  it("keeps an owned Viewer’s desktop actions without a primary Lead chat", async () => {
+    serveProject({ leadSession: "session-lead", level: 1 });
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    renderTitle({ factoryAvailable: true, showActions: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("resolved-project")).toHaveTextContent("project-1"),
+    );
+    const newSession = await screen.findByRole("button", { name: "New session" });
+    fireEvent.click(newSession);
+    expect(useProjectComposerStore.getState().open).toBe(true);
+    expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+  });
+
+  it("prioritizes the desktop Lead action only while the settled roster has a session", async () => {
+    const state = serveProject({ leadSession: "session-lead" });
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    const client = renderTitle({ factoryAvailable: true, showActions: true });
+    const newTicket = await screen.findByRole("button", { name: "New ticket" });
+    const chat = await screen.findByRole("button", { name: "Chat with Coordinator" });
+    expect(
+      screen.getAllByRole("button", { name: /^(Chat with Coordinator|New ticket)$/ }),
+    ).toHaveLength(2);
+    expect(chat).toHaveAttribute("data-variant", "default");
+    expect(newTicket).toHaveAttribute("data-variant", "outline");
+    // Below xl both are icon-only, so their names come from aria-label.
+    expect(chat).toHaveAttribute("aria-label", "Chat with Coordinator");
+    expect(newTicket).toHaveAttribute("aria-label", "New ticket");
+    fireEvent.click(chat);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
+    );
+    render(
+      <section data-project-session-panel="">
+        <textarea aria-label="Unanswered question" />
+        <div data-composer-input-area="">
+          <textarea data-composer-input="" aria-label="Disabled composer" disabled />
+          <textarea data-composer-input="" aria-label="Lead message" />
+        </div>
+      </section>,
+    );
+    fireEvent.click(chat);
+    expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead");
+    expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
+    state.leadSession = null;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.identities("project-1") });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "New ticket" })).toHaveAttribute(
+        "data-variant",
+        "default",
+      ),
+    );
+    expect(screen.queryByRole("button", { name: /^Chat with / })).toBeNull();
+  });
 
   it.each([false, true])("opens owner settings and actions (Factory: %s)", (factoryFeature) => {
     mocks.factoryFeature = factoryFeature;
@@ -197,7 +295,13 @@ describe("ProjectHomeTitle", () => {
     mocks.projects = [];
     const toggle = vi.fn();
     mocks.actions.mute = { muted: false, disabled: false, toggle };
-    const client = renderTitle({ sharedLevel: level, factoryAvailable: true });
+    serveProject({ leadSession: "session-lead", level });
+    const client = renderTitle({ sharedLevel: level, factoryAvailable: true, showActions: true });
+    if (level === 1) {
+      expect(screen.queryByRole("button", { name: "New session" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+    }
     expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
     expect(screen.getByRole("button", { name: "Change project icon" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Remove project icon" })).toBeDisabled();

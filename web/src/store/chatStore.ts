@@ -4332,6 +4332,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Targets the session the command posted to: a backgrounded
         // conversation must still roll its echo back, and settling the VISIBLE
         // one would clobber an unrelated chat.
+        // A denied skill never ran, so its quoted draft goes back to its own composer.
+        if (opts?.replyDraft) restoreQuotedSkillDraft(sessionId, opts.replyDraft);
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -4374,6 +4376,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
+      // A quoted draft comes back only when the skill can't have run: it failed before its POST
+      // (binding the session), or the error proves the runner never got it. An unanswered POST,
+      // or a coded 5xx such as `runner_unavailable`, may have run the skill.
+      const neverPosted = postedSessionId === null;
+      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
+        restoreQuotedSkillDraft(failTarget, opts.replyDraft);
+      }
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
@@ -6046,6 +6055,12 @@ function setterFor(conversationId: string | null): Setter {
   const entry = conversationRegistry.peek(conversationId);
   if (entry === undefined) return () => {};
   return entrySetter(entry);
+}
+
+/** Hand a quoted skill that never ran back to the composer of the session it was sent to. */
+function restoreQuotedSkillDraft(conversationId: string, replyDraft: StoredReplyDraft): void {
+  const text = serializeReplyDraft(replyDraft);
+  setterFor(conversationId)({ failedSendDraft: { conversationId, text, files: [], replyDraft } });
 }
 
 /**

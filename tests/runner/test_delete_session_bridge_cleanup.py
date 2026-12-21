@@ -142,6 +142,27 @@ async def test_delete_session_removes_native_bridge_dir(
     assert not cached.exists()
 
 
+async def test_session_teardown_preserves_host_identity_on_same_boot_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    directory = tmp_path / "runners" / "session-starts"
+    notices = HostRestartNotices(directory, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-sdk", has_prior_turns=False)
+    marker = next(directory.glob("*.json"))
+    original = marker.read_bytes()
+    app = create_runner_app(server_client=NullServerClient())
+    async with _runner_client(app) as client:
+        response = await client.delete("/v1/sessions/example-session")
+    assert response.status_code == 200
+    assert marker.read_bytes() == original
+    resumed = HostRestartNotices(directory, host_id="host-now", boot_id="boot-now")
+    await resumed.initialized("example-session", harness="claude-sdk", has_prior_turns=True)
+    assert resumed.instructions("example-session") == ()
+
+
 @pytest.mark.parametrize("family", sorted(BRIDGE_DIR_RESOLVERS))
 @pytest.mark.parametrize("bridge_present", [True, False])
 async def test_cleanup_resources_removes_native_bridge_dir(

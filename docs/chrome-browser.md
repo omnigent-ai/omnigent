@@ -262,18 +262,26 @@ Sign-ins run on the Mac, from the tab's **⋯** menu:
   showed, after a **Cancel** too.
 - **Sites that check the device**, such as an organization's sites whose
   identity provider accepts only a managed Chrome profile, need the Mac's Chrome
-  signed in as one. Sign in once in the sign-in window with your work account
-  and accept when Chrome asks to make it a work profile; the Mac's Chrome then
-  uses that profile. Copying sign-ins doesn't make a profile managed.
-- **Add sign-ins…** > **Copy from my Chrome** copies your everyday Chrome's
-  cookies for the listed sites. The sites start from the server's
+  signed in as one. On a page that says so, the tab offers **Sign in**: the
+  sign-in window opens at Chrome's account sign-in; sign in with your work
+  account and accept when Chrome asks to make it a work profile. The Mac's
+  Chrome then uses that profile. Copying sign-ins doesn't make a profile managed.
+- **Okta Verify.** A sign-in that opens Okta Verify does so with a link of Okta
+  Verify's own scheme, which headless Chrome can't ask about. The tab hands the
+  shown page's Okta Verify link, and no other app's, to macOS, at most once
+  every 5 seconds, and says so.
+- **Import** in the toolbar (also **⋯** > **Add sign-ins…** > **Import from
+  Chrome**) brings your everyday Chrome's sign-ins over: **All sites** by
+  default, or **Only the sites I choose**. Those start from the server's
   `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
-  you can add or remove sites for this copy. As on a host, a site includes its
+  you can add or remove sites for this import. As on a host, a site includes its
   subdomains and its parent domains' cookies, and whole top-level domains or
   shared suffixes such as `co.uk` or `github.io` are refused. The desktop app
   asks you to confirm, naming the sites that have cookies and how many each has
-  (or that none has), before it touches the Keychain; macOS then asks whether Omnigent may use "Chrome Safe
-  Storage". The key and the cookies stay in the desktop app.
+  (or that none has), before it touches the Keychain; macOS then asks whether
+  Omnigent may use "Chrome Safe Storage". Choose **Allow**, not **Always
+  Allow**, which would let Omnigent read the key again without asking. The key
+  and the cookies stay in the desktop app.
 - The server's `needs_setup_patterns` and `first_setup_patterns` apply here as on
   a host: on a page they match, the tab offers the sign-in window. A
   `first_setup_patterns` page stops counting once a sign-in window has finished
@@ -331,6 +339,22 @@ it yourself from the tab's menu (below), or, when the deployment has a profile
 setup setting (further below), from the card the tab shows on a page that needs
 a signed-in profile.
 
+### Okta Verify and managed profiles
+
+Okta's device check (FastPass) calls Okta Verify on the machine's loopback,
+which headless Chrome refuses because it can't ask. While the tab shows an
+`https` page on okta.com or one of its subdomains, the host's Chrome lets that
+page's origin, and no other, reach the host's loopback. Every other page in it
+stays refused, since on a remote host loopback holds the host's and runners' own
+services. (The Mac's Chrome lets every page reach the Mac's loopback.) When a page opens Okta Verify by its own app link
+(`com-okta-authenticator:`), which headless Chrome can't ask about, the host
+hands that link, and no other app's, to the tab, at most once every 5 seconds.
+The desktop app opens Okta Verify when the session's host is this Mac.
+Elsewhere, such as a remote host, the tab offers **Sign in** in a Chrome window
+instead. On an identity provider's page that accepts only a managed Chrome
+profile, the tab offers the same **Sign in**: sign in with your work account and
+accept when Chrome asks to make it a work profile.
+
 ### Sign in from the tab's menu
 
 Choose **⋯** > **Add sign-ins…** in the tab's toolbar. The item is
@@ -339,8 +363,9 @@ host's Omnigent is new enough. It needs no profile setup setting.
 
 The dialog lists the ways to add sign-ins:
 
-- **Copy from my Chrome** (recommended, listed first): use the sites you're
-  already signed in to in your everyday Google Chrome on the host. See below.
+- **Import from Chrome** (recommended, listed first; also **Import** in the
+  toolbar): bring your sign-ins over from your everyday Google Chrome on the
+  host. See below.
 - **Sign in in a Chrome window**, for a work-account sign-in or sites you aren't
   signed in to yet. It's offered when the host has a screen (macOS, or Linux
   with `DISPLAY` or `WAYLAND_DISPLAY`) and Google Chrome installed.
@@ -368,10 +393,14 @@ for example after the host restarts.
 
 When you are already signed in to a site in your everyday Google Chrome on the
 host, the host's Chrome can take that site's cookies instead of you signing in
-again. Choose **⋯** > **Add sign-ins…** > **Copy from my Chrome**. It works on
-macOS hosts only for now; Linux and Windows hosts aren't supported yet.
+again. Choose **Import** in the tab's toolbar, or **⋯** > **Add sign-ins…** >
+**Import from Chrome**. It works on macOS hosts only for now; Linux and Windows
+hosts aren't supported yet.
 
-The choice lists the **Sites** to copy. Each site includes its subdomains, and
+It imports **All sites** by default: every unexpired cookie of the profile,
+each counted for its own site. A host whose Omnigent predates this takes chosen
+sites only, and says so. **Only the sites I choose** lists the **Sites** to
+copy. Each site includes its subdomains, and
 the domain cookies of its parent domains, where single sign-on often keeps its
 cookie: `app.example.com` also copies `x.app.example.com` and `.example.com`'s
 domain cookies, but not `evilexample.com` or `example.com`'s host-only ones. The
@@ -382,8 +411,7 @@ site. A site is a bare domain such as `example.com`: no `https://`, path, port o
 `*`, not a top-level domain alone, and an IP address only in full.
 
 The choice also names the source: Google Chrome, the profile you used last
-(from Chrome's `Local State`; `Default` if it names none). **Copy from my
-Chrome** then:
+(from Chrome's `Local State`; `Default` if it names none). **Import** then:
 
 1. copies that profile's cookie database, with its `-wal` or `-journal` file,
    into a private temporary folder, again if Chrome wrote to it meanwhile, and
@@ -403,7 +431,7 @@ Chrome** then:
    (`Storage.setCookies`), then reads them back. Chrome doesn't restart, and
    every session's pages stay open.
 
-The tab then says "Copied N cookies for M sites", names any listed site your
+The tab then says "Imported your sign-ins for M sites", names any listed site your
 Chrome had no cookies for, any site with a cookie the host's Chrome didn't take,
 and how many cookies couldn't be read. Session cookies (ones that last only
 until Chrome closes) are copied too, and last until the host's Chrome next

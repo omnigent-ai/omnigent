@@ -1,6 +1,12 @@
 /** Live canvas and input for Chrome on the session host, or on the desktop's own Mac. */
 
-import { ChevronLeftIcon, ChevronRightIcon, EllipsisIcon, RotateCwIcon } from "lucide-react";
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  EllipsisIcon,
+  ImportIcon,
+  RotateCwIcon,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -43,6 +49,7 @@ import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHos
 import { cn } from "@/lib/utils";
 import {
   ChromeBrowserSetupCard,
+  type SignInWall,
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
   SETUP_NOT_SUPPORTED_TEXT,
 } from "./ChromeBrowserSetupCard";
@@ -75,10 +82,12 @@ import {
   type ChromeBrowserState,
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
+import { useDesktopHostId } from "@/lib/desktopHostId";
 import {
   type ChromeBrowserSetupBackend,
   type ChromeBrowserSetupResult,
   type CopySignInsResult,
+  type CopySites,
   cancelChromeBrowserSetup,
   chromeBrowserMenuOptions,
   copySignIns,
@@ -146,7 +155,7 @@ const HOST_SETUP_BACKEND: ChromeBrowserSetupBackend = {
   cancelSetup: (sessionId) => cancelChromeBrowserSetup(sessionId),
   reset: (sessionId) => resetChromeBrowser(sessionId),
   previewCopy: (sessionId) => previewCopySignIns(sessionId),
-  copy: (sessionId, domains) => copySignIns(sessionId, domains),
+  copy: (sessionId, sites) => copySignIns(sessionId, sites),
 };
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
@@ -165,6 +174,8 @@ const LINK_WAIT_MS = 10_000;
 const SETUP_PLAIN_DROPS = 2;
 /** The Mac's Chrome sends a still on attach; no picture this long after ready means it's stuck. */
 const MAC_FIRST_FRAME_MS = 2_000;
+/** Where the sign-in window starts for a managed work profile: Chrome's own account sign-in. */
+const MANAGED_PROFILE_START_URL = "https://accounts.google.com/";
 
 /** A setup started from this pane, waiting for its result. */
 interface PendingSetup {
@@ -416,6 +427,12 @@ export function ChromeBrowserPane({
   const [setupNotSupported, setSetupNotSupported] = useState(false);
   // The page whose sign-in card the user put away with "Not now".
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
+  // A sign-in the shown page can't finish in this profile, and the page it was on.
+  const [signInWall, setSignInWall] = useState<{ wall: SignInWall; url: string } | null>(null);
+  // This computer's host, to tell whether the session's host's Okta Verify is this Mac's.
+  const desktopHostId = useDesktopHostId();
+  const desktopHostIdRef = useRef(desktopHostId);
+  desktopHostIdRef.current = desktopHostId;
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   // Whether the host can open a sign-in window at a chosen start page, asked on each connect.
@@ -425,6 +442,7 @@ export function ChromeBrowserPane({
   const [signInFailure, setSignInFailure] = useState<SignInFailure | null>(null);
   // Whether the host can copy sign-ins from the owner's everyday Chrome, asked with the above.
   const [copySignInsAvailable, setCopySignInsAvailable] = useState(false);
+  const [copyAllSitesAvailable, setCopyAllSitesAvailable] = useState(false);
   // The "Add sign-ins…" choice picked when the dialog opens; the first offered when null.
   const [signInMethod, setSignInMethod] = useState<SignInMethod | null>(null);
   // What the dialog's copy would use, or why it can't run; null while the host is asked.
@@ -439,6 +457,29 @@ export function ChromeBrowserPane({
   // This session's agent consent for the Mac's Chrome: allowed, declined, or not asked (null).
   const [macConsent, setMacConsent] = useState<boolean | null>(null);
   const macBridge = useMemo(() => macChromeViewerBridge(), []);
+  // The host's Chrome asked to open Okta Verify. Only the machine it runs on has the user's Okta
+  // Verify, so the desktop opens it when the session's host is this computer; elsewhere, or on a
+  // shell that can't, the tab offers the sign-in window instead.
+  const openOktaVerify = useCallback(
+    async (url: string) => {
+      const session = conversationId;
+      const sessionHost = getSessionHost(session);
+      const here = sessionHost !== null && sessionHost === desktopHostIdRef.current;
+      const open = macBridge?.openOktaVerify;
+      if (here && open !== undefined) {
+        const { status: opened } = await open(url).catch(() => ({ status: "error" }));
+        if (sessionRef.current !== session) return;
+        if (opened === "opened") {
+          setNotice("Opening Okta Verify on this Mac…");
+          return;
+        }
+        if (opened === "too_soon") return;
+      }
+      if (sessionRef.current !== session) return;
+      setSignInWall({ wall: "okta_verify_elsewhere", url: browserRef.current?.url ?? "" });
+    },
+    [conversationId, macBridge],
+  );
   const setupBackend = useMemo<ChromeBrowserSetupBackend>(
     () => (onMacChrome && macBridge ? macChromeSetupBackend(macBridge) : HOST_SETUP_BACKEND),
     [onMacChrome, macBridge],
@@ -489,6 +530,9 @@ export function ChromeBrowserPane({
   const shownSinceTypedRef = useRef(new Set<string>());
   const cardRef = useRef<HTMLElement | null>(null);
   const pendingSetupRef = useRef<PendingSetup | null>(null);
+  // A page to open again once a setup ends, kept until a live connection takes it; with the
+  // page-action count it was kept at, so the user's own action since cancels it.
+  const pendingReopenRef = useRef<{ url: string; userActions: number } | null>(null);
   // Set while the host's setup runs, so the next ready profile can finish it.
   const setupSeenRef = useRef(false);
   const setupDropsLeftRef = useRef(0);
@@ -655,6 +699,7 @@ export function ChromeBrowserPane({
     setSetupError(null);
     setSetupNotSupported(false);
     setDismissedUrl(null);
+    setSignInWall(null);
     setOnMacChrome(false);
     setCanTakeOver(false);
     setMacStalled(false);
@@ -663,6 +708,7 @@ export function ChromeBrowserPane({
     typedUrlRef.current = null;
     shownSinceTypedRef.current = new Set();
     pendingSetupRef.current = null;
+    pendingReopenRef.current = null;
     setupSeenRef.current = false;
     setupDropsLeftRef.current = 0;
     setFallbackUrl(null);
@@ -740,6 +786,18 @@ export function ChromeBrowserPane({
     setupDropsLeftRef.current = SETUP_PLAIN_DROPS;
   }, []);
 
+  // Opens the page kept to reopen, once a connection takes it: a setup can end while the next
+  // one is still opening. A page action of the user's since then keeps them where they are.
+  const reopenPage = useCallback(() => {
+    const reopen = pendingReopenRef.current;
+    if (reopen === null) return;
+    if (userActionsRef.current !== reopen.userActions) {
+      pendingReopenRef.current = null;
+      return;
+    }
+    if (send({ type: "navigate", url: reopen.url })) pendingReopenRef.current = null;
+  }, [send]);
+
   // After the host's setup ends: reopen the page asked for, if it signed the browser in.
   const finishSetup = useCallback(async () => {
     // Only a setup started here has a known baseline; otherwise success can't be told.
@@ -758,7 +816,8 @@ export function ChromeBrowserPane({
       // The Mac's sign-in window took its tabs with it: the page it was on comes back.
       const page = pending.returnUrl ?? pending.macPage;
       if (pending.macPage !== null && page !== null && untouched) {
-        send({ type: "navigate", url: page });
+        pendingReopenRef.current = { url: page, userActions: pending.userActions };
+        reopenPage();
       }
       return;
     }
@@ -779,8 +838,11 @@ export function ChromeBrowserPane({
     setNotice(
       reopen ? "The browser is signed in. Opening your page again." : "The browser is signed in.",
     );
-    if (reopen && page !== null) send({ type: "navigate", url: page });
-  }, [conversationId, send]);
+    if (reopen && page !== null) {
+      pendingReopenRef.current = { url: page, userActions: pending.userActions };
+      reopenPage();
+    }
+  }, [conversationId, reopenPage]);
 
   useEffect(() => {
     if (!active) return;
@@ -899,6 +961,12 @@ export function ChromeBrowserPane({
               connect();
             } else if (choice.kind === "retry") {
               retryMacChoice();
+            } else if (viaAgent) {
+              // It came here following the agent, off the host's own Chrome: that one again.
+              forgetAgentUsesThisMacChrome(conversationId);
+              viaAgent = false;
+              transportRef.current = "host";
+              connect();
             } else if (choice.kind === "elsewhere" || choice.kind === "unavailable") {
               showMacElsewhere(choice);
             } else {
@@ -918,6 +986,8 @@ export function ChromeBrowserPane({
         : new WebSocket(attachUrl(conversationId, readOnly, keyless));
       setOnMacChrome(onMac);
       setMacStalled(false);
+      // A viewer tells only changes from no wall, so the last viewer's wall isn't this one's.
+      setSignInWall(null);
       if (onMac && macBridge !== null) {
         macProfileShown = "ready";
         void Promise.all([
@@ -964,6 +1034,7 @@ export function ChromeBrowserPane({
           liveRef.current = !message.readOnly;
           if (message.readOnly) fallBackFromLink();
           else openLinkHere();
+          reopenPage();
           if (onMac) {
             stopMacTimers();
             macFrameTimer = setTimeout(() => {
@@ -1003,6 +1074,11 @@ export function ChromeBrowserPane({
           if (shownId !== null && shownId === rail.pickSent) rail.pickSent = null;
           reportTabs();
           sendRailCommands();
+        } else if (message.type === "sign_in_wall") {
+          const url = browserRef.current?.url ?? "";
+          setSignInWall(message.reason === null ? null : { wall: message.reason, url });
+        } else if (message.type === "okta_verify") {
+          void openOktaVerify(message.url);
         } else if (message.type === "design_result") {
           design.answer(message);
         } else if (message.type === "profile") {
@@ -1156,6 +1232,8 @@ export function ChromeBrowserPane({
     drawFrame,
     sendViewport,
     finishSetup,
+    reopenPage,
+    openOktaVerify,
     noteSetupRunning,
     fallBackFromLink,
     openLinkHere,
@@ -1239,10 +1317,22 @@ export function ChromeBrowserPane({
       if (sessionRef.current !== session || options === null) return;
       setSignInAvailable(options.signIn);
       setCopySignInsAvailable(options.copySignIns);
+      setCopyAllSitesAvailable(options.copyAllSites);
     });
   }, [canAskSignIn, conversationId, setupBackend]);
 
+  // The shown page's sign-in can't finish in this profile: one "Sign in", until it changes.
+  const shownWall =
+    signInWall !== null &&
+    status === "live" &&
+    !viewOnly &&
+    !readOnly &&
+    signInWall.url === (browser?.url ?? "") &&
+    dismissedUrl !== signInWall.url
+      ? signInWall.wall
+      : null;
   const cardProfile: ChromeBrowserProfile | null =
+    (shownWall !== null ? { status: "needs_setup" } : null) ??
     runnerCardProfile ??
     (signInFailure !== null && status === "live" && !viewOnly
       ? { status: "setup_failed", message: signInFailure.message }
@@ -1520,7 +1610,7 @@ export function ChromeBrowserPane({
     }
   };
 
-  const copySignInsHere = async (domains: string[]) => {
+  const copySignInsHere = async (domains: CopySites) => {
     const session = conversationId;
     setSignInOpen(false);
     setCopyState({ kind: "copying" });
@@ -1602,6 +1692,7 @@ export function ChromeBrowserPane({
       setSignInFailure(null);
       typedUrlRef.current = null;
       pendingSetupRef.current = null;
+      pendingReopenRef.current = null;
       setNotice("The browser was signed out and its profile deleted.");
     } else if (result.status === "not_supported") {
       setNotice(SETUP_NOT_SUPPORTED_TEXT);
@@ -1720,6 +1811,19 @@ export function ChromeBrowserPane({
             This Mac
           </span>
         )}
+        {canAskSignIn && copySignInsAvailable && (
+          <Button
+            variant="outline"
+            size="sm"
+            title="Import from Chrome — bring your sign-ins over"
+            onClick={() => openAddSignIns("copy")}
+            disabled={copyState?.kind === "copying"}
+            className="shrink-0"
+          >
+            <ImportIcon aria-hidden data-icon="inline-start" />
+            Import
+          </Button>
+        )}
         {!readOnly &&
           !viewOnly &&
           serverHasSetup &&
@@ -1771,6 +1875,7 @@ export function ChromeBrowserPane({
         error={setupError}
         windowAvailable={signInAvailable}
         copyAvailable={copySignInsAvailable}
+        allSitesAvailable={copyAllSitesAvailable}
         initialMethod={signInMethod ?? undefined}
         copyPreview={copyPreview}
         place={onMacChrome ? "mac" : "host"}
@@ -1891,15 +1996,21 @@ export function ChromeBrowserPane({
           <ChromeBrowserSetupCard
             profile={cardProfile}
             place={onMacChrome ? "mac" : "host"}
+            wall={shownWall}
             startedHere={startedHere}
             startedByTitle={startedByLabel?.title ?? null}
             busy={setupBusy}
             unsupportedText={setupUnsupportedText}
             error={setupError}
             onStart={() =>
-              // A failure of this pane's chosen-page setup retries at that page.
+              // A wall signs the profile in to the work account; a failure of this pane's
+              // chosen-page setup retries at that page.
               void startSetup(
-                cardProfile.status === "setup_failed" ? signInFailure?.startUrl : undefined,
+                shownWall !== null
+                  ? MANAGED_PROFILE_START_URL
+                  : cardProfile.status === "setup_failed"
+                    ? signInFailure?.startUrl
+                    : undefined,
               )
             }
             onDismiss={() => {

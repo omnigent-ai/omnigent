@@ -196,7 +196,7 @@ export function FactoryTicketDecision({
       <section
         aria-label={title}
         data-testid="factory-ticket-waiting"
-        className="flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3"
+        className="flex flex-col gap-3 rounded-lg border border-brand-accent/25 bg-brand-accent/[0.03] p-3 dark:bg-brand-accent/5"
       >
         <p className="flex items-start gap-2 text-sm font-semibold">
           <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
