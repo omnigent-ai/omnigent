@@ -54,13 +54,17 @@ class _Auth:
 
 
 @pytest.fixture
-def skills_app(db_uri: str, tmp_path: Path):
+def artifacts(tmp_path: Path) -> LocalArtifactStore:
+    return LocalArtifactStore(str(tmp_path / "artifacts"))
+
+
+@pytest.fixture
+def skills_app(db_uri: str, tmp_path: Path, artifacts: LocalArtifactStore):
     registry = HostRegistry()
     hosts = HostStore(db_uri)
     agents = SqlAlchemyAgentStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
-    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     artifacts.put("bundle", build_agent_bundle("menu-test"))
     agent = agents.create(
         "735f0aa173274531aaf7eb203ca4aa31", name="menu-test", bundle_location="bundle"
@@ -525,13 +529,15 @@ async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
 
 @pytest.mark.parametrize("host_ships_delegate", [True, False], ids=["host", "older-host"])
 async def test_the_delegate_skill_is_listed_only_for_a_host_that_ships_it(
-    presession_app, monkeypatch: pytest.MonkeyPatch, host_ships_delegate: bool
+    presession_app, artifacts: LocalArtifactStore, host_ships_delegate: bool
 ) -> None:
-    app, _, conn, _, agent, _ = presession_app
+    app, _, conn, _, _, _ = presession_app
     # An older host's runner has no delegate skill to load when the user submits it.
     conn.hello.capabilities = [CAP_DELEGATE_SKILL] if host_ships_delegate else []
-    spec = replace(app.state.agent_cache.load(agent.id, agent.bundle_location).spec, spawn=True)
-    monkeypatch.setattr(app.state.agent_cache, "load", lambda *a, **kw: SimpleNamespace(spec=spec))
+    artifacts.put("spawn-bundle", build_agent_bundle("spawn-test", spawn=True))
+    agent = app.state.agent_store.create(
+        "4c1f0d2a9b8e4f6a8d3c2b1a0e9f8d7c", name="spawn-test", bundle_location="spawn-bundle"
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
