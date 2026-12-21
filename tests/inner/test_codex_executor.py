@@ -7919,19 +7919,42 @@ def test_interrupt_during_rate_limit_backoff_cancels_the_turn():
     _run(_t())
 
 
-def test_usage_limit_is_not_retried_and_names_the_limit():
+@pytest.mark.parametrize(
+    ("message", "codex_error_info", "title", "quoted"),
+    [
+        (
+            "You've hit your usage limit. Try again at 9:41 AM.",
+            "usageLimitExceeded",
+            "Codex usage limit reached",
+            "hit your usage limit",
+        ),
+        # Relayed as text only, and naming the 429 status: still a usage limit.
+        (
+            "You've hit your usage limit. Try again at 9:41 AM. "
+            "exceeded retry limit, last status: 429 Too Many Requests",
+            None,
+            "Codex usage limit reached",
+            "hit your usage limit",
+        ),
+        # An API-key login on the built-in provider: an exhausted quota is a 429
+        # too, but waiting won't clear it.
+        (
+            "unexpected status 429 Too Many Requests: You exceeded your current quota, "
+            "please check your plan and billing details. (insufficient_quota)",
+            None,
+            "OpenAI quota exhausted",
+            "exceeded your current quota",
+        ),
+    ],
+)
+def test_usage_limit_is_not_retried_and_names_the_limit(
+    message: str, codex_error_info: object, title: str, quoted: str
+):
     """An exhausted ChatGPT usage limit is a terminal budget error, not a throttle to wait out."""
 
     async def _t():
         session, turn_starts = _session_with_scripted_turns(
-            [
-                [
-                    _app_server_error_event(
-                        "You've hit your usage limit. Try again at 9:41 AM.", "usageLimitExceeded"
-                    ),
-                    _completed_turn_event(),
-                ]
-            ],
+            [[_app_server_error_event(message, codex_error_info), _completed_turn_event()]],
             provider="openai",
         )
 
@@ -7941,8 +7964,8 @@ def test_usage_limit_is_not_retried_and_names_the_limit():
         errors = [event for event in events if isinstance(event, ExecutorError)]
         assert len(errors) == 1, events
         assert errors[0].code == "budget_exhausted"
-        assert errors[0].title == "Codex usage limit reached"
-        assert "hit your usage limit" in errors[0].message
+        assert errors[0].title == title
+        assert quoted in errors[0].message
         assert len(turn_starts) == 1
 
     _run(_t())

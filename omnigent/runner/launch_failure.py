@@ -44,6 +44,7 @@ __all__ = [
     "diagnose_model_unavailable",
     "is_codex_provider_auth_failure",
     "is_codex_usage_limit_error",
+    "is_openai_quota_error",
     "is_rate_limit_error",
 ]
 
@@ -555,6 +556,19 @@ def is_codex_usage_limit_error(message: str) -> bool:
     """Whether turn error text reports an exhausted Codex plan usage limit, which a
     retry cannot clear, rather than a transient rate limit."""
     return _CODEX_USAGE_LIMIT_ERROR.search(message) is not None
+
+
+OPENAI_QUOTA_TITLE = "OpenAI quota exhausted"
+# OpenAI reports an exhausted API-key quota as a 429 too, but waiting won't clear it.
+_OPENAI_QUOTA_ERROR = re.compile(
+    r"\binsufficient_quota\b|\bexceeded your current quota\b", re.IGNORECASE
+)
+
+
+def is_openai_quota_error(message: str) -> bool:
+    """Whether turn error text reports an exhausted OpenAI API quota, which a retry
+    cannot clear, rather than a transient rate limit."""
+    return _OPENAI_QUOTA_ERROR.search(message) is not None
 
 
 def classify_native_turn_error(code: str, message: str) -> str:

@@ -1228,6 +1228,22 @@ def test_codex_usage_limit_text_classifies_as_budget_exhausted() -> None:
     assert detail.title == "Codex usage limit reached"
 
 
+def test_openai_quota_text_classifies_as_budget_exhausted() -> None:
+    """An exhausted OpenAI API quota relayed as a 429 is a budget error, not a throttle."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    detail = adapter._build_error_detail(
+        RuntimeError(
+            "inner executor error: unexpected status 429 Too Many Requests: You exceeded your "
+            "current quota, please check your plan and billing details. (insufficient_quota)"
+        )
+    )
+
+    assert detail.code == "budget_exhausted"
+    assert detail.title == "OpenAI quota exhausted"
+
+
 def test_rate_limit_text_keeps_undelivered_evidence() -> None:
     """An uncoded executor error naming a 429 keeps its delivery evidence with the code."""
     from omnigent.runtime.harnesses._executor_adapter import (

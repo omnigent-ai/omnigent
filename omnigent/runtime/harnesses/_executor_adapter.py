@@ -1544,9 +1544,11 @@ class ExecutorAdapter(HarnessApp):
         )
         from omnigent.runner.launch_failure import (
             CODEX_USAGE_LIMIT_TITLE,
+            OPENAI_QUOTA_TITLE,
             diagnose_client_update_required,
             diagnose_model_unavailable,
             is_codex_usage_limit_error,
+            is_openai_quota_error,
             is_rate_limit_error,
         )
         from omnigent.server.schemas import ErrorDetail
@@ -1597,11 +1599,14 @@ class ExecutorAdapter(HarnessApp):
                 remediation=diagnosis.remediation,
             )
 
-        # A usage limit can carry a 429 status, but waiting does not clear it.
+        # A usage limit or an exhausted API quota can carry a 429 status, but
+        # waiting does not clear either.
         if is_codex_usage_limit_error(message):
             return ErrorDetail(
                 code="budget_exhausted", message=message, title=CODEX_USAGE_LIMIT_TITLE
             )
+        if is_openai_quota_error(message):
+            return ErrorDetail(code="budget_exhausted", message=message, title=OPENAI_QUOTA_TITLE)
         # The codex app-server relays a provider 429 as text ("exceeded retry limit,
         # last status: 429 Too Many Requests"), which arrives here as a bare RuntimeError.
         if is_rate_limit_error(message):

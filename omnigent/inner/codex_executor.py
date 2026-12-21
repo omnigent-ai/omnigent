@@ -77,7 +77,13 @@ from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
-from omnigent.runner.launch_failure import CODEX_USAGE_LIMIT_TITLE, is_rate_limit_error
+from omnigent.runner.launch_failure import (
+    CODEX_USAGE_LIMIT_TITLE,
+    OPENAI_QUOTA_TITLE,
+    is_codex_usage_limit_error,
+    is_openai_quota_error,
+    is_rate_limit_error,
+)
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.repo_scope import repo_scope_dirs
@@ -5152,7 +5158,14 @@ class _CodexAppServerSession:
                     # diagnostic trail.
                     detail = _format_codex_error_params(params)
                     error_kind, http_status = _codex_error_info(params)
-                    usage_limited = error_kind in _CODEX_USAGE_LIMIT_ERRORS
+                    # A usage limit relayed only as text, or an exhausted API quota,
+                    # can also mention 429; neither may be retried as a rate limit.
+                    quota_exhausted = is_openai_quota_error(detail)
+                    usage_limited = (
+                        error_kind in _CODEX_USAGE_LIMIT_ERRORS
+                        or is_codex_usage_limit_error(detail)
+                        or quota_exhausted
+                    )
                     rate_limited = not usage_limited and (
                         error_kind in _CODEX_RATE_LIMIT_ERRORS
                         or http_status == 429
@@ -5164,7 +5177,11 @@ class _CodexAppServerSession:
                         yield ExecutorError(
                             message=detail,
                             code="budget_exhausted",
-                            title=CODEX_USAGE_LIMIT_TITLE,
+                            title=(
+                                OPENAI_QUOTA_TITLE
+                                if quota_exhausted and error_kind not in _CODEX_USAGE_LIMIT_ERRORS
+                                else CODEX_USAGE_LIMIT_TITLE
+                            ),
                         )
                         return
                     if rate_limited:
