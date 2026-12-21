@@ -32,6 +32,7 @@ from omnigent.server.server_config import (
     load_branding_snapshot,
     load_picker_curation,
     load_server_config,
+    max_session_family_members,
     resolve_config_path,
     session_title_instructions,
 )
@@ -335,6 +336,15 @@ def test_config_str_list_strips_and_drops_empty() -> None:
 def test_automation_trigger_poll_minutes(value: int) -> None:
     assert automation_trigger_poll_minutes({}) == 10
     assert automation_trigger_poll_minutes({"automation_trigger_poll_minutes": value}) == value
+
+
+def test_max_session_family_members_defaults_to_100() -> None:
+    assert max_session_family_members({}) == 100
+
+
+def test_max_session_family_members_rejects_bool() -> None:
+    with pytest.raises(ValueError, match="max_session_family_members must be an integer from 2"):
+        max_session_family_members({"max_session_family_members": True})
 
 
 @pytest.mark.parametrize("value", [9, 241, 10.5, True, "30", None])

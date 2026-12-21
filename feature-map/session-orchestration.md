@@ -114,7 +114,17 @@ MCP independent creation.
   journal. With workflows disabled, or on a server that doesn't advertise
   `session_create_workflow_id`, the tool refuses it before creating anything.
   With `sibling_sessions` enabled they share one sidebar family and do not appear
-  as child agents; with it disabled they remain standalone.
+  as child agents; with it disabled they remain standalone. A family admits 100
+  sessions by default; the server config can set `max_session_family_members`
+  from 2 to 500 (see `deploy/README.md`). The independent family-read ceiling
+  remains 500, so existing larger families remain readable. With
+  `large_session_families` off, new sibling admission and workflow family
+  discovery remain at 100; before enabling, ship bounded label hydration and
+  paginated expanded session lists, then upgrade every replica to read 500-member
+  families. Before rolling back to older readers, turn it off and shrink families
+  to 100 members or fewer. A full family drops its
+  oldest archived workers, then refuses with the effective admission cap: 100
+  while `large_session_families` is off, or the configured value when it is on.
   Managed creation uses the server's configured default sandbox provider. A
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone

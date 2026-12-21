@@ -797,6 +797,48 @@ packaged built-in agents](docker/README.md#trimming-the-packaged-built-in-agents
 an agent it removes stays hidden even when `restrict_to_agent_names` lists it.
 Both keys are served on the unauthenticated `GET /v1/info`.
 
+## Session family size
+
+The sessions an agent starts join its sidebar family. A family admits 100
+sessions by default; once it is full, the oldest archived workers leave to make
+room, and a family with no archived member to drop refuses new workers. The
+server config `max_session_family_members` accepts an integer from 2 to 500;
+the new value takes effect on the next server start.
+
+```yaml
+max_session_family_members: 300  # integer from 2 to 500; default 100
+```
+
+The independent family-read ceiling is 500. Lowering the admission cap does not
+remove members from an existing family. Session-list reads on this release can
+read existing families up to 500 members. Workflow family discovery is bounded
+at 100 members while `large_session_families` is off (the default); sibling
+admission is also capped at 100 even if the configured value is higher.
+The flag is evaluated live on each sibling admission and workflow run or
+descendant-run request. When enabled, those paths can use the configured cap;
+each additional workflow traversal batch of up to 100 visited descendants can
+add two batched journal statements.
+
+**Before enabling:** family reads currently load all labels for every member,
+and expanded session lists include every family member. Ship bounded label
+hydration and paginated family expansion before turning the flag on.
+
+Upgrade every replica to a release with the 500-member family-read ceiling
+before enabling `large_session_families`. A replica running an older release
+still refuses to read a family with more than 100 members, including when an
+owner's session-list page contains one. Before rolling back to such a release,
+turn the flag off and shrink all families to 100 members or fewer; admission on
+this release removes archived workers as new siblings arrive, while families
+without enough archived workers must be reduced explicitly.
+
+Set the same `max_session_family_members` value on every replica. With the
+flag off, a replica on this release still admits at most 100 members, which
+keeps a mixed-version rolling upgrade within older replicas' read ceiling.
+An agent can also start workers outside its family. With
+`OMNIGENT_FEATURES=-sibling_sessions`, every worker an agent starts is a
+standalone session. A worker filed in a different project from its creator is
+standalone too.
+
 ## Adding a new deploy target
 
 Drop a new subdirectory under `deploy/<target>/` with a `README.md`

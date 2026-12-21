@@ -467,7 +467,10 @@ or Codex they come from the `omnigent` MCP server: in Claude Code,
    session ID): answers, missing context, and Stop or Continue.
 
 - Start one nested agent per step, not one per item a step covers: a
-  session's family holds at most 100 sessions.
+  session's family holds 100 sessions by default; the server can configure
+  `max_session_family_members` up to 500 (see `deploy/README.md`). Above 100,
+  admission and workflow discovery require `large_session_families` after all
+  server replicas support 500-member reads.
 - Run steps that edit the same files one after another when they share a
   checkout, such as after a fallback to `"same_host"` (see Plan).
 - If you can't start one, do the step's work in this session instead.

@@ -34,6 +34,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.session_journal_store import SessionJournalStore
 from omnigent.stores.workflow_store import WorkflowStore
 from omnigent.tools.builtins.journal import JOURNAL_TOOLS
+from tests._helpers.statements import recorded_in_clause_sizes, recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import create_test_agent
@@ -54,8 +55,10 @@ STEPS = [{"id": "build", "name": "Build"}, {"id": "test", "name": "Test", "depen
 
 
 @pytest.fixture()
-def app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
-    app = _build_app(db_uri, tmp_path, workflows=True)
+def app(
+    runtime_init: None, db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> FastAPI:
+    app = _build_app(db_uri, tmp_path, workflows=True, **getattr(request, "param", {}))
     for user in (ALICE, BOB):
         _make_user(db_uri, user)
     return app
@@ -913,10 +916,12 @@ async def test_a_session_filter_lists_its_current_run_for_anyone_who_can_read_it
     assert run_ids(await client.get(url, params={"session_id": shared}, headers=_headers())) == []
 
 
+@pytest.mark.parametrize("app", [{"max_session_family_members": 2}], indirect=True)
 async def test_each_family_lists_the_runs_below_it_up_to_its_own_cap(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    monkeypatch.setattr("omnigent.server.workflows.MAX_SESSION_FAMILY_MEMBERS", 2)
+    # The server's configured family cap bounds the listing; workers join through a
+    # default-capped store, so each family is larger than this server's cap.
     stack = await _save_workflow(client, "Land a stack")
     ready = await _save_workflow(client, "Ready a PR")
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -924,7 +929,7 @@ async def test_each_family_lists_the_runs_below_it_up_to_its_own_cap(
     for name in ("First", "Second"):
         root = _session(db_uri, title=f"{name} stack")
         await _run(client, root, stack, f"{name}-run")
-        for number in range(2):
+        for number in range(3):
             worker = _session(
                 db_uri, title=f"{name} #{number}", labels={CREATED_BY_SESSION_LABEL_KEY: root}
             )
@@ -933,10 +938,74 @@ async def test_each_family_lists_the_runs_below_it_up_to_its_own_cap(
         roots.append(root)
 
     listed = (await client.get(f"/v1/workflows/{stack['id']}/runs", headers=_headers())).json()
-    # Together the families pass the cap, but neither does alone.
+    # Each family lists up to the configured cap on its own, though together they pass it.
     assert {
         run["session_id"]: run["descendant_run_count"] for run in listed["data"]
     } == dict.fromkeys(roots, 2)
+
+
+@pytest.mark.parametrize("app", [{"max_session_family_members": 102}], indirect=True)
+async def test_large_workflow_family_queries_require_the_live_opt_in(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    workflow = await _save_workflow(client, "Inspect a large family")
+    worker_workflow = await _save_workflow(client, "Run family workers")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.max_session_family_members = 102
+    conversations.large_session_families_enabled = lambda: True
+    journal = SessionJournalStore(db_uri)
+    root = _session(db_uri, title="Family root")
+    root_plan = journal.append(
+        root,
+        "plan",
+        {"name": workflow["name"], "steps": STEPS},
+        idempotency_key="root-run",
+        workflow_id=workflow["id"],
+    ).entry
+    for number in range(101):
+        child = _session(
+            db_uri,
+            title=f"Worker {number}",
+            labels={CREATED_BY_SESSION_LABEL_KEY: root},
+        )
+        conversations.add_new_sibling(root, child, user_id=ALICE)
+        journal.append(
+            child,
+            "plan",
+            {"name": workflow["name"], "steps": STEPS},
+            idempotency_key=f"worker-run-{number}",
+            workflow_id=worker_workflow["id"],
+        )
+
+    def journal_statements(statements: list[str]) -> int:
+        return sum("session_journal_entries" in statement.lower() for statement in statements)
+
+    url = f"/v1/workflows/{workflow['id']}/runs/{root_plan.id}/descendant_runs"
+    params = {"session_id": root}
+    with (
+        recorded_statements(db_uri) as off_statements,
+        recorded_in_clause_sizes(db_uri) as off_in_sizes,
+    ):
+        off_response = await client.get(url, params=params, headers=_headers())
+    assert off_response.status_code == 200, off_response.text
+    assert len(off_response.json()["data"]) == 20
+    off_journal_statements = journal_statements(off_statements)
+    assert max(off_in_sizes, default=0) <= 100
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "workflows,large_session_families"}
+    )
+    with (
+        recorded_statements(db_uri) as on_statements,
+        recorded_in_clause_sizes(db_uri) as on_in_sizes,
+    ):
+        on_response = await client.get(url, params=params, headers=_headers())
+    assert on_response.status_code == 200, on_response.text
+    assert len(on_response.json()["data"]) == 20
+    assert 100 < max(on_in_sizes, default=0) <= 500
+    # The extra 100th-to-101st descendant batch adds one first-run lookup and
+    # one next-run boundary lookup. Removing the gate makes the off count match.
+    assert journal_statements(on_statements) == off_journal_statements + 2
 
 
 async def test_a_run_whose_session_waits_on_its_sandbox_is_launching(

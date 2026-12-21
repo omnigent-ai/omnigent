@@ -370,7 +370,11 @@ ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 # Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
 AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
+# Default family admission cap; the server config's max_session_family_members overrides it.
 MAX_SESSION_FAMILY_MEMBERS = 100
+# Highest configurable cap. Family reads stay bounded by it, so lowering the cap
+# never makes an existing larger family unreadable.
+SESSION_FAMILY_MEMBERS_CEILING = 500
 
 
 def family_pinned_label_key(user_id: str | None) -> str:
@@ -973,6 +977,10 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
+        # The app supplies the live opt-in for admission above the default cap.
+        self.large_session_families_enabled: Callable[[], bool] | None = None
+        # How many sessions one family admits; the app sets it from server config.
+        self.max_session_family_members = MAX_SESSION_FAMILY_MEMBERS
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -2263,8 +2271,13 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
-        """Batch-load bounded families in stable creation order, including archived members."""
+    def get_session_families(
+        self,
+        family_ids: list[str],
+        *,
+        max_members_per_family: int | None = None,
+    ) -> dict[str, list[Conversation]]:
+        """Batch-load families, optionally truncating each to a bounded discovery window."""
         raise NotImplementedError
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:

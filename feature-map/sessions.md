@@ -2541,8 +2541,11 @@ its discoverability.
 - Family membership is owner-only navigation context, not a sharing grant.
   Siblings start private even if the source has readers. Edit-shared sources
   cannot create siblings. Shared viewers see flat rows.
-- Families are bounded to 100 retained members, including archived members.
-  Use the row chevron to **Collapse session family** or **Expand session family**.
+- New family admission defaults to 100 retained members, including archived
+  members; the server can configure `max_session_family_members` up to 500
+  (see [session orchestration](session-orchestration.md)). Lowering the cap does
+  not remove members from an existing family. Use the row chevron to **Collapse
+  session family** or **Expand session family**.
   Desktop title placement removes that chevron across sidebar lists; use the
   session title menu to switch family members, including in Archived.
 - Nested creation and same-sandbox fork selection are enabled by default.

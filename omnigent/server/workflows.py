@@ -36,7 +36,11 @@ from omnigent.entities.workflow import InvalidWorkflowError, Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    large_session_families_enabled,
+)
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import is_proactive_task
 from omnigent.server.routes._auth_helpers import require_user
@@ -219,18 +223,21 @@ def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> Workflow
 
 
 def _sessions_below(
-    direct: Sequence[Conversation], started: Mapping[str, Sequence[Conversation]]
+    direct: Sequence[Conversation],
+    started: Mapping[str, Sequence[Conversation]],
+    limit: int,
 ) -> list[str]:
     """The sessions below a run: each one it started, then the ones that one started.
 
     :param direct: The sessions the run's session started while the run was current.
     :param started: Each session's own sessions, oldest first, by its ID.
+    :param limit: The most IDs to return: the server's family cap, e.g. ``100``.
     :returns: Their IDs, each right after the session that started it.
     """
     ordered: list[str] = []
     seen: set[str] = set()
     stack = list(reversed(direct))
-    while stack and len(ordered) < MAX_SESSION_FAMILY_MEMBERS:
+    while stack and len(ordered) < limit:
         session = stack.pop()
         if session.id in seen:
             continue
@@ -688,8 +695,12 @@ def create_workflows_router(
         them, and a creator label records which session started each one.
         """
         sessions = conversation_store.get_conversations(list(session_ids))
+        family_member_limit = (
+            None if large_session_families_enabled() else MAX_SESSION_FAMILY_MEMBERS
+        )
         families = conversation_store.get_session_families(
-            list(dict.fromkeys(s.family_id for s in sessions.values() if s.family_id))
+            list(dict.fromkeys(s.family_id for s in sessions.values() if s.family_id)),
+            max_members_per_family=family_member_limit,
         )
         known = {member.id: member for family in families.values() for member in family}
         known.update(sessions)
@@ -720,6 +731,10 @@ def create_workflows_router(
         :returns: The session IDs below each run, in order, by the run's ID, and
             each such session's first plan, by session ID.
         """
+        family_cap = conversation_store.max_session_family_members
+        if not large_session_families_enabled():
+            family_cap = min(family_cap, MAX_SESSION_FAMILY_MEMBERS)
+
         ends = journal.next_run_starts(plans)
         direct = {
             plan.id: _started_during(started.get(plan.conversation_id, ()), plan.created_at, end)
@@ -735,7 +750,7 @@ def create_workflows_router(
             level = []
             for session_id in dict.fromkeys(frontier):
                 family = known[session_id].family_id or session_id
-                if session_id in children or visited[family] >= MAX_SESSION_FAMILY_MEMBERS:
+                if session_id in children or visited[family] >= family_cap:
                     continue
                 visited[family] += 1
                 level.append(session_id)
@@ -754,7 +769,7 @@ def create_workflows_router(
         below = {
             run_id: [
                 session_id
-                for session_id in _sessions_below(members, children)
+                for session_id in _sessions_below(members, children, family_cap)
                 if session_id in first_runs and _readable(user_id, known[session_id])
             ]
             for run_id, members in direct.items()

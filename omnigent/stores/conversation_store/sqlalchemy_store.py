@@ -160,6 +160,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SESSION_FAMILY_MEMBERS_CEILING,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -251,6 +252,8 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
+# Runtime IN lists must not exceed the database's 500-key query bound.
+_CONVERSATION_ID_QUERY_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
@@ -258,12 +261,17 @@ _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
 _CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
-# Runners show agents only the first 200 characters of an error body; this fits.
-FAMILY_FULL_MESSAGE = (
-    f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
-    "Archive finished sessions to free room; the oldest archived workers leave the family "
-    "automatically."
-)
+
+
+def family_full_message(cap: int) -> str:
+    """The refusal for a full family; runners show agents only 200 characters, and this fits."""
+    return (
+        f"Session family full: {cap} sessions. "
+        "Archive finished sessions to free room; the oldest archived workers leave the family "
+        "automatically."
+    )
+
+
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -2402,22 +2410,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not conversation_ids:
             return {}
         workspace_id = current_workspace_id()
+        ids = list(dict.fromkeys(conversation_ids))
+        rows: list[Any] = []
+        labels_by_conv: dict[str, dict[str, str]] = {}
         with self._conv_session("get_conversations") as session:
-            rows = session.execute(
-                _SELECT_CONVERSATION_ROWS,
-                {"workspace_id": workspace_id, "conversation_ids": list(set(conversation_ids))},
-            ).all()
-            # Batch the labels in the same session so the bulk fetch sees a
-            # consistent snapshot and avoids the per-row label fan-out that
-            # get_conversation incurs.
-            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows], keys=label_keys)
-        meta_rows: Sequence[Any] = []
+            for batch_ids in batched(ids, _CONVERSATION_ID_QUERY_BATCH_SIZE):
+                batch_rows = session.execute(
+                    _SELECT_CONVERSATION_ROWS,
+                    {"workspace_id": workspace_id, "conversation_ids": batch_ids},
+                ).all()
+                rows.extend(batch_rows)
+                # Keep each label lookup within the same 500-key batch and snapshot.
+                labels_by_conv.update(
+                    _fetch_labels_bulk(session, [row.id for row in batch_rows], keys=label_keys)
+                )
+        meta_rows: list[Any] = []
         if rows:
             with self._session("get_conversations") as meta_sess:
-                meta_rows = meta_sess.execute(
-                    _SELECT_METADATA_ROWS,
-                    {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
-                ).all()
+                for batch_ids in batched(
+                    [row.id for row in rows], _CONVERSATION_ID_QUERY_BATCH_SIZE
+                ):
+                    meta_rows.extend(
+                        meta_sess.execute(
+                            _SELECT_METADATA_ROWS,
+                            {"workspace_id": workspace_id, "conversation_ids": batch_ids},
+                        ).all()
+                    )
         meta_by_id = {meta.id: meta for meta in meta_rows}
         # Core rows read by attribute like ORM rows, but have no deferred columns.
         return {
@@ -3329,12 +3347,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.family_id == family_id,
                 )
                 .order_by(SqlConversationMetadata.id)
-                .limit(MAX_SESSION_FAMILY_MEMBERS + 1)
+                .limit(SESSION_FAMILY_MEMBERS_CEILING + 1)
             )
         )
-        if len(ids) > MAX_SESSION_FAMILY_MEMBERS:
+        if len(ids) > SESSION_FAMILY_MEMBERS_CEILING:
             raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
         return ids
+
+    def _effective_session_family_cap(self) -> int:
+        cap = self.max_session_family_members
+        enabled = self.large_session_families_enabled
+        if enabled is None or not enabled():
+            return min(cap, MAX_SESSION_FAMILY_MEMBERS)
+        return cap
 
     def check_sibling_room(self, source_id: str) -> None:
         # Refuse only what add_new_sibling's admission would refuse now, as it decides.
@@ -3343,10 +3368,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source is None or source.family_id is None or source.archived:
             return
         family_id = source.family_id
+        cap = self._effective_session_family_cap()
         # Admission counts the members, the source and the newcomer. A store may leave
         # out stored members, never add any, so a family with at most cap - 2 stored
         # members has room. The read stops one past that, on the family index.
-        room_bound = MAX_SESSION_FAMILY_MEMBERS - 2
+        room_bound = cap - 2
         with self._session("count_sibling_family") as session:
             stored = session.scalars(
                 select(SqlConversationMetadata.id)
@@ -3389,7 +3415,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 members = self._family_member_ids(session, family_id)
                 if source_id not in members:
                     return False
-                overflow = len(set(members) | {source_id}) + 1 - MAX_SESSION_FAMILY_MEMBERS
+                overflow = len(set(members) | {source_id}) + 1 - cap
                 if overflow <= 0:
                     return False
                 with self._profile_label_session(
@@ -3413,7 +3439,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.rollback()
 
         if run_write_transaction(self._session_immediate, "check_sibling_room", full):
-            raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+            raise OmnigentError(family_full_message(cap), code=ErrorCode.INVALID_INPUT)
 
     def _conversation_storage_id(self, conversation_id: str) -> str:
         """
@@ -3442,28 +3468,66 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self,
+        family_ids: list[str],
+        *,
+        max_members_per_family: int | None = None,
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
+        limit = (
+            SESSION_FAMILY_MEMBERS_CEILING
+            if max_members_per_family is None
+            else max_members_per_family
+        )
+        if not 1 <= limit <= SESSION_FAMILY_MEMBERS_CEILING:
+            raise ValueError(
+                f"max_members_per_family must be between 1 and {SESSION_FAMILY_MEMBERS_CEILING}"
+            )
+        strict = max_members_per_family is None
         for family_batch in batched(families, _FAMILY_READ_BATCH_SIZE):
-            with self._session("read_session_families") as session:
-                rows = session.execute(
-                    select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.family_id.in_(family_batch),
+            if strict:
+                with self._session("read_session_families") as session:
+                    rows = session.execute(
+                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.family_id.in_(family_batch),
+                        )
+                        .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
+                        .limit(len(family_batch) * limit + 1)
+                    ).all()
+            else:
+                per_family = []
+                for family_id in family_batch:
+                    page = (
+                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.family_id == family_id,
+                        )
+                        .order_by(SqlConversationMetadata.id)
+                        .limit(limit)
+                        .subquery()
                     )
-                    .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
-                    .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
-                ).all()
-            members = self.get_conversations([row.id for row in rows])
+                    per_family.append(select(page.c.id, page.c.family_id))
+                with self._session("read_session_families") as session:
+                    rows = session.execute(union_all(*per_family)).all()
+            ids_by_family: dict[str, list[str]] = {family_id: [] for family_id in family_batch}
             for row in rows:
-                if row.id in members:
-                    families[row.family_id].append(members[row.id])
-        for family_id, family in families.items():
-            if len(family) > MAX_SESSION_FAMILY_MEMBERS:
+                ids_by_family[row.family_id].append(row.id)
+            if strict and any(len(ids) > limit for ids in ids_by_family.values()):
                 raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
+            members = self.get_conversations(
+                [member_id for ids in ids_by_family.values() for member_id in ids]
+            )
+            for family_id, ids in ids_by_family.items():
+                families[family_id].extend(
+                    members[member_id] for member_id in ids if member_id in members
+                )
+        for family_id, family in families.items():
             family.sort(key=lambda member: (member.id != family_id, member.created_at, member.id))
         return families
 
@@ -3475,6 +3539,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ConversationNotFoundError(source_id)
         family_id = source.family_id or self._conversation_storage_id(source.id)
         target = self.get_conversation(session_id) if move_existing else None
+        cap = self._effective_session_family_cap()
         if source.family_id is None:
             with self._session("prepare_sibling_membership") as session:
                 members = self._family_member_ids(session, family_id)
@@ -3595,7 +3660,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "This session ID is still used by another family",
                         code=ErrorCode.CONFLICT,
                     )
-                overflow = len(set(members) | {source_id, session_id}) - MAX_SESSION_FAMILY_MEMBERS
+                overflow = len(set(members) | {source_id, session_id}) - cap
                 if overflow > 0:
                     # Keep the member naming the family: it is the representative's first choice.
                     # The live source must also stay available for this admission.
@@ -3605,7 +3670,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         overflow,
                     )
                     if len(leaving) < overflow:
-                        raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                        raise OmnigentError(family_full_message(cap), code=ErrorCode.INVALID_INPUT)
                     if self._conv_engine is not self._engine:
                         # The pin commit precedes detachment; a retry can safely clear it again.
                         clear_departing_pins(labels_session, leaving)

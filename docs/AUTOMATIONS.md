@@ -418,5 +418,9 @@ When `sibling_sessions` is enabled, workers created with `sys_session_create` on
 the same host or a new sandbox join the source session's family, unless
 `project_name` names another project. With the flag
 off, these workers are private standalone sessions. A family holds up to 100
-retained sessions, including archived workers. Delete completed workers to release slots before a continued
-automation reaches that limit; archiving alone does not release a slot.
+retained sessions by default, including archived workers; configure
+`max_session_family_members` to change the admission cap up to 500 (see `deploy/README.md`).
+Above 100, sibling admission requires `large_session_families` after every server
+replica supports 500-member reads.
+Delete completed workers to release slots before a continued automation reaches
+that limit; archiving alone does not release a slot.

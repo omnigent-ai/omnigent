@@ -48,7 +48,7 @@ import yaml
 
 from dev.repro_env.runtime import write_model_config
 from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
-from omnigent.stores.conversation_store.sqlalchemy_store import FAMILY_FULL_MESSAGE
+from omnigent.stores.conversation_store.sqlalchemy_store import family_full_message
 from tests._helpers.mock_llm import captured_tool_result
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
@@ -167,7 +167,12 @@ def _orchestrated_requests(server_home: Path) -> list[tuple[int, float]]:
 # The family-full refusal exactly as the server sends it; the runner hands the agent its
 # first 200 characters.
 _FAMILY_FULL_BODY = json.dumps(
-    {"error": {"code": "invalid_input", "message": FAMILY_FULL_MESSAGE}},
+    {
+        "error": {
+            "code": "invalid_input",
+            "message": family_full_message(MAX_SESSION_FAMILY_MEMBERS),
+        }
+    },
     ensure_ascii=False,
     separators=(",", ":"),
 )[:200]

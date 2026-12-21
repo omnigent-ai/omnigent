@@ -72,6 +72,7 @@ class Feature(StrEnum):
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
+    LARGE_SESSION_FAMILIES = "large_session_families"
     SESSION_OVERVIEW = "session_overview"
     SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
@@ -516,6 +517,22 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.25.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.LARGE_SESSION_FAMILIES,
+        description=(
+            "Admit and inspect session families above 100, up to max_session_family_members "
+            "(2–500). Off, sibling admission and workflow discovery stay at 100; enable only "
+            "after every server replica supports 500-member reads. Before enabling, ship "
+            "bounded member-label hydration and paginated expanded session lists: current "
+            "family reads load every member's labels, and expanded lists include every member. "
+            "Workflow runs can add two journal statements per additional batch of up to 100 "
+            "descendants"
+        ),
+        owner="server",
+        review_by_release="0.35.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_OVERVIEW,
@@ -1005,6 +1022,11 @@ def _serving_feature_enabled(feature: Feature) -> bool:
     except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def large_session_families_enabled() -> bool:
+    """Whether requests may admit and discover session families beyond 100 members."""
+    return _serving_feature_enabled(Feature.LARGE_SESSION_FAMILIES)
 
 
 def kms_envelope_writes_enabled() -> bool:
