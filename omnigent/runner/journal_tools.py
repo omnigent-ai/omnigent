@@ -308,6 +308,7 @@ _STATUS_GLYPHS = {
     "done": "✅",
     "needs_input": "✋",
     "failed": "❌",
+    "no_work": "∅",
 }
 # What a server answers for a path it has no route for, unlike a route's own
 # 404: FastAPI's default body, or the web UI catch-all's generic error.
@@ -807,7 +808,15 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
     if kind == "status":
         status = str(content.get("status"))
         text = f": {content['text']}" if content.get("text") else ""
-        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}"
+        detail = []
+        if isinstance(content.get("parts_done"), int) and isinstance(
+            content.get("parts_total"), int
+        ):
+            detail.append(f"parts {content['parts_done']}/{content['parts_total']}")
+        if content.get("waiting_on"):
+            detail.append(f"waiting on {content['waiting_on']}")
+        progress = f" ({'; '.join(detail)})" if detail else ""
+        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{progress}{text}"
     if kind == "note":
         first, _, rest = str(content.get("body", "")).partition("\n")
         line = f"{head} · note{step}: {first}"

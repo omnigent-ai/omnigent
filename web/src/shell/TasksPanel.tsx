@@ -58,6 +58,7 @@ import {
   failedUpstream,
   finishedTaskCount,
   isPlanComplete,
+  isNoWorkTerminal,
   isRestart,
   planGraphRevision,
   planName,
@@ -712,7 +713,7 @@ function statusLine(
       );
     case "stopped":
       if (typeof status?.content.waiting_on === "string")
-        return `Waiting on ${status.content.waiting_on}`;
+        return `Waiting on ${status.content.waiting_on}${typeof status.content.parts_done === "number" && typeof status.content.parts_total === "number" ? ` · ${status.content.parts_done} of ${status.content.parts_total} parts` : ""}`;
       return status
         ? `Stopped · ${stepStatusLabel("started", startedAt ?? status.created_at, false).toLowerCase()}`
         : "Stopped";
@@ -1027,6 +1028,7 @@ function WorkflowChip({ workflowId }: { workflowId: string }) {
  */
 function TasksHeader({
   plan,
+  planRevision,
   workflowId,
   progress,
   paused,
@@ -1040,6 +1042,7 @@ function TasksHeader({
   onOpenGraph,
 }: {
   plan: JournalEntry | null;
+  planRevision?: string | number;
   /** The saved workflow the plan came from, or null. */
   workflowId: string | null;
   progress: readonly StepProgress[];
@@ -1182,7 +1185,7 @@ function TasksHeader({
         {!name && <h3 className="sr-only">Tasks</h3>}
         <p className="flex flex-wrap items-baseline gap-x-1.5 text-ui leading-6">
           <span className="font-medium" data-testid="tasks-summary">
-            {tally.no_work > 0 && finished === progress.length
+            {isNoWorkTerminal(progress, planRevision)
               ? `No work · ${tally.skipped} skipped`
               : allDone
                 ? `All ${progress.length} tasks done`
@@ -1448,6 +1451,7 @@ export function TasksPanel({
           <>
             <TasksHeader
               plan={plan}
+              planRevision={planGraphRevision(entries)}
               workflowId={workflowId}
               progress={progress}
               paused={tasks.paused}

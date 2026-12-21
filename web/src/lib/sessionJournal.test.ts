@@ -333,6 +333,54 @@ describe("isPlanComplete", () => {
       ...Array(12).fill("skipped"),
     ]);
     expect(isPlanComplete(progress)).toBe(true);
+    expect(taskPreviewText(progress)).toBe("No work: step1 no_work");
+  });
+
+  it.each(["started", "needs_input", "failed"])(
+    "does not skip untouched work while a sibling is %s",
+    (otherStatus) => {
+      const branches = planSteps(
+        plan(
+          0,
+          ["intake"],
+          ["work", ["intake"]],
+          ["other", ["intake"]],
+          ["finish", ["work", "other"]],
+        ),
+      );
+      const progress = stepProgress(
+        branches,
+        [
+          status(1, "intake", "done"),
+          status(2, "other", otherStatus),
+          status(3, "work", "no_work"),
+        ],
+        false,
+      );
+      expect(progress.map((item) => item.state)).toEqual([
+        "done",
+        "no_work",
+        otherStatus === "started" ? "stopped" : otherStatus,
+        "waiting",
+      ]);
+      expect(isPlanComplete(progress)).toBe(false);
+      expect(finishedTaskCount(progress)).toBe(otherStatus === "failed" ? 3 : 2);
+    },
+  );
+
+  it("does not carry no-work skips into a changed legacy plan", () => {
+    const first = plan(0, ["intake"], ["work", ["intake"]], ["finish", ["work"]]);
+    const revised = plan(
+      3,
+      ["intake"],
+      ["work", ["intake"]],
+      ["review", ["work"]],
+      ["finish", ["review"]],
+    );
+    const entries = [first, status(1, "intake", "done"), status(2, "work", "no_work"), revised];
+    const progress = sessionTaskList(entries, [], false).progress;
+    expect(progress.map((item) => item.state)).toEqual(["done", "no_work", "waiting", "waiting"]);
+    expect(isPlanComplete(progress, planGraphRevision(entries))).toBe(false);
   });
 
   it("keeps multipart progress and waiting on the same attempt", () => {

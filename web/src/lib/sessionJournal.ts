@@ -333,19 +333,7 @@ export function stepProgress(
     };
   });
   // An explicit no-work result settles untouched steps without satisfying dependencies.
-  const newest = progress.reduce<JournalEntry | null>(
-    (latest, item) =>
-      item.status && (!latest || item.status.position > latest.position) ? item.status : latest,
-    null,
-  );
-  const noWorkCurrent =
-    newest &&
-    statusOf(newest) === "no_work" &&
-    (planRevision === undefined ||
-      (typeof planRevision === "number"
-        ? planRevision <= newest.position
-        : planRevision === newest.content.graph_revision));
-  if (noWorkCurrent) {
+  if (isNoWorkTerminal(progress, planRevision)) {
     for (const item of progress) {
       if (item.status === null) item.state = "skipped";
     }
@@ -413,8 +401,8 @@ export function planTally(progress: readonly StepProgress[]): Record<StepState, 
   return tally;
 }
 
-/** Completed final steps supersede older statuses; newer plans or statuses can add unfinished work. */
-export function isPlanComplete(
+/** An explicit no-work result settles only a plan with no other unfinished reported work. */
+export function isNoWorkTerminal(
   progress: readonly StepProgress[],
   planRevision?: string | number,
 ): boolean {
@@ -423,14 +411,22 @@ export function isPlanComplete(
       item.status && (!newest || item.status.position > newest.position) ? item.status : newest,
     null,
   );
-  if (latest && statusOf(latest) === "no_work") {
-    if (typeof planRevision === "number" && planRevision > latest.position) return false;
-    if (typeof planRevision === "string" && planRevision !== latest.content.graph_revision)
-      return false;
-    return progress.every(
-      (item) => item.state === "done" || item.state === "no_work" || item.state === "skipped",
-    );
-  }
+  if (!latest || statusOf(latest) !== "no_work") return false;
+  if (typeof planRevision === "number" && planRevision > latest.position) return false;
+  if (typeof planRevision === "string" && planRevision !== latest.content.graph_revision)
+    return false;
+  return progress.every((item) => {
+    const status = item.status && statusOf(item.status);
+    return status === null || status === "done" || status === "no_work";
+  });
+}
+
+/** Completed final steps supersede older statuses; newer plans or statuses can add unfinished work. */
+export function isPlanComplete(
+  progress: readonly StepProgress[],
+  planRevision?: string | number,
+): boolean {
+  if (isNoWorkTerminal(progress, planRevision)) return true;
   const dependencies = new Set(progress.flatMap((item) => item.step.depends_on));
   const finalSteps = progress.filter((item) => !dependencies.has(item.step.id));
   const byId = new Map(progress.map((item) => [item.step.id, item]));
@@ -595,6 +591,17 @@ export function taskPreviewText(
   const livePrompt = progress.some(
     (item) => item.state === "needs_input" && item.status && statusOf(item.status) === "started",
   );
+  if (isNoWorkTerminal(progress, planRevision)) {
+    const result = progress.reduce<JournalEntry | null>((latest, item) => {
+      const status = item.status;
+      return status &&
+        statusOf(status) === "no_work" &&
+        (!latest || status.position > latest.position)
+        ? status
+        : latest;
+    }, null);
+    return `No work: ${result ? textOf(result) : "No eligible work"}`;
+  }
   if (!livePrompt && isPlanComplete(progress, planRevision)) return finished;
   const order: StepState[] = ["needs_input", "running", "stopped", "ready", "waiting"];
   for (const state of order) {

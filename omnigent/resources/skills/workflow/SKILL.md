@@ -240,8 +240,10 @@ When the user asks to review the plan before the work starts:
   updates and waiting do not start a new attempt. After a real failure, a new
   `started` status is a retry.
 - When discovery proves there is no eligible work for this run, write `no_work`
-  with a brief reason on the ready discovery step. The remaining untouched
-  steps appear skipped; they are not done and cannot satisfy dependencies.
+  with a brief reason on the ready discovery step, after checking that no
+  other step is still running, waiting for input, or failed. The remaining
+  untouched steps appear skipped only when the run has no such work; they are
+  not done and cannot satisfy dependencies.
   Do not infer no work from an idle session or a note alone.
 - Start a step only once the steps it depends on are done: the journal refuses
   any status on it otherwise, even a question with `sys_workflow_request_input`

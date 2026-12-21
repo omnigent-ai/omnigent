@@ -1114,8 +1114,18 @@ function RunRow({
     run.status === "running" || run.conversationStatus === "running",
   );
   const sessionWorking = steps?.isCurrent === true && working;
+  // An older response without a graph revision cannot settle untouched steps.
   const progress = useMemo(
-    () => (steps ? stepProgress(steps.steps, steps.statuses, sessionWorking) : []),
+    () =>
+      steps
+        ? stepProgress(
+            steps.steps,
+            steps.statuses,
+            sessionWorking,
+            false,
+            steps.planGraphRevision ?? Number.POSITIVE_INFINITY,
+          )
+        : [],
     [steps, sessionWorking],
   );
   // What the run's agent last wrote about its work, when the run wrote a plan.

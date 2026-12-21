@@ -1,5 +1,7 @@
 """Run summaries count explicit no-work outcomes without completing skipped steps."""
 
+import pytest
+
 from omnigent.entities.session_journal import JournalEntry
 from omnigent.server.workflows import _progress
 
@@ -35,3 +37,27 @@ def test_normal_completion_and_failure_counts_stay_distinct() -> None:
     failed = entry(2, "status", {"status": "failed"}, "verify")
     result = _progress(plan, {"build": done, "verify": failed})
     assert (result.done, result.failed, result.no_work, result.skipped) == (1, 1, 0, 0)
+
+
+@pytest.mark.parametrize("other_status", ["started", "needs_input", "failed"])
+def test_no_work_does_not_skip_unreported_steps_while_another_step_is_open(
+    other_status: str,
+) -> None:
+    steps = [{"id": name} for name in ("intake", "work", "other", "finish")]
+    plan = entry(0, "plan", {"steps": steps, "graph_revision": "graph-0"})
+    statuses = {
+        "intake": entry(1, "status", {"status": "done"}, "intake"),
+        "other": entry(2, "status", {"status": other_status}, "other"),
+        "work": entry(3, "status", {"status": "no_work", "graph_revision": "graph-0"}, "work"),
+    }
+    assert _progress(plan, statuses).skipped == 0
+
+
+def test_legacy_no_work_before_a_replan_does_not_skip_remaining_steps() -> None:
+    steps = [{"id": "intake"}, {"id": "work"}, {"id": "finish"}]
+    plan = entry(3, "plan", {"steps": steps})
+    statuses = {"work": entry(2, "status", {"status": "no_work"}, "work")}
+    assert _progress(plan, statuses).skipped == 0
+    original = entry(0, "plan", {"steps": steps})
+    assert _progress(original, statuses, revision=0).skipped == 2
+    assert _progress(plan, statuses, revision=3).skipped == 0
