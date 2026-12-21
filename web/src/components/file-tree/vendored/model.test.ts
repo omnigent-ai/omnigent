@@ -1,6 +1,7 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { resolveFileTreeGitStatusState, effectiveGitStatus } from "./gitStatus";
-import { resolveFileIcon } from "./icons";
+import { FILE_TREE_SPRITE_SHEET, resolveFileIcon } from "./icons";
 import { FileTreeModel } from "./model";
 import { computeFileTreeRowClickPlan } from "./rowClickPlan";
 import { computeScrollTarget, computeWindow } from "./scroll";
@@ -372,8 +373,31 @@ describe("file icons", () => {
     ["types.d.ts", "typescript"],
     ["Makefile", "default"],
     ["notes", "default"],
+    ["api/service.proto", "protobuf"],
+    ["api/service.proto.templ", "protobuf"],
+    ["api/service.proto.template", "protobuf"],
+    ["api/service.proto.tmpl", "protobuf"],
+    ["testdata/request.textproto", "protobuf"],
+    ["testdata/request.txtpb", "protobuf"],
+    ["testdata/request.pbtxt", "protobuf"],
+    ["config/deploy.jsonnet", "jsonnet"],
+    ["config/lib/common.libsonnet", "jsonnet"],
+    ["config/deploy.jsonnet.templ", "jsonnet"],
+    ["config/deploy.jsonnet.template", "jsonnet"],
+    ["config/deploy.jsonnet.tmpl", "jsonnet"],
+    ["config/lib/common.libsonnet.templ", "jsonnet"],
+    ["config/lib/common.libsonnet.template", "jsonnet"],
+    ["config/lib/common.libsonnet.tmpl", "jsonnet"],
+    ["config/api.proto.libsonnet", "jsonnet"],
+    // Generated output keeps the icon of the format it's in.
+    ["out/deploy.jsonnet.json", "json"],
+    ["gen/service.proto.mock.go", "go"],
   ])("resolves %s to %s", (path, token) => {
     expect(resolveFileIcon(path)).toEqual({ name: `file-tree-builtin-${token}`, token });
+  });
+
+  it.each(["protobuf", "jsonnet"])("draws the %s glyph from the shared sprite", (token) => {
+    expect(FILE_TREE_SPRITE_SHEET).toContain(`<symbol id="file-tree-builtin-${token}"`);
   });
 });
 

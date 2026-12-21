@@ -1521,11 +1521,56 @@ def test_spec_resolve_error_detail_names_structured_cause(
     assert "internal-host" not in detail and "conv_x" not in detail
 
 
+@pytest.mark.parametrize(
+    "remedy",
+    [
+        "Databricks profile 'dev' is not authenticated. Run: databricks auth login -p dev",
+        "Host credential service could not supply workspace credentials.",
+    ],
+    ids=["command-remedy", "sentence-remedy"],
+)
+def test_spec_resolve_error_detail_relays_credential_remedy(
+    remedy: str, pinned_runner_log: Path
+) -> None:
+    """A credential failure's user-facing remedy reaches the client; the request path does not."""
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError("spec_resolver: GET /v1/sessions/conv_x/agent/contents failed")
+    error.__cause__ = DatabricksAuthError(remedy)
+
+    detail = _spec_resolve_error_detail(error)
+
+    assert detail == (
+        "Could not load the agent spec (AgentSpecFetchError (cause DatabricksAuthError)). "
+        f"{remedy.rstrip('.')}. "
+        f"Request failed on the runner; see the runner log for details: {pinned_runner_log}"
+    )
+    assert "conv_x" not in detail
+
+
+def test_spec_resolve_error_detail_says_rate_limited_plainly() -> None:
+    """A spec fetch still rate limited after its wait reads as a rate limit, not a runner fault."""
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError(
+        "spec_resolver: GET /v1/sessions/conv_x/agent/contents failed with HTTP 429"
+    )
+
+    assert _spec_resolve_error_detail(error) == (
+        "Could not load the agent spec: rate limited by the server. Try again in a minute."
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
     [
         "outage",
+        "host-credential",
+        "credential-after-turn-start",
         "unsupported-policy",
         "codex-policy",
         "invalid-spec",
@@ -1544,22 +1589,45 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
 
     from unittest.mock import AsyncMock
 
+    from omnigent.inner.databricks_executor import DatabricksAuthError
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.sandbox import (
         HarnessSandboxValidationError,
         UnsupportedHarnessSandboxError,
     )
+    from omnigent.runner._entry import (
+        _AgentSpecCache,
+        _resolve_agent_spec_from_server,
+        _RunnerDatabricksAuth,
+    )
+    from omnigent.runner.native.orchestration import ResolvedSpec
 
     session_id = f"conv_spec_resolver_failed_{failure}"
+    outage = failure in ("outage", "host-credential", "credential-after-turn-start")
     corrected = False
-    if failure == "codex-policy":
+    retried = failure in ("codex-policy", "credential-after-turn-start")
+    if retried:
         isolate_provider_resolution(monkeypatch, tmp_path / "config")
+
+    def _host_credential_service() -> str:
+        raise DatabricksAuthError("Host credential service could not supply workspace credentials")
 
     async def _failing_spec_resolver(
         agent_id: str, session_id: str | None = None
-    ) -> AgentSpec | None:
+    ) -> AgentSpec | ResolvedSpec | None:
         """Return an unsupported policy or raise a resolver outage."""
-        if failure == "codex-policy":
+        if failure == "host-credential":
+            async with httpx.AsyncClient(
+                base_url="http://server",
+                auth=_RunnerDatabricksAuth(_host_credential_service),
+                transport=httpx.MockTransport(lambda request: httpx.Response(503)),
+            ) as server_client:
+                return await _resolve_agent_spec_from_server(
+                    server_client, _AgentSpecCache(tmp_path / "spec-cache"), agent_id, session_id
+                )
+        if failure == "credential-after-turn-start" and not corrected:
+            _host_credential_service()
+        if retried:
             return AgentSpec(
                 spec_version=1,
                 name="restricted-agent",
@@ -1604,7 +1672,7 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                         "content": [],
                     },
                 )
-                assert response.status_code == (503 if failure == "outage" else 400)
+                assert response.status_code == (503 if outage else 400)
                 assert session_id not in app.state.active_turns
                 assert not app.state.session_message_buffers.get(session_id)
                 events = await _drain_turn_events(
@@ -1617,12 +1685,12 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                     event["status"] for event in events if event["type"] == "session.status"
                 ]
                 assert statuses == ["running", "failed"]
-                if failure != "outage":
+                if not outage:
                     failed = next(event for event in events if event.get("status") == "failed")
                     assert failed["error"] == response.json()["error"]
 
             get_client.assert_not_called()
-            if failure == "codex-policy":
+            if retried:
                 corrected = True
                 get_client.side_effect = None
                 get_client.return_value = _FakeHarnessClient(
@@ -1646,7 +1714,22 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
                 assert not app.state.session_message_buffers.get(session_id)
 
     body = response.json()
-    if failure != "outage":
+    credential_message = "Host credential service could not supply workspace credentials"
+    runner_log_detail = (
+        f"Request failed on the runner; see the runner log for details: {pinned_runner_log}"
+    )
+    if failure == "host-credential":
+        assert body["error"] == "spec_resolver_failed"
+        assert body["detail"] == (
+            "Could not load the agent spec (AgentSpecFetchError (cause DatabricksAuthError)). "
+            f"{credential_message}. {runner_log_detail}"
+        )
+        return
+    if failure == "credential-after-turn-start":
+        assert body["error"] == "runner_credentials_unavailable"
+        assert body["detail"] == f"{credential_message}. {runner_log_detail}"
+        return
+    if not outage:
         assert body["error"]["code"] == "invalid_input"
         # Older servers read the flat detail instead of the structured error.
         assert body["detail"] == body["error"]["message"]
@@ -1684,6 +1767,96 @@ async def test_runner_post_releases_turn_when_spec_resolution_fails(
     # If this fails, log-and-genericize logged nothing and the detail is the
     # only record of the failure — defeating the diagnostic path.
     assert "spec resolver unavailable for ag_missing" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
+    pinned_runner_log: Path,
+) -> None:
+    """Credentials failing between history pages refuse the message and cache no history."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.databricks_executor import DatabricksAuthError
+    from omnigent.runner import app as runner_app
+    from omnigent.runner._entry import _RunnerDatabricksAuth
+
+    remedy = "Host credential service could not supply workspace credentials"
+    session_id = "conv_history_without_credentials"
+    credentials_available = True
+    history_cursors: list[str | None] = []
+    first_item = {
+        "id": "item_1",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "first"}],
+    }
+    second_item = {
+        "id": "item_2",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "second"}],
+    }
+    history_pages = {
+        None: {"data": [first_item], "has_more": True},
+        "item_1": {"data": [second_item], "has_more": False},
+    }
+
+    def _host_credential_service() -> str:
+        if not credentials_available:
+            raise DatabricksAuthError(remedy)
+        return "workspace-token"
+
+    def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal credentials_available
+        if request.url.path != f"/v1/sessions/{session_id}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        cursor = request.url.params.get("after")
+        history_cursors.append(cursor)
+        if len(history_cursors) == 1:
+            credentials_available = False
+        return httpx.Response(200, json=history_pages[cursor])
+
+    spec_resolver = AsyncMock(side_effect=RuntimeError("spec resolver unavailable"))
+    message = {"type": "message", "role": "user", "agent_id": "ag_x", "model": "x", "content": []}
+    runner_app._session_histories_ref.pop(session_id, None)
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://server",
+            auth=_RunnerDatabricksAuth(_host_credential_service),
+            transport=httpx.MockTransport(_server_handler),
+        ) as server_client:
+            app = create_runner_app(
+                process_manager=cast(HarnessProcessManager, _FakeProcessManager()),
+                spec_resolver=spec_resolver,
+                server_client=server_client,
+            )
+            async with _runner_test_client(app) as http:
+                refused = await http.post(
+                    f"/v1/sessions/{session_id}/events?stream=true", json=message
+                )
+                assert session_id not in app.state.active_turns
+                assert session_id not in runner_app._session_histories_ref
+                spec_resolver.assert_not_called()
+
+                credentials_available = True
+                retried = await http.post(
+                    f"/v1/sessions/{session_id}/events?stream=true", json=message
+                )
+                cached = runner_app._session_histories_ref.get(session_id, [])
+    finally:
+        runner_app._session_histories_ref.pop(session_id, None)
+
+    assert refused.status_code == 503
+    assert refused.json() == {
+        "error": "runner_credentials_unavailable",
+        "detail": (
+            f"{remedy}. Request failed on the runner; see the runner log for details: "
+            f"{pinned_runner_log}"
+        ),
+    }
+    assert history_cursors == [None, None, "item_1"]
+    assert retried.json()["error"] == "spec_resolver_failed"
+    assert [item["id"] for item in cached] == ["item_1", "item_2", None]
 
 
 @pytest.mark.asyncio
@@ -2160,8 +2333,13 @@ def test_direct_and_background_switch_sites_share_one_invalidation_routine() -> 
     assert "_invalidate_session_agent_state(" in sync_body
 
 
-async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]) -> list[int]:
-    """Send one turn per revision (``None`` sends none); return the resolve count after each."""
+async def _resolves_after_each_turn(
+    conv: str, revisions: tuple[str | dict[str, Any] | None, ...]
+) -> list[int]:
+    """Send one turn per revision (``None`` sends none); return the resolve count after each.
+
+    A dict is posted as a session initialization body instead of a turn.
+    """
     resolved: list[str] = []
 
     async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
@@ -2184,6 +2362,11 @@ async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]
     calls_after: list[int] = []
     async with _runner_test_client(app) as http:
         for revision in revisions:
+            if isinstance(revision, dict):
+                response = await http.post("/v1/sessions", json=revision)
+                assert response.status_code in (200, 201), response.text
+                calls_after.append(len(resolved))
+                continue
             body: dict[str, Any] = {
                 "type": "message",
                 "role": "user",
@@ -2198,6 +2381,76 @@ async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]
             await _await_bg_turn_task(conv)
             calls_after.append(len(resolved))
     return calls_after
+
+
+def _init_body(conv: str, agent_revision: str | None) -> dict[str, Any]:
+    """A session initialization body; ``None`` is a server that sends no revision."""
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    return build_runner_session_init_payload(
+        Conversation(
+            id=conv, created_at=1, updated_at=1, root_conversation_id=conv, agent_id="ag_orion"
+        ),
+        server_version="t",
+        agent_revision=agent_revision,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_keeps_the_spec_init_loaded_for_the_same_revision() -> None:
+    """Init records the revision its spec was loaded for, so only a change rebuilds it."""
+    conv = "conv_init_revision_kept"
+    init, same_revision, new_revision = await _resolves_after_each_turn(
+        conv, (_init_body(conv, "ag_orion/aaa"), "ag_orion/aaa", "ag_orion/bbb")
+    )
+    assert init > 0
+    assert same_revision == init, "the first turn must reuse the spec init loaded"
+    assert new_revision > same_revision, "a later change must still resolve the spec again"
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_rebuilds_the_init_spec_for_a_different_revision() -> None:
+    """A change between init and the first turn is not masked by init's revision."""
+    conv = "conv_init_revision_changed"
+    init, changed = await _resolves_after_each_turn(
+        conv, (_init_body(conv, "ag_orion/aaa"), "ag_orion/bbb")
+    )
+    assert changed > init
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_body", [False, True], ids=["envelope", "ids-only"])
+async def test_init_from_a_server_without_a_revision_rebuilds_on_the_first_turn(
+    legacy_body: bool,
+) -> None:
+    """An older server sends no revision at init, so the first stamped turn rebuilds."""
+    conv = f"conv_init_no_revision_{legacy_body}"
+    body = _init_body(conv, None)
+    assert "agent_revision" not in body["session_init"]
+    if legacy_body:
+        del body["session_init"]
+    init, stamped, same_revision = await _resolves_after_each_turn(
+        conv, (body, "ag_orion/aaa", "ag_orion/aaa")
+    )
+    assert stamped > init
+    assert same_revision == stamped
+
+
+@pytest.mark.asyncio
+async def test_a_later_init_does_not_adopt_a_revision_for_caches_a_turn_built() -> None:
+    """Re-initializing refreshes only the spec, so the turn's own check must still run."""
+    conv = "conv_reinit_revision"
+    unstamped, _reinit, stamped = await _resolves_after_each_turn(
+        conv, (None, _init_body(conv, "ag_orion/bbb"), "ag_orion/bbb")
+    )
+    assert unstamped > 0
+    assert stamped > _reinit, "a spec cached without a revision is still rebuilt"
+    conv = "conv_reinit_revision_recorded"
+    _recorded, _reinit, changed = await _resolves_after_each_turn(
+        conv, ("ag_orion/aaa", _init_body(conv, "ag_orion/bbb"), "ag_orion/bbb")
+    )
+    assert changed > _reinit, "a re-init must not hide a change from the next turn"
 
 
 @pytest.mark.asyncio
@@ -8364,6 +8617,60 @@ async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None
 
 
 @pytest.mark.asyncio
+async def test_session_peek_rest_keeps_error_code_and_truncated_message() -> None:
+    """REST history shows why a session failed, windowing the error message."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "i2",
+                            "type": "error",
+                            "source": "execution",
+                            "code": "native_prompt_not_recorded",
+                            "message": "0123456789abcdef",
+                        },
+                        {"id": "i1", "type": "error", "source": "execution"},
+                    ],
+                },
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "worker"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 2,
+                        "content_max_chars": 5,
+                        "content_offset_chars": 3,
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert out["items"] == [
+        {"type": "error", "code": None, "message": None},
+        {
+            "type": "error",
+            "code": "native_prompt_not_recorded",
+            "message": "34567 [truncated]",
+        },
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_peek_rest_handles_empty_and_mixed_message_content() -> None:
     """REST history ignores non-text blocks and renders empty content safely."""
     from omnigent.runner.tool_dispatch import _execute_session_query_tool
@@ -10260,6 +10567,8 @@ async def test_sys_session_get_info_defaults_to_caller_session() -> None:
                     "created_at": 1,
                     "updated_at": 42,
                     "runner_id": None,
+                    # The server's liveness counts an unbound session as reachable.
+                    "runner_online": True,
                     "pending_elicitations": [],
                 },
             )
@@ -10646,16 +10955,15 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     archived: bool,
 ) -> None:
     """
-    ``sys_session_get_info`` projects ``GET /v1/sessions/{id}`` metadata
-    and folds in live runner connectivity from ``GET
-    /v1/runners/{id}/status``, host harness readiness from ``GET
-    /v1/hosts/{id}`` and the project name from ``GET /v1/projects/{id}``.
+    ``sys_session_get_info`` projects ``GET /v1/sessions/{id}`` metadata,
+    including its runner liveness, and folds in host harness readiness from
+    ``GET /v1/hosts/{id}`` and the project name from ``GET /v1/projects/{id}``.
 
     Proves the full runner-dispatch path: read the session snapshot,
     derive the effective model (a per-session ``model_override`` wins
     over the spec's ``llm_model``), count pending approval prompts, and
     attach ``runner_online``. If the projection regressed (dropped a
-    field, skipped the runner-status call, or picked the wrong model),
+    field, skipped the liveness lookup, or picked the wrong model),
     the asserted values would differ. The transcript is intentionally
     absent — get_info is metadata-only (``sys_session_get_history`` returns
     items).
@@ -10665,7 +10973,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     async def _server_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/sessions/conv_target":
             assert request.url.params["include_items"] == "false"
-            assert request.url.params["include_liveness"] == "false"
+            assert request.url.params["include_liveness"] == "true"
             # Usage feeds no projected field, so the costly aggregate is skipped.
             assert request.url.params["include_usage"] == "false"
             return httpx.Response(
@@ -10680,6 +10988,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "updated_at": 84,
                     "title": "auth flow",
                     "runner_id": "runner_1",
+                    "runner_online": True,
                     "host_id": "host_1",
                     "reasoning_effort": "high",
                     "parent_session_id": "conv_parent",
@@ -10693,10 +11002,14 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "total_cost_usd": 1.25,
                     "usage_by_model": {"example-model": {"input_tokens": 12, "output_tokens": 4}},
                     "pending_elicitations": [{"id": "el_1"}, {"id": "el_2"}],
+                    "pending_inputs": [
+                        {"pending_id": "pending_handoff", "content": [{"text": "private task"}]}
+                    ],
+                    "failed_inputs": [
+                        {"pending_id": "pending_failed", "content": [{"text": "private failure"}]}
+                    ],
                 },
             )
-        if request.method == "GET" and request.url.path == "/v1/runners/runner_1/status":
-            return httpx.Response(200, json={"runner_id": "runner_1", "online": True})
         if request.method == "GET" and request.url.path == "/v1/hosts/host_1":
             return httpx.Response(
                 200,
@@ -10726,8 +11039,6 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     assert info["agent_id"] == "ag_xyz"
     assert info["agent_name"] == "researcher"
     assert info["runner_id"] == "runner_1"
-    # Live connectivity folded in from the runners status endpoint —
-    # None here would mean the best-effort status call was skipped.
     assert info["runner_online"] is True
     assert info["host_id"] == "host_1"
     assert info["configured_harnesses"] == {
@@ -10748,10 +11059,107 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     # blocked session is waiting on.
     assert info["pending_elicitation_count"] == 2
     assert info["pending_elicitations"] == [{"id": "el_1"}, {"id": "el_2"}]
+    # A running session can still have an unconsumed handoff. Expose its receipt,
+    # without copying pending or failed message content into metadata.
+    assert info["pending_input_ids"] == ["pending_handoff"]
+    assert info["failed_input_ids"] == ["pending_failed"]
+    assert info["pending_input_ids_truncated"] is False
+    assert info["failed_input_ids_truncated"] is False
+    assert "private task" not in output and "private failure" not in output
+    assert "pending_inputs" not in info and "failed_inputs" not in info
     # Metadata-only: the full transcript and usage totals are never embedded.
     assert "items" not in info
     assert "total_cost_usd" not in info
     assert "usage_by_model" not in info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_liveness", "status_online", "expected"),
+    [
+        pytest.param(True, False, True, id="tunnel-on-another-replica"),
+        pytest.param(False, True, False, id="runner-offline"),
+        pytest.param(None, True, True, id="server-without-liveness"),
+    ],
+)
+async def test_sys_session_get_info_reports_snapshot_runner_liveness(
+    snapshot_liveness: bool | None, status_online: bool, expected: bool
+) -> None:
+    """``runner_online`` follows the snapshot's liveness, which counts other replicas' tunnels.
+
+    The status endpoint sees only the tunnels of the replica that answers it, so
+    a worker whose runner tunnel is on another replica read as offline while it
+    ran. The endpoint remains the fallback when a snapshot reports no liveness.
+    """
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    status_calls: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_worker":
+            liveness_requested = request.url.params.get("include_liveness") == "true"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_worker",
+                    "status": "running",
+                    "runner_id": "runner_worker",
+                    "runner_online": snapshot_liveness if liveness_requested else None,
+                },
+            )
+        if request.url.path == "/v1/runners/runner_worker/status":
+            status_calls.append(request)
+            return httpx.Response(
+                200, json={"runner_id": "runner_worker", "online": status_online}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": "conv_worker"}),
+            server_client=server_client,
+            conversation_id="conv_lead",
+        )
+
+    assert json.loads(output)["runner_online"] is expected
+    assert len(status_calls) == (1 if snapshot_liveness is None else 0)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        pytest.param(None, None, id="older-server"),
+        pytest.param([], [], id="no-pending-inputs"),
+        pytest.param({}, None, id="invalid-list"),
+        pytest.param([{"pending_id": "pending_valid"}, {}], None, id="incomplete-evidence"),
+        pytest.param([{"pending_id": 1}], None, id="invalid-id"),
+        pytest.param([{"pending_id": ""}], None, id="empty-id"),
+        pytest.param([None], None, id="invalid-entry"),
+        pytest.param([{"pending_id": "x" * 129}], None, id="oversized-id"),
+    ],
+)
+def test_session_input_ids_preserves_unknown_evidence(
+    inputs: object, expected: list[str] | None
+) -> None:
+    """Missing or malformed receipts must not look like a known empty pending queue."""
+    from omnigent.runner.tool_dispatch import _session_input_ids
+
+    assert _session_input_ids(inputs) == (expected, False)
+
+
+def test_session_input_ids_caps_receipts_and_reports_truncation() -> None:
+    """Long failure history stays bounded, with omitted evidence clearly marked."""
+    from omnigent.runner.tool_dispatch import _session_input_ids
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+
+    inputs = [{"pending_id": f"pending_{index}"} for index in range(MAX_PENDING_INPUTS + 1)]
+    identifiers, truncated = _session_input_ids(inputs)
+    assert identifiers == [f"pending_{index}" for index in range(MAX_PENDING_INPUTS)]
+    assert truncated is True
 
 
 @pytest.mark.asyncio
@@ -11459,24 +11867,17 @@ async def test_create_session_reinit_preserves_existing_inbox() -> None:
 
 @pytest.mark.parametrize("second_turn", ["background", "known_harness"])
 @pytest.mark.asyncio
-async def test_unresolvable_sub_agent_warns_again_on_later_turns(
-    caplog: pytest.LogCaptureFixture,
-    second_turn: str,
-) -> None:
-    """A parent kept after a miss must not become a resolved child on turn 2.
+async def test_unresolvable_sub_agent_is_refused_on_later_turns(second_turn: str) -> None:
+    """A root that only shares the requested name is never run as that child.
 
-    Session creation misses on ``sub_agent_name``, warns, and caches the
-    PARENT spec for the session. Later turns read that cache instead of
-    resolving again, and decide "is this the already-resolved child?" by
-    comparing the cached spec's name against the requested name. A root
-    whose own name equals the requested sub-agent satisfies that equality,
-    so the cached parent answers as though it were the child — and the
-    warning that made turn 1 honest never fires again.
+    The root's own name equals ``sub_agent_name`` but it declares no such
+    child, so a "spec in hand is already named for the child" shortcut would
+    run the parent's instructions as the child. Session creation and every
+    later turn must refuse it as ``sub_agent_unresolved`` instead.
 
-    :param caplog: Pytest log capture, read once per turn.
     :param second_turn: Which dispatch path drives the turn after create.
     """
-    conv = f"conv_fallback_second_turn_{second_turn}"
+    conv = f"conv_unresolved_later_turn_{second_turn}"
 
     root_spec = AgentSpec(
         spec_version=1,
@@ -11494,57 +11895,57 @@ async def test_unresolvable_sub_agent_warns_again_on_later_turns(
     app = create_runner_app(
         process_manager=cast(HarnessProcessManager, pm),
         spec_resolver=_spec_resolver,
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=_ContractSnapshotClient(conv),  # type: ignore[arg-type]
     )
     async with _runner_test_client(app) as http:
-        with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
-            created = await http.post(
-                "/v1/sessions",
+        created = await http.post(
+            "/v1/sessions",
+            json={
+                "session_id": conv,
+                "agent_id": "ag_root",
+                "sub_agent_name": "worker",
+            },
+        )
+        assert created.status_code == 410, created.text
+        assert created.json()["error"] == "sub_agent_unresolved"
+
+        if second_turn == "background":
+            bg = await http.post(
+                f"/v1/sessions/{conv}/events",
                 json={
-                    "session_id": conv,
+                    "type": "message",
+                    "role": "user",
                     "agent_id": "ag_root",
-                    "sub_agent_name": "worker",
+                    "model": "x",
+                    "content": [{"role": "user", "content": "hi"}],
                 },
             )
-        assert created.status_code == 201, created.text
-        assert "did not resolve" in caplog.text
+            assert bg.status_code == 202, bg.text
+            await _await_bg_turn_task(conv)
+            events = await _drain_turn_events(
+                app.state.session_event_queues, conv, until_status="failed", timeout=2.0
+            )
+            failed = [
+                event
+                for event in events
+                if event.get("type") == "session.status" and event.get("status") == "failed"
+            ]
+            assert failed, f"the turn did not fail: {events!r}"
+            assert failed[-1]["error"]["code"] == "sub_agent_unresolved"
+        else:
+            streamed = await _post_stream_message(
+                http,
+                conv,
+                agent_id="ag_root",
+                harness="claude-sdk",
+                instructions="Caller-supplied instructions.",
+            )
+            assert streamed.status_code == 410, streamed.text
+            assert streamed.json()["error"] == "sub_agent_unresolved"
 
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
-            if second_turn == "background":
-                bg = await http.post(
-                    f"/v1/sessions/{conv}/events",
-                    json={
-                        "type": "message",
-                        "role": "user",
-                        "agent_id": "ag_root",
-                        "model": "x",
-                        "content": [{"role": "user", "content": "hi"}],
-                    },
-                )
-                assert bg.status_code == 202, bg.text
-                await _await_bg_turn_task(conv)
-                statuses = await _drain_published_statuses(
-                    app.state.session_event_queues, conv, until="idle", timeout=2.0
-                )
-                assert "failed" not in statuses
-            else:
-                streamed = await _post_stream_message(
-                    http,
-                    conv,
-                    agent_id="ag_root",
-                    harness="claude-sdk",
-                    instructions="Caller-supplied instructions.",
-                )
-                assert streamed.status_code == 200, streamed.text
-
-    assert "'worker'" in caplog.text and "did not resolve" in caplog.text, (
-        f"The {second_turn} turn reused a PARENT kept after a miss silently; "
-        f"warnings: {caplog.text!r}."
+    assert not recorder.posted_bodies, (
+        f"the {second_turn} turn ran the parent's spec as the child: {recorder.posted_bodies!r}"
     )
-    assert recorder.posted_bodies
-    composed = recorder.posted_bodies[-1].get("instructions")
-    assert isinstance(composed, str) and "Root instructions." in composed
 
 
 @pytest.mark.asyncio
@@ -14329,19 +14730,25 @@ def _contract_root_spec(*, with_child: bool) -> AgentSpec:
 class _ContractSnapshotClient(NullServerClient):
     """Session snapshot naming the requested sub-agent."""
 
-    def __init__(self, conv: str) -> None:
+    def __init__(self, conv: str, labels: dict[str, str] | None = None) -> None:
         super().__init__()
         self._conv = conv
+        self._labels = labels or {}
 
     async def get(self, url: str, **kwargs: object) -> NullServerClient._Response:
         del kwargs
         _conv = self._conv
+        _labels = self._labels
 
         class _Resp(NullServerClient._Response):
             status_code = 200
 
             def json(self) -> dict[str, object]:
-                return {"agent_id": "ag_contract_root", "sub_agent_name": "worker"}
+                return {
+                    "agent_id": "ag_contract_root",
+                    "sub_agent_name": "worker",
+                    "labels": _labels,
+                }
 
         if url.endswith(f"/v1/sessions/{_conv}"):
             return _Resp()
@@ -14349,6 +14756,8 @@ class _ContractSnapshotClient(NullServerClient):
 
 
 _CONTRACT_CALLER_INSTRUCTIONS = "Caller-supplied instructions."
+# Labels the server stamps on a Claude Code sub-agent's transcript mirror.
+_CONTRACT_MIRROR_LABELS = {"omnigent.wrapper": "claude-code-native-ui-subagent"}
 
 
 def _contract_composed_instructions(*parts: str) -> str:
@@ -14456,7 +14865,7 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             raise RuntimeError("contract: resolver unavailable")
         if scenario == "resolver_none":
             return None
-        return _contract_root_spec(with_child=(scenario != "child_missing"))
+        return _contract_root_spec(with_child=scenario not in ("child_missing", "mirror"))
 
     return _resolver
 
@@ -14495,38 +14904,62 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             },
             id="child_present-background",
         ),
-        # child missing: all paths agree — warn, fall back to the parent spec.
+        # child missing: every path refuses rather than running the parent's spec.
         pytest.param(
             "child_missing",
             "no_harness",
-            {
-                "status": 200,
-                "error": None,
-                "instructions": _contract_composed_instructions("Root instructions."),
-            },
-            id="child_missing-no_harness-parent",
+            {"status": 410, "error": "sub_agent_unresolved", "instructions": None},
+            id="child_missing-no_harness-410",
         ),
         pytest.param(
             "child_missing",
             "known_harness",
-            # same shape as child_present — caller text still composes additively.
-            {
-                "status": 200,
-                "instructions": _contract_composed_instructions(
-                    "Root instructions.", _CONTRACT_CALLER_INSTRUCTIONS
-                ),
-            },
-            id="child_missing-known_harness-parent",
+            {"status": 410, "error": "sub_agent_unresolved", "instructions": None},
+            id="child_missing-known_harness-410",
         ),
         pytest.param(
             "child_missing",
             "background",
             {
                 "status": 202,
+                "terminal_status": "failed",
+                "failure_code": "sub_agent_unresolved",
+                "instructions": None,
+            },
+            id="child_missing-background-failed",
+        ),
+        # A native transcript mirror's display name never resolves; it keeps
+        # running on its owner's spec on every path.
+        pytest.param(
+            "mirror",
+            "no_harness",
+            {
+                "status": 200,
+                "error": None,
+                "instructions": _contract_composed_instructions("Root instructions."),
+            },
+            id="mirror-no_harness-owner",
+        ),
+        pytest.param(
+            "mirror",
+            "known_harness",
+            {
+                "status": 200,
+                "instructions": _contract_composed_instructions(
+                    "Root instructions.", _CONTRACT_CALLER_INSTRUCTIONS
+                ),
+            },
+            id="mirror-known_harness-owner",
+        ),
+        pytest.param(
+            "mirror",
+            "background",
+            {
+                "status": 202,
                 "terminal_status": "idle",
                 "instructions": _contract_composed_instructions("Root instructions."),
             },
-            id="child_missing-background-parent",
+            id="mirror-background-owner",
         ),
         # Selection failures are JSON; failures for a selected harness use SSE.
         pytest.param(
@@ -14623,10 +15056,11 @@ async def test_cross_path_resolution_contract(
 ) -> None:
     """Pin the resolution behaviour matrix across all three dispatch paths.
 
-    Reading the table: ``child_present`` and ``child_missing`` are the
-    scenarios where all three paths agree, and for ``child_missing`` the
-    agreement is load-bearing — an unresolvable ``sub_agent_name`` gets one
-    answer (warn, then the parent's spec) no matter which transport asked.
+    Reading the table: ``child_present``, ``child_missing`` and ``mirror``
+    are the scenarios where all three paths agree. For ``child_missing`` the
+    agreement is load-bearing: an unresolvable ``sub_agent_name`` is refused
+    as ``sub_agent_unresolved`` no matter which transport asked, while a
+    native transcript mirror keeps its owner's spec.
     The remaining scenarios still record transport-driven differences that
     are intended: streaming requests reject failed or missing resolution
     before dispatch, while background requests publish terminal ``failed``
@@ -14667,7 +15101,10 @@ async def test_cross_path_resolution_contract(
         process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
         spec_resolver=resolver,
         runner_workspace=tmp_path,
-        server_client=_ContractSnapshotClient(conv),  # type: ignore[arg-type]
+        server_client=_ContractSnapshotClient(  # type: ignore[arg-type]
+            conv,
+            labels=_CONTRACT_MIRROR_LABELS if scenario == "mirror" else None,
+        ),
     )
     async with _runner_test_client(app) as http:
         if scenario == "cache_holds_child":
@@ -14688,10 +15125,19 @@ async def test_cross_path_resolution_contract(
         result = await _CONTRACT_ADAPTERS[path](http, conv, recording)
         if path == "background" and result.get("terminal_status") is None:
             # Background adapter needs the app's queue to drain terminal status.
-            statuses = await _drain_published_statuses(
-                app.state.session_event_queues, conv, until="failed", timeout=2.0
+            events = await _drain_turn_events(
+                app.state.session_event_queues, conv, until_status="failed", timeout=2.0
             )
-            result["terminal_status"] = statuses[-1] if statuses else None
+            statuses = [event for event in events if event.get("type") == "session.status"]
+            result["terminal_status"] = statuses[-1].get("status") if statuses else None
+            result["failure_code"] = next(
+                (
+                    event["error"].get("code")
+                    for event in statuses
+                    if isinstance(event.get("error"), dict)
+                ),
+                None,
+            )
     result["resolver_calls"] = len(calls)
 
     if child_stream:
@@ -15996,6 +16442,71 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
+async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(monkeypatch):
+    """The envelope's off answer stops idle watches and an action setting up, at once."""
+    from omnigent.entities import Conversation
+    from omnigent.runner import chrome_browser_agent_watch
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    closed: list[str] = []
+
+    class _IdleWatch:
+        ended = False
+        in_use = False
+
+        def retire(self) -> None:
+            self.ended = True
+
+        async def close(self) -> None:
+            closed.append("page-1")
+
+    monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {"page-1": _IdleWatch()})
+    # Another session's first action was admitted and is still setting up.
+    admitted = chrome_browser_agent_watch.watch_generation()
+    sid = "conv_host_chrome_off"
+
+    async def resolver(agent_id, session_id=None):
+        return AgentSpec(spec_version=1, name="host-chrome-off")
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager, _FakeProcessManager(_RecordingHarnessClient([]))
+        ),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_host_chrome_off",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+    payload = build_runner_session_init_payload(
+        conv, server_version="t", chrome_browser_agent_tools=False
+    )
+    async with _runner_test_client(app) as http:
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+
+    assert closed == ["page-1"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
+
+    async def never_connect(url: str) -> Any:
+        raise AssertionError("the admitted action opened a watch")
+
+    with pytest.raises(chrome_browser_agent_watch.WatchesStopped):
+        await chrome_browser_agent_watch.ensure_tab_watch(
+            "page-2",
+            "ws://127.0.0.1:9/devtools/browser",
+            connect=never_connect,
+            on_end=lambda _target: None,
+            admitted=admitted,
+        )
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monkeypatch):
     """A routing change reaches the advertised tools and keeps the MCP tools.
 
@@ -16254,3 +16765,65 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
             assert response.status_code == 200, response.text
             assert "Worker instructions." in recording.posted_bodies[-1]["instructions"]
             assert "Root instructions." not in recording.posted_bodies[-1]["instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["merged", "queued"])
+async def test_turn_opener_echo_survives_merged_and_queued_inputs(
+    started_manager: HarnessProcessManager,
+    delivery: str,
+) -> None:
+    import uuid
+
+    opening_id, later_id = uuid.uuid4().hex, uuid.uuid4().hex
+    session_id = uuid.uuid4().hex
+    async with httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []})),
+    ) as server:
+        app = create_runner_app(process_manager=started_manager, server_client=server)
+        observed: list[dict[str, Any]] = []
+
+        def saw_start() -> bool:
+            queue = app.state.session_event_queues.get(session_id)
+            while queue is not None and not queue.empty():
+                observed.append(queue.get_nowait())
+            return any(event.get("type") == "response.in_progress" for event in observed)
+
+        async with _runner_test_client(app) as http:
+            body = {"type": "message", "role": "user", "model": "test/turn-opener"}
+            accepted = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": opening_id,
+                    "content": [{"type": "input_text", "text": "opening"}],
+                },
+            )
+            assert accepted.status_code == 202, accepted.text
+            await poll_until_async(saw_start, timeout_s=20)
+            buffered = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": later_id,
+                    "content": [{"type": "input_text", "text": delivery}],
+                },
+            )
+            assert buffered.status_code == 202, buffered.text
+            observed.extend(
+                await _drain_turn_events(
+                    app.state.session_event_queues,
+                    session_id,
+                    until_status="idle",
+                    timeout=20,
+                )
+            )
+    starts = [event for event in observed if event.get("type") == "response.in_progress"]
+    assert len(starts) == (2 if delivery == "merged" else 3), observed
+    assert [event.get("persisted_item_id") for event in starts] == (
+        [opening_id, opening_id] if delivery == "merged" else [opening_id, opening_id, later_id]
+    )
+    assert starts[0]["response"]["id"] == starts[1]["response"]["id"]
+    if delivery == "queued":
+        assert starts[-1]["response"]["id"] != starts[0]["response"]["id"]

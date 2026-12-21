@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import TypeVar, cast
 
 from omnigent._wrapper_labels import (
+    ACP_SUBAGENT_ID_LABEL_KEY,
+    ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
     CLAUDE_NATIVE_WRAPPER_VALUE,
     CODEX_NATIVE_WRAPPER_VALUE,
@@ -625,6 +627,20 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
     ),
+    # Genie Code CLI serves codex's app-server protocol; it signs in and picks
+    # its model through its own onboarding.
+    "genie": _C(
+        _IM.CLI_SUBPROCESS,
+        _EL.JSONRPC,
+        _RS.WARM_REATTACH,
+        _EF.OPENAI,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        instruction_delivery=_ID.COMPOSED_PER_TURN,
+    ),
     "pi": _C(
         _IM.CLI_SUBPROCESS,
         _EL.NONE,
@@ -790,6 +806,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "cursor",
             "cursor-native",
             "devin-native",
+            "genie",
             "goose",
             "goose-native",
             "hermes",
@@ -823,6 +840,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "omnigent.inner.copilot_harness",
         "cursor": "omnigent.inner.cursor_harness",
         "cursor-native": "omnigent.inner.cursor_native_harness",
+        "genie": "omnigent.inner.genie_harness",
         "goose": "omnigent.inner.goose_harness",
         "goose-native": "omnigent.inner.goose_native_harness",
         "hermes": "omnigent.inner.hermes_harness",
@@ -950,6 +968,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex-native": BackgroundTitleGeneratorSpec(
             "omnigent.runner.background_titles.codex_native:generate_background_title"
         ),
+        "genie": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.sdk:generate_background_title"
+        ),
     },
     harness_labels={
         "antigravity": "Antigravity",
@@ -958,6 +979,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "Copilot",
         "cursor": "Cursor",
         "devin-native": "Devin",
+        "genie": "Genie",
         "hermes": "Hermes",
         # openai-agents is intentionally omitted from the picker catalog: it
         # stays a valid harness for YAML specs (and the credential-free
@@ -1192,6 +1214,30 @@ def native_agents() -> tuple[NativeCodingAgent, ...]:
     for contribution in plugin_state().contributions:
         agents.extend(contribution.native_agents)
     return tuple(agents)
+
+
+def is_parent_owned_subagent_labels(labels: object) -> bool:
+    """
+    Whether session labels mark a native/ACP transcript mirror of a sub-agent.
+
+    A mirror shows a sub-agent that runs inside its parent's own harness; its
+    ``sub_agent_name`` is a display name, never a declared child spec.
+
+    :param labels: Session labels, e.g.
+        ``{"omnigent.wrapper": "claude-code-native-ui-subagent"}``.
+    :returns: ``True`` for a parent-owned mirror.
+    """
+    if not isinstance(labels, Mapping):
+        return False
+    wrapper = labels.get(WRAPPER_LABEL_KEY)
+    return (
+        bool(labels.get(ACP_SUBAGENT_ID_LABEL_KEY))
+        or wrapper == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE
+        or (
+            wrapper is not None
+            and any(wrapper == agent.subagent_wrapper_label for agent in native_agents())
+        )
+    )
 
 
 def native_providers() -> tuple[NativeHarnessProvider, ...]:

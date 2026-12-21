@@ -1,4 +1,4 @@
-// The selection's Open on GitHub, Copy Links, Copy review site Links and Copy Branch Names: what
+// The selection's Open on GitHub, Copy links, Copy review site Links and Copy branch names: what
 // each covers of the selection, its labels, and the values it opens or copies, in list order.
 
 import { describe, expect, it, vi } from "vitest";
@@ -59,9 +59,9 @@ describe("a selection's open and copy actions", () => {
   it("opens and copies every selected PR, in list order, without a duplicate", () => {
     const { effects, actions, action } = actionsFor([entryOf(3), entryOf(1), entryOf(3)]);
     expect(actions.map((candidate) => [candidate.label, candidate.paletteLabel])).toEqual([
-      ["Open on GitHub", "Open 2 Pull Requests on GitHub"],
-      ["Copy Links", "Copy Links to 2 Pull Requests"],
-      ["Copy Branch Names", "Copy Branch Names of 2 Pull Requests"],
+      ["Open on GitHub", "Open 2 pull requests on GitHub"],
+      ["Copy links", "Copy links to 2 pull requests"],
+      ["Copy branch names", "Copy branch names of 2 pull requests"],
     ]);
     // The selection bar keeps them in its More menu.
     expect(actions.every((candidate) => candidate.inMoreMenu)).toBe(true);
@@ -87,8 +87,8 @@ describe("a selection's open and copy actions", () => {
   it("says how many it copies where some branches aren't known yet, and why it can't for none", () => {
     const some = actionsFor([entryOf(1), entryOf(2, { headRef: null }), entryOf(3)]);
     expect(some.action("copy-branch-names")).toMatchObject({
-      label: "Copy Branch Names (2 of 3)",
-      paletteLabel: "Copy Branch Names of 2 Pull Requests",
+      label: "Copy branch names (2 of 3)",
+      paletteLabel: "Copy branch names of 2 pull requests",
       unavailableReason: undefined,
     });
     const none = actionsFor([entryOf(1, { headRef: null })]);
@@ -102,7 +102,7 @@ describe("a selection's open and copy actions", () => {
     const { effects, action } = actionsFor(eleven);
     expect(action("open-on-provider")).toMatchObject({
       label: "Open on GitHub…",
-      paletteLabel: "Open 11 Pull Requests on GitHub…",
+      paletteLabel: "Open 11 pull requests on GitHub…",
       movesFocus: true,
     });
     action("open-on-provider")!.run();
@@ -124,8 +124,8 @@ describe("a selection's open and copy actions", () => {
       entryOf(1),
       entryOf(9, { provider: "named-host", url: exampleHost }),
     ]);
-    expect(action("open-on-provider")?.label).toBe("Open in Browser");
-    expect(action("open-on-provider")?.paletteLabel).toBe("Open 2 Pull Requests in Browser");
+    expect(action("open-on-provider")?.label).toBe("Open in browser");
+    expect(action("open-on-provider")?.paletteLabel).toBe("Open 2 pull requests in browser");
   });
 
   it("copies review site links only where its links show, for the PRs it covers", () => {
@@ -133,7 +133,7 @@ describe("a selection's open and copy actions", () => {
     const { effects, action } = actionsFor([entryOf(1), entryOf(2)], {
       reviewSite: EXAMPLE_REVIEW_SITE,
     });
-    expect(action("copy-review-site-links")?.label).toBe("Copy Example Review Links");
+    expect(action("copy-review-site-links")?.label).toBe("Copy Example Review links");
     action("copy-review-site-links")!.run();
     expect(vi.mocked(effects.copy).mock.calls[0]![0]).toMatchObject({
       copied: "Copied 2 Example Review links",
@@ -147,18 +147,18 @@ describe("a selection's open and copy actions", () => {
       openInWorkspace,
     });
     expect(action("open-in-workspace")).toMatchObject({
-      label: "Open in Workspace Sidebar",
-      paletteLabel: "Open 2 Pull Requests in Workspace Sidebar",
+      label: "Open in workspace sidebar",
+      paletteLabel: "Open 2 pull requests in workspace sidebar",
       unavailableReason: undefined,
     });
     action("open-in-workspace")!.run();
     expect(openInWorkspace).toHaveBeenCalledExactlyOnceWith([urlOf(3), urlOf(1)]);
     // The row menu nests opens under Open › and copies under Copy ›, in that order.
     expect(actions.map((candidate) => [candidate.menuSection, candidate.nestedLabel])).toEqual([
-      ["open", "In Workspace Sidebar"],
+      ["open", "In workspace sidebar"],
       ["open", "On GitHub"],
       ["copy", "Links"],
-      ["copy", "Branch Names"],
+      ["copy", "Branch names"],
     ]);
     // A list that doesn't open PRs in the workspace offers none.
     expect(actionsFor([entryOf(1)]).action("open-in-workspace")).toBeUndefined();
