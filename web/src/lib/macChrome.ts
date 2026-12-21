@@ -252,6 +252,8 @@ export interface MacChromeViewerBridge extends MacChromeBridge {
   signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
   cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
   previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /** Whether `copySignIns` takes `all`; absent from shells that predate it. */
+  copyAllSites?: boolean;
   /** `all`: every site in the user's Chrome; `domains` is then ignored. */
   copySignIns: (
     domains: string[],

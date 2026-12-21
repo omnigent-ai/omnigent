@@ -4646,6 +4646,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:

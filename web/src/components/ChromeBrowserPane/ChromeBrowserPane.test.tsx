@@ -49,8 +49,8 @@ vi.mock("./chromeBrowserSetupApi", async (importOriginal) => ({
 let network = settingsRouteTable([]);
 const HINT_HOST_CHROME_URL = "/v1/hosts/host_hint/chrome_browser/host_chrome";
 
-const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
-const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
+const NO_MENU_OPTIONS = { signIn: false, copySignIns: false, copyAllSites: false };
+const SIGN_IN_ONLY = { signIn: true, copySignIns: false, copyAllSites: false };
 
 // Whether the server serves the setup routes; an older server doesn't.
 let serverHasSetup = true;
@@ -1876,8 +1876,8 @@ describe("ChromeBrowserPane", () => {
     });
   });
 
-  const COPY_AND_SIGN_IN = { signIn: true, copySignIns: true };
-  const COPY_ONLY = { signIn: false, copySignIns: true };
+  const COPY_AND_SIGN_IN = { signIn: true, copySignIns: true, copyAllSites: true };
+  const COPY_ONLY = { signIn: false, copySignIns: true, copyAllSites: true };
   const PREVIEW = {
     status: "ok" as const,
     copied: 0,
@@ -1953,6 +1953,8 @@ describe("ChromeBrowserPane", () => {
     await goLive();
     const toolbarImport = await screen.findByRole("button", { name: "Import" });
     expect(toolbarImport).toHaveAttribute("title", "Import from Chrome — bring your sign-ins over");
+    // Outlined, as the app's other secondary actions, not a filled brand-colored button.
+    expect(toolbarImport).toHaveAttribute("data-variant", "outline");
     await user.click(toolbarImport);
     const dialog = await screen.findByRole("dialog", { name: "Add sign-ins" });
     // Nothing about cookies where the user decides.
@@ -1964,6 +1966,23 @@ describe("ChromeBrowserPane", () => {
     await user.click(within(dialog).getByRole("button", { name: "Import" }));
     expect(copySignIns).toHaveBeenCalledWith("conv_1", "all");
     expect(await screen.findByText("Imported your sign-ins for 2 sites.")).toBeInTheDocument();
+  });
+
+  it("offers chosen sites only, never all of them, on a host that can't import every site", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue({
+      ...COPY_AND_SIGN_IN,
+      copyAllSites: false,
+    });
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(await screen.findByRole("button", { name: "Import" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add sign-ins" });
+    expect(await within(dialog).findByText("example.com")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("radio", { name: "All sites" })).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Import" }));
+    expect(copySignIns).toHaveBeenCalledWith("conv_1", ["example.com", "docs.example.org"]);
   });
 
   it("offers Import from Chrome first and recommended in Add sign-ins…", async () => {

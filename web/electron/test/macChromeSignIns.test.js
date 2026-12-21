@@ -171,6 +171,29 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
     }
   });
 
+  it("reports totals for every site, naming a page of them", async () => {
+    const root = everydayChrome(
+      Array.from({ length: 80 }, (_, index) => [`site${index}.example`, "sid", `v${index}`, true]),
+    );
+    try {
+      const result = await copySignInsToMacChrome({
+        all: true,
+        connect: async () => cookieChrome(),
+        rootDir: root,
+        readPassword: async () => PASSWORD,
+        confirm: async () => true,
+      });
+      assert.deepEqual(
+        [result.copied, result.sites_total, result.sites_copied_total],
+        [80, 80, 80],
+      );
+      assert.equal(result.domains.length, 50);
+      assert.equal(result.domains_copied.length, 50);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("copies a parent domain's cookies for a subdomain, as the host does", async () => {
     const root = everydayChrome([
       [".google.com", "SID", "sid", true],

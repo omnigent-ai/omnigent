@@ -51,6 +51,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from omnigent.host.chrome_browser_host import ChromeBrowserMode
+from omnigent.host.frames import MAX_REPORTED_COPY_SITES
 from omnigent.runner.chrome_browser import (
     CdpCommandError,
     connect_cdp,
@@ -232,6 +233,9 @@ class SignInCopyResult:
     :param domains_rejected: Listed sites with a cookie Chrome didn't keep.
     :param skipped: Cookies that couldn't be decrypted (not ``v10``, or a bad value).
     :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    :param sites_total: For a copy of every site, how many sites it had; the site lists
+        then name at most :data:`MAX_REPORTED_COPY_SITES` of them.
+    :param sites_copied_total: For a copy of every site, how many have a cookie Chrome holds.
     """
 
     status: str
@@ -244,6 +248,8 @@ class SignInCopyResult:
     domains_rejected: tuple[str, ...] = ()
     skipped: int = 0
     source_profile: str | None = None
+    sites_total: int | None = None
+    sites_copied_total: int | None = None
 
     @classmethod
     def refused(cls, refusal: SignInCopyRefused) -> SignInCopyResult:
@@ -732,8 +738,13 @@ class _Plan:
     skipped: int
 
 
-def plan_cookies(rows: Sequence[CookieRow], domains: Sequence[str], key: bytes) -> _Plan:
-    """Decrypt *rows* into DevTools cookies, counting the ones that don't decrypt."""
+def plan_cookies(
+    rows: Sequence[CookieRow], sites_of: Callable[[CookieRow], list[str]], key: bytes
+) -> _Plan:
+    """Decrypt *rows* into DevTools cookies, counting the ones that don't decrypt.
+
+    :param sites_of: The sites a row counts for.
+    """
     cookies: list[dict[str, Any]] = []
     sites: list[list[str]] = []
     skipped = 0
@@ -744,8 +755,13 @@ def plan_cookies(rows: Sequence[CookieRow], domains: Sequence[str], key: bytes) 
             skipped += 1
             continue
         cookies.append(devtools_cookie(row, value))
-        sites.append([domain for domain in domains if cookie_in_site(row.host_key, domain)])
+        sites.append(sites_of(row))
     return _Plan(cookies, sites, skipped)
+
+
+def _own_site(row: CookieRow) -> list[str]:
+    """A cookie's own site, as a copy of every site counts it: linear, with no matching."""
+    return [row.host_key.removeprefix(".")]
 
 
 async def _connect_browser(cdp_url: str) -> CdpConnection:
@@ -879,28 +895,38 @@ class SignInCopier:
             source, rows = await asyncio.to_thread(self._read_rows, wanted)
         except SignInCopyRefused as refused:
             return SignInCopyResult.refused(refused)
-        # Every site: each cookie's own site is the one it counts for.
-        domains = (
-            wanted
-            if wanted is not None
-            else tuple(sorted({row.host_key.removeprefix(".") for row in rows}))
-        )
-        without = tuple(
-            domain
-            for domain in domains
-            if not any(cookie_in_site(row.host_key, domain) for row in rows)
-        )
+        every_site = wanted is None
+        if every_site:
+            # Each cookie counts for its own site, so nothing is matched and none is missing.
+            domains = tuple(sorted({_own_site(row)[0] for row in rows}))
+            without: tuple[str, ...] = ()
+
+            def sites_of(row: CookieRow) -> list[str]:
+                return _own_site(row)
+        else:
+            domains = wanted or ()
+            without = tuple(
+                domain
+                for domain in domains
+                if not any(cookie_in_site(row.host_key, domain) for row in rows)
+            )
+
+            def sites_of(row: CookieRow) -> list[str]:
+                return [domain for domain in domains if cookie_in_site(row.host_key, domain)]
+
         result = SignInCopyResult(
             COPY_OK,
-            domains=domains,
+            domains=domains[:MAX_REPORTED_COPY_SITES] if every_site else domains,
             domains_without_cookies=without,
             source_profile=source.display_name,
+            sites_total=len(domains) if every_site else None,
+            sites_copied_total=0 if every_site else None,
         )
         if not rows:
             # Nothing to add, so the Keychain isn't asked either.
             return result
         try:
-            plan = plan_cookies(rows, domains, cookie_key(await self._password()))
+            plan = plan_cookies(rows, sites_of, cookie_key(await self._password()))
         except SignInCopyRefused as refused:
             return SignInCopyResult.refused(refused)
         result = dataclasses.replace(result, skipped=plan.skipped)
@@ -932,10 +958,20 @@ class SignInCopier:
             len(domains),
             session_id,
         )
+        domains_copied = tuple(domain for domain in domains if domain in copied_sites)
+        if every_site:
+            # Totals, and at most a page of names: every site can be thousands.
+            return dataclasses.replace(
+                result,
+                copied=sum(kept),
+                domains_copied=domains_copied[:MAX_REPORTED_COPY_SITES],
+                domains_rejected=tuple(rejected[:MAX_REPORTED_COPY_SITES]),
+                sites_copied_total=len(domains_copied),
+            )
         return dataclasses.replace(
             result,
             copied=sum(kept),
-            domains_copied=tuple(domain for domain in domains if domain in copied_sites),
+            domains_copied=domains_copied,
             domains_rejected=tuple(rejected),
         )
 

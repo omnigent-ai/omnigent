@@ -290,7 +290,13 @@ export function macChromeSetupBackend(
     copyResultFrom(await asked(call), 200);
   return {
     // The Mac always has both: a window on its own screen, and the user's own Chrome to copy from.
-    menuOptions: () => Promise.resolve({ signIn: true, copySignIns: true }),
+    // An older shell's importer takes chosen sites only, so it isn't offered every site.
+    menuOptions: () =>
+      Promise.resolve({
+        signIn: true,
+        copySignIns: true,
+        copyAllSites: bridge.copyAllSites === true,
+      }),
     getSetup: () => setup(() => bridge.signInStatus(macChromeUser())),
     startSetup: async (_sessionId, startUrl) => {
       const start = startUrl ?? (await setting()).setupStartUrl ?? undefined;

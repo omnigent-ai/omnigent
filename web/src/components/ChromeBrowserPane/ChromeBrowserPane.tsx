@@ -442,6 +442,7 @@ export function ChromeBrowserPane({
   const [signInFailure, setSignInFailure] = useState<SignInFailure | null>(null);
   // Whether the host can copy sign-ins from the owner's everyday Chrome, asked with the above.
   const [copySignInsAvailable, setCopySignInsAvailable] = useState(false);
+  const [copyAllSitesAvailable, setCopyAllSitesAvailable] = useState(false);
   // The "Add sign-ins…" choice picked when the dialog opens; the first offered when null.
   const [signInMethod, setSignInMethod] = useState<SignInMethod | null>(null);
   // What the dialog's copy would use, or why it can't run; null while the host is asked.
@@ -1314,6 +1315,7 @@ export function ChromeBrowserPane({
       if (sessionRef.current !== session || options === null) return;
       setSignInAvailable(options.signIn);
       setCopySignInsAvailable(options.copySignIns);
+      setCopyAllSitesAvailable(options.copyAllSites);
     });
   }, [canAskSignIn, conversationId, setupBackend]);
 
@@ -1809,16 +1811,17 @@ export function ChromeBrowserPane({
         )}
         {/* The way most users bring their sign-ins over, so it isn't hidden in the menu. */}
         {canAskSignIn && copySignInsAvailable && (
-          <button
-            type="button"
+          <Button
+            variant="outline"
+            size="sm"
             title="Import from Chrome — bring your sign-ins over"
             onClick={() => openAddSignIns("copy")}
             disabled={copyState?.kind === "copying"}
-            className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-primary px-2 font-medium text-primary-foreground text-xs hover:bg-primary/90 disabled:opacity-50"
+            className="shrink-0"
           >
-            <ImportIcon aria-hidden className="size-3.5" />
+            <ImportIcon aria-hidden data-icon="inline-start" />
             Import
-          </button>
+          </Button>
         )}
         {!readOnly &&
           !viewOnly &&
@@ -1871,6 +1874,7 @@ export function ChromeBrowserPane({
         error={setupError}
         windowAvailable={signInAvailable}
         copyAvailable={copySignInsAvailable}
+        allSitesAvailable={copyAllSitesAvailable}
         initialMethod={signInMethod ?? undefined}
         copyPreview={copyPreview}
         place={onMacChrome ? "mac" : "host"}

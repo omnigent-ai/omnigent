@@ -131,6 +131,8 @@ function macChromeViewerBridge() {
       ipcRenderer.invoke("omnigent:mac-chrome:sign-in-cancel", { userId }),
     previewCopySignIns: (domains, { userId } = {}) =>
       ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins-preview", { domains, userId }),
+    // Its importer takes every site (`all`), so the pane may offer "All sites".
+    copyAllSites: true,
     copySignIns: (domains, { userId, all } = {}) =>
       ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", {
         domains,

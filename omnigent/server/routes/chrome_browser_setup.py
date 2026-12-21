@@ -325,6 +325,8 @@ def create_chrome_browser_setup_router(
             ),
             # The host answered, so it owns its Chrome; the copy says itself if it can't run.
             copy_sign_ins_available=CAP_CHROME_COPY_SIGN_INS in conn.hello.capabilities,
+            # Every site in one copy; without it a pane offers chosen sites only.
+            copy_all_sign_ins_available=CAP_CHROME_COPY_ALL_SIGN_INS in conn.hello.capabilities,
             # A running setup's message is progress, not an error.
             **{"message" if status == "running" else "error": result.get("message")},
         )
@@ -419,6 +421,10 @@ def create_chrome_browser_setup_router(
         if status in {"ok", "failed"}:
             for key in ("copied", "skipped"):
                 content[key] = result.get(key, 0)
+            # A copy of every site: totals, its lists cut to a page of names on receipt.
+            for key in ("sites_total", "sites_copied_total"):
+                if result.get(key) is not None:
+                    content[key] = result[key]
             for key in (
                 "domains",
                 "domains_copied",

@@ -82,6 +82,8 @@ export interface ChromeBrowserAddSignInsDialogProps {
   windowAvailable: boolean;
   /** Whether the host can copy cookies from the owner's everyday Chrome. */
   copyAvailable: boolean;
+  /** Import can take every site; an older host or shell takes chosen ones only. */
+  allSitesAvailable?: boolean;
   /** The choice picked when the dialog opens; the first offered when absent. */
   initialMethod?: SignInMethod;
   /** What a copy would use, or why it can't run; null while the host is asked. */
@@ -102,6 +104,7 @@ export function ChromeBrowserAddSignInsDialog({
   error,
   windowAvailable,
   copyAvailable,
+  allSitesAvailable = false,
   initialMethod,
   copyPreview,
   onOpenWindow,
@@ -126,6 +129,7 @@ export function ChromeBrowserAddSignInsDialog({
             busy={busy}
             error={error}
             copyPreview={copyPreview}
+            allSitesAvailable={allSitesAvailable}
             place={place}
             onCancel={() => onOpenChange(false)}
             onOpenWindow={onOpenWindow}
@@ -144,6 +148,7 @@ function AddSignInsForm({
   busy,
   error,
   copyPreview,
+  allSitesAvailable,
   place,
   onCancel,
   onOpenWindow,
@@ -155,6 +160,7 @@ function AddSignInsForm({
   busy: boolean;
   error: string | null;
   copyPreview: CopySignInsResult | null;
+  allSitesAvailable: boolean;
   place: SignInsPlace;
   onCancel: () => void;
   onOpenWindow: (startUrl: string) => void;
@@ -227,6 +233,7 @@ function AddSignInsForm({
         {method === "copy" && (
           <CopyFromChromeChoice
             preview={copyPreview}
+            allSitesAvailable={allSitesAvailable}
             place={place}
             currentUrl={currentUrl}
             onCancel={onCancel}

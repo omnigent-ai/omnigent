@@ -31,12 +31,16 @@ export interface ChromeBrowserSetupResult {
   closeWhenDone?: boolean;
   /** The host can copy cookies from the owner's everyday Chrome. */
   copySignInsAvailable?: boolean;
+  /** It can copy every site at once, not just chosen ones. */
+  copyAllSignInsAvailable?: boolean;
 }
 
 /** What the session's host offers in the Chrome browser menu. */
 export interface ChromeBrowserMenuOptions {
   signIn: boolean;
   copySignIns: boolean;
+  /** Import can take every site; without it, only chosen sites (an older host or shell). */
+  copyAllSites: boolean;
 }
 
 /** The `status` the copy route answers, or `error` when the call itself failed. */
@@ -70,6 +74,9 @@ export interface CopySignInsResult {
   skipped: number;
   /** The everyday Chrome profile's name. */
   sourceProfile?: string;
+  /** For every site: how many it had, and how many have a sign-in now; the lists name a few. */
+  sitesTotal?: number;
+  sitesCopiedTotal?: number;
 }
 
 export const UNREACHABLE = "Couldn't reach the server. Try again.";
@@ -160,6 +167,7 @@ export function setupResultFrom(
   if (fields.sign_in_available === true) result.signInAvailable = true;
   if (fields.close_when_done === true) result.closeWhenDone = true;
   if (fields.copy_sign_ins_available === true) result.copySignInsAvailable = true;
+  if (fields.copy_all_sign_ins_available === true) result.copyAllSignInsAvailable = true;
   return result;
 }
 
@@ -214,6 +222,10 @@ export function copyResultFrom(
   if (typeof fields.source_profile === "string" && fields.source_profile) {
     result.sourceProfile = fields.source_profile;
   }
+  if (typeof fields.sites_total === "number") result.sitesTotal = fields.sites_total;
+  if (typeof fields.sites_copied_total === "number") {
+    result.sitesCopiedTotal = fields.sites_copied_total;
+  }
   return result;
 }
 
@@ -267,6 +279,7 @@ export async function chromeBrowserMenuOptions(
   return {
     signIn: setup.signInAvailable === true,
     copySignIns: setup.copySignInsAvailable === true,
+    copyAllSites: setup.copyAllSignInsAvailable === true,
   };
 }
 

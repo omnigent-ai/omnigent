@@ -99,10 +99,13 @@ export interface CopyFromChromeChoiceProps {
   onUseWindow?: () => void;
   /** Where the copy goes; the host's Chrome when absent. */
   place?: SignInsPlace;
+  /** Every site may be imported at once; an older host or shell takes chosen ones only. */
+  allSitesAvailable?: boolean;
 }
 
 export function CopyFromChromeChoice({
   preview,
+  allSitesAvailable = false,
   place = "host",
   currentUrl,
   onCancel,
@@ -150,6 +153,7 @@ export function CopyFromChromeChoice({
       sourceProfile={preview.sourceProfile ?? ""}
       suggested={pageSite(currentUrl)}
       error={preview.status === "busy" ? (preview.error ?? null) : null}
+      allSitesAvailable={allSitesAvailable}
       text={COPY_TEXT[place]}
       onCancel={onCancel}
       onCopy={onCopy}
@@ -162,6 +166,7 @@ function CopyForm({
   sourceProfile,
   suggested,
   error,
+  allSitesAvailable,
   text,
   onCancel,
   onCopy,
@@ -170,13 +175,14 @@ function CopyForm({
   sourceProfile: string;
   suggested: string | null;
   error: string | null;
+  allSitesAvailable: boolean;
   text: (typeof COPY_TEXT)[SignInsPlace];
   onCancel: () => void;
   onCopy: (sites: CopySites) => void;
 }) {
   const scopeId = useId();
   // Every site by default: picking sites is for the user who wants fewer.
-  const [scope, setScope] = useState<"all" | "these">("all");
+  const [scope, setScope] = useState<"all" | "these">(allSitesAvailable ? "all" : "these");
   const fieldId = useId();
   const hintId = useId();
   const errorId = useId();
@@ -220,21 +226,23 @@ function CopyForm({
         Brings your sign-ins over from your everyday Chrome into this browser. Your Chrome
         isn&apos;t changed, and this browser keeps running.
       </p>
-      <RadioGroup
-        aria-label="Sites to import"
-        value={scope}
-        onValueChange={(value) => setScope(value === "these" ? "these" : "all")}
-        className="gap-2"
-      >
-        <div className="flex items-center gap-2">
-          <RadioGroupItem id={`${scopeId}-all`} value="all" />
-          <Label htmlFor={`${scopeId}-all`}>All sites</Label>
-        </div>
-        <div className="flex items-center gap-2">
-          <RadioGroupItem id={`${scopeId}-these`} value="these" />
-          <Label htmlFor={`${scopeId}-these`}>Only the sites I choose</Label>
-        </div>
-      </RadioGroup>
+      {allSitesAvailable && (
+        <RadioGroup
+          aria-label="Sites to import"
+          value={scope}
+          onValueChange={(value) => setScope(value === "these" ? "these" : "all")}
+          className="gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <RadioGroupItem id={`${scopeId}-all`} value="all" />
+            <Label htmlFor={`${scopeId}-all`}>All sites</Label>
+          </div>
+          <div className="flex items-center gap-2">
+            <RadioGroupItem id={`${scopeId}-these`} value="these" />
+            <Label htmlFor={`${scopeId}-these`}>Only the sites I choose</Label>
+          </div>
+        </RadioGroup>
+      )}
       {scope === "these" && (
         <div className="flex flex-col gap-1.5">
           <div className="flex items-baseline justify-between gap-2">
@@ -371,13 +379,15 @@ export function copyResultLines(result: CopySignInsResult): {
 } {
   const missing = result.domainsWithoutCookies;
   const copiedSites = result.domainsCopied;
-  const total = result.domains.length;
+  // Every site: exact totals, and only a few sites named.
+  const total = result.sitesTotal ?? result.domains.length;
+  const copiedTotal = result.sitesCopiedTotal ?? copiedSites.length;
   let summary: string;
   if (result.copied === 0) summary = "Nothing was imported.";
-  else if (copiedSites.length === total) {
+  else if (copiedTotal === total) {
     summary = `Imported your sign-ins for ${count(total, "site")}.`;
   } else {
-    summary = `Imported your sign-ins for ${copiedSites.length} of ${count(total, "site")}.`;
+    summary = `Imported your sign-ins for ${copiedTotal} of ${count(total, "site")}.`;
   }
   const details: string[] = [];
   if (missing.length > 0) details.push(`Your Chrome has no sign-ins for ${siteList(missing)}.`);
@@ -389,7 +399,14 @@ export function copyResultLines(result: CopySignInsResult): {
       `${count(result.skipped, "sign-in")} couldn't be read and ${result.skipped === 1 ? "was" : "were"} skipped.`,
     );
   }
-  if (details.length === 0 && result.copied > 0) details.push(siteList(copiedSites));
+  if (details.length === 0 && result.copied > 0) {
+    const unnamed = copiedTotal - copiedSites.length;
+    details.push(
+      unnamed > 0
+        ? `${copiedSites.slice(0, LISTED_SITES).join(", ")} and ${count(copiedTotal - Math.min(copiedSites.length, LISTED_SITES), "more site")}`
+        : siteList(copiedSites),
+    );
+  }
   return { summary, details };
 }
 

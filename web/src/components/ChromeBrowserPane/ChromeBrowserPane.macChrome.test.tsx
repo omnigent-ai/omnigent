@@ -250,6 +250,7 @@ beforeEach(() => {
     copySignIns: reply({ status: "ok" }),
     resetBrowser: reply({ status: "ok" }),
     openOktaVerify: vi.fn(async () => ({ status: "opened" })),
+    copyAllSites: true,
   } as MacChromeViewerBridge;
   // The agent part of the bridge beside the viewer part, as the preload exposes them.
   vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: bridge });
@@ -561,7 +562,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
 
   it("offers the sign-in window when Okta Verify is on another machine, opening nothing", async () => {
     desktopHost = "host-this-mac";
-    setSessionHost("conv_1", "host-arca");
+    setSessionHost("conv_1", "host-remote");
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive(FakeSocket.server[0]);
     await act(async () =>
