@@ -355,7 +355,7 @@ describe("design outbox", () => {
     await flush();
     expect(statusOf(id)).toBe("failed");
     runnerTook(await nativePendingId(SESSION, id));
-    expect(statusOf(id)).toBe("sent");
+    await vi.waitFor(() => expect(statusOf(id)).toBe("sent"));
     expect(send).toHaveBeenCalledTimes(1);
   });
 

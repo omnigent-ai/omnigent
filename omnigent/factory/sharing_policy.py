@@ -48,10 +48,12 @@ def factory_sharing_mode(state: Any) -> SharingMode:
         return SharingMode.OFF
 
 
-def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
-    """Refuse a new project share or Slack link unless the deployment's pilot hook allows
-    *owner_id*. With no hook set, everyone is allowed; a hook that raises or doesn't return
-    ``True`` refuses.
+def require_factory_sharing_allowed(
+    state: Any, owner_id: str | None, *, actor: str | None = None
+) -> None:
+    """Gate Editor/Manager grants and new Slack links on the owner's pilot, not Viewer grants.
+    With no hook set, everyone is allowed; a hook that raises or doesn't return
+    ``True`` refuses. The message speaks to *actor* as "you" when they are the owner.
 
     :raises OmnigentError: ``FORBIDDEN`` when the owner is not allowed.
     """
@@ -66,9 +68,15 @@ def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
         )
         allowed = False
     if not allowed:
-        raise OmnigentError(
-            "Sharing isn't turned on for this project's owner", code=ErrorCode.FORBIDDEN
+        message = (
+            "Sharing isn't available for your projects yet. You aren't in the sharing pilot."
+            if actor is not None and actor == owner_id
+            else (
+                "Sharing isn't available for this project yet. "
+                "Its owner isn't in the sharing pilot."
+            )
         )
+        raise OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
 def _capped(level: int, allowed: Iterable[int]) -> int | None:
@@ -172,7 +180,8 @@ class SharingPolicyProvider:
         return self.inner.grants(project, after=after, limit=limit)
 
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
-        require_factory_sharing_allowed(self._state, project.user_id)
+        if level != LEVEL_READ:
+            require_factory_sharing_allowed(self._state, project.user_id, actor=actor)
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.

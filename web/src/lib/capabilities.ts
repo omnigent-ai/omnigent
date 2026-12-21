@@ -75,11 +75,13 @@ export type FeatureKey =
   | "automations_v2"
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
+  | "sidebar_windowed_rows"
   | "sidebar_owner_filter_all_default"
   | "chat_composer_codemirror"
   | "session_orchestration"
   | "workflows"
   | "session_overview"
+  | "side_chat_anchors"
   | "project_kanban"
   | "vega_lite_charts"
   | "project_repository_creation"
@@ -92,6 +94,7 @@ export type FeatureKey =
   | "chrome_browser"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_metadata_sdk"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
@@ -122,6 +125,7 @@ export interface ServerInfo {
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
+  factory_project_updates?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -315,6 +319,8 @@ export interface ServerInfo {
   project_mute?: boolean;
   /** Project create accepts Factory intent and validates its runtime target. */
   factory_project_runtime_validation?: boolean;
+  /** Factory roles without their own agent or harness inherit the project mode. */
+  factory_project_permission_modes?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -674,6 +680,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_mute: false,
   project_mute: false,
   factory_project_runtime_validation: false,
+  factory_project_permission_modes: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -914,6 +921,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         durable_initial_input: data.durable_initial_input === true,
         factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
         ticket_activity_push: data.ticket_activity_push === true,
+        factory_project_updates: data.factory_project_updates === true,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -953,6 +961,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_mute: data.session_mute === true,
         project_mute: data.project_mute === true,
         factory_project_runtime_validation: data.factory_project_runtime_validation === true,
+        factory_project_permission_modes: data.factory_project_permission_modes === true,
         scheduled_task_session_modes: data.scheduled_task_session_modes === true,
         session_create_permission_modes: data.session_create_permission_modes === true,
         session_create_workflow_id: data.session_create_workflow_id === true,

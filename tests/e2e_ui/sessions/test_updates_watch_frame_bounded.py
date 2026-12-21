@@ -73,7 +73,7 @@ def long_sidebar_server(
 def test_long_sidebar_watches_at_most_the_server_cap(page: Page, long_sidebar_server: str) -> None:
     base_url = long_sidebar_server
     frames: list[tuple[int, int]] = []  # (session ids, bytes) of each watch frame sent
-    list_pages: list[str] = []
+    list_pages: set[str] = set()  # cursor URLs of the list pages that finished loading
 
     def on_socket(ws: WebSocket) -> None:
         if "/v1/sessions/updates" not in ws.url:
@@ -92,9 +92,9 @@ def test_long_sidebar_watches_at_most_the_server_cap(page: Page, long_sidebar_se
 
     page.on("websocket", on_socket)
     page.on(
-        "request",
+        "requestfinished",
         lambda r: (
-            list_pages.append(r.url)
+            list_pages.add(r.url)
             if "/v1/sessions?" in r.url and ("cursor=" in r.url or "after=" in r.url)
             else None
         ),
@@ -111,12 +111,12 @@ def test_long_sidebar_watches_at_most_the_server_cap(page: Page, long_sidebar_se
         page.wait_for_timeout(400)
         more = page.get_by_role("button", name="Load more")
         if more.count() == 0:
-            if page.get_by_text("long-0000").count() > 0:
+            # The list is windowed, so its oldest row can stay unmounted; count pages instead.
+            if 30 * (len(list_pages) + 1) >= _SESSIONS:
                 break
             continue
         more.first.click()
         page.wait_for_timeout(400)
-    page.get_by_text("long-0000").first.wait_for(timeout=30_000)
     # Let the last watch frame go out. A capped set stops changing once it's full, so no
     # later frame arrives to wait for.
     page.wait_for_timeout(3_000)  # custom-lint: disable=sleep-then-assert -- no frame to await

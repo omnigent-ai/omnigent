@@ -389,7 +389,11 @@ and
 Real-provider history compatibility requires a separate live check.
 
 **CLI:** run `omnigent <name>` from the matrix below; add `--resume` with or
-without a session ID to resume.
+without a session ID to resume. `omnigent claude` and `omnigent codex` accept
+`--project NAME` to file the new session in that project when it is created,
+creating the project if none has that name; the launch directory stays the
+workspace. It cannot be combined with `--resume` or the deprecated `--session`,
+and it needs server 0.22.0 or later; an older server stops the launch before any write.
 
 **Picker visibility:** open Settings → Appearance → **Show in agent pickers**.
 The row summarizes what is shown ("Showing 15 of 17. Hidden: …"). Press
@@ -1014,7 +1018,10 @@ Cross-harness journeys:
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_codex_picker_offers_the_clis_catalog_and_default`
-  (real host API and Codex CLI, with custom/bundled catalogs and a hidden default; desktop and mobile);
+  (real host API and Codex CLI, with custom/bundled catalogs and a hidden default; desktop and mobile),
+  `tests/e2e_ui/start_session/test_cursor_native_prelaunch_picker.py::test_new_chat_offers_the_hosts_cursor_models_before_launch`
+  (the host answers `GET /v1/hosts/{id}/harnesses/cursor-native/model-options` from `cursor-agent models`;
+  a missing or signed-out CLI is a failed lookup with a reason — the cursor cases in `tests/host/test_connect.py`);
   see also [composer](./composer.md) for effort.
 - **`model-and-effort`, managed sandbox before a host exists:**
   `tests/e2e_ui/start_session/test_sandbox_gateway_models_without_binding.py::test_sandbox_codex_picker_offers_gateway_models_before_a_host_exists`,

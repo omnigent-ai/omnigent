@@ -23,7 +23,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
@@ -62,17 +62,14 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
-from omnigent.factory.session_overlay import (
-    identity_create_fields,
-    identity_launch_labels,
-    with_project_defaults,
-)
+from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
-from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
+from omnigent.planes.api import CostEvent, SessionEvents, TicketWrites, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -110,6 +107,7 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
+    from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
 
@@ -215,6 +213,26 @@ def collect_ticket_writes() -> Iterator[list[TicketActivityChange]]:
         _TICKET_WRITE_CHANGES.reset(token)
 
 
+@dataclass
+class _SessionReads:
+    runtime: FactoryRuntime
+    label_keys: tuple[str, ...]
+    owners: dict[tuple[int, str], str | None] = field(default_factory=dict)
+    active_projects: dict[tuple[int, str], Project] = field(default_factory=dict)
+
+
+_SESSION_READS: contextvars.ContextVar[_SessionReads | None] = contextvars.ContextVar(
+    "factory_session_reads", default=None
+)
+
+
+def factory_background_context() -> contextvars.Context:
+    """Keep workspace and authority while dropping operation-local session read state."""
+    context = contextvars.copy_context()
+    context.run(_SESSION_READS.set, None)
+    return context
+
+
 @dataclass(frozen=True)
 class TicketActivityChange:
     """A committed ticket write; a hint to recheck authorized state.
@@ -232,6 +250,36 @@ class TicketActivityChange:
     position: int
     events: tuple[TicketEvent, ...] = ()
     push_only: bool = False
+
+
+@dataclass(frozen=True)
+class TicketActivityHint:
+    """Post-commit activity hint for open updates sockets, never ticket-event listeners.
+
+    A hint also goes out when access to a project changes (a share granted or revoked,
+    Factory turned on or off, the project deleted), naming the whole project, so open
+    sockets recheck access once instead of polling for it.
+
+    :param ticket_ids: The tickets, or ``None`` for every ticket of the project.
+    :param remote: Whether another server sent it through :meth:`FactoryRuntime.
+        ticket_activity_received`. A deployment that forwards hints to other servers
+        forwards only local ones, so a hint never loops back.
+    """
+
+    workspace_id: int
+    project_id: str
+    ticket_ids: frozenset[str] | None
+    remote: bool = False
+
+
+def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
+    with runtime._lock:
+        listeners = tuple(runtime._activity_listeners)
+    for listener in listeners:
+        try:
+            listener(hint)
+        except Exception:
+            _logger.exception("A Factory ticket activity listener failed")
 
 
 @dataclass(frozen=True)
@@ -314,6 +362,29 @@ class _ProjectReader:
 IDENTITY_START_TIMEOUT_SECONDS = 300
 
 
+def _session_ended(project_id: str, identity_id: str, session: Conversation) -> bool:
+    """Whether *session* is archived or closed, left the project, or lost its identity label."""
+    return (
+        session.archived
+        or is_session_closed(session.labels, session.title)
+        or session.project_id != project_id
+        or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
+    )
+
+
+def _start_lapsed(session: Conversation, now: int) -> bool:
+    """Whether the identity start behind *session* was abandoned or timed out."""
+    pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
+    return pending == "abandoned" or (
+        pending == "1" and now - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
+    )
+
+
+def _live_for(project_id: str, identity_id: str, session: Conversation, now: int) -> bool:
+    """The read-only rule: whether *session* still works as *identity_id* in *project_id*."""
+    return not _session_ended(project_id, identity_id, session) and not _start_lapsed(session, now)
+
+
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -347,6 +418,8 @@ class FactoryRuntime:
     :param ticket_numbers_ready: Whether stable ticket-number storage is ready.
         None follows factory_tables_ready.
     :param register_session_delete_hook: Register where this process owns session deletes.
+    :param ticket_writes: Optional project-plane writer for agent ticket actions.
+    :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
     """
 
     def __init__(
@@ -357,6 +430,7 @@ class FactoryRuntime:
         access_provider: ProjectAccessProvider,
         may_be_enabled: Callable[[], bool] | None = None,
         conversation_store: ConversationStore | None = None,
+        permission_store: PermissionStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
         authenticated: bool = True,
         project_store: ProjectStore | None = None,
@@ -374,7 +448,11 @@ class FactoryRuntime:
         ticket_numbers_ready: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
+        ticket_writes: TicketWrites | None = None,
+        ticket_writes_enabled: DeploymentGate = False,
     ) -> None:
+        self.ticket_writes = ticket_writes
+        self.ticket_writes_enabled = ticket_writes_enabled
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
@@ -423,6 +501,7 @@ class FactoryRuntime:
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
+        self.permission_store = permission_store
         self._session_owner = session_owner
         self.authenticated = authenticated
         self._project_store = project_store
@@ -435,6 +514,7 @@ class FactoryRuntime:
         self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
+        self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -443,6 +523,7 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        self._project_loop_restarts = 0
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
@@ -559,8 +640,50 @@ class FactoryRuntime:
             )
             return None
 
+    @contextmanager
+    def bounded_session_reads(
+        self, label_keys: tuple[str, ...], *, active_projects: Sequence[Project] = ()
+    ) -> Iterator[None]:
+        """Project session reads and reuse ownership and already-active projects per operation."""
+        reads = _SessionReads(self, label_keys)
+        reads.active_projects.update(
+            ((current_workspace_id(), project.id), project) for project in active_projects
+        )
+        token = _SESSION_READS.set(reads)
+        try:
+            yield
+        finally:
+            _SESSION_READS.reset(token)
+
+    def session_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        """Read a session, honoring an operation's optional bounded projection."""
+        if self._sessions is None:
+            return None
+        reads = _SESSION_READS.get()
+        if label_keys is None and reads is not None and reads.runtime is self:
+            label_keys = reads.label_keys
+        if label_keys is None:
+            return self._sessions.get_conversation(session_id)
+        return self._sessions.get_conversation(session_id, label_keys=label_keys)
+
     def owner_of_session(self, conversation: Conversation) -> str | None:
-        """Resolve ownership with the server's existing session-owner policy."""
+        """Resolve ownership using the current operation's session-owner policy."""
+        reads = _SESSION_READS.get()
+        if reads is not None and reads.runtime is self:
+            if self._sessions is None or not self.authenticated:
+                return None
+            key = (current_workspace_id(), conversation.root_conversation_id)
+            if key not in reads.owners:
+                owner = self._sessions.get_session_owner_bounded(conversation.root_conversation_id)
+                if not owner.complete:
+                    raise OmnigentError(
+                        "The session owner cannot be resolved within the grant limit",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                reads.owners[key] = owner.user_id
+            return reads.owners[key]
         return self._session_owner(conversation) if self._session_owner is not None else None
 
     @property
@@ -1073,6 +1196,46 @@ class FactoryRuntime:
 
         return remove
 
+    def on_ticket_activity(
+        self, listener: Callable[[TicketActivityHint], None]
+    ) -> Callable[[], None]:
+        """Call *listener* with a hint after each committed write that can move a ticket's
+        activity, including writes no ticket listener sees; returns a function that stops
+        it. It runs on the writer's thread, so it must be quick."""
+        with self._lock:
+            self._activity_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._activity_listeners:
+                    self._activity_listeners.remove(listener)
+
+        return remove
+
+    def ticket_activity_hinted(
+        self, project_id: str, ticket_ids: Iterable[str] | None = None
+    ) -> None:
+        """Tell activity listeners *ticket_ids* (or every ticket of the project) may have
+        moved, after the write commits. Runs no query."""
+        ids = None if ticket_ids is None else frozenset(ticket_ids)
+        if ids is not None and not ids:
+            return
+        _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
+
+    def ticket_activity_received(
+        self, workspace_id: int, project_id: str, ticket_ids: Iterable[str] | None = None
+    ) -> None:
+        """Tell activity listeners about a hint another server sent, marked ``remote``.
+
+        For a deployment whose ticket writes are served on more than one server: it
+        forwards each local hint (see :meth:`on_ticket_activity`) to the server holding
+        the project's open sockets, which calls this. Runs no query.
+        """
+        ids = None if ticket_ids is None else frozenset(ticket_ids)
+        if ids is not None and not ids:
+            return
+        _tell_activity(self, TicketActivityHint(workspace_id, project_id, ids, remote=True))
+
     def ticket_events_written(
         self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
     ) -> None:
@@ -1094,6 +1257,12 @@ class FactoryRuntime:
                 listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
+        _tell_activity(
+            self,
+            TicketActivityHint(
+                change.workspace_id, change.project_id, frozenset((change.ticket_id,))
+            ),
+        )
 
     def ticket_events_pushed(self, event: TicketEvent, events: Sequence[TicketEvent]) -> None:
         """Hand a ticket write's *events* to the write's push only.
@@ -1176,12 +1345,7 @@ class FactoryRuntime:
         if session is None or session.id != identity.active_session_id:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
-        if (
-            session.archived
-            or is_session_closed(session.labels, session.title)
-            or session.project_id != project.id
-            or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
-        ):
+        if _session_ended(project.id, identity.id, session):
             if (
                 not read_only
                 and pending == "1"
@@ -1194,9 +1358,7 @@ class FactoryRuntime:
                     code=ErrorCode.CONFLICT,
                 )
             return None
-        if pending == "abandoned" or (
-            pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
-        ):
+        if _start_lapsed(session, now_epoch()):
             if read_only:
                 return None
             if pending == "abandoned" or self._sessions.replace_label_if(
@@ -1219,14 +1381,20 @@ class FactoryRuntime:
         if session_id is None or self._sessions is None:
             return None
         if label_keys is None:
-            session = self._sessions.get_conversation(session_id)
+            session = self.session_conversation(session_id)
         else:
-            session = self._sessions.get_conversation(
+            session = self.session_conversation(
                 session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
             )
+        return self.eligible_project_session(project, session)
+
+    def eligible_project_session(
+        self, project: Project, session: Conversation | None
+    ) -> Conversation | None:
+        """Check a loaded destination whose labels include the closed-session marker."""
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
-        owner = self._session_owner(session) if self._session_owner is not None else None
+        owner = self.owner_of_session(session) if self._session_owner is not None else None
         if parse_id(session.project_id) != parse_id(project.id) or (
             self._session_owner is not None and owner != project.user_id
         ):
@@ -1234,21 +1402,29 @@ class FactoryRuntime:
                 "Not delivering project %s ticket activity to session %s, which is outside "
                 "the project or its owner's sessions",
                 project.id,
-                session_id,
+                session.id,
             )
             return None
         return session
 
-    def notification_input_saved(self, project: Project, session_id: str, input_id: str) -> bool:
-        """Whether an expiring reservation already has an input in its owner's project."""
+    def notification_input_saved(
+        self, project: Project, session_id: str | Conversation | None, input_id: str
+    ) -> bool:
+        """Check saved evidence, reusing a loaded destination or fetching its identity only."""
         if self._sessions is None:
             return False
-        session = self._sessions.get_conversation(session_id)
+        session = (
+            self._sessions.get_conversation(session_id, label_keys=())
+            if isinstance(session_id, str)
+            else session_id
+        )
         if session is None or parse_id(session.project_id) != parse_id(project.id):
             return False
         if self._session_owner is not None and self._session_owner(session) != project.user_id:
             return False
-        return self._sessions.get_item(session_id, input_id) is not None
+        return self._sessions.get_item(
+            session.id, input_id
+        ) is not None or self._sessions.factory_delivery_saved(session.id, input_id)
 
     def finish_identity_session_start(self, session_id: str) -> None:
         """Commit readiness only while this creator still owns its reservation."""
@@ -1325,9 +1501,9 @@ class FactoryRuntime:
                     raise unavailable()
                 assert self._sessions is not None
                 sessions[session_id] = (
-                    self._sessions.get_conversation(session_id)
+                    self.session_conversation(session_id)
                     if label_keys is None
-                    else self._sessions.get_conversation(
+                    else self.session_conversation(
                         session_id,
                         label_keys=tuple(sorted({*COORDINATION_LABEL_KEYS, *label_keys})),
                     )
@@ -1363,7 +1539,7 @@ class FactoryRuntime:
                 if (
                     creator is None
                     or self._session_owner is None
-                    or self._session_owner(creator) != self._session_owner(current)
+                    or self.owner_of_session(creator) != self.owner_of_session(current)
                 ):
                     raise unavailable()
                 # Provenance only restricts coordination; it never grants project access.
@@ -1515,9 +1691,9 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        launch_settings = with_project_defaults(
-            identity.session_overrides, project.config, managed=managed
-        )
+        from omnigent.factory.identities import identity_launch_settings
+
+        launch_settings = identity_launch_settings(project, identity, managed=managed)
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
         agent = None
@@ -1540,9 +1716,24 @@ class FactoryRuntime:
         assert self._project_store is not None
         projects: dict[str, Project] = {}
         wanted = dict.fromkeys(parsed for value in project_ids if (parsed := parse_id(value)))
+        reads = _SESSION_READS.get()
+        known = (
+            {
+                key: reads.active_projects[(current_workspace_id(), key)]
+                for key in wanted
+                if (current_workspace_id(), key) in reads.active_projects
+            }
+            if reads is not None and reads.runtime is self
+            else {}
+        )
+        for key in known:
+            wanted.pop(key)
         for chunk in batched(wanted, MAX_LEVELS_BATCH):
             projects.update(self._project_store.get_for_access(chunk))
-        return {key: project for key, project in projects.items() if self.project_active(project)}
+        return {
+            **known,
+            **{key: project for key, project in projects.items() if self.project_active(project)},
+        }
 
     def _session_projects(
         self, user_id: str | None, sessions: Sequence[Conversation]
@@ -1627,10 +1818,13 @@ class FactoryRuntime:
     def grant_project(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         """Grant access through the deployment's sharing policy."""
         self._access_provider.grant(project, user_id, level, actor=actor)
+        # A changed level can narrow what an open panel may read.
+        self.ticket_activity_hinted(project.id)
 
     def revoke_project(self, project: Project, user_id: str, *, actor: str) -> None:
         """Revoke access through the deployment's sharing policy."""
         self._access_provider.revoke(project, user_id, actor=actor)
+        self.ticket_activity_hinted(project.id)
 
     def project_level(
         self,
@@ -1752,7 +1946,7 @@ class FactoryRuntime:
         """
         if self._sessions is None:
             return None
-        conversation = self._sessions.get_conversation(session_id)
+        conversation = self.session_conversation(session_id)
         if conversation is None or parse_id(conversation.project_id) != parse_id(project_id):
             return None
         identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
@@ -1939,6 +2133,15 @@ class FactoryRuntime:
         if tools.TOOLS:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
+    @property
+    def project_loop_restarts(self) -> int:
+        """Count of project pushes that found the gate open; retiring loops compare it."""
+        return self._project_loop_restarts
+
+    def request_project_loop_restart(self) -> None:
+        """Mark that a project push saw the gate open; a loop that read closed keeps running."""
+        self._project_loop_restarts += 1
+
     def start_beta_hooks(self) -> None:
         """Join the beta features' session callbacks once, even while Factory is off.
 
@@ -2123,7 +2326,10 @@ class FactoryRuntime:
         from omnigent.factory.files import delete_ticket_files
 
         delete_ticket_files(self, project_id, ticket_id)
-        return self.tickets.delete_ticket(project_id, ticket_id)
+        deleted = self.tickets.delete_ticket(project_id, ticket_id)
+        if deleted:
+            self.ticket_activity_hinted(project_id, (ticket_id,))
+        return deleted
 
     def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
@@ -2145,6 +2351,8 @@ class FactoryRuntime:
         enabled: Callable[[], bool],
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
 
@@ -2152,8 +2360,12 @@ class FactoryRuntime:
         """
         return asyncio.create_task(
             self.run_beta_retention(
-                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
-            )
+                enabled=enabled,
+                owned_projects=owned_projects,
+                interval_seconds=interval_seconds,
+                stop_when_closed=stop_when_closed,
+            ),
+            context=context,
         )
 
     async def run_beta_retention(
@@ -2162,11 +2374,13 @@ class FactoryRuntime:
         enabled: Callable[[], bool],
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+        stop_when_closed: bool = False,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
-        background gate, is closed. The default interval is ten minutes.
+        background gate, is closed. The default interval is ten minutes. With
+        *stop_when_closed*, the loop instead ends at the first tick that finds the gate closed.
         Purge and claims always use global leases. Each pod with an ownership hook
         walks its own project cursor. Cancellation waits for the bounded run to
         finish and release its lease.
@@ -2174,7 +2388,13 @@ class FactoryRuntime:
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
-            if not enabled():
+            restarts_before_read = self.project_loop_restarts
+            # The project plane's gate may do I/O, so its read stays off the event loop.
+            gate_open = await asyncio.to_thread(enabled) if stop_when_closed else enabled()
+            if not gate_open:
+                # A push during the read keeps the loop; nothing awaits before the return.
+                if stop_when_closed and restarts_before_read == self.project_loop_restarts:
+                    return
                 continue
             filter_projects = (
                 self.project_ownership.for_sweep(owned_projects)
