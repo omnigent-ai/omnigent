@@ -5925,7 +5925,8 @@ def _paste_draft(
     :param command_lead: Leading ``/name `` of the draft to paste first, e.g.
         ``"/setup-project "``; empty pastes *payload* at once.
     :param needle: Marker for the whole draft, e.g. ``"/setup-project Triage"``.
-    :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`.
+    :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
+        arguments' wait skips it when the command alone contains it.
     :returns: The last paste's :func:`_paste_and_await_draft` result.
     :raises ClaudeComposerNotCleared: If a command that never showed could not
         be cleared; nothing more was pasted.
@@ -5943,6 +5944,9 @@ def _paste_draft(
         delivery_diagnostics.record_details(command_lead_seen=lead_seen)
         if lead_seen:
             payload = payload.removeprefix(lead_payload)
+            # A tail found in the command already showing can't tell the arguments arrived.
+            if _comparable_draft_text(tail_needle) in _comparable_draft_text(command_lead):
+                tail_needle = ""
         else:
             _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     return _paste_and_await_draft(

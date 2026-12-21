@@ -6481,6 +6481,16 @@ def _pasted_draft(pastes: list[bytes]) -> str:
     return "".join(shown)
 
 
+def _submitted(timeline: list[tuple[str, str]]) -> list[str]:
+    """
+    Return what each Enter in *timeline* submitted, in order.
+
+    :param timeline: Events from :func:`_run_unknown_command_injection`.
+    :returns: The submitted texts, e.g. ``["/my-skill do it"]``.
+    """
+    return [text for event, text in timeline if event == "enter"]
+
+
 def _run_unknown_command_injection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -6506,7 +6516,7 @@ def _run_unknown_command_injection(
     :param render_lag: Pane captures a paste stays unrendered for, e.g. ``3``.
     :param unrendered: A paste payload that never shows, e.g. ``b"/my-skill "``.
     :param timeline: Receives ``("load", payload)``, ``("shown", draft)``,
-        ``("clear", "")`` (of a box holding pastes) and ``("enter", "")``
+        ``("clear", "")`` (of a box holding pastes) and ``("enter", submitted)``
         events in order, when given.
     :returns: The byte payloads delivered via ``load-buffer``, in order.
     """
@@ -6554,7 +6564,7 @@ def _run_unknown_command_injection(
             tui["pastes"] = []
             tui["pane"] = _composer_pane()
         if cmd[-1] == "Enter":
-            events.append(("enter", ""))
+            events.append(("enter", b"".join(tui["pastes"]).decode()))
             tui["submits"] += 1
             tui["pastes"] = []
             tui["lag"] = 0
@@ -6582,17 +6592,23 @@ def test_unknown_command_rejection_redelivers_escaped(
     the message again with the space escape so it reaches the model
     as plain user text.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
         content="/not-a-real-skill hello world",
         reject_name="not-a-real-skill",
+        timeline=timeline,
     )
     # The command and its arguments, then the whole message escaped in one paste.
     assert payloads == [
         b"/not-a-real-skill ",
         b"hello world",
         b" /not-a-real-skill hello world",
+    ]
+    assert _submitted(timeline) == [
+        "/not-a-real-skill hello world",
+        " /not-a-real-skill hello world",
     ]
 
 
@@ -6615,8 +6631,18 @@ def test_unknown_command_rejection_redelivers_escaped(
         ("/setup-project " + "x" * 2_000, [b"/setup-project ", b"x" * 2_000]),
         # A brief on the line under the command still follows one space.
         ("/setup-project\nTriage escalations.", [b"/setup-project ", b"Triage escalations."]),
+        # A last line found in the command's name doesn't mark the draft as complete either.
+        ("/setup-project fix it\nsetup-project", [b"/setup-project ", b"fix it\rsetup-project"]),
     ],
-    ids=["short", "letter-in-name", "two-lines", "many-lines", "long-line", "brief-below-command"],
+    ids=[
+        "short",
+        "letter-in-name",
+        "two-lines",
+        "many-lines",
+        "long-line",
+        "brief-below-command",
+        "last-line-in-name",
+    ],
 )
 def test_an_accepted_skill_runs_once_its_arguments_pasted_after_its_name(
     tmp_path: Path,
@@ -6648,7 +6674,7 @@ def test_an_accepted_skill_runs_once_its_arguments_pasted_after_its_name(
         ("shown", command),
         ("load", arguments),
         ("shown", _pasted_draft(pasted)),
-        ("enter", ""),
+        ("enter", command + arguments),
     ]
 
 
@@ -6679,7 +6705,7 @@ def test_a_skill_command_that_never_shows_is_pasted_whole_after_the_budget(
         ("clear", ""),
         ("load", "/setup-project Triage escalations."),
         ("shown", "/setup-project Triage escalations."),
-        ("enter", ""),
+        ("enter", "/setup-project Triage escalations."),
     ]
 
 
@@ -6702,13 +6728,16 @@ def test_plain_messages_and_built_ins_are_pasted_at_once(
     pasted: bytes,
 ) -> None:
     """Only a skill command with arguments is split; everything else is still one paste."""
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
         content=content,
         reject_name=None,
+        timeline=timeline,
     )
     assert payloads == [pasted]
+    assert _submitted(timeline) == [pasted.decode()]
 
 
 @pytest.mark.parametrize(
@@ -6775,7 +6804,8 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
     stale = "● Unknown command: /my-skill\n"
 
     loaded_payloads: list[bytes] = []
-    tui = {"pane": stale + _composer_pane()}
+    submitted: list[bytes] = []
+    tui: dict[str, Any] = {"pane": stale + _composer_pane(), "draft": b""}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6791,9 +6821,12 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
         if "paste-buffer" in cmd:
+            tui["draft"] += loaded_payloads[-1]
             tui["pane"] = stale + _composer_pane("[Pasted text #1 +2 lines]")
         if cmd[-1] == "Enter":
             # Accepted this time: the stale rejection stays, no new one.
+            submitted.append(tui["draft"])
+            tui["draft"] = b""
             tui["pane"] = stale + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -6801,6 +6834,7 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
     inject_user_message(bridge_dir, content="/my-skill retry after typo fix")
     # A stale rejection must not trigger an escaped re-delivery.
     assert loaded_payloads == [b"/my-skill ", b"retry after typo fix"]
+    assert submitted == [b"/my-skill retry after typo fix"]
 
 
 def test_rejection_line_matching_ignores_message_echo() -> None:
