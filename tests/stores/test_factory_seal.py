@@ -35,30 +35,31 @@ class _Clock:
 def test_opened_cache_evicts_the_least_recently_used_entry_past_its_byte_bound() -> None:
     """Eviction keeps memory bounded, and a read keeps an entry from being the next to go."""
     cache = _OpenedSettingsCache(max_bytes=10, ttl_seconds=100.0, clock=_Clock())
-    cache.put("first", "aaaaa")
-    cache.put("second", "bbbbb")
-    assert cache.get("first") == "aaaaa"
-    cache.put("third", "ccccc")
-    assert cache.get("second") is None
-    assert cache.get("first") == "aaaaa" and cache.get("third") == "ccccc"
+    cache.put((0, "first"), "aaaaa")
+    cache.put((0, "second"), "bbbbb")
+    assert cache.get((0, "first")) == "aaaaa"
+    cache.put((0, "third"), "ccccc")
+    assert cache.get((0, "second")) is None
+    assert cache.get((0, "first")) == "aaaaa" and cache.get((0, "third")) == "ccccc"
 
 
 def test_opened_cache_serves_an_entry_only_until_its_ttl_passes() -> None:
     """A revoked key stops being served once the entry expires, so it decrypts again."""
     clock = _Clock()
     cache = _OpenedSettingsCache(max_bytes=100, ttl_seconds=600.0, clock=clock)
-    cache.put("digest", '{"mandate":"Ship."}')
+    cache.put((0, "digest"), '{"mandate":"Ship."}')
     clock.now = 599.0
-    assert cache.get("digest") == '{"mandate":"Ship."}'
+    assert cache.get((0, "digest")) == '{"mandate":"Ship."}'
     clock.now = 600.0
-    assert cache.get("digest") is None
+    assert cache.get((0, "digest")) is None
 
 
 @pytest.mark.parametrize(
     ("text_length", "stored_within_limit"),
     # Both forms are measured against the limit, so a large random mandate
     # that fits as plain text can still be refused once its seal grows it.
-    [(40_000, True), (60_000, False)],
+    # 58,000 is just under the ceiling this cipher allows for these instructions.
+    [(40_000, True), (58_000, True), (60_000, False)],
 )
 def test_the_size_limit_applies_to_the_sealed_form_too(
     text_length: int, stored_within_limit: bool
@@ -68,15 +69,20 @@ def test_the_size_limit_applies_to_the_sealed_form_too(
     alphabet = string.ascii_letters + string.digits + string.punctuation
     text = "".join(rng.choice(alphabet) for _ in range(text_length))
     config = {"factory": {"enabled": True, "instructions": text}}
-    assert len(json.dumps(config, separators=(",", ":"))) <= _CONFIG_MAX_SERIALIZED_LEN
+    plain_length = len(json.dumps(config, separators=(",", ":")))
+    assert plain_length <= _CONFIG_MAX_SERIALIZED_LEN
     set_envelope_cipher(_XorCipher(), domain=FACTORY_ENVELOPE_DOMAIN)
     try:
         if stored_within_limit:
             assert '"sealed_settings"' in encode_config(config)
         else:
-            with pytest.raises(OmnigentError, match="project config too large") as caught:
+            with pytest.raises(OmnigentError) as caught:
                 encode_config(config)
             assert caught.value.code == ErrorCode.INVALID_INPUT
+            assert str(caught.value) == (
+                f"project config too large: {plain_length:,} bytes of settings as plain text, "
+                f"which is over the {_CONFIG_MAX_SERIALIZED_LEN:,}-byte limit once encrypted"
+            )
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
 

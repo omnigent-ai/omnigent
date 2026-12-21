@@ -1,11 +1,13 @@
 import {
   BellIcon,
   BellOffIcon,
+  BrainIcon,
   ClockIcon,
   Columns3Icon,
   FolderIcon,
   HouseIcon,
   MessageCirclePlusIcon,
+  MessageCircleIcon,
   MoreHorizontalIcon,
   PencilIcon,
   RefreshCwIcon,
@@ -34,6 +36,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { ENABLED_COMPOSER_INPUT_SELECTOR } from "@/components/composer/engine/composerInput";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canManageShares, type FactoryStage } from "@/lib/factoryApi";
@@ -61,7 +64,7 @@ import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { AttentionCount, AttentionDot } from "./FactoryAttentionBadges";
-import { ProjectLeadButton } from "./ProjectLeadButton";
+import { ProjectLeadButton, useProjectLeadToggle } from "./ProjectLeadButton";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
@@ -145,11 +148,15 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         }
         small
       />
-      <h1 className="min-w-0 truncate text-xl font-medium text-foreground">{projectName}</h1>
+      <div className={cn("flex-1", factoryProjectId !== null ? "min-w-24" : "min-w-0")}>
+        <h1 title={projectName} className="min-w-0 truncate text-xl font-medium text-foreground">
+          {projectName}
+        </h1>
+      </div>
       <div
         className={cn(
-          "flex shrink-0 items-center gap-2",
-          factoryProjectId !== null && "ml-auto pl-3",
+          "flex items-center gap-2",
+          factoryProjectId !== null ? "ml-auto min-w-0 pl-3" : "shrink-0",
         )}
       >
         {factoryProjectId !== null && betaAvailable && (
@@ -179,7 +186,16 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
-  if (projectId !== null && canEdit) {
+  if (projectId !== null && !isMobile && canEdit) {
+    createAction = (
+      <FactoryHeaderBoardActions
+        key={projectId}
+        projectId={projectId}
+        canEdit={canEdit}
+        boardOpen={boardOpen}
+      />
+    );
+  } else if (projectId !== null && canEdit) {
     createAction = (
       <FactoryProjectActions
         key={projectId}
@@ -198,7 +214,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       {projectId === null && <ProjectBoardSearch label={searchLabel} />}
       {projectId !== null && (
         <>
-          {/* Wider screens open the Lead from the board's tool rail, which phones don't show. */}
+          {/* Phones keep their compact Lead control. */}
           {boardOpen && isMobile && (
             <ProjectLeadButton
               projectId={projectId}
@@ -219,6 +235,66 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
     </div>
+  );
+}
+
+function FactoryHeaderBoardActions({
+  projectId,
+  canEdit,
+  boardOpen,
+}: {
+  projectId: string;
+  canEdit: boolean;
+  boardOpen: boolean;
+}) {
+  const closeComposer = () => useProjectComposerStore.getState().setOpen(false);
+  const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, {
+    enabled: boardOpen,
+    onOpen: closeComposer,
+  });
+  const hasLead = canEdit && boardOpen && lead !== null && Boolean(sessionId);
+  return (
+    <>
+      {hasLead && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              size="sm"
+              aria-expanded={open}
+              aria-controls={open ? "project-session-panel" : undefined}
+              className="w-7 min-w-0 px-0 xl:w-auto xl:max-w-56 xl:px-2.5"
+              aria-label={`Chat with ${lead.name}`}
+              onClick={() => {
+                if (open) {
+                  closeComposer();
+                  const panel = document.querySelector("[data-project-session-panel]");
+                  const target =
+                    panel
+                      ?.querySelector("[data-composer-input-area]")
+                      ?.querySelector<HTMLElement>(ENABLED_COMPOSER_INPUT_SELECTOR) ??
+                    panel?.querySelector<HTMLButtonElement>("button");
+                  target?.focus();
+                } else void toggle();
+              }}
+            >
+              <MessageCircleIcon />{" "}
+              <span className="hidden truncate xl:block">Chat with {lead.name}</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="xl:hidden">
+            Chat with {lead.name}
+          </TooltipContent>
+        </Tooltip>
+      )}
+      {canEdit && (
+        <FactoryProjectActions
+          projectId={projectId}
+          onNewTicket={closeComposer}
+          secondary={hasLead}
+        />
+      )}
+    </>
   );
 }
 
@@ -484,6 +560,18 @@ function ProjectHomeActionsMenu({
                   </>
                 )}
               </DropdownMenuItem>
+              {factory.betaAvailable === true && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "memory"));
+                  }}
+                >
+                  <BrainIcon className="size-3.5" />
+                  Memory
+                </DropdownMenuItem>
+              )}
               {!unavailableTools.has("automations") && (
                 <DropdownMenuItem
                   className={itemClass}
@@ -629,15 +717,12 @@ function ProjectHomeActionsMenu({
   );
 }
 
-/** Searching a Factory project returns from Home, Summary or Rules to its ticket results. */
+/** Searching a Factory project returns from Home or Rules to its ticket results. */
 export function useProjectTicketSearchNavigation() {
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   return (query: string) => {
-    if (
-      query.trim() !== "" &&
-      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
-    ) {
+    if (query.trim() !== "" && ["home", "rules"].includes(searchParams.get("tab") ?? "")) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
       replaceSearchParams(next);

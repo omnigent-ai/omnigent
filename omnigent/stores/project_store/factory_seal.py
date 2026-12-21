@@ -4,7 +4,8 @@ With a Factory cipher registered, ``config["factory"]`` is stored as
 ``{"enabled": <bool>, "sealed_settings": <base64 envelope>}``. ``enabled`` stays in
 plain text so gates never need a key call. Everything else is opened on demand
 through a per-process cache keyed by the SHA-256 of the sealed bytes, so a warm read
-calls no key service. An edit writes new ciphertext, so another replica's entry
+calls no key service. The key includes the active workspace, so a workspace never
+reads another's entry. An edit writes new ciphertext, so another replica's entry
 misses and decrypts the new value once.
 """
 
@@ -17,14 +18,18 @@ import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
+    EnvelopedJSON,
     get_envelope_cipher,
     open_envelope,
+    open_envelope_values,
     seal,
 )
 
@@ -36,12 +41,19 @@ FACTORY_KEY = "factory"
 #: Settings that stay in plain text, so gates and deletion never need a key call.
 #: ``files_deleting`` is set while a project's files are removed.
 PLAIN_SETTINGS_KEYS = frozenset({"enabled", "files_deleting"})
+#: A cache entry's key: the workspace id, then the SHA-256 of the sealed bytes.
+_OpenedKey = tuple[int, str]
 #: Most opened settings kept per process, counted as UTF-8 JSON text. Least recently
 #: used entries go first. A project's settings are at most 64 KiB of JSON.
 OPENED_CACHE_MAX_BYTES = 64 * 1024 * 1024
 #: Seconds an opened value is served before it is decrypted again, so a revoked key
 #: stops being served within this window.
 OPENED_CACHE_TTL_SECONDS = 600.0
+#: Stored-size bound for a batch open. The decoded JSON is bounded the same way as a single open.
+_OPENED_ENVELOPE_MAX_STORED_BYTES = 4 * 1024 * 1024
+#: Cold entries opened per key call. Equal to the project list's page bound, so a paged list
+#: makes one call and the unpaged list makes one call per page-sized chunk.
+OPEN_BATCH_MAX_ENTRIES = 200
 
 
 class _OpenedSettingsCache:
@@ -58,29 +70,29 @@ class _OpenedSettingsCache:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
         self._lock = threading.Lock()
-        self._entries: OrderedDict[str, tuple[float, str, int]] = OrderedDict()
+        self._entries: OrderedDict[_OpenedKey, tuple[float, str, int]] = OrderedDict()
         self._total_bytes = 0
 
-    def get(self, digest: str) -> str | None:
+    def get(self, key: _OpenedKey) -> str | None:
         with self._lock:
-            entry = self._entries.get(digest)
+            entry = self._entries.get(key)
             if entry is None:
                 return None
             expires_at, text, _ = entry
             if self._clock() >= expires_at:
-                self._remove(digest)
+                self._remove(key)
                 return None
-            self._entries.move_to_end(digest)
+            self._entries.move_to_end(key)
             return text
 
-    def put(self, digest: str, text: str) -> None:
+    def put(self, key: _OpenedKey, text: str) -> None:
         size = len(text.encode("utf-8"))
         if size > self._max_bytes:
             return
         with self._lock:
-            if digest in self._entries:
-                self._remove(digest)
-            self._entries[digest] = (self._clock() + self._ttl_seconds, text, size)
+            if key in self._entries:
+                self._remove(key)
+            self._entries[key] = (self._clock() + self._ttl_seconds, text, size)
             self._total_bytes += size
             while self._total_bytes > self._max_bytes:
                 self._remove(next(iter(self._entries)))
@@ -90,14 +102,19 @@ class _OpenedSettingsCache:
             self._entries.clear()
             self._total_bytes = 0
 
-    def _remove(self, digest: str) -> None:
-        _, _, size = self._entries.pop(digest)
+    def _remove(self, key: _OpenedKey) -> None:
+        _, _, size = self._entries.pop(key)
         self._total_bytes -= size
 
 
 _opened_settings = _OpenedSettingsCache(
     max_bytes=OPENED_CACHE_MAX_BYTES, ttl_seconds=OPENED_CACHE_TTL_SECONDS
 )
+
+
+def _opened_key(sealed: bytes) -> _OpenedKey:
+    """The cache key: the active workspace and the digest of the sealed bytes."""
+    return (current_workspace_id(), hashlib.sha256(sealed).hexdigest())
 
 
 def clear_opened_settings_cache() -> None:
@@ -121,7 +138,7 @@ def stored_factory_settings(settings: Mapping[str, Any]) -> Mapping[str, Any]:
     plain = {key: value for key, value in settings.items() if key not in PLAIN_SETTINGS_KEYS}
     sealed = seal(plain, domain=FACTORY_ENVELOPE_DOMAIN)
     plain_text = json.dumps(plain, separators=(",", ":"), ensure_ascii=False)
-    _opened_settings.put(hashlib.sha256(sealed).hexdigest(), plain_text)
+    _opened_settings.put(_opened_key(sealed), plain_text)
     stored: dict[str, Any] = {key: settings[key] for key in PLAIN_SETTINGS_KEYS if key in settings}
     stored[SEALED_SETTINGS_KEY] = base64.b64encode(sealed).decode("ascii")
     stored[SEALED_LENGTH_KEY] = len(json.dumps(plain, separators=(",", ":")))
@@ -160,6 +177,32 @@ def plain_config_length(config: Mapping[str, Any]) -> int:
     return len(json.dumps(rest, separators=(",", ":"))) - len("{}") + plain_factory_length(factory)
 
 
+def _sealed_bytes(stored: Mapping[str, Any]) -> bytes | None:
+    """The sealed part of a stored ``config["factory"]`` value, or ``None`` for legacy plain text.
+
+    :raises EnvelopeDecodeError: If the sealed part is damaged or sits beside plain edits.
+    """
+    sealed_text = stored.get(SEALED_SETTINGS_KEY)
+    if sealed_text is None:
+        return None
+    if not isinstance(sealed_text, str):
+        raise EnvelopeDecodeError("sealed Factory settings are not text")
+    if set(stored) - {*PLAIN_SETTINGS_KEYS, SEALED_SETTINGS_KEY, SEALED_LENGTH_KEY}:
+        # An older server wrote plain settings beside the seal. Refuse, rather than drop them.
+        raise EnvelopeDecodeError("Factory settings hold both sealed and plain edits")
+    try:
+        return base64.b64decode(sealed_text, validate=True)
+    except binascii.Error as exc:
+        raise EnvelopeDecodeError("sealed Factory settings are not base64") from exc
+
+
+def _plain_settings(text: str, stored: Mapping[str, Any]) -> dict[str, Any]:
+    """The opened JSON *text* with the plain flags of *stored* applied over it."""
+    settings: dict[str, Any] = json.loads(text)
+    settings.update({key: stored[key] for key in PLAIN_SETTINGS_KEYS if key in stored})
+    return settings
+
+
 def open_factory_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
     """The plain Factory settings in a stored ``config["factory"]`` value.
 
@@ -168,26 +211,72 @@ def open_factory_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
     :raises EnvelopeCipherUnavailableError: If it is sealed and no cipher is registered.
     :raises EnvelopeDecodeError: If the sealed part is damaged.
     """
-    sealed_text = stored.get(SEALED_SETTINGS_KEY)
-    if sealed_text is None:
+    sealed = _sealed_bytes(stored)
+    if sealed is None:
         return dict(stored)
-    if not isinstance(sealed_text, str):
-        raise EnvelopeDecodeError("sealed Factory settings are not text")
-    if set(stored) - {*PLAIN_SETTINGS_KEYS, SEALED_SETTINGS_KEY, SEALED_LENGTH_KEY}:
-        # An older server wrote plain settings beside the seal. Refuse, rather than drop them.
-        raise EnvelopeDecodeError("Factory settings hold both sealed and plain edits")
-    try:
-        sealed = base64.b64decode(sealed_text, validate=True)
-    except binascii.Error as exc:
-        raise EnvelopeDecodeError("sealed Factory settings are not base64") from exc
-    digest = hashlib.sha256(sealed).hexdigest()
-    text = _opened_settings.get(digest)
+    key = _opened_key(sealed)
+    text = _opened_settings.get(key)
     if text is None:
         opened = open_envelope(sealed, domain=FACTORY_ENVELOPE_DOMAIN)
         if not isinstance(opened, dict):
             raise EnvelopeDecodeError("sealed Factory settings are not an object")
         text = json.dumps(opened, separators=(",", ":"), ensure_ascii=False)
-        _opened_settings.put(digest, text)
-    settings: dict[str, Any] = json.loads(text)
-    settings.update({key: stored[key] for key in PLAIN_SETTINGS_KEYS if key in stored})
-    return settings
+        _opened_settings.put(key, text)
+    return _plain_settings(text, stored)
+
+
+def open_factory_settings_batch(
+    stored_values: Sequence[Any],
+) -> dict[int, dict[str, Any] | Exception]:
+    """Open the sealed settings among *stored_values*, one key call per chunk, and cache them.
+
+    Returns each sealed entry's plain settings by its index, or the error that kept it from
+    opening. Entries that are not sealed are absent. Warm entries make no call. A cipher
+    failure fails every remaining cold entry without another call, so an outage costs one
+    failing call; a damaged entry fails alone.
+
+    :raises EnvelopeWorkspaceError: If the current workspace scope is refused.
+    """
+    results: dict[int, dict[str, Any] | Exception] = {}
+    cold: list[tuple[int, Mapping[str, Any], bytes, _OpenedKey]] = []
+    for index, stored in enumerate(stored_values):
+        if not isinstance(stored, dict):
+            continue
+        try:
+            sealed = _sealed_bytes(stored)
+        except EnvelopeDecodeError as exc:
+            results[index] = exc
+            continue
+        if sealed is None:
+            continue
+        key = _opened_key(sealed)
+        text = _opened_settings.get(key)
+        if text is None:
+            cold.append((index, stored, sealed, key))
+        else:
+            results[index] = _plain_settings(text, stored)
+    if not cold:
+        return results
+    column = EnvelopedJSON(_OPENED_ENVELOPE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN)
+    workspace_id = current_workspace_id()
+    for start in range(0, len(cold), OPEN_BATCH_MAX_ENTRIES):
+        chunk = cold[start : start + OPEN_BATCH_MAX_ENTRIES]
+        # The managed cipher's client splits a chunk further on its own byte budget.
+        try:
+            opened = open_envelope_values(
+                workspace_id, [(sealed, column) for _, _, sealed, _ in chunk]
+            )
+        except EnvelopeCipherUnavailableError as exc:
+            for index, _, _, _ in cold[start:]:
+                results[index] = exc
+            break
+        for (index, stored, _, key), value in zip(chunk, opened, strict=True):
+            if isinstance(value, EnvelopeDecodeError):
+                results[index] = value
+            elif not isinstance(value, dict):
+                results[index] = EnvelopeDecodeError("sealed Factory settings are not an object")
+            else:
+                text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+                _opened_settings.put(key, text)
+                results[index] = _plain_settings(text, stored)
+    return results

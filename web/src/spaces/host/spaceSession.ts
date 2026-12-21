@@ -21,11 +21,13 @@ import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
 import type { Space } from "../api/spaceApi";
 import {
+  getHomeSpaceSession,
   getSpaceSession,
   linkSpaceToSession,
   onSpaceActionsMoving,
   recordSpaceActionDelivery,
   requestSpaceAction as queueSpaceAction,
+  setSpaceSession,
 } from "../api/spaceApi";
 
 // A New session the viewer has not started within this long is not adopted as the space session.
@@ -177,8 +179,12 @@ export async function openSpaceInSession(
 }
 
 interface SpaceOpenOptions {
-  keepSidebar?: boolean;
   fullScreen?: boolean;
+  /**
+   * Whether the open is still wanted. Once it returns false the open changes nothing more: it
+   * links nothing, picks no tab and moves no page, and resolves without an error.
+   */
+  wanted?: () => boolean;
 }
 
 // The session is remembered only when this open's own link is the one request that moved
@@ -193,7 +199,7 @@ function settledMoveCount(appId: string): number | null {
  * Opens the space with a session behind it: the viewer's space session, or New session when they
  * have none (or theirs is gone), which then gets the space once started. A viewer who can edit
  * starts it with the coordinator instructions in the composer. `fullScreen` controls whether the
- * space fills the screen or opens docked; `keepSidebar` leaves the left sidebar as it is.
+ * space fills the screen or opens docked; the left sidebar is never changed.
  */
 export async function openSpaceFullScreen(
   app: SpaceInfo,
@@ -219,19 +225,17 @@ async function openSpaceBeside(
   app: SpaceInfo,
   sessionId: string | null,
   navigate: SpaceNavigate,
-  { keepSidebar = false, fullScreen = true }: SpaceOpenOptions,
+  { fullScreen = true, wanted = () => true }: SpaceOpenOptions,
   movesAtStart: number | null,
   stillWanted?: () => boolean,
 ): Promise<void> {
+  if (!wanted()) return;
   const moves = movesOf(app.id);
   if (sessionId !== null) {
     try {
       await showSpaceInSession(app.id, sessionId);
-      if (stillWanted !== undefined && !stillWanted()) return;
-      requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
-        maximize: fullScreen,
-        keepSidebar,
-      });
+      if (!wanted() || (stillWanted !== undefined && !stillWanted())) return;
+      requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });
       navigate(spaceSessionUrl(sessionId));
       if (movesAtStart !== null && moves.sent === movesAtStart + 1) {
         lastOpenedBeside.set(app.id, { sessionId });
@@ -240,6 +244,7 @@ async function openSpaceBeside(
       }
       return;
     } catch (error) {
+      if (!wanted()) return;
       if (stillWanted !== undefined || !sessionGone(error)) {
         throw error;
       }
@@ -273,11 +278,12 @@ export function openSpaceAtKnownSession(
   app: SpaceInfo,
   sessionId: string,
   navigate: SpaceNavigate,
-  { keepSidebar = false, fullScreen = true }: SpaceOpenOptions = {},
+  { fullScreen = true, wanted }: SpaceOpenOptions = {},
 ): Promise<void> {
+  if (wanted !== undefined && !wanted()) return Promise.resolve();
   const remembered = lastOpenedBeside.get(app.id);
   const movesAtStart = settledMoveCount(app.id);
-  requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
+  requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen });
   navigate(spaceSessionUrl(sessionId));
   // History moves as `navigate` returns, so this is the page the viewer was sent to. Showing
   // this space full screen there rewrites only the query; showing another space is moving on.
@@ -292,7 +298,13 @@ export function openSpaceAtKnownSession(
     remembered?.sessionId === sessionId && lastOpenedBeside.get(app.id) === remembered;
   return getSpaceSession(app.id)
     .then((sessionNow) => {
-      if (!stillStands()) return undefined;
+      if (
+        !stillStands() ||
+        movesAtStart === null ||
+        settledMoveCount(app.id) !== movesAtStart ||
+        (wanted !== undefined && !wanted())
+      )
+        return undefined;
       if (sessionNow === sessionId) return showSpaceInSession(app.id, sessionId);
       lastOpenedBeside.delete(app.id);
       if (!onOpenedPage()) return undefined;
@@ -301,7 +313,7 @@ export function openSpaceAtKnownSession(
         app,
         sessionNow,
         navigate,
-        { keepSidebar, fullScreen },
+        { fullScreen, wanted },
         movesAtStart,
         onOpenedPage,
       );
@@ -585,6 +597,7 @@ export async function openSpaceSession(
     actionId,
     reveal = true,
     railSessionId,
+    homeProjectId,
     onDelivered,
     signal,
   }: {
@@ -592,6 +605,12 @@ export async function openSpaceSession(
     actionId?: string;
     reveal?: boolean;
     railSessionId?: string;
+    /**
+     * The Factory project whose Home tab shows the space, when the action comes from there. The
+     * project's router session takes the action when the server routes it there, which also
+     * makes it the viewer's space session; otherwise the viewer's space session takes it.
+     */
+    homeProjectId?: string;
     /**
      * Cancels a call whose message hasn't left: checked after each lookup, before anything is
      * sent, queued as pending or navigated to.
@@ -612,6 +631,17 @@ export async function openSpaceSession(
   let target = railSessionId;
   let show = reveal;
   let registered: string | null | undefined;
+  if (
+    railSessionId === undefined &&
+    homeProjectId !== undefined &&
+    deliver &&
+    actionId !== undefined
+  ) {
+    const routed = await homeRouterSession(app.id, homeProjectId, signal);
+    if (routed !== undefined) {
+      registered = routed.sessionId;
+    }
+  }
   if (target !== undefined && deliver && actionId !== undefined) {
     try {
       registered = await getSpaceSession(app.id);
@@ -669,6 +699,41 @@ export async function openSpaceSession(
   return "starting";
 }
 
+/**
+ * The Home space's router session, registered as the viewer's space session so the action can be
+ * delivered to it; `undefined` when the project doesn't route the space there, or the lookup or
+ * registration fails. Undefined leaves the action to the viewer's own space session, as before.
+ */
+async function homeRouterSession(
+  appId: string,
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<{ sessionId: string | null } | undefined> {
+  let found: { home: string | null; registered: string | null };
+  try {
+    found = await getHomeSpaceSession(appId, projectId, signal);
+  } catch {
+    return undefined;
+  }
+  if (found.home === null) {
+    // No Home route: the viewer's own registration, which the lookup returned, is the answer.
+    return { sessionId: found.registered };
+  }
+  if (found.registered === found.home) {
+    // Already registered: the lookup checked it, so nothing is written.
+    return { sessionId: found.home };
+  }
+  if (signal?.aborted) {
+    throw new BridgeError("CANCELLED", "The call was cancelled.");
+  }
+  try {
+    await setSpaceSession(appId, found.home);
+  } catch {
+    return undefined;
+  }
+  return { sessionId: found.home };
+}
+
 /** Queues an action requested by the space and hands it to the viewer's space session. */
 export async function requestSpaceAction(
   app: SpaceInfo,
@@ -676,6 +741,7 @@ export async function requestSpaceAction(
   navigate: SpaceNavigate,
   railSessionId?: string,
   signal?: AbortSignal,
+  homeProjectId?: string,
 ): Promise<Record<string, unknown>> {
   if (!app.permissions.publish) {
     throw new BridgeError(
@@ -717,6 +783,7 @@ export async function requestSpaceAction(
     actionId: entry.id,
     reveal: false,
     railSessionId,
+    homeProjectId,
     signal,
   });
   return { actionId: entry.id, delivery };
@@ -757,6 +824,18 @@ export async function quoteInSpaceSession(
   railSessionId?: string,
   /** Where the selection was, so the session's composer can open next to it. */
   anchor: SpaceSelectionRect | null = null,
+  {
+    replyInPlace = false,
+    wanted = () => true,
+  }: {
+    /**
+     * The page shows the space outside a session (a project's Home): a Reply keeps the page and
+     * opens the space session's composer over the space.
+     */
+    replyInPlace?: boolean;
+    /** Whether that page still shows the space; once it doesn't, the Reply opens nothing. */
+    wanted?: () => boolean;
+  } = {},
 ): Promise<void> {
   if (railSessionId !== undefined) {
     queueSpaceComposerQuote(railSessionId, kind, quote);
@@ -770,6 +849,16 @@ export async function quoteInSpaceSession(
     return;
   }
   const sessionId = app.permissions.publish ? await getSpaceSession(app.id) : null;
+  if (sessionId !== null && kind === "reply" && replyInPlace) {
+    if (!wanted()) return;
+    // The quote is for the composer this page opens, not the session page's.
+    queueSpaceComposerQuote(sessionId, kind, quote, "session_panel");
+    openSpaceComposerDock(sessionId, app.id, anchor);
+    // The session shows the space too, as a Reply from its own page leaves it; sending doesn't
+    // wait for that link.
+    void showSpaceInSession(app.id, sessionId).catch(() => undefined);
+    return;
+  }
   if (sessionId !== null) {
     queueSpaceComposerQuote(sessionId, kind, quote);
     if (kind === "reply") {

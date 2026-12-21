@@ -338,15 +338,27 @@ _MANAGER_REFUSALS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path,refusals,succeeds",
+    "path,initial_key,expected_key,refusals,succeeds",
     [
-        ("/v1/projects/project/slack/links", refusals, succeeds)
+        ("/v1/projects/project/slack/links", "runner", "runner", refusals, succeeds)
         for refusals, succeeds in _MANAGER_REFUSALS
     ]
-    + [("/v1/projects/project/slack/links/link/repair", ("host-owner",), True)],
+    + [
+        (
+            "/v1/projects/project/slack/links/link/repair",
+            "runner",
+            "runner",
+            ("host-owner",),
+            True,
+        ),
+        ("/v1/projects/project/tickets", "runner", "project", (), True),
+        ("/v1/projects/project/tickets", None, None, (), True),
+    ],
 )
 async def test_manager_setup_retries_a_named_host_only_once(
     path: str,
+    initial_key: str | None,
+    expected_key: str | None,
     refusals: tuple[str | None, ...],
     succeeds: bool,
 ) -> None:
@@ -374,9 +386,11 @@ async def test_manager_setup_retries_a_named_host_only_once(
     async with httpx.AsyncClient(
         transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
         base_url="http://localhost",
+        headers={OMNIGENT_SLICE_KEY_HEADER: initial_key} if initial_key else {},
     ) as client:
         response = await client.post(path, json={"channel_id": "C123"})
     assert len(requests) == len(refusals) + int(succeeds)
+    assert requests[0][0] == expected_key
     expected_keys = refusals if succeeds else refusals[:-1]
     assert [key for key, _ in requests[1:]] == list(expected_keys)
     assert all(body == requests[0][1] for _, body in requests)

@@ -70,15 +70,6 @@ export function modelArgumentRows(
   return rows;
 }
 
-/** The index of the exact id-or-label match to auto-highlight, or -1 when none or nothing typed. */
-export function exactMatchIndex(rows: readonly ModelArgumentRow[], filter: string): number {
-  const needle = filter.toLowerCase();
-  if (!needle) return -1;
-  return rows.findIndex(
-    (row) => row.value.toLowerCase() === needle || row.label.toLowerCase() === needle,
-  );
-}
-
 function tierOf(id: string, label: string, needle: string): number {
   if (id === needle) return 0;
   if (label === needle) return 1;

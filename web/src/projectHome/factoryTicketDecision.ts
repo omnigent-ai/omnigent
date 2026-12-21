@@ -28,6 +28,8 @@ export function askAttentionText(ask: TicketAsk, viewerId: string | null): strin
   const audience = askAudience(ask, viewerId);
   if (audience.kind === "you")
     return ask.reason === "question" ? "Question for you" : "Your sign-off is needed";
+  if (audience.kind === "none")
+    return ask.reason === "question" ? "Response needed" : "Sign-off needed";
   const kind = ask.reason === "question" ? "Question" : "Sign-off";
   return `${kind} · ${waitingOnText(audience)}`;
 }
@@ -35,7 +37,7 @@ export function askAttentionText(ask: TicketAsk, viewerId: string | null): strin
 /** "Waiting on Ann Lee", "Waiting on Ann Lee and 2 others", or the generic line. */
 export function waitingOnText(audience: AskAudience): string {
   if (audience.kind === "you") return "Waiting on you";
-  if (audience.kind === "none") return "Waiting on a person";
+  if (audience.kind === "none") return "Response needed";
   const [first, ...rest] = audience.names;
   if (rest.length === 0) return `Waiting on ${first}`;
   return `Waiting on ${first} and ${rest.length} ${rest.length === 1 ? "other" : "others"}`;
