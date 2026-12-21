@@ -68,7 +68,7 @@
   "web/src/lib/githubIntegration.ts": 1,
   "web/src/lib/mcpServerEnabledApi.ts": 1,
   "web/src/lib/permissionsApi.ts": 2,
-  "web/src/lib/proactiveInbox.ts": 2,
+  "web/src/lib/proactiveInbox.ts": 1,
   "web/src/lib/projectsApi.ts": 2,
   "web/src/lib/pullRequestReferences/useReferencedPullRequest.ts": 1,
   "web/src/lib/scheduledTasksApi.ts": 2,

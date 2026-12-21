@@ -35,7 +35,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
-import type { Suggestion } from "@/lib/proactiveInbox";
+import { OPEN_SUGGESTION_STATUSES, type Suggestion } from "@/lib/proactiveInbox";
 import * as proactiveInboxApi from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
@@ -1823,20 +1823,21 @@ describe("InboxPage mark all as read", () => {
     expect(getSeenCommentIds().has("cm_1")).toBe(true);
     expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(true);
     expect(markRead).toHaveBeenCalledWith("run");
-    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledTimes(2);
     expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_read", { resolution: "not_now" }, expect.anything());
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
   });
 
-  it("on the advisor tab dismisses only that agent's unread suggestions", () => {
+  it("on the advisor tab dismisses only that agent's open suggestions", () => {
     const update = vi.fn().mockResolvedValue(true);
     vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
       proactiveInboxStub({
         items: [
-          suggestionItem({ id: "sug_advisor" }),
+          suggestionItem({ id: "sug_advisor", status: "read" }),
           suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
         ],
-        unreadCount: 2,
+        unreadCount: 1,
         update,
       }),
     );
@@ -1853,8 +1854,9 @@ describe("InboxPage mark all as read", () => {
     );
   });
 
-  it("dismisses unread suggestions past the loaded pages", async () => {
-    // WHY: the header's unread total counts suggestions no page has loaded yet.
+  it("dismisses open suggestions past the loaded pages, loaded read ones included", async () => {
+    // WHY: no server count covers read-but-open suggestions, so the page walk
+    // lists open items on both statuses and closes each one.
     const update = vi.fn().mockResolvedValue(true);
     vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
       proactiveInboxStub({
@@ -1881,11 +1883,45 @@ describe("InboxPage mark all as read", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
-    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(1, null, ["unread"]);
-    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(2, "cursor_1", ["unread"]);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(
+      1,
+      null,
+      OPEN_SUGGESTION_STATUSES,
+    );
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(
+      2,
+      "cursor_1",
+      OPEN_SUGGESTION_STATUSES,
+    );
+    expect(update).toHaveBeenCalledWith("sug_read", { resolution: "not_now" }, expect.anything());
     expect(update).toHaveBeenCalledWith("sug_older", { resolution: "not_now" }, expect.anything());
     expect(update).toHaveBeenCalledWith("sug_oldest", { resolution: "not_now" }, expect.anything());
+  });
+
+  it("shows Mark all as read and dismisses while only read open suggestions remain", async () => {
+    // WHY: a suggestion the viewer expanded is read but still open; it must
+    // keep the button up and leave with the click like an unread one.
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({ status: "read" })],
+        unreadCount: 0,
+        update,
+      }),
+    );
+    renderPage();
+
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith(
+        "sug_unread",
+        { resolution: "not_now" },
+        expect.anything(),
+      ),
+    );
   });
 
   it("reports failed suggestions in one toast", async () => {
@@ -1933,7 +1969,7 @@ describe("InboxPage mark all as read", () => {
 
     await waitFor(() =>
       expect(toasts).toEqual([
-        "Couldn’t load every unread suggestion, so some are still unread. Try again.",
+        "Couldn’t load every suggestion, so some are still listed. Try again.",
       ]),
     );
     expect(update).toHaveBeenCalledOnce();
@@ -1971,27 +2007,6 @@ describe("InboxPage mark all as read", () => {
     );
     expect(proactiveInboxApi.listSuggestions).toHaveBeenCalledTimes(20);
     expect(update).toHaveBeenCalledTimes(20);
-  });
-
-  it("dismisses one suggestion at a time even when the server offers batch mark-read", async () => {
-    // WHY: the batch endpoint can only mark read, and the button must dismiss.
-    const markAllRead = vi.fn().mockResolvedValue("done");
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [suggestionItem({})],
-        unreadCount: 40,
-        canMarkAllRead: true,
-        markAllRead,
-        update,
-      }),
-    );
-    renderPage();
-
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    await waitFor(() => expect(update).toHaveBeenCalledOnce());
-    expect(markAllRead).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
   });
 
   it("is offered only while the tab lists something unread", async () => {

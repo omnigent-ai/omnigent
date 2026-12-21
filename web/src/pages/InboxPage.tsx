@@ -169,8 +169,7 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   },
 };
 
-const UNREAD_ONLY = ["unread"] as const;
-// "Mark all as read" lists at most this many pages of unread suggestions per click.
+// "Mark all as read" lists at most this many pages of open suggestions per click.
 const MARK_ALL_SUGGESTION_PAGES = 20;
 // A capped run; on the advisor tab it may have passed only other
 // agents' items, so it says where it stopped rather than what is still unread.
@@ -341,34 +340,29 @@ export function InboxPage() {
     .join(" · ");
   const emptyState = EMPTY_STATES[filter];
 
-  // "Mark all as read" covers what the current tab lists as unread; approvals
-  // stay, since only an answer clears them, and suggestions are dismissed, so
-  // they leave the list instead of staying on as read.
-  const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  // "Mark all as read" covers every open suggestion the current tab lists —
+  // unread and read alike; they are dismissed, so they leave the list.
+  // Approvals stay, since only an answer clears them.
   // A run whose Resume is sending stays: a failed send hands it back.
   const interruptedToDismiss = visibleInterrupted.filter(
     (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
   );
-  // Outside the advisor tab the server's unread total covers what the tab
-  // lists, so it also counts unread suggestions past the loaded pages.
-  const unloadedUnreadSuggestions =
-    showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
-      ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
-      : 0;
+  // More pages may hold open suggestions no count from the server covers
+  // (the unread total stops at read ones), so a next page counts as one more.
   const markAllReadCount =
     visibleComments.length +
     visibleAutomations.length +
     interruptedToDismiss.length +
-    unreadSuggestions.length +
-    unloadedUnreadSuggestions;
+    visibleSuggestions.length +
+    (showSuggestions && proactiveInbox.hasNextPage ? 1 : 0);
   // Tabs stay switchable while a click is still marking, but Awaiting response
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
   const dismissSuggestions = async () => {
-    // Mark-read's batch endpoint cannot dismiss, so list the unread items and
+    // Mark-read's batch endpoint cannot dismiss, so list the open items and
     // close each one; the page walk is capped like the mark-one-at-a-time path
     // it replaces. On the advisor tab, only that agent's items.
-    const targets = new Set(unreadSuggestions.map((item) => item.id));
+    const targets = new Set(visibleSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
     if (showSuggestions && proactiveInbox.hasNextPage) {
@@ -376,7 +370,7 @@ export function InboxPage() {
         let cursor: string | null = null;
         for (let pages = 0; pages < MARK_ALL_SUGGESTION_PAGES; pages += 1) {
           // oxlint-disable-next-line no-await-in-loop -- Each page's cursor comes from the one before.
-          const page = await listSuggestions(cursor, UNREAD_ONLY);
+          const page = await listSuggestions(cursor, OPEN_SUGGESTION_STATUSES);
           for (const item of page.data) {
             if (!advisorOnly || isAdvisorItem(item)) targets.add(item.id);
           }
@@ -400,7 +394,7 @@ export function InboxPage() {
         `Couldn’t dismiss ${failures === 1 ? "1 suggestion" : `${failures} suggestions`}. Try again.`,
       );
     } else if (listingFailed) {
-      showToast("Couldn’t load every unread suggestion, so some are still unread. Try again.");
+      showToast("Couldn’t load every suggestion, so some are still listed. Try again.");
     } else if (listingCapped) {
       showToast(MARK_ALL_STOPPED_PARTWAY);
     }
@@ -409,7 +403,7 @@ export function InboxPage() {
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
     for (const item of interruptedToDismiss) dismissInterruptedRun(item);
-    if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
+    if (visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
       setMarkingAll(true);
       void dismissSuggestions().finally(() => setMarkingAll(false));
     }
