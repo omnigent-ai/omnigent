@@ -46,6 +46,7 @@ import {
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { BackButton, HarnessCatalog } from "./HarnessCatalog";
+import { HarnessLoginsSettingsGroup } from "./HarnessLoginsSettingsGroup";
 import { HarnessFixDialog } from "./HarnessFixDialog";
 import {
   applyHarnessFixResult,
@@ -318,6 +319,7 @@ export const SettingsHarnessesSection = () => {
               />
             ))}
           </div>
+          {isFeatureEnabled(info, "harness_logins") && <HarnessLoginsSettingsGroup />}
         </>
       )}
       {fixTarget?.opener === "setUp" && (
