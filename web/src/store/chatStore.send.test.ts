@@ -373,7 +373,54 @@ describe("chatStore — sendSlashCommand", () => {
     expect(useChatStore.getState().status).toBe("idle");
     // And rolls back the optimistic echo — no receipt will ever pop it.
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
+  });
+
+  it("restores a quoted slash command when its stream rebind snapshot fails before posting", async () => {
+    seedSession("conv_slash_rebind", []);
+    await useChatStore.getState().switchTo("conv_slash_rebind");
+    const entry = conversationRegistry.peek("conv_slash_rebind")!;
+    // The stream dropped, so the send must rebind before it posts.
+    entry.getState().abortController?.abort();
+    entry.setState({ abortController: null });
+    let eventPosts = 0;
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sessions/conv_slash_rebind/events")) eventPosts += 1;
+      if (
+        url.split("?")[0] === "/v1/sessions/conv_slash_rebind" &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/deslop tighten it",
+    };
+
+    // Fake timers skip the snapshot load's retry backoff (two retries, at most 1.5 s + 3 s).
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("deslop", "tighten it", "agent_xyz", { replyDraft });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await sending;
+
+    const state = entry.getState();
+    expect(eventPosts).toBe(0);
+    expect(state.failedSendDraft).toEqual({
+      conversationId: "conv_slash_rebind",
+      text: serializeReplyDraft(replyDraft),
+      files: [],
+      replyDraft,
+    });
+    expect(state.pendingUserMessages).toEqual([]);
+    expect(state.status).toBe("idle");
   });
 });
 

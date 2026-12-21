@@ -4333,9 +4333,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
-      // A quoted draft comes back only when the error proves the runner never got it: an
-      // unanswered POST, or a coded 5xx such as `runner_unavailable`, may have run the skill.
-      if (opts?.replyDraft && provesNotDelivered(err) && failTarget !== null) {
+      // A quoted draft comes back only when the skill can't have run: it failed before its POST
+      // (binding the session), or the error proves the runner never got it. An unanswered POST,
+      // or a coded 5xx such as `runner_unavailable`, may have run the skill.
+      const neverPosted = postedSessionId === null;
+      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
         restoreQuotedSkillDraft(failTarget, opts.replyDraft);
       }
       if (!alreadyStreaming) {
