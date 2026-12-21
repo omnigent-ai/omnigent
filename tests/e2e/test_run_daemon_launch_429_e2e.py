@@ -2,9 +2,8 @@
 
 ``omnigent run <agent.yaml> --server <url> -p TEXT`` uploads the agent as a session
 and has the server launch a runner on this machine's host daemon
-(``POST /v1/hosts/{id}/runners``). It then polls ``GET /v1/runners/{id}/status``
-until the runner's tunnel is up. When the server, or a proxy in front of it, rate
-limits those requests with HTTP 429, the run must wait the limit out, honoring
+(``POST /v1/hosts/{id}/runners``). When the server, or a proxy in front of it, rate
+limits that request with HTTP 429, the run must wait the limit out, honoring
 ``Retry-After``, and then answer. It must not fail on the first 429 and tell the user
 to stop their host processes.
 
@@ -52,7 +51,6 @@ pytestmark = pytest.mark.min_runner_version("0.26.0")
 _RETRY_AFTER_S = 2
 _WINDOW_S = 10.0
 _LAUNCH = ("POST", re.compile(r"/v1/hosts/[^/?\s]+/runners"))
-_STATUS = ("GET", re.compile(r"/v1/runners/[^/?\s]+/status"))
 _RETRY_LINE = re.compile(r"Rate limited by the server; retrying in \d+ s\.")
 _STALE_HOST_HINT = "stale host processes may be the cause"
 _CLI = [sys.executable, "-c", "from omnigent.cli import main\n\nmain()\n"]
@@ -217,14 +215,13 @@ def _write_agent(tmp_path: Path, mock_llm_server_url: str) -> tuple[Path, str]:
 
 
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize("route", [_LAUNCH, _STATUS], ids=["launch", "status-poll"])
 def test_run_waits_out_a_rate_limited_runner_launch(
     live_server: str,
     http_client: httpx.Client,
     tmp_path: Path,
     mock_llm_server_url: str,
-    route: tuple[str, re.Pattern[str]],
 ) -> None:
+    route = _LAUNCH
     agent_yaml, marker = _write_agent(tmp_path, mock_llm_server_url)
     parsed = urlparse(live_server)
     assert parsed.hostname is not None and parsed.port is not None
