@@ -43,6 +43,7 @@ from omnigent.process_logging import (
     process_log_reference,
     redact_log_text,
     redact_log_text_with_hits,
+    shared_process_log_env,
     terminal_stream_handler,
     terminal_supports_color,
 )
@@ -1221,6 +1222,52 @@ def test_configure_process_logging_publishes_its_log_path(
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
             handler.close()
+
+
+def test_published_log_file_is_not_inherited_by_spawned_commands(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A command the runner starts does not append to the runner's log.
+
+    The host publishes the runner's log file in the environment. An agent's
+    ``pytest`` run inheriting it used to configure its own logging from it, so
+    test output landed in the session's runner log.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Pytest temp dir holding the runner log file.
+    """
+    monkeypatch.setattr("omnigent.process_logging._current_process_log_path", None)
+    monkeypatch.setattr("omnigent.process_logging._parent_published_log_path", None)
+    runner_log = tmp_path / "runner-published.log"
+    monkeypatch.setenv(PROCESS_LOG_FILE_ENV_VAR, str(runner_log))
+    logger_name = "omnigent.test_published_log_not_inherited"
+
+    path = configure_process_logging("runner", logger_names=(logger_name,), root=False)
+    logger = logging.getLogger(logger_name)
+    try:
+        logger.info("runner line")
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import os; print(os.environ.get({PROCESS_LOG_FILE_ENV_VAR!r}, 'unset'))",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    finally:
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
+
+    assert child.stdout.strip() == "unset"
+    assert path == runner_log
+    assert current_process_log_path() == runner_log
+    assert "runner line" in runner_log.read_text(encoding="utf-8")
+    assert shared_process_log_env() == {PROCESS_LOG_FILE_ENV_VAR: str(runner_log)}
 
 
 def test_configure_process_logging_forwards_custom_debug_log_send(
