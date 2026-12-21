@@ -663,6 +663,58 @@ def test_nested_sub_agent_delegates_to_root(
     )
 
 
+@pytest.mark.parametrize(("max_ancestors", "allowed"), [(None, True), (3, True), (2, False)])
+def test_a_parent_walk_longer_than_max_ancestors_is_denied(
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+    max_ancestors: int | None,
+    allowed: bool,
+) -> None:
+    """A bounded walk reaches a root within its limit and denies one past it."""
+    conv_store.add(_make_conversation("conv_root"))
+    conv_store.add(
+        _make_conversation("conv_child", kind="sub_agent", parent_conversation_id="conv_root")
+    )
+    conv_store.add(
+        _make_conversation(
+            "conv_grandchild", kind="sub_agent", parent_conversation_id="conv_child"
+        )
+    )
+    perm_store.add_grant("alice@example.com", "conv_root", LEVEL_EDIT)
+
+    result = check_session_access(
+        user_id="alice@example.com",
+        conversation_id="conv_grandchild",
+        required_level=LEVEL_READ,
+        permission_store=perm_store,  # type: ignore[arg-type]
+        conversation_store=conv_store,  # type: ignore[arg-type]
+        max_ancestors=max_ancestors,
+    )
+
+    assert result is allowed
+
+
+def test_a_bounded_parent_walk_denies_a_cycle(
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+) -> None:
+    """Two sessions naming each other as parent deny instead of looping."""
+    conv_store.add(_make_conversation("conv_a", kind="sub_agent", parent_conversation_id="conv_b"))
+    conv_store.add(_make_conversation("conv_b", kind="sub_agent", parent_conversation_id="conv_a"))
+    perm_store.add_grant("alice@example.com", "conv_a", LEVEL_EDIT)
+
+    result = check_session_access(
+        user_id="alice@example.com",
+        conversation_id="conv_a",
+        required_level=LEVEL_READ,
+        permission_store=perm_store,  # type: ignore[arg-type]
+        conversation_store=conv_store,  # type: ignore[arg-type]
+        max_ancestors=32,
+    )
+
+    assert result is False
+
+
 def test_nested_sub_agent_denied_when_root_insufficient(
     perm_store: _StubPermissionStore,
     conv_store: _StubConversationStore,

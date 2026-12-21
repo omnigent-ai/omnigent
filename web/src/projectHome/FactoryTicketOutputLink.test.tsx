@@ -4,6 +4,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it } from "vitest";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 
+it("opens a project file output link without a routing key", () => {
+  const url = `${window.location.origin}/v1/projects/project/files/file/content`;
+  render(<FactoryTicketOutputLink payload={{ type: "link", url }} />);
+  expect(screen.getByRole("link")).toHaveAttribute("href", url);
+});
+
 it("renders an external link without pull-request labels", () => {
   const url = "https://tracker.example.test/issues/7?view=full#discussion";
   render(<FactoryTicketOutputLink payload={{ type: "link", url }} />);

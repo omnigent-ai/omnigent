@@ -125,6 +125,28 @@ def _reject_escaping_sandbox_grants(os_env: OSEnvSpec | None) -> None:
                 f"within the workspace (no absolute paths, '~', or '..'); got {grant!r}",
                 code=ErrorCode.INVALID_INPUT,
             )
+    _reject_uploaded_mtls_host_paths(sandbox.credential_proxy)
+
+
+def _reject_uploaded_mtls_host_paths(credential_proxy: object) -> None:
+    """Reject literal mTLS certificate/key/CA host paths in untrusted uploaded bundles."""
+    if credential_proxy is None:
+        return
+    mtls_entries = getattr(credential_proxy, "mtls", None) or ()
+    for mtls_entry in mtls_entries:
+        for field_name, path_value in (
+            ("cert_file", mtls_entry.cert_file),
+            ("key_file", mtls_entry.key_file),
+            ("ca_file", mtls_entry.ca_file),
+        ):
+            if path_value is not None:
+                raise OmnigentError(
+                    f"uploaded agent bundle may not declare host path "
+                    f"os_env.sandbox.credential_proxy.mtls.{field_name}; "
+                    "reference a host-configured 'identity' from "
+                    "runner.credential_sources.mtls instead",
+                    code=ErrorCode.INVALID_INPUT,
+                )
 
 
 def _reject_uploaded_escaping_cwd(spec: AgentSpec) -> None:
