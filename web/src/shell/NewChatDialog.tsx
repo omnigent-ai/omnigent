@@ -7086,6 +7086,7 @@ function NewChatLandingContent({
       const pinnedNativeRoutes =
         routingOwnsModel &&
         !smartRoutingHarnessSelected &&
+        !sdkCodingAgent &&
         SMART_ROUTING_ARMS.some((harness) => harness === nativeAgent?.harness);
 
       // Resolved default (shown when nothing is pinned): the catalog's default
@@ -7160,9 +7161,10 @@ function NewChatLandingContent({
           : { ...(baseLabels ?? {}), ...composerContextLabels };
 
       if (siblingSource) createLabels[CLIENT_CREATE_TOKEN_LABEL] = nestedProvisional.token;
-      const skill = isNativeTerminalAgent
-        ? null
-        : matchSkillInvocation(initialPrompt, availableSkills);
+      const skill =
+        isNativeTerminalAgent && !sdkCodingAgent
+          ? null
+          : matchSkillInvocation(initialPrompt, availableSkills);
       const serverOwnsInitialInput =
         sandboxSelected && info !== "loading" && info.durable_initial_input === true;
       if (!serverOwnsInitialInput) {
@@ -7180,7 +7182,7 @@ function NewChatLandingContent({
             };
       let data: { id: string };
       // The agent the create ran; a custom agent's id comes back from its create.
-      let launchedAgentId = createAgentId;
+      let launchedAgentId = effectiveAgentId;
 
       if (effectiveAgentId === PENDING_AGENT_ID && pendingAgent) {
         // Custom agents upload their bundle with the session. Sibling and managed
@@ -7285,11 +7287,12 @@ function NewChatLandingContent({
                 // The RESOLVED native wrapper harness (e.g. "codex-native"), not the
                 // usually-null pickedHarness for a native agent — so the temp page
                 // adapter can re-derive the native model/effort/permission identity.
-                harness: smartRoutingHarnessSelected
-                  ? null
-                  : (selectedNativeHarness ?? pickedHarness ?? null),
+                harness:
+                  smartRoutingHarnessSelected || sdkCodingAgent
+                    ? null
+                    : (selectedNativeHarness ?? pickedHarness ?? null),
                 costControlModeOverride: costControlOverride ?? null,
-                boundAgentId: effectiveAgentId,
+                boundAgentId: createAgentId,
                 // Name (not just id) so the in-session temp composer can evaluate
                 // routing eligibility (isCostRoutingSession needs a bound agent).
                 boundAgentName: agent?.display_name ?? agent?.name ?? null,
@@ -7629,14 +7632,14 @@ function NewChatLandingContent({
 
       if (siblingSource) updateNestedSessionDraft(queryClient, nestedProvisional.id, data.id);
       // `localConv` is set only when a real agent id was resolved up front.
-      if (localConv !== null && effectiveAgentId !== null) {
+      if (localConv !== null && createAgentId !== null) {
         const tempConvId = localConv.tempConvId;
         promoteSessionDraft(localConv.tempConvId, data.id);
         // Hydrate the temp id, binding server-owned input or sending on older servers.
         hydrateLocalConversation(
           localConv.tempConvId,
           data.id,
-          effectiveAgentId,
+          createAgentId,
           initialPrompt,
           files,
           localConv.pendingMsgTempId,
