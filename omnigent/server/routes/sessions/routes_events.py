@@ -15,7 +15,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
-import cachetools
 import httpx
 from fastapi import (
     APIRouter,
@@ -117,6 +116,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
 )
@@ -153,6 +153,13 @@ from omnigent.server.routes._auth_helpers import (
     require_user as _require_user,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._mac_chrome_input import (
+    is_foreign_author,
+    mac_chrome_on,
+    mark_foreign_input,
+    session_takes_only_owner_input,
+    tree_tracked,
+)
 from omnigent.server.routes._sessions.common import (
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _ALLOWED_EVENT_TYPES,
@@ -237,6 +244,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _is_devin_native_subagent,
     _launch_runner_on_host,
+    _managed_launch_failed,
     _native_coding_agent_for_session,
     _owns_host_runner,
     _parse_background_tasks,
@@ -349,7 +357,13 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
 )
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
+from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
+from omnigent.server.startup_inputs import (
+    StartupDispatch,
+    StartupInputContext,
+    failed_managed_launch_reason,
+    session_inputs,
+)
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -405,26 +419,6 @@ _RetryFlight = tuple[str, str | None]
 _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str, bool | str]]] = (
     WorkspaceScopedCache()
 )
-# One background start per Lead that a Slack forward found without a connected runner.
-_forward_starts: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
-# Each Lead's failed starts in a row and when the next may run, as unattended relaunches back off.
-# Bounded like this module's other per-session caches; an evicted Lead just starts again.
-_forward_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=2048)
-)
-# The clock those backoffs run on.
-_forward_clock = time.monotonic
-
-
-def _forward_start_due(session_id: str) -> bool:
-    """Whether a forward may start this Lead now: no start of it is running or backing off."""
-    running = _forward_starts.get(session_id)
-    if running is not None and not running.done():
-        return False
-    failed = _forward_start_failures.get(session_id)
-    return failed is None or _forward_clock() >= failed[1]
-
-
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
 # already on the SSE-event logger), so the envelope is suppressed for them.
@@ -618,72 +612,6 @@ def _evict_retry_recovery_task(
         _retry_recovery_tasks.pop(flight, None)
     if not completed_task.cancelled():
         completed_task.exception()
-
-
-def _start_lead_for_forward(
-    conv: Conversation,
-    app_state: Any,
-    conversation_store: ConversationStore,
-    runner_router: RunnerRouter | None,
-    request: Request,
-) -> None:
-    """Start a Lead without a connected runner the way a person's message would, in the
-    background, or leave a start already running. The forward is refused meanwhile, so
-    the watcher's next poll delivers it once the Lead is up. *request* keeps the wake on
-    the route the forward came by."""
-    if not _forward_start_due(conv.id):
-        return
-    failed = _forward_start_failures.get(conv.id)
-
-    async def start() -> None:
-        started = False
-        try:
-            host_registry = getattr(app_state, "host_registry", None)
-            host_conn = (
-                host_registry.get(conv.host_id)
-                if host_registry is not None and conv.host_id is not None
-                else None
-            )
-            if host_registry is not None and host_conn is not None and conv.runner_id is not None:
-                # Relaunch only a runner its host says is gone. One that's alive, signing in,
-                # or not reported on may still be coming, and is never replaced.
-                status = await _query_host_runner_status(host_conn, host_registry, conv.runner_id)
-                if status not in ("dead", "unknown"):
-                    return
-            runner_client, _ = await ensure_runner_connected(
-                session_id=conv.id,
-                conv=conv,
-                app_state=app_state,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-                request=request,
-                unattended=True,
-            )
-            started = runner_client is not None
-        except Exception as error:
-            if isinstance(error, OmnigentError) and error.code == ErrorCode.WRONG_REPLICA:
-                return  # Another replica starts it; this one hasn't failed.
-            _logger.info(
-                "Could not start Lead session %s for a Slack request", conv.id, exc_info=True
-            )
-        if started:
-            _forward_start_failures.pop(conv.id, None)
-        else:
-            from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
-
-            # A runner that keeps exiting isn't relaunched on every poll.
-            failures = (failed[0] if failed is not None else 0) + 1
-            retry_at = _forward_clock() + unattended_relaunch_backoff_s(failures)
-            _forward_start_failures[conv.id] = (failures, retry_at)
-
-    task = asyncio.create_task(start(), name=f"forward-start-{conv.id}")
-    _forward_starts[conv.id] = task
-
-    def forget(done: asyncio.Task[None]) -> None:
-        if _forward_starts.get(conv.id) is done:
-            _forward_starts.pop(conv.id, None)
-
-    task.add_done_callback(forget)
 
 
 async def _raise_if_runner_on_another_replica(
@@ -1488,6 +1416,74 @@ def register_events_routes(
             )
         return user_id, conv
 
+    async def _mark_foreign_mac_chrome_input(
+        connection: Any,
+        conv: Any,
+        user_id: str | None,
+        *,
+        peer_source: Any,
+        author: str | None,
+        author_foreign: bool | None = None,
+        source_reads: tuple[dict[str, Any], dict[str, Any]] | None = None,
+    ) -> None:
+        """Mark the session if this turn-starting input, posted as its owner, isn't theirs.
+
+        A person other than the owner is marked for any write by
+        :class:`ForeignSessionWriteMiddleware`. This catches what arrives with the
+        owner's identity: a runner-attributed author who isn't the owner, or a peer
+        message from a session that couldn't drive the owner's Mac Chrome itself. Only a
+        tracked tree is marked, whatever ``chrome_browser`` reads for this request.
+
+        While Mac Chrome is off, a peer message into a tracked tree marks it without
+        walking the source's sharing, so the off path reads no grant page.
+
+        :param conv: The session, read with all labels.
+        :param author_foreign: ``False`` when the author's access check already showed they
+            own the tree, so their grant isn't read again; otherwise it's read fresh.
+        :param source_reads: The rows and owner grants the peer source's check already read
+            in this request, so its provenance check doesn't read them again.
+        """
+        if (peer_source is None and author is None) or not await asyncio.to_thread(
+            tree_tracked, conv, conversation_store
+        ):
+            return
+        reason: str | None = None
+        if peer_source is not None and not mac_chrome_on(connection):
+            reason = f"session {peer_source.id}, while Mac Chrome was off"
+        elif peer_source is not None:
+            if await asyncio.to_thread(
+                is_foreign_author,
+                user_id,
+                conv,
+                multi_user=auth_provider is not None,
+                permission_store=permission_store,
+            ) or not await asyncio.to_thread(
+                session_takes_only_owner_input,
+                peer_source.id,
+                user_id,
+                multi_user=auth_provider is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                # A copy: rows this walk reads carry only the labels it needs.
+                conversation_cache=dict(source_reads[0]) if source_reads else {},
+                grant_cache=source_reads[1] if source_reads else None,
+            ):
+                reason = f"session {peer_source.id}"
+        elif author is not None and (
+            author_foreign
+            if author_foreign is not None
+            else await asyncio.to_thread(
+                is_foreign_author,
+                author,
+                conv,
+                multi_user=auth_provider is not None,
+                permission_store=permission_store,
+            )
+        ):
+            reason = "someone other than its owner"
+        if reason is not None:
+            await mark_foreign_input(conversation_store, conv, reason=reason)
+
     async def _delta_run_authorization(
         request: Request | _RunnerEventContext,
         session_id: str,
@@ -1987,6 +1983,8 @@ def register_events_routes(
         peer_message = body.type == "session_message"
         factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
+        # The session a peer message comes from; its agent's input reaches this one.
+        peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
@@ -2020,6 +2018,7 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
+            peer_source = source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -2148,6 +2147,15 @@ def register_events_routes(
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
         created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
+        # False when the author's access check already showed they own the tree, so the
+        # provenance check needn't read their grant. Only an owner skips it: ownership
+        # doesn't change, but a cached non-owner result may predate another replica's write.
+        author_foreign: bool | None = None
+        owner_checked = (
+            auth_provider is not None
+            and permission_store is not None
+            and body_created_by != RESERVED_USER_LOCAL
+        )
         if body_created_by is not None:
             if not _has_runner_created_by_authority(request, conv):
                 raise OmnigentError(
@@ -2155,7 +2163,7 @@ def register_events_routes(
                     code=ErrorCode.FORBIDDEN,
                 )
             try:
-                await _require_access_and_level(
+                author_access = await _require_access_and_level(
                     body_created_by,
                     session_id,
                     LEVEL_EDIT,
@@ -2166,6 +2174,27 @@ def register_events_routes(
                 pass
             else:
                 created_by = body_created_by
+                if (
+                    owner_checked
+                    and conv.root_conversation_id == conv.id
+                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
+                ):
+                    # The grant read was on the root itself.
+                    author_foreign = False
+        if starts_turn:
+            await _mark_foreign_mac_chrome_input(
+                request,
+                conv,
+                user_id,
+                peer_source=peer_source,
+                author=body_created_by,
+                author_foreign=author_foreign,
+                source_reads=getattr(
+                    getattr(request, "state", None), "orchestration_source_reads", None
+                )
+                if peer_source is not None
+                else None,
+            )
         if body.type == "message":
             # The runtime origin is server-set provenance, used only where sender
             # context is on: stamped on what a runner posts, refused from anyone else.
@@ -2457,7 +2486,9 @@ def register_events_routes(
             # and native initialization are still checked before it is saved.
             if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
                 return None
-            if not await startup.accepts(current, request.app):
+            if not await startup.accepts(
+                current, request.app, _client_holds_host_offline_sends(request.headers)
+            ):
                 return None
             await refuse_forwarding_unavailable()
             if peer_message:
@@ -4144,23 +4175,24 @@ def register_events_routes(
                     host is not None
                     and host.host_id == conv.host_id
                     and _deployment_is_sharded()
-                    and _forward_start_due(conv.id)
+                    and wake_due(conv.id)
                 ):
                     # A start must run where the host's tunnel lands: re-address the forward first.
                     await _raise_if_managed_wake_misses_host_tunnel(
                         conv=conv, host=host, request=request, app_state=request.app.state
                     )
-                _start_lead_for_forward(
+                start_session_wake(
                     conv,
                     request.app.state,
                     conversation_store,
                     runner_router,
-                    cast(Request, request),
+                    request=cast(Request, request),
+                    failure_message="Could not start Lead session %s for a Slack request",
                 )
                 await refuse_forwarding_unavailable()
             # The Lead is reachable again, however it came up: an older failed start no longer
             # holds back the next one.
-            _forward_start_failures.pop(conv.id, None)
+            wake_start_failures.pop(conv.id, None)
             # A connected Lead this server hasn't set up since restarting is set up below.
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
@@ -4211,9 +4243,11 @@ def register_events_routes(
             _managed_launch = (
                 _managed_tracker.get(session_id) if _managed_tracker is not None else None
             )
-            if _managed_launch is not None:
+            if _managed_launch is not None and not (
+                _managed_launch.settled.is_set() and conv.runner_id is not None
+            ):
                 await _await_managed_launch_for_send(
-                    _await_settled_managed_launch(_managed_launch),
+                    _await_settled_managed_launch(_managed_launch, conv, conversation_store),
                     headers=request.headers,
                 )
                 # The launch bound host_id / workspace / runner_id to
@@ -4223,6 +4257,8 @@ def register_events_routes(
                 if conv is None:
                     raise _session_not_found()
                 runner_client = await _get_runner_client(session_id, runner_router)
+            elif (reason := failed_managed_launch_reason(conv)) is not None:
+                raise _managed_launch_failed(reason)
         # Check for a wrong-replica routing miss before attempting healing or
         # dispatch. The runner tunnel is registered on the same replica as its
         # host; when the tunnel is absent here but the host is live elsewhere,
@@ -5289,6 +5325,13 @@ def register_events_routes(
                 # the CHILD conversation's stream, and per-conversation
                 # scoping would hide co-viewers on other agents.
                 presence_root_id=conv.root_conversation_id,
+                viewer_owns_session=lambda: asyncio.to_thread(
+                    _is_session_owner,
+                    user_id,
+                    conv,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                ),
             ),
             media_type="text/event-stream",
             headers={

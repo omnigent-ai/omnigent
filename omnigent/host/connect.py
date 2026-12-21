@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -296,6 +297,11 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
+)
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
 )
 from omnigent.version import VERSION
 
@@ -1002,6 +1008,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
@@ -1568,6 +1576,12 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        from omnigent.runner import pull_request_metadata
+
+        # Every pull request metadata stamp names the host that read it. Whether this gh can
+        # name a saved account's token is checked once, on a thread of its own.
+        pull_request_metadata.set_host_id(identity.host_id)
+        pull_request_metadata.start_capability_check()
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between
@@ -4618,7 +4632,9 @@ class HostProcess:
                 ),
             )
         result = await (
-            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+            copier.preview()
+            if frame.preview
+            else copier.copy(frame.session_id, frame.domains, all_sites=frame.all_sites)
         )
         return HostChromeCopySignInsResultFrame(
             request_id=frame.request_id,
@@ -4632,6 +4648,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -6655,7 +6673,6 @@ class HostProcess:
         # same time instead of starting only after authentication completes.
         headers = await self._run_host_subprocess_in_thread(self._build_connect_headers)
 
-        _logger.info("Connecting to %s", url)
         # Build a verifying SSL context from a real CA bundle for wss:// — a bare
         # default context loads zero roots on uv / python-build-standalone Pythons
         # (no OpenSSL default cert path), which fails handshake verification.
@@ -6667,6 +6684,25 @@ class HostProcess:
 
         user_agent = pop_client_user_agent(ws_headers)
         open_timeout = self._open_timeout_s
+        # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+        # handing its socket to websockets, so nothing in between can leak it.
+        proxy_url = ws_env_proxy_url(url)
+        proxy_sock: socket.socket | None = None
+        if proxy_url is None:
+            _logger.info("Connecting to %s", url)
+        else:
+            _logger.info("Connecting to %s via CONNECT proxy %s", url, redact_proxy_url(proxy_url))
+            # The CONNECT phase and the upgrade each get a full open_timeout on
+            # purpose: deducting dial time would starve TLS + upgrade behind a
+            # slow proxy and turn one slow attempt into a guaranteed retry.
+            try:
+                proxy_sock = await open_proxy_connect_socket(proxy_url, url, timeout=open_timeout)
+            except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    # A slow proxy gets a longer budget on the next attempt.
+                    self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+                # Fall back to a direct dial when the proxy cannot reach the server.
+                _logger.warning("CONNECT proxy failed (%s); connecting to %s directly", exc, url)
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -6674,6 +6710,9 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
+                # Pre-connected through the mandatory egress proxy (None dials
+                # direct); TLS for wss:// is layered on top by connect().
+                sock=proxy_sock,
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library
@@ -6683,20 +6722,25 @@ class HostProcess:
                 ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
             )
             ws = await ws_cm.__aenter__()
-        except TimeoutError:
-            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
-            raise
-        except (InvalidURI, InvalidStatus) as exc:
-            if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
-                # Rediscover repaired credentials instead of reusing a rejected SDK cache.
-                self._auth_token_factory = None
-                self._auth_token_factory_resolved = False
-            # The upgrade itself was rejected. Fail loud on permanent
-            # failures (auth / authorization / outdated server); let the
-            # reconnect loop retry transient ones.
-            fatal = self._fatal_upgrade_error(exc)
-            if fatal is not None:
-                raise fatal from exc
+        except BaseException as exc:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            if isinstance(exc, TimeoutError):
+                self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+            elif isinstance(exc, InvalidURI | InvalidStatus):
+                if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
+                    # Rediscover repaired credentials instead of reusing a rejected SDK cache.
+                    self._auth_token_factory = None
+                    self._auth_token_factory_resolved = False
+                # The upgrade itself was rejected. Fail loud on permanent
+                # failures (auth / authorization / outdated server); let the
+                # reconnect loop retry transient ones.
+                fatal = self._fatal_upgrade_error(exc)
+                if fatal is not None:
+                    raise fatal from exc
             raise
         upgrade_response = getattr(ws, "response", None)
         self._server_capabilities = parse_server_capabilities(

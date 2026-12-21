@@ -45,6 +45,11 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+    STARTUP_FAILURE_LABEL_PREFIX,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
+    STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationUpdateResult,
     LabelChange,
 )
@@ -125,6 +130,24 @@ def test_fork_drops_import_provenance_labels(
     assert IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY not in fork.labels
 
 
+def test_a_label_write_requiring_its_conversation_writes_nothing_once_it_is_gone(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Labels have no foreign key, so the plain write leaves an orphan; the required one
+    refuses."""
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    gone = conversation_store.create_conversation()
+    asyncio.run(conversation_store.delete_conversation(gone.id))
+
+    with pytest.raises(ConversationNotFoundError):
+        conversation_store.set_labels(gone.id, {"k": "v"}, require_conversation=True)
+    assert conversation_store.get_labels(gone.id, ("k",)) == {}
+    live = conversation_store.create_conversation()
+    conversation_store.set_labels(live.id, {"k": "v"}, require_conversation=True)
+    assert conversation_store.get_labels(live.id, ("k",)) == {"k": "v"}
+
+
 @pytest.mark.parametrize("value", ["new", None])
 def test_replace_label_if_changes_only_the_expected_value(
     conversation_store: SqlAlchemyConversationStore, value: str | None
@@ -138,6 +161,55 @@ def test_replace_label_if_changes_only_the_expected_value(
     assert conversation_store.replace_label_if(source.id, "k", expected="mine", value=value)
     assert conversation_store.get_conversation(source.id).labels.get("k") == value
     assert not conversation_store.replace_label_if(source.id, "absent", expected="x", value="y")
+
+
+def test_startup_cleanup_deletes_only_bounded_failure_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    source = store.create_conversation()
+    kept = {"kept": "yes", f"{STARTUP_FAILURE_LABEL_PREFIX}unrelated": "keep"}
+    deletes: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            deletes.append((statement, parameters))
+
+    for settle in (False, True):
+        store.set_labels(
+            source.id,
+            {
+                STARTUP_LABEL: "failed",
+                **dict.fromkeys(STARTUP_FAILURE_DETAIL_LABEL_KEYS, "failure"),
+                **kept,
+            },
+        )
+        event.listen(store._conv_engine, "before_cursor_execute", capture)
+        try:
+            if settle:
+                store.settle_pending_inputs(source.id)
+            else:
+                store.set_labels(source.id, {STARTUP_LABEL: "pending"})
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", capture)
+        labels = store.get_conversation(source.id).labels
+        assert not (set(labels) & set(STARTUP_FAILURE_DETAIL_LABEL_KEYS))
+        assert all(labels[key] == value for key, value in kept.items())
+        assert labels.get(STARTUP_LABEL) == (None if settle else "pending")
+        assert len(deletes) == 1
+        statement, parameters = deletes.pop()
+        expected_keys = (
+            (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+            if settle
+            else STARTUP_FAILURE_DETAIL_LABEL_KEYS
+        )
+        assert " IN (" in statement and " LIKE " not in statement
+        assert len(parameters) == len(expected_keys) + 2
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        assert set(expected_keys).issubset(values)
+        if store._conv_engine.dialect.name == "sqlite":
+            plan = _explain_driver(store, statement, parameters)
+            assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
 
 
 # Saving an input also creates its previously absent label, on every store dialect.
@@ -281,6 +353,74 @@ def test_fork_drops_the_run_interruption_label(
     fork = conversation_store.fork_conversation(source.id)
 
     assert RUN_INTERRUPTED_AT_LABEL_KEY not in fork.labels
+
+
+def test_fork_drops_the_chrome_browser_desktop_binding(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork is a new session; its owner binds it to a desktop separately."""
+    from omnigent.chrome_browser_desktop_binding import (
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        new_desktop_binding,
+    )
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        source.id, {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: new_desktop_binding("device-1")}
+    )
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY not in fork.labels
+
+
+@pytest.mark.parametrize("forked_by_owner", [None, True, False])
+def test_fork_reads_no_grants_to_decide_its_provenance(
+    conversation_store: SqlAlchemyConversationStore, forked_by_owner: bool | None
+) -> None:
+    """The caller decides ownership by key; the fork never scans the source's grants."""
+    from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
+    from tests._helpers.statements import recorded_statements
+
+    source = conversation_store.create_conversation()
+
+    with recorded_statements(engines=[conversation_store._engine]) as statements:
+        fork = conversation_store.fork_conversation(
+            source.id, created_by="reader", forked_by_owner=forked_by_owner
+        )
+
+    assert not [statement for statement in statements if "session_permissions" in statement]
+    assert (FOREIGN_INPUT_LABEL_KEY in fork.labels) is (forked_by_owner is False)
+
+
+@pytest.mark.parametrize("forked_by_owner", [None, True])
+@pytest.mark.parametrize("root_tracked", [False, True])
+@pytest.mark.parametrize("from_child", [False, True])
+def test_a_fork_is_tracked_only_from_a_tracked_root(
+    conversation_store: SqlAlchemyConversationStore,
+    forked_by_owner: bool | None,
+    root_tracked: bool,
+    from_child: bool,
+) -> None:
+    """A fork's history is its source tree's; it never gets a stamp of its own."""
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+
+    root = conversation_store.create_conversation(
+        labels={PROVENANCE_TRACKED_LABEL_KEY: "1"} if root_tracked else None
+    )
+    source = (
+        conversation_store.create_conversation(parent_conversation_id=root.id)
+        if from_child
+        else root
+    )
+
+    fork = conversation_store.fork_conversation(
+        source.id, created_by="alice", forked_by_owner=forked_by_owner
+    )
+
+    # Off (None), a sub-agent's fork doesn't read its root and stays untracked.
+    expected = root_tracked and (not from_child or forked_by_owner is not None)
+    assert (PROVENANCE_TRACKED_LABEL_KEY in fork.labels) is expected
 
 
 def test_fork_drops_the_automation_run_label(
@@ -3185,6 +3325,105 @@ def test_list_conversations_archive_toggle_round_trips(
 
 
 # ── Delete ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("prior_claim", [None, "previous-move"])
+@pytest.mark.parametrize("split_database", [False, True])
+def test_restore_startup_failure_requires_its_move_claim(
+    db_uri: str, tmp_path: Path, prior_claim: str | None, split_database: bool
+) -> None:
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
+    )
+    details = {
+        **dict.fromkeys(STARTUP_FAILURE_DETAIL_LABEL_KEYS, "cause"),
+        STARTUP_FAILURE_SETTLED_BY_LABEL: prior_claim or "",
+    }
+    failure = {STARTUP_LABEL: "failed", **details}
+    if prior_claim is not None:
+        failure[STARTUP_SETTLED_BY_LABEL] = prior_claim
+    source = store.create_conversation(runner_id="my-move", labels={"kept": "yes", **failure})
+    store.set_labels(source.id, {STARTUP_LABEL: "withdrawn", STARTUP_SETTLED_BY_LABEL: "my-move"})
+
+    assert store.restore_startup_failure(source.id, failure, expected_runner_id="my-move")
+    # Only the restored attempt may finish deferred diagnostics.
+    late = {**details, STARTUP_FAILURE_SETTLED_BY_LABEL: "" if prior_claim else "my-move"}
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        store.set_labels(source.id, late)
+    assert not any(is_write_statement(statement) for statement in statements)
+    assert store.get_conversation(source.id).labels == {"kept": "yes", **failure}
+    details[STARTUP_FAILURE_DETAIL_LABEL_KEYS[0]] = "provider hint"
+    store.set_labels(source.id, details)
+    assert store.get_conversation(source.id).labels == {"kept": "yes", **failure, **details}
+
+    store.replace_runner_id(source.id, "later-move")
+    store.set_labels(source.id, {STARTUP_LABEL: "pending"})
+    before = store.get_conversation(source.id)
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        assert not store.restore_startup_failure(source.id, failure, expected_runner_id="my-move")
+        store.set_labels(source.id, details)
+    assert not any(is_write_statement(statement) for statement in statements)
+    assert store.get_conversation(source.id) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["root", "descendant"])
+async def test_delete_serializes_with_startup_failure_labels(
+    conversation_store: SqlAlchemyConversationStore, target: str
+) -> None:
+    """A failure writer racing label cleanup must find the conversation deleted."""
+    from sqlalchemy import func, select
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    store = conversation_store
+    root = store.create_conversation(labels={"kept-until-delete": "yes"})
+    child = store.create_conversation(parent_conversation_id=root.id)
+    doomed_id = root.id if target == "root" else child.id
+    cleaning, release, attempted, finished = (threading.Event() for _ in range(4))
+    writer_thread: int | None = None
+
+    def pause_label_cleanup(_conn, _cursor, statement, *_args):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            cleaning.set()
+            assert release.wait(10)
+
+    def observe_writer_lock(_conn, _cursor, statement, *_args):
+        if threading.get_ident() == writer_thread and (
+            statement.startswith("BEGIN IMMEDIATE") or "FROM conversations " in statement
+        ):
+            attempted.set()
+
+    def write_failure() -> None:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        try:
+            store.set_labels(
+                doomed_id, {STARTUP_LABEL: "failed", STARTUP_FAILURE_DETAIL_LABEL_KEYS[0]: "cause"}
+            )
+        finally:
+            finished.set()
+
+    event.listen(store._conv_engine, "after_cursor_execute", pause_label_cleanup)
+    event.listen(store._conv_engine, "before_cursor_execute", observe_writer_lock)
+    deletion = asyncio.create_task(store.delete_conversation(root.id))
+    writer = None
+    try:
+        assert await asyncio.to_thread(cleaning.wait, 10)
+        writer = asyncio.create_task(asyncio.to_thread(write_failure))
+        assert await asyncio.to_thread(attempted.wait, 10)
+        completed_during_delete = await asyncio.to_thread(finished.wait, 0.5)
+    finally:
+        release.set()
+        await deletion
+        results = await asyncio.gather(writer, return_exceptions=True) if writer else []
+        event.remove(store._conv_engine, "after_cursor_execute", pause_label_cleanup)
+        event.remove(store._conv_engine, "before_cursor_execute", observe_writer_lock)
+    with store._conv_engine.connect() as connection:
+        assert connection.scalar(select(func.count()).select_from(SqlConversationLabel)) == 0
+    assert not completed_during_delete
+    assert len(results) == 1 and isinstance(results[0], ConversationNotFoundError), results
 
 
 @pytest.mark.asyncio
@@ -12051,7 +12290,13 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     query_sizes = []
 
     def capture_size(_conn, _cursor, _statement, parameters, _context, _many):
-        query_sizes.append(len(parameters))
+        # Count caller binds once; fixed receipt bounds do not grow with the family.
+        bound = _context.compiled_parameters
+        query_sizes.append(
+            len(bound[0].keys() - {"receipt_prefix", "receipt_prefix_end"})
+            if bound
+            else len(parameters)
+        )
 
     engines = {store._engine, store._conv_engine}
     for engine in engines:

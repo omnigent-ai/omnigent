@@ -4439,12 +4439,16 @@ class SideChatSummary(BaseModel):
     :param object: Fixed resource type, always ``"side_chat"``.
     :param created_at: Unix epoch seconds when the side chat was created.
     :param title: The side chat's title, when available.
+    :param source_response_id: The parent response the side chat was forked from, e.g.
+        ``"resp_abc123"``; the parent's transcript links the side chat under it. ``None``
+        when the side chat was not started from a response.
     """
 
     id: str
     object: Literal["side_chat"] = "side_chat"
     created_at: int
     title: str | None = None
+    source_response_id: str | None = None
 
 
 class SideChatList(BaseModel):
@@ -5833,12 +5837,22 @@ class BrowserActionRequestEvent(_SSEEventBase):
         ``"snapshot"``, ``"click"``, ``"type"``, ``"screenshot"``.
     :param args: Action arguments forwarded from the tool call, e.g.
         ``{"url": "https://example.com"}``.
+    :param mac_chrome_eligible: Whether the owner's Mac Chrome may run this
+        action: the session's own runner marked it eligible while
+        ``chrome_browser`` was on and no one else could add input to the
+        session. ``False``
+        for an older runner, or a request from anyone else.
+    :param bound_device: The desktop device a ``mac_chrome`` claim must come from,
+        e.g. ``"device-1"``; ``None`` unless the action is eligible and the
+        session is bound.
     """
 
     type: Literal["browser.action_request"]
     action_id: str
     action: str
     args: dict[str, Any]
+    mac_chrome_eligible: bool = False
+    bound_device: str | None = None
 
 
 class ElicitationResolvedEvent(_SSEEventBase):
