@@ -442,8 +442,8 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Claude Code's chat:stash key (Ctrl+S) as a CSI-u event, like the clearing keys.
 # It sets the person's unsent draft aside; Claude Code returns it after the next submit.
 _COMPOSER_STASH_KEY = "\x1b[115;5u"
-# Claude Code's marker above the input box while a stashed draft waits. It has one
-# stash, so stashing again would replace the draft already there.
+# Claude Code's marker above the input box, or on its footer row in some builds, while
+# a stashed draft waits. It has one stash, so stashing again would replace that draft.
 _STASH_MARKER_RE = re.compile(r"[›»] ?stashed\b")
 _STASH_MARKER_ROWS = 2
 # How long Claude Code may take to stash a draft, and to return it after a submit.
@@ -8685,16 +8685,17 @@ def _stash_marker_state(pane: str) -> bool | None:
     """
     Read Claude Code's stash marker: shown, absent, or out of view.
 
-    Only the indicator rows directly above the input box's opening rule are
-    read, so transcript text that quotes the marker does not count. A box whose
-    height cap scrolled its glyph row out is found by its labelled opening rule
-    (:func:`_scrolled_box_rows`). When those rows are not on screen, as when a
-    draft taller than the pane scrolls the opening rule off the top, the stash
-    cannot be told free from in use.
+    Only the indicator rows directly above the input box's opening rule and
+    the footer rows directly below its closing rule, when on screen, are read,
+    so transcript text that quotes the marker does not count. A box whose
+    height cap scrolled its glyph row out is found by its labelled opening
+    rule (:func:`_scrolled_box_rows`). When the rows above are not on screen,
+    as when a draft taller than the pane scrolls the opening rule off the top,
+    the stash cannot be told free from in use.
 
     :param pane: Captured pane text from :func:`_capture_pane`.
-    :returns: ``True`` while the marker is shown, ``False`` when the rows above
-        the box show none, ``None`` when those rows are out of view.
+    :returns: ``True`` while the marker is shown, ``False`` when the rows read
+        show none, ``None`` when the rows above the box are out of view.
     """
     lines = pane.replace("\xa0", " ").splitlines()
     rules = _composer_frame_rule_indices(lines)
@@ -8704,6 +8705,8 @@ def _stash_marker_state(pane: str) -> bool | None:
     if opening == 0:
         return None
     indicator_rows = lines[max(0, opening - _STASH_MARKER_ROWS) : opening]
+    if len(rules) >= 2:
+        indicator_rows += lines[rules[-1] + 1 : rules[-1] + 1 + _STASH_MARKER_ROWS]
     return any(_STASH_MARKER_RE.search(line) for line in indicator_rows)
 
 

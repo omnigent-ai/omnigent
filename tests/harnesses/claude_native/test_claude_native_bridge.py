@@ -14010,6 +14010,7 @@ class _EditableComposer:
         visible_rows: int | None = None,
         pane_rows: int | None = None,
         box_rows: int | None = None,
+        footer_marker: bool = False,
         unavailable_clear_captures: int = 0,
         swallowed_enters: int = 0,
     ) -> None:
@@ -14027,6 +14028,8 @@ class _EditableComposer:
         :param box_rows: When set, the box wraps the draft at 24 columns and
             caps its height at this many rows, as Claude Code 2.1.332 does: a
             taller draft keeps its end under a "↑ N more" opening rule.
+        :param footer_marker: When set, the stash marker shows on the footer row
+            below the box, as Claude Code 2.1.283 draws it, instead of above it.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
         :param swallowed_enters: Leading Enters ignored, leaving the draft in the box.
@@ -14036,6 +14039,7 @@ class _EditableComposer:
         self._visible_rows = visible_rows
         self._pane_rows = pane_rows
         self._box_rows = box_rows
+        self._footer_marker = footer_marker
         self._unavailable_clear_captures = unavailable_clear_captures
         self._swallowed_enters = swallowed_enters
         self._clearing_started = False
@@ -14108,6 +14112,10 @@ class _EditableComposer:
         first, *rest = lines
         rows = [f"❯ {first}", *(f"  {row}" for row in rest)]
         marker = ["                    \u203a stashed"] if self.stash else []
+        footer = "  ? for shortcuts"
+        if self._footer_marker:
+            footer += "   ◐ medium · /effort · \u203a stashed" if marker else ""
+            marker = []
         if self._visible_rows is not None and len(rows) >= self._visible_rows:
             # The rows take every line the pane has: no closing rule.
             clipped = "\n".join(rows[: self._visible_rows])
@@ -14116,7 +14124,7 @@ class _EditableComposer:
         if self._box_rows is not None and len(rows) > self._box_rows:
             hidden = len(rows) - self._box_rows
             opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
-        screen = ["⏺ done", *marker, opening, *rows, self._RULE, "  ? for shortcuts"]
+        screen = ["⏺ done", *marker, opening, *rows, self._RULE, footer]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
         # Claude Code always draws rows above the box, where the stash marker sits.
@@ -14291,19 +14299,20 @@ def test_inject_slash_command_sends_none_of_a_leftover_draft_and_returns_it(
     ("draft", "geometry", "stash_seen"),
     [
         ("newer draft", {}, True),
+        ("newer draft", {"footer_marker": True}, True),
         # The box is cut off below, but the marker above it is still on screen.
         (_STALE_MULTILINE_DRAFT, {"visible_rows": 2}, True),
         # The draft scrolls the marker off the top, so the stash cannot be checked.
         (_TALL_DRAFT, {"pane_rows": 10}, False),
     ],
-    ids=["whole-box", "sliver-pane", "scrolled-draft"],
+    ids=["whole-box", "footer-marker", "sliver-pane", "scrolled-draft"],
 )
 def test_a_draft_beside_a_stashed_one_refuses_delivery_and_keeps_both(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     inject: Callable[[Path], None],
     draft: str,
-    geometry: dict[str, int],
+    geometry: dict[str, Any],
     stash_seen: bool,
 ) -> None:
     """
@@ -14691,14 +14700,19 @@ def test_a_styled_capture_of_other_rows_does_not_clear_a_draft() -> None:
     assert claude_native_bridge._styled_box_has_typed_text(styled, box.rows) is True
 
 
-def test_the_stash_marker_is_read_only_above_the_input_box() -> None:
-    """Transcript text that quotes the marker does not count as a stashed draft."""
+def test_the_stash_marker_is_read_only_beside_the_input_box() -> None:
+    """Transcript or draft text that quotes the marker does not count as a stashed draft."""
     rule = "─" * 30
     shown = f"⏺ done\n   ◐ medium · /effort · \u203a stashed\n{rule}\n❯ \n{rule}\n"
+    # Claude Code 2.1.283 draws the marker on the footer row below the box.
+    shown_below = f"⏺ done\n{rule}\n❯ \n{rule}\n  ⏸ manual mode on   ◐ medium · \u203a stashed\n"
     quoted = f"● The footer says \u203a stashed\n\n⏺ done\n{rule}\n❯ \n{rule}\n"
+    typed = f"⏺ done\n{rule}\n❯ the footer says\n  \u203a stashed\n{rule}\n  ? for shortcuts\n"
 
     assert claude_native_bridge._stash_marker_shown(shown)
+    assert claude_native_bridge._stash_marker_shown(shown_below)
     assert not claude_native_bridge._stash_marker_shown(quoted)
+    assert claude_native_bridge._stash_marker_state(typed) is False
 
 
 @pytest.mark.parametrize(
