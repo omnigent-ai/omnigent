@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { BranchCommitsView } from "@/lib/branchCommits";
 
-import { BranchCommitList } from "./ChangesReviewCommits";
+import { BranchCommitList, UNCOMMITTED_CHANGES_ROW } from "./ChangesReviewCommits";
 
 const NEWEST = "a".repeat(40);
 const OLDER = "b".repeat(40);
@@ -53,6 +53,29 @@ describe("the Commits tab's list", () => {
     expect(rows[0]!.textContent).toContain("Ada");
     await userEvent.click(screen.getByRole("option", { name: /Start the lexer/ }));
     expect(onChoose).toHaveBeenCalledWith(expect.objectContaining({ oid: OLDER, root: true }));
+  });
+
+  it("offers the uncommitted changes above the commits, where the host captured them", async () => {
+    const onChooseWorkingCopy = vi.fn();
+    render(
+      <BranchCommitList
+        view={{ ...listedCommits(), workingCopy: { capturedAtMs: Date.now() } }}
+        retry={vi.fn()}
+        shown={null}
+        onChoose={vi.fn()}
+        onChooseWorkingCopy={onChooseWorkingCopy}
+      />,
+    );
+    const rows = screen.getAllByRole("option");
+    expect(rows[0]!.textContent).toContain(UNCOMMITTED_CHANGES_ROW);
+    expect(rows).toHaveLength(3);
+    await userEvent.click(rows[0]!);
+    expect(onChooseWorkingCopy).toHaveBeenCalledOnce();
+  });
+
+  it("offers no uncommitted changes row without a snapshot or a way to show it", () => {
+    list({ ...listedCommits(), workingCopy: { capturedAtMs: Date.now() } });
+    expect(screen.queryByText(UNCOMMITTED_CHANGES_ROW)).toBeNull();
   });
 
   it("marks the commit on screen", () => {

@@ -13,30 +13,16 @@ import socket
 import struct
 import subprocess
 import threading
-from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
 from ._bounded_output import DEFAULT_OUTPUT_CHARS, BoundedPipeCapture, CapturedOutput
 from ._bwrap_request_init import _ADMIT, _EXIT, _READY, _validate_control_socket
+from ._shell_request import RequestCancelled
+from ._shell_request import ShellRequestResult as BwrapRequestResult
 
 _POLL_S = 0.05
 _CREDENTIALS = struct.Struct("iII")
-
-
-@dataclass(frozen=True)
-class BwrapRequestResult:
-    """Bounded text output, or legacy bytes when readiness has no encoding metadata."""
-
-    stdout: bytes | CapturedOutput
-    stderr: bytes | CapturedOutput
-    exit_code: int | None
-    timed_out: bool
-    encoding: str | None = None
-
-
-class RequestCancelled(RuntimeError):
-    """The owner cancelled the request; an admitted command is never replayable."""
 
 
 def _pidfd_identity(descriptor: int) -> tuple[int, tuple[int, ...]]:

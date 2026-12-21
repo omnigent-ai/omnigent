@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
 from omnigent.entities import Conversation
+from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -14,6 +18,7 @@ from omnigent.stores.conversation_store import (
 )
 
 MAX_PROVENANCE_LOOKUPS = 32
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -70,3 +75,46 @@ def session_provenance(
             else:
                 pending.append((ancestor, False))
     return SessionProvenance("unknown" if missing else "interactive")
+
+
+def _store_execution_source(session: Conversation, conversations: ConversationStore | None) -> str:
+    if conversations is None:
+        from omnigent.server import session_live_state
+
+        conversations = session_live_state.conversation_store()
+    if conversations is None:
+        return "unknown"
+    try:
+        return session_provenance(conversations, session).execution_source
+    except Exception:  # A failed lookup must read as not interactive.
+        _logger.warning("provenance lookup failed for session %s", session.id, exc_info=True)
+        return "unknown"
+
+
+async def with_execution_source(
+    payload: dict[str, object],
+    session: Conversation,
+    *,
+    conversations: ConversationStore | None = None,
+    store_slots: asyncio.Semaphore | None = None,
+) -> dict[str, object]:
+    """Stamp the session's provenance on a session-init *payload*.
+
+    The runner exports it to every harness launch as ``OMNIGENT_EXECUTION_SOURCE``.
+    It is ``"unknown"`` whenever the store is unavailable or the lookup fails.
+
+    :param payload: A body from
+        :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
+    :param session: The session being initialized.
+    :param conversations: The store to walk ancestry in; the server's own store when
+        omitted.
+    :param store_slots: The caller's limit on concurrent store reads, if it has one.
+    :returns: A copy of *payload* whose envelope carries ``execution_source``, or
+        *payload* unchanged when it has no envelope.
+    """
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if not isinstance(envelope, dict):
+        return payload
+    async with store_slots or nullcontext():
+        source = await asyncio.to_thread(_store_execution_source, session, conversations)
+    return {**payload, SESSION_INIT_PAYLOAD_KEY: {**envelope, "execution_source": source}}
