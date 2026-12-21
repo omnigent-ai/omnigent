@@ -437,7 +437,7 @@ which issuer, audience, scopes and user delegation the external gateway requires
 - Streamable HTTP tools only. No OAuth discovery/dynamic registration, legacy
   SSE transport, resource/prompt proxying or upstream interactive elicitation.
 - No upstream connection pooling or discovery cache. Unavailable/disconnected
-  services are omitted from discovery.
+  services are omitted from discovery, and the chat shows a notice naming each one.
 - Non-text result blocks become text/JSON, not native media streams.
 - No automatic retry or refresh-and-replay after a provider 401 or lost response.
 - Request approval is supported; result-review ASK withholds output without an

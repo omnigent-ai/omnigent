@@ -271,6 +271,7 @@ from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
 from omnigent.util.dedicated_executor import DedicatedExecutor
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -279,6 +280,8 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
+# Turn-start time all MCP-unavailable notices of one turn may take to post.
+_MCP_UNAVAILABLE_NOTICE_BUDGET_S = 2.0
 
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
@@ -1980,6 +1983,8 @@ def create_runner_app(
     # warned about. Keyed by conversation so a session that switches harnesses
     # warns again for the new pair rather than inheriting the old one's silence.
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
+    # session_id → MCP services whose unavailability the chat already shows.
+    _mcp_unavailable_notified: dict[str, set[str]] = {}
     _session_tool_schemas: dict[str, list[_JsonObject]] = {}  # session_id → cached tool schemas
     # session_id → the routing availability its built-in schemas were built under.
     _session_tool_schemas_routing: dict[str, bool] = {}
@@ -5080,6 +5085,7 @@ def create_runner_app(
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
+        _mcp_unavailable_notified.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
             _binding.relay.close()
@@ -5156,6 +5162,65 @@ def create_runner_app(
                     exc_info=True,
                     extra={"session_id": conv_id},
                 )
+
+    async def _notify_unavailable_mcp_services(conv_id: str, failures: dict[str, str]) -> None:
+        """Show a chat notice for each enabled MCP service whose tools could not load.
+
+        Each service is announced once while it stays unavailable; one that recovers
+        and fails again is announced again. Notices share a short deadline so they
+        don't hold up the turn; one that isn't delivered is tried on a later turn.
+
+        :param conv_id: Session id.
+        :param failures: Discovery failures by service id, or ``"proxy"`` for the
+            session's own MCP servers.
+        """
+        notified = _mcp_unavailable_notified.setdefault(conv_id, set())
+        notified.intersection_update(failures)
+        deadline = asyncio.get_running_loop().time() + _MCP_UNAVAILABLE_NOTICE_BUDGET_S
+        for service in sorted(set(failures) - notified):
+            if service == "proxy":
+                title = "This session's MCP servers are unavailable"
+                message = (
+                    "MCP servers are enabled for this session, but their tools could not "
+                    "be loaded, so the agent can't use them right now."
+                )
+            else:
+                title = f'MCP service "{service}" is unavailable'
+                message = (
+                    f'"{service}" is enabled for this session, but its tools could not '
+                    "be loaded, so the agent can't use them right now."
+                )
+            body = {
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "error",
+                    "item_data": {
+                        "source": "execution",
+                        "code": "mcp_service_unavailable",
+                        "title": title,
+                        "message": message,
+                        "level": "info",
+                    },
+                },
+            }
+            try:
+                async with asyncio.timeout_at(deadline):
+                    response = await wait_out_rate_limits(
+                        lambda body=body: server_client.post(
+                            f"/v1/sessions/{conv_id}/events", json=body
+                        ),
+                        budget_s=_MCP_UNAVAILABLE_NOTICE_BUDGET_S,
+                    )
+                response.raise_for_status()
+            except (TimeoutError, httpx.HTTPError, RuntimeError):
+                _logger.warning(
+                    "Failed to show MCP service %r unavailable notice",
+                    service,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+            else:
+                notified.add(service)
 
     def _note_session_harness_override(conv_id: str, harness_override: str | None) -> bool:
         """Record the harness a session was forwarded, so reads match the run.
@@ -8065,6 +8130,7 @@ def create_runner_app(
                             _err,
                             extra={"session_id": conv_id},
                         )
+                    await _notify_unavailable_mcp_services(conv_id, _mcp.failures)
                 except Exception:
                     _logger.exception(
                         "runner mcp_manager.schemas_for failed", extra={"session_id": conv_id}
