@@ -7,7 +7,7 @@ import { toast } from "sonner";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { spaceSharingAvailable, spaceTemplatesAvailable } from "@/lib/permissionsApi";
-import type { Space } from "@/spaces/api/spaceApi";
+import { getSpaceRevision, type Space } from "@/spaces/api/spaceApi";
 import {
   COLLECTION_NAME_PATTERN,
   htmlMatchesPublishedSpace,
@@ -22,18 +22,18 @@ import {
   promoteHtmlToSpace,
 } from "./promoteHtmlToSpace";
 import { spaceErrorMessage } from "./spaceNavigation";
-import { isSpaceUnavailable, spaceContentQuery, useSpace } from "./spaceQueries";
+import { SPACES_KEY, isSpaceUnavailable, useSpace } from "./spaceQueries";
 import { useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
 
-const PLACEHOLDER_SPACE: Space = {
-  id: "",
-  name: "",
-  owner_id: "",
-  viewer_id: "",
-  published_revision: null,
-  version: null,
-  permissions: { read: false, write_data: false, publish: false, manage: false },
-};
+// Reads the published revision directly (not /content) so viewing an HTML file never mutates the
+// viewer's opened-Space shelf.
+function spaceRevisionCompareQuery(spaceId: string, revisionId: string) {
+  return {
+    queryKey: [...SPACES_KEY, "revision-compare", spaceId, revisionId] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) => getSpaceRevision(spaceId, revisionId, signal),
+    staleTime: Infinity,
+  };
+}
 
 export type HtmlSpaceLinkStatus = "none" | "loading" | "resolved" | "unavailable" | "error";
 
@@ -148,9 +148,12 @@ export function useHtmlSpacePromotion({
   const linkUnresolved = linkStatus === "loading" || linkStatus === "error";
 
   const publishedRevision = linkedSpace?.published_revision ?? null;
-  const contentQuery = useQuery({
-    ...spaceContentQuery(linkedSpace ?? PLACEHOLDER_SPACE, publishedRevision ?? ""),
-    enabled: Boolean(enabled && linkedSpace && publishedRevision),
+  const canComparePublished = Boolean(
+    enabled && linkedSpace?.permissions.publish && publishedRevision,
+  );
+  const revisionQuery = useQuery({
+    ...spaceRevisionCompareQuery(linkedSpace?.id ?? "", publishedRevision ?? ""),
+    enabled: canComparePublished,
   });
 
   const manifestInfo = useMemo(
@@ -166,11 +169,11 @@ export function useHtmlSpacePromotion({
   );
 
   const hasUnpublishedChanges = useMemo(() => {
-    if (!enabled || !linkedSpace || html === null) return false;
+    if (!enabled || !linkedSpace?.permissions.publish || html === null) return false;
     if (!publishedRevision) return true;
-    if (!contentQuery.data) return false;
-    return !htmlMatchesPublishedSpace(html, contentQuery.data.html);
-  }, [contentQuery.data, enabled, html, linkedSpace, publishedRevision]);
+    if (!revisionQuery.data) return false;
+    return !htmlMatchesPublishedSpace(html, revisionQuery.data.html);
+  }, [enabled, html, linkedSpace, publishedRevision, revisionQuery.data]);
 
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -353,10 +356,10 @@ export function useHtmlSpacePromotion({
         const target = snapshot.linkedSpace;
         if (target && target.permissions.manage) {
           let needsUpdate = !target.published_revision;
-          if (!needsUpdate && target.published_revision) {
+          if (!needsUpdate && target.published_revision && target.permissions.publish) {
             try {
               const published = await queryClient.ensureQueryData(
-                spaceContentQuery(target, target.published_revision),
+                spaceRevisionCompareQuery(target.id, target.published_revision),
               );
               needsUpdate = !htmlMatchesPublishedSpace(snapshot.html, published.html);
             } catch (error) {

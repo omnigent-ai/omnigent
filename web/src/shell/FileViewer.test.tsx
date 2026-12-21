@@ -4282,7 +4282,7 @@ describe("HTML Space promotion", () => {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (method === "GET" && url.pathname === "/v1/spaces/sp_metrics/content") {
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_metrics/revisions/rev_1") {
           return new Response(
             JSON.stringify({
               revision_id: "rev_1",
@@ -4347,7 +4347,7 @@ describe("HTML Space promotion", () => {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (url.pathname === "/v1/spaces/sp_linked/content") {
+        if (url.pathname === "/v1/spaces/sp_linked/revisions/rev_1") {
           return new Response(
             JSON.stringify({
               revision_id: "rev_1",

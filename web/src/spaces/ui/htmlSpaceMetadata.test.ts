@@ -91,6 +91,9 @@ describe("htmlSpaceMetadata", () => {
       "<body>",
       '<textarea><meta name="omnigent-space-id" content="example"></textarea>',
       '<script/>const sample = \'<meta name="omnigent-space-id" content="sp_old" />\';</script>',
+      "<template><script>",
+      'const tricky = \'</template><meta name="omnigent-space-id" content="sp_example">\';',
+      "</script></template>",
       '<template><template><meta name="omnigent-space-id" content="tmpl_id" /></template></template>',
       "</body>",
       "</html>",
@@ -107,11 +110,17 @@ describe("htmlSpaceMetadata", () => {
       '<script/>const sample = \'<meta name="omnigent-space-id" content="sp_old" />\';</script>',
     );
     expect(written).toContain(
+      'const tricky = \'</template><meta name="omnigent-space-id" content="sp_example">\';',
+    );
+    expect(written).toContain(
       '<template><template><meta name="omnigent-space-id" content="tmpl_id" /></template></template>',
     );
     expect(htmlMatchesPublishedSpace(html, written)).toBe(true);
-    // Changing the script literal is still detected as an unpublished edit.
+    // Changing either script literal is still detected as an unpublished edit.
     expect(htmlMatchesPublishedSpace(html.replace("sp_old", "sp_changed"), written)).toBe(false);
+    expect(htmlMatchesPublishedSpace(html.replace("sp_example", "sp_changed"), written)).toBe(
+      false,
+    );
   });
 
   it("derives Space names from manifest, then title, then file stem", () => {

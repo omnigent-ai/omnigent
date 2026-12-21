@@ -130,7 +130,7 @@ describe("useHtmlSpacePromotion", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
-        if (method === "GET" && url.pathname === "/v1/spaces/sp_1/content") {
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_1/revisions/rev_1") {
           return new Response(
             JSON.stringify({
               revision_id: "rev_1",
@@ -209,15 +209,15 @@ describe("useHtmlSpacePromotion", () => {
     expect(result.current.shareOpen).toBe(true);
     expect(result.current.shareTarget?.published_revision).toBe("rev_2");
 
-    // When published content cannot be read to verify freshness, Share reports an error instead
+    // When published revision cannot be read to verify freshness, Share reports an error instead
     // of silently sharing a potentially stale revision.
     act(() => result.current.setShareOpen(false));
-    queryClient.removeQueries({ queryKey: ["spaces", "content"] });
+    queryClient.removeQueries({ queryKey: ["spaces", "revision-compare"] });
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input), "http://localhost");
-        if (url.pathname === "/v1/spaces/sp_1/content") {
+        if (url.pathname === "/v1/spaces/sp_1/revisions/rev_2") {
           return new Response(JSON.stringify({ error: { message: "Unavailable" } }), {
             status: 503,
             headers: { "Content-Type": "application/json" },
@@ -255,7 +255,7 @@ describe("useHtmlSpacePromotion", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
-        if (method === "GET" && url.pathname === "/v1/spaces/sp_a/content") {
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_a/revisions/rev_1") {
           await new Promise<void>((resolve) => {
             releaseContent = resolve;
           });
@@ -330,7 +330,7 @@ describe("useHtmlSpacePromotion", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
-        if (method === "GET" && url.pathname === "/v1/spaces/sp_old/content") {
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_old/revisions/rev_1") {
           return new Response(
             JSON.stringify({
               revision_id: "rev_1",
@@ -379,7 +379,7 @@ describe("useHtmlSpacePromotion", () => {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (method === "GET" && url.pathname === "/v1/spaces/sp_fork/content") {
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_fork/revisions/rev_f1") {
           return new Response(
             JSON.stringify({
               revision_id: "rev_f1",
@@ -647,8 +647,8 @@ describe("useHtmlSpacePromotion", () => {
     });
     expect(postPaths).toEqual([]);
 
-    // Resolve lookup with 503 transient error (useSpace retries up to 3 times; disable retry on this client).
-    const fastClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Resolve lookup with 503 transient error; retryDelay: 0 settles useSpace's retries quickly.
+    const fastClient = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -672,12 +672,129 @@ describe("useHtmlSpacePromotion", () => {
       { wrapper: makeWrapper(fastClient) },
     );
 
-    // Wait for error state (useSpace sets its own retry; verify linkUnresolved stays true during error too).
+    await waitFor(() => expect(errResult.current.linkStatus).toBe("error"));
     expect(errResult.current.linkUnresolved).toBe(true);
     await act(async () => {
       await errResult.current.share();
     });
     expect(postPaths).toEqual([]);
     failLookup();
+  });
+
+  it("refreshes the linked Space after a version-conflict failure so a deliberate retry succeeds", async () => {
+    const localHtml =
+      '<html><head><meta name="omnigent-space-id" content="sp_1" /></head><body>local edit</body></html>';
+    const initialPublishedHtml =
+      '<html><head><meta name="omnigent-space-id" content="sp_1" /></head><body>v1</body></html>';
+    let serverVersion = "v1";
+    let serverRevision = "rev_1";
+    const revisionPayloads: Record<string, unknown>[] = [];
+    const publishPayloads: Record<string, unknown>[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://localhost");
+        const method = init?.method ?? "GET";
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : null;
+        if (method === "GET" && url.pathname === "/v1/spaces/sp_1") {
+          return new Response(
+            JSON.stringify(
+              makeSpace({
+                id: "sp_1",
+                published_revision: serverRevision,
+                version: serverVersion,
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && url.pathname.startsWith("/v1/spaces/sp_1/revisions/")) {
+          return new Response(
+            JSON.stringify({
+              revision_id: serverRevision,
+              html: initialPublishedHtml,
+              sdk_version: 1,
+              capabilities: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_1/revisions") {
+          if (body) revisionPayloads.push(body);
+          return new Response(JSON.stringify({ id: `rev_try_${revisionPayloads.length}` }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.pathname === "/v1/spaces/sp_1/publish") {
+          if (body) publishPayloads.push(body);
+          if (body?.if_version !== serverVersion) {
+            return new Response(
+              JSON.stringify({ error: { code: "CONFLICT", message: "Version conflict" } }),
+              { status: 409, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          serverVersion = "v3";
+          serverRevision = String(body.revision_id);
+          return new Response(
+            JSON.stringify(
+              makeSpace({
+                id: "sp_1",
+                published_revision: serverRevision,
+                version: serverVersion,
+              }),
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    const { result } = renderHook(
+      () =>
+        useHtmlSpacePromotion({
+          enabled: true,
+          html: localHtml,
+          path: "report.html",
+          locatorKey: "session:s1:report.html",
+        }),
+      { wrapper: makeWrapper(queryClient) },
+    );
+
+    await waitFor(() => expect(result.current.linkedSpace?.version).toBe("v1"));
+
+    // Another editor publishes rev_other / v2 concurrently before our update runs.
+    serverVersion = "v2";
+    serverRevision = "rev_other";
+
+    // First attempt conflicts against stale v1 and triggers a cache refresh (no silent auto-retry).
+    let firstResult: Space | null = makeSpace();
+    await act(async () => {
+      firstResult = await result.current.updateLinked();
+    });
+    expect(firstResult).toBeNull();
+    expect(publishPayloads).toHaveLength(1);
+    expect(publishPayloads[0].if_version).toBe("v1");
+
+    // Linked Space refreshes to the concurrent publication's revision and version.
+    await waitFor(() => expect(result.current.linkedSpace?.version).toBe("v2"));
+    expect(result.current.linkedSpace?.published_revision).toBe("rev_other");
+
+    // Deliberate retry now builds against rev_other / v2 and succeeds.
+    let secondResult!: Space | null;
+    await act(async () => {
+      secondResult = await result.current.updateLinked();
+    });
+    expect(secondResult?.version).toBe("v3");
+    expect(revisionPayloads[1].base_revision_id).toBe("rev_other");
+    expect(publishPayloads[1].if_version).toBe("v2");
   });
 });

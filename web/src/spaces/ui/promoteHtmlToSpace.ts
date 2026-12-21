@@ -24,7 +24,7 @@ import {
   readHtmlSpaceManifest,
   writeHtmlSpaceId,
 } from "./htmlSpaceMetadata";
-import { invalidateSpaces, updateCachedSpace } from "./spaceQueries";
+import { invalidateSpaces, spaceKey, updateCachedSpace } from "./spaceQueries";
 
 const FALLBACK_LINK_STORAGE_PREFIX = "omnigent:html-space-link:";
 const PERMISSIVE_COLLECTION_SCHEMA: Record<string, unknown> = {
@@ -297,6 +297,13 @@ async function applyWriteBack(
   }
 }
 
+// Only embed the Space ID meta tag when the resulting HTML parses it back as real document
+// metadata; otherwise keep the original HTML bytes untouched so user markup is never corrupted.
+function prepareHtmlForSpace(html: string, spaceId: string): string {
+  const withMeta = writeHtmlSpaceId(html, spaceId);
+  return readHtmlSpaceId(withMeta) === spaceId ? withMeta : html;
+}
+
 /**
  * Publishes an HTML file as a new Space, or uploads and publishes a new revision on `targetSpace`.
  * Cleans up an unbuilt Space if creating its first revision or publishing fails.
@@ -313,41 +320,47 @@ export async function promoteHtmlToSpace(options: PromoteHtmlOptions): Promise<P
     if (!targetSpace.permissions.publish) {
       throw new Error("You don’t have permission to publish updates to this Space.");
     }
-    const htmlWithMeta = writeHtmlSpaceId(html, targetSpace.id);
-    assertHtmlSize(htmlWithMeta);
-    const revisionPayload: CreateSpaceRevisionRequest | CreateDerivedSpaceRevisionRequest =
-      !manifest && targetSpace.published_revision
-        ? await buildDerivedUpdateRevision(
-            targetSpace,
-            targetSpace.published_revision,
-            htmlWithMeta,
-            observedCollections,
-          )
-        : buildFullRevision(htmlWithMeta, manifest, observedCollections);
-    const { id: revisionId } = await createSpaceRevision(targetSpace.id, revisionPayload);
-    const published = await publishSpaceRevision(targetSpace.id, revisionId, targetSpace.version);
-    updateCachedSpace(queryClient, published);
-    invalidateSpaces(queryClient);
-    const writeResult = await applyWriteBack(html, htmlWithMeta, published.id, options);
-    return {
-      space: published,
-      revisionId,
-      created: false,
-      ...writeResult,
-    };
+    const htmlToPublish = prepareHtmlForSpace(html, targetSpace.id);
+    assertHtmlSize(htmlToPublish);
+    try {
+      const revisionPayload: CreateSpaceRevisionRequest | CreateDerivedSpaceRevisionRequest =
+        !manifest && targetSpace.published_revision
+          ? await buildDerivedUpdateRevision(
+              targetSpace,
+              targetSpace.published_revision,
+              htmlToPublish,
+              observedCollections,
+            )
+          : buildFullRevision(htmlToPublish, manifest, observedCollections);
+      const { id: revisionId } = await createSpaceRevision(targetSpace.id, revisionPayload);
+      const published = await publishSpaceRevision(targetSpace.id, revisionId, targetSpace.version);
+      updateCachedSpace(queryClient, published);
+      invalidateSpaces(queryClient);
+      const writeResult = await applyWriteBack(html, htmlToPublish, published.id, options);
+      return {
+        space: published,
+        revisionId,
+        created: false,
+        ...writeResult,
+      };
+    } catch (error) {
+      // Refresh cached Space metadata/version so a deliberate retry builds against the latest state.
+      void queryClient.invalidateQueries({ queryKey: spaceKey(targetSpace.id) });
+      throw error;
+    }
   }
 
   const name = deriveHtmlSpaceName(html, path, manifest?.name);
   const created = await createSpace(name);
   try {
-    const htmlWithMeta = writeHtmlSpaceId(html, created.id);
-    assertHtmlSize(htmlWithMeta);
-    const revisionPayload = buildFullRevision(htmlWithMeta, manifest, observedCollections);
+    const htmlToPublish = prepareHtmlForSpace(html, created.id);
+    assertHtmlSize(htmlToPublish);
+    const revisionPayload = buildFullRevision(htmlToPublish, manifest, observedCollections);
     const { id: revisionId } = await createSpaceRevision(created.id, revisionPayload);
     const published = await publishSpaceRevision(created.id, revisionId, created.version);
     updateCachedSpace(queryClient, published);
     invalidateSpaces(queryClient);
-    const writeResult = await applyWriteBack(html, htmlWithMeta, published.id, options);
+    const writeResult = await applyWriteBack(html, htmlToPublish, published.id, options);
     return {
       space: published,
       revisionId,

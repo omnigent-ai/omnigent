@@ -93,31 +93,6 @@ export function readHtmlSpaceId(html: string): string | null {
   return null;
 }
 
-function skipNestedTemplate(html: string, lower: string, startAfterOpen: number): number {
-  let depth = 1;
-  let cursor = startAfterOpen;
-  while (cursor < html.length && depth > 0) {
-    const next = html.indexOf("<", cursor);
-    if (next === -1) return html.length;
-    if (html.startsWith("<!--", next)) {
-      const end = html.indexOf("-->", next + 4);
-      cursor = end === -1 ? html.length : end + 3;
-      continue;
-    }
-    const end = findTagClose(html, next);
-    if (end === -1) return html.length;
-    const raw = lower.slice(next, end + 1);
-    if (/^<\s*\/\s*template(?:\s|>|$)/.test(raw)) {
-      depth -= 1;
-    } else if (/^<\s*template(?:\s|\/|>)/.test(raw)) {
-      // In HTML `<template/>` still opens a template element; only `</template>` closes it.
-      depth += 1;
-    }
-    cursor = end + 1;
-  }
-  return cursor;
-}
-
 function findClosingTagEnd(html: string, lower: string, tagName: string, from: number): number {
   const token = `</${tagName}`;
   let searchFrom = from;
@@ -135,7 +110,7 @@ function findClosingTagEnd(html: string, lower: string, tagName: string, from: n
 }
 
 // Walks raw HTML outside comments, RCDATA/raw-text blocks, and inert <template> subtrees so tag
-// edits never alter user text inside <textarea>, <title>, <script>, or <template>.
+// edits never alter user text inside <textarea>, <title>, <script>, or nested <template> blocks.
 function findRawHtmlTagRanges(
   html: string,
   matchTag: (tagName: string, rawTag: string) => boolean,
@@ -143,6 +118,7 @@ function findRawHtmlTagRanges(
   const ranges: { start: number; end: number; tagName: string }[] = [];
   const lower = html.toLowerCase();
   let index = 0;
+  let templateDepth = 0;
   while (index < html.length) {
     const open = html.indexOf("<", index);
     if (open === -1) break;
@@ -154,15 +130,25 @@ function findRawHtmlTagRanges(
     const end = findTagClose(html, open);
     if (end === -1) break;
     const rawTag = html.slice(open, end + 1);
+    const closeMatch = /^<\s*\/\s*([a-zA-Z][a-zA-Z0-9-]*)\b/.exec(rawTag);
+    if (closeMatch) {
+      if (closeMatch[1].toLowerCase() === "template" && templateDepth > 0) {
+        templateDepth -= 1;
+      }
+      index = end + 1;
+      continue;
+    }
     const nameMatch = /^<\s*([a-zA-Z][a-zA-Z0-9-]*)\b/.exec(rawTag);
     if (nameMatch) {
       const tagName = nameMatch[1].toLowerCase();
-      if (matchTag(tagName, rawTag)) {
+      if (templateDepth === 0 && matchTag(tagName, rawTag)) {
         ranges.push({ start: open, end: end + 1, tagName });
       }
       if (tagName === "plaintext") break;
       if (tagName === "template") {
-        index = skipNestedTemplate(html, lower, end + 1);
+        // In HTML `<template/>` still opens a template element; only `</template>` closes it.
+        templateDepth += 1;
+        index = end + 1;
         continue;
       }
       if (HTML_OPAQUE_CONTAINERS.has(tagName)) {
