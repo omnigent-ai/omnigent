@@ -393,6 +393,19 @@ function parseArcaStatus(stdout) {
   };
 }
 
+function signalProcessGroup(child, signal, kill = process.kill) {
+  try {
+    if (typeof child.pid === "number") kill(-child.pid, signal);
+    else child.kill(signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      return;
+    }
+  }
+}
+
 /**
  * Run a headless Arca command and capture both output streams.
  * @param {string} arcaPath
@@ -425,18 +438,7 @@ function runArca(arcaPath, args, options) {
     let exitGraceTimer;
     let killTimer;
     let timedOut = false;
-    const killTree = (signal) => {
-      try {
-        if (typeof child.pid === "number") process.kill(-child.pid, signal);
-        else child.kill(signal);
-      } catch {
-        try {
-          child.kill(signal);
-        } catch {
-          // Already gone.
-        }
-      }
-    };
+    const killTree = (signal) => signalProcessGroup(child, signal);
     const onStdout = (chunk) => {
       if (stdoutBytes >= (options.maxOutputBytes ?? Infinity)) return;
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -663,6 +665,8 @@ async function runArcaExtend(mode, deps = {}) {
  *   timeoutMs?: number,
  *   resolveArcaPath?: () => string | null,
  *   spawn?: typeof spawn,
+ *   kill?: typeof process.kill,
+ *   killGraceMs?: number,
  *   onOutput?: (text: string) => void,
  *   onIdentityUnavailable?: (reason: string) => void,
  * }} [deps]
@@ -703,7 +707,8 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
       cancel: () => {},
     };
   }
-  const spawnFn = deps.spawn || spawn;
+  const spawnFn = (executable, parameters, options) =>
+    (deps.spawn || spawn)(executable, parameters, { ...options, detached: true });
   let child;
   try {
     child = spawnFn(arcaPath, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -717,8 +722,17 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
   let stdout = "";
   let stderr = "";
   let settle;
+  let settled = false;
+  const terminate = () => {
+    signalProcessGroup(child, "SIGTERM", deps.kill);
+    const killTimer = setTimeout(() => {
+      signalProcessGroup(child, "SIGKILL", deps.kill);
+    }, deps.killGraceMs ?? 5000);
+    killTimer.unref?.();
+  };
   const promise = new Promise((resolve) => {
     const timer = setTimeout(() => {
+      if (settled) return;
       settle(
         login
           ? {
@@ -729,14 +743,11 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
             }
           : describeConnectFailure({ code: null, stdout: "", stderr: "", timedOut: true }),
       );
-      try {
-        child.kill();
-      } catch {
-        // Already gone.
-      }
+      terminate();
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
     child.stdout?.on("data", (chunk) => {
+      if (settled) return;
       const text = String(chunk);
       if (!login) {
         stdout = (stdout + text).slice(-8000);
@@ -744,6 +755,7 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
       }
     });
     child.stderr?.on("data", (chunk) => {
+      if (settled) return;
       const text = String(chunk);
       // Login output can contain an OAuth ticket; keep it out of every renderer.
       if (!login) {
@@ -751,7 +763,6 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
         onOutput(text);
       }
     });
-    let settled = false;
     settle = (result) => {
       if (settled) return;
       settled = true;
@@ -762,6 +773,7 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
       settle({ ok: false, error: `Couldn't run arca: ${error.message}` });
     });
     child.on("exit", (code) => {
+      if (settled) return;
       if (code === 0) {
         // `omni host --background` reuses a healthy daemon and says so — the
         // caller can then skip waiting for a host that was online all along.
@@ -805,16 +817,13 @@ function startArcaCommand(serverUrl, deps = {}, login = false) {
     command: `arca ${args.join(" ")}`,
     promise,
     cancel: () => {
+      if (settled) return;
       settle({
         ok: false,
         canceled: true,
         error: login ? "Arca sign-in was canceled." : "Connecting to Arca was canceled.",
       });
-      try {
-        child.kill();
-      } catch {
-        // Already gone.
-      }
+      terminate();
     },
   };
 }

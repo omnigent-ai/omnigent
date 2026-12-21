@@ -1,12 +1,16 @@
 """Tests for canonical system-instruction composition."""
 
+import asyncio
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
 from omnigent.entities import ConversationItem, FunctionCallOutputData, MessageData
+from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.runner.subagent_work import (
     _format_subagent_wake_notice,
 )
@@ -20,10 +24,12 @@ from omnigent.runtime.prompt import (
     build_instructions,
     build_instructions_nullable,
     build_native_startup_instructions,
+    compose_delivered_instructions,
     history_to_input_items,
     raw_author_instructions,
 )
 from omnigent.spec import AgentSpec
+from omnigent.spec.types import SkillSpec
 from tests._image_fixtures import _TINY_PNG_BASE64
 
 _DEFAULT_FRAMEWORK_INSTRUCTIONS = (
@@ -281,6 +287,167 @@ def test_framework_only_instructions_use_shared_composer() -> None:
     assert append_framework_instructions(None, ("Rename session",)) == "Rename session"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_boot", "boot", "previous_host", "host", "prior_turns", "corrupt", "expected"),
+    [
+        (None, "boot-now", None, "host-now", False, False, None),
+        (None, "boot-now", None, "host-now", True, False, "unknown"),
+        ("boot-now", "boot-now", "host-now", "host-now", True, False, None),
+        ("boot-before", "boot-now", "host-now", "host-now", True, False, "restarted"),
+        ("boot-before", "boot-now", "host-before", "host-now", True, False, "changed"),
+        ("boot-before", None, "host-now", "host-now", True, False, None),
+        ("boot-now", "boot-now", "host-now", "host-now", True, True, "unknown"),
+    ],
+    ids=[
+        "baseline",
+        "missing-history",
+        "same-boot",
+        "reboot",
+        "host-move",
+        "unknown-current-boot",
+        "corrupt-history",
+    ],
+)
+async def test_runner_host_notice_grid(
+    tmp_path: Path,
+    previous_boot: str | None,
+    boot: str | None,
+    previous_host: str | None,
+    host: str | None,
+    prior_turns: bool,
+    corrupt: bool,
+    expected: str | None,
+) -> None:
+    from omnigent.runtime.host_restart import (
+        HOST_CHANGED_NOTICE,
+        HOST_RESTARTED_NOTICE,
+        HOST_UNKNOWN_NOTICE,
+        HostRestartNotices,
+    )
+
+    if previous_boot is not None or previous_host is not None:
+        previous = HostRestartNotices(tmp_path, host_id=previous_host, boot_id=previous_boot)
+        await previous.initialized(
+            "example-session", harness="open-responses", has_prior_turns=False
+        )
+    if corrupt:
+        next(tmp_path.glob("*.json")).write_text("{broken", encoding="utf-8")
+    notices = HostRestartNotices(tmp_path, host_id=host, boot_id=boot)
+    await notices.initialized(
+        "example-session", harness="open-responses", has_prior_turns=prior_turns
+    )
+    notice = {
+        "restarted": HOST_RESTARTED_NOTICE,
+        "changed": HOST_CHANGED_NOTICE,
+        "unknown": HOST_UNKNOWN_NOTICE,
+    }.get(expected)
+    body = {"instructions": "Agent prompt\n\nRequest prompt", "content": "Continue"}
+    assert (await notices.apply("example-session", "open-responses", body))[0]["instructions"] == (
+        append_framework_instructions(body["instructions"], (notice,) if notice else ())
+    )
+    assert json.loads(next(tmp_path.glob("*.json")).read_text()) == {
+        "boot_id": boot,
+        **({"host_id": host} if host else {}),
+        **({"pending": expected} if expected else {}),
+    }
+
+
+@pytest.mark.asyncio
+async def test_runner_host_notice_survives_restart_until_accepted(tmp_path: Path) -> None:
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.runtime.host_restart import HOST_RESTARTED_NOTICE, HostRestartNotices
+
+    previous = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-before")
+    await previous.initialized("example-session", harness="claude-native", has_prior_turns=False)
+    rebooted = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await rebooted.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    body = {"content": [{"type": "message", "role": "user", "content": "Continue"}]}
+    for harness in ("claude-sdk", "claude-native"):
+        delivered, carried_notice = await notices.apply("example-session", harness, body)
+        assert framework_notices(delivered["content"][0]["content"]) == [HOST_RESTARTED_NOTICE]
+    assert body["content"][0]["content"] == "Continue"
+    assert await notices.apply("example-session", "codex-native", body) == (body, None)
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.created"},
+        carried_notice=carried_notice,
+    )
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.failed", "error": {"undelivered": True}},
+        carried_notice=carried_notice,
+    )
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=False)
+    assert notices.instructions("example-session") == (HOST_RESTARTED_NOTICE,)
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.completed", "response": {"status": "completed"}},
+        carried_notice=carried_notice,
+    )
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
+    notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    assert notices.instructions("example-session") == ()
+    assert await notices.apply("example-session", "claude-native", body) == (body, None)
+    await notices.forget("example-session")
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    assert notices.instructions("example-session") == ()
+
+
+@pytest.mark.asyncio
+async def test_restart_notice_excludes_copilot(tmp_path: Path) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    notices = HostRestartNotices(tmp_path, host_id=None, boot_id="boot-now")
+    await notices.initialized("example-session", harness="copilot", has_prior_turns=True)
+    body = {"instructions": "Agent prompt", "content": "Continue"}
+    assert notices.instructions("example-session") == ()
+    assert await notices.apply("example-session", "copilot", body) == (body, None)
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "mkfifo") or not hasattr(os, "O_NOFOLLOW"), reason="POSIX opens"
+)
+@pytest.mark.timeout(5, method="thread")
+async def test_host_markers_refuse_symlinks_and_fifos(tmp_path: Path) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    target = tmp_path / "target.json"
+    original = '{"boot_id":"boot-before"}'
+    target.write_text(original)
+    for kind in ("symlink", "fifo"):
+        directory = tmp_path / kind
+        seed = HostRestartNotices(directory, host_id=None, boot_id="boot-before")
+        await seed.initialized("example-session", harness="claude-sdk", has_prior_turns=False)
+        marker = next(directory.glob("*.json"))
+        marker.unlink()
+        marker.symlink_to(target) if kind == "symlink" else os.mkfifo(marker)
+        notices = HostRestartNotices(directory, host_id=None, boot_id="boot-now")
+        await asyncio.wait_for(
+            notices.initialized("example-session", harness="claude-sdk", has_prior_turns=False), 1
+        )
+        assert notices.instructions("example-session") == ()
+        assert not marker.is_symlink() and marker.is_file()
+        assert target.read_text() == original
+
+
+def test_macos_boot_time_parser() -> None:
+    from omnigent.runtime.host_restart import _parse_macos_boot_id
+
+    assert _parse_macos_boot_id("{ sec = 000123, usec = 45 } date\n") == "123:000045"
+    assert _parse_macos_boot_id("unavailable") is None
+    assert _parse_macos_boot_id("{ sec = 123, usec = 1000000 }") is None
+
+
 def test_build_instructions_nullable_unauthored_never_fabricates_fallback() -> None:
     """No author text → the always-on framework guidance alone, never the
     fabricated fallback (and never ``None``, since workspace-image
@@ -408,17 +575,20 @@ def test_embedded_browser_guidance_names_registered_tools() -> None:
         assert name in EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
 
 
-def test_subagent_wake_notice_shape_matches_runner_notice() -> None:
+@pytest.mark.parametrize("pending", [None, 1, 2], ids=["count-free", "singular", "plural"])
+def test_subagent_wake_notice_shape_matches_runner_notice(pending: int | None) -> None:
     """
     The announced shape must track the notice the runner actually posts.
     """
-    expected = (
-        SUBAGENT_WAKE_NOTICE_SHAPE.replace("<agent>/<title>", "researcher/auth")
-        .replace("<status>", "completed")
-        .replace("<N>", "2")
+    expected = SUBAGENT_WAKE_NOTICE_SHAPE.replace("<agent>/<title>", "researcher/auth").replace(
+        "<status>", "completed"
     )
+    # Production uses no count; retain full-shape coverage for counted compatibility notices.
+    if pending is not None:
+        noun = "result" if pending == 1 else "results"
+        expected = expected.replace("— results waiting", f"— {pending} {noun} waiting")
     notice = _format_subagent_wake_notice(
-        agent="researcher", title="auth", status="completed", pending=2
+        agent="researcher", title="auth", status="completed", pending=pending
     )
     assert notice == expected
 
@@ -469,3 +639,89 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
     assert SUBAGENT_WAKE_NOTICE_INSTRUCTION not in result
     assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
+
+
+@pytest.mark.parametrize(
+    ("harness", "delivery", "text"),
+    [
+        (
+            "openai-agents",
+            InstructionDelivery.COMPOSED_PER_TURN,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+        (
+            "claude-sdk",
+            InstructionDelivery.COMPOSED_SESSION_SNAPSHOT,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+        (
+            "cursor",
+            InstructionDelivery.FIRST_USER_PREFIX,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+        (
+            "claude-native",
+            InstructionDelivery.AGENT_STARTUP_ADDITIVE,
+            f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}",
+        ),
+        ("cursor-native", InstructionDelivery.NOT_DELIVERED, None),
+        # An in-process harness that declares no mode is still handed the instructions.
+        (
+            "agents_sdk",
+            InstructionDelivery.UNKNOWN,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+    ],
+)
+def test_delivered_instructions_follow_the_harness_delivery_mode(
+    harness: str | None, delivery: InstructionDelivery, text: str | None
+) -> None:
+    delivered = compose_delivered_instructions(_spec("Agent prompt"), harness)
+
+    assert (delivered.delivery, delivered.text, delivered.skill_listing) == (delivery, text, None)
+
+
+def test_delivered_instructions_are_absent_for_an_undeclared_native_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal harness with no declared channel is not assumed to receive any."""
+    monkeypatch.setattr(
+        "omnigent.runtime.prompt.is_native_harness", lambda harness: harness == "new-native"
+    )
+
+    delivered = compose_delivered_instructions(_spec("Agent prompt"), "new-native")
+
+    assert (delivered.delivery, delivered.text) == (InstructionDelivery.UNKNOWN, None)
+
+
+def test_delivered_instructions_gate_the_fallback_line_per_harness() -> None:
+    """A gated harness gets nothing fabricated; the others get the fallback seed."""
+    spec = _spec(None)
+
+    assert compose_delivered_instructions(spec, "opencode-native").text == (
+        _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    )
+    assert compose_delivered_instructions(spec, "hermes").text == _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    assert compose_delivered_instructions(spec, "openai-agents").text == (
+        f"You are a helpful assistant.\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
+    )
+
+
+def test_delivered_instructions_report_the_skill_listing_only_when_injected() -> None:
+    spec = _spec("Agent prompt")
+    spec.skills = [SkillSpec(name="triage", description="Sort issues.", content="body")]
+    load_skill = [{"type": "function", "function": {"name": "load_skill"}}]
+    listing = "Available skills (use the load_skill tool to load one):\n- triage: Sort issues."
+
+    # The runner composes without tool schemas, so the prompt names no skills.
+    assert compose_delivered_instructions(spec, "openai-agents").skill_listing is None
+    injected = compose_delivered_instructions(
+        spec, "openai-agents", per_request_instructions="Request prompt", tool_schemas=load_skill
+    )
+    assert injected.skill_listing == listing
+    assert injected.text == (
+        f"Agent prompt\n\nRequest prompt\n\n{listing}\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
+    )
+    # A startup channel carries no listing whatever the turn's tools.
+    startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
+    assert startup.skill_listing is None

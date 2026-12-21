@@ -39,9 +39,13 @@ export function visitsEqual(left: Visit, right: Visit): boolean {
   return (
     left.tabId === right.tabId &&
     samePlace(left.place, right.place) &&
+    // A link names the list either way; only the visit says whether it was asked for.
+    chosenList(left.place) === chosenList(right.place) &&
     entriesEqual(left.entry, right.entry)
   );
 }
+
+const chosenList = (place: WorkspacePlace) => place.kind === "pulls" && place.chosen === true;
 
 /**
  * Append `visit` after the cursor, dropping Forward. Recording the visit the
@@ -70,6 +74,19 @@ export function replaceCurrent(
 ): WorkspaceHistoryState {
   const current = currentVisit(state);
   if (!current || current.tabId !== visit.tabId) return recordStep(state, visit, limit);
+  if (visitsEqual(current, visit)) return state;
+  const visits = state.visits.slice();
+  visits[state.cursor] = visit;
+  return collapseRepeats({ visits, cursor: state.cursor });
+}
+
+/**
+ * Put `visit` at the cursor in place of whatever tab's visit is there, keeping Back and Forward:
+ * a move between tabs shown together (a split's shells) that isn't a step of its own.
+ */
+export function swapCurrent(state: WorkspaceHistoryState, visit: Visit): WorkspaceHistoryState {
+  const current = currentVisit(state);
+  if (!current) return historyStartingAt(visit);
   if (visitsEqual(current, visit)) return state;
   const visits = state.visits.slice();
   visits[state.cursor] = visit;
@@ -303,6 +320,10 @@ export class WorkspaceHistory {
 
   replaceCurrent(visit: Visit): void {
     this.current = replaceCurrent(this.current, visit);
+  }
+
+  swapCurrent(visit: Visit): void {
+    this.current = swapCurrent(this.current, visit);
   }
 
   replaceNewTab(oldTabId: TabId, visit: Visit): void {

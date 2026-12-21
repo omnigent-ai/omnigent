@@ -12,7 +12,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_external_conversation_items,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.subagent_activity import record_subagent_activity
+from omnigent.server.subagent_activity import (
+    claude_subagent_completion_markers,
+    record_subagent_activity,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -85,6 +88,87 @@ async def test_side_chat_child_records_no_lifecycle_notices(
 
 def _message(text: str) -> dict[str, Any]:
     return {"role": "user", "is_meta": True, "content": [{"type": "input_text", "text": text}]}
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("", []),
+        ("<task-notification>" * 10, []),
+        (
+            "prefix</task-notification><task-notification>\n"
+            "<task-id> agent-1 </task-id>\n<status>completed</status>\n"
+            "</task-notification>suffix",
+            [("agent-1", {"kind": "task", "status": "completed"})],
+        ),
+        (
+            "<task-notification><task-id>agent-1</task-id><status>completed</status>"
+            "</task-notification><task-notification>"
+            "<tool-use-id>tool-1</tool-use-id><status>killed</status>"
+            "</task-notification><task-notification>unfinished",
+            [
+                ("agent-1", {"kind": "task", "status": "completed"}),
+                ("tool-1", {"kind": "call", "status": "cancelled"}),
+            ],
+        ),
+        (
+            "<task-notification><task-id>agent-1</task-id><status>failed</status>"
+            "<task-notification><tool-use-id>tool-1</tool-use-id>"
+            "</task-notification><task-id>outside</task-id></task-notification>",
+            [
+                ("agent-1", {"kind": "task", "status": "failed"}),
+                ("tool-1", {"kind": "call", "status": "failed"}),
+            ],
+        ),
+        (
+            "<task-notification></task-notification><task-notification>"
+            "<task-id>agent-1</task-id><status>running</status></task-notification>",
+            [],
+        ),
+        (
+            "<task-notification><task-id>agent-1</task-id><status>completed</status>"
+            "</task-notification><task-notification>"
+            "<task-id>agent-1</task-id><status>failed</status></task-notification>",
+            [("agent-1", {"kind": "task", "status": "failed"})],
+        ),
+        (
+            "<task-notification extra><task-id>agent-1</task-id>"
+            "<status>completed</status></task-notification>",
+            [],
+        ),
+    ],
+    ids=["empty", "unclosed", "multiline", "adjacent", "nested", "nonterminal", "repeat", "exact"],
+)
+def test_claude_completion_notification_envelopes(
+    text: str, expected: list[tuple[str, dict[str, str]]]
+) -> None:
+    item = NewConversationItem(
+        type="message", response_id="turn", data=MessageData(**_message(text))
+    )
+    markers = claude_subagent_completion_markers(item)
+    assert [(marker.data.resource_id, marker.data.resource) for marker in markers] == expected
+
+
+@pytest.mark.parametrize("opening_count", [100, 4000])
+def test_unclosed_task_notifications_use_one_delimiter_search(
+    opening_count: int,
+) -> None:
+    searches: list[tuple[str, int]] = []
+
+    class CountedText(str):
+        def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+            searches.append((sub, start))
+            return super().find(sub, start, len(self) if end is None else end)
+
+    text = CountedText("<task-notification>" * opening_count)
+    item = NewConversationItem(
+        type="message", response_id="turn", data=MessageData(**_message(text))
+    )
+    assert claude_subagent_completion_markers(item) == []
+    assert searches == [
+        ("<task-notification>", 0),
+        ("</task-notification>", len("<task-notification>")),
+    ]
 
 
 @pytest.mark.parametrize(

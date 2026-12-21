@@ -1,4 +1,4 @@
-// Show Pane Toolbar: the keyboard moves into a pane's toolbar, its strip row or the chat pane's
+// Show pane toolbar: the keyboard moves into a pane's toolbar, its strip row or the chat pane's
 // header actions, where the arrows move between its buttons and Escape gives it back to the pane.
 
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -27,7 +27,7 @@ export function focusPaneToolbar(root: ParentNode | null, paneKey: string): bool
   return true;
 }
 
-/** ⌘K's Show Pane Toolbar on `paneKey`: its first button, or where its actions are instead. */
+/** ⌘K's Show pane toolbar on `paneKey`: its first button, or where its actions are instead. */
 export function showPaneToolbar(root: ParentNode | null, paneKey: string): void {
   if (!focusPaneToolbar(root, paneKey)) showToast(PANE_TOOLBAR_HIDDEN_MESSAGE);
 }
