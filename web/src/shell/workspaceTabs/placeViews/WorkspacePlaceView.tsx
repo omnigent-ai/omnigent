@@ -14,7 +14,7 @@ import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
-import { LEVEL_EDIT } from "@/lib/permissionsApi";
+import { isEditorLevel } from "@/lib/permissionsApi";
 import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
 import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useFilesTreePageCommands } from "@/shell/fileTree/useFilesTreePageCommands";
@@ -448,7 +448,7 @@ function ChangesPlaceView({
   const linePosition = usePosition(place.line);
   const revealPosition = position ?? linePosition;
   // As the file viewer decides: no level, in single-user mode, edits.
-  const canEditFiles = files.permissionLevel == null || files.permissionLevel >= LEVEL_EDIT;
+  const canEditFiles = isEditorLevel(files.permissionLevel ?? null);
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="workspace-changes-place">
       <Suspense fallback={null}>

@@ -81,8 +81,12 @@ and a changed file is flagged.
 
 The Changes tab is the same on every entry. Its toolbar holds the find button
 (with `pull_requests_v2` on there's none, and Ctrl/Cmd+F opens find, as in a
-session's diff review), the thread navigation buttons, the filter button when the file list is hidden,
-and the progress row. With `pull_requests_v2` on and the review under 440 px wide,
+session's diff review), the **Previous change** and **Next change** arrows, the thread
+navigation buttons, the filter button when the file list is hidden, and the progress row.
+In any diff review, `n` and `p` step to the next or previous change across files,
+starting from the change on screen and wrapping at either end, and `Shift+N` and
+`Shift+P` step by changed file. ⌘K lists all four; text fields, menus, dialogs and the
+file tree keep the letter keys. With `pull_requests_v2` on and the review under 440 px wide,
 the filter button and the view toggles move into **Diff options** (the sliders
 button), which lists the filters first and lights up while one of its filters,
 toggles or line wrapping is on; ⌘K's **Filter changed files** opens it. Its filters include

@@ -76,7 +76,8 @@ answer, how a pending review is finished or discarded, and the commit history.
   row's menu offers the same **Open <sub-agent>**.
 - `changes-toolbar`: At 440 px and wider, the Changes tab's toolbar leads with its filters: the filter
   menu, the test-file toggle and **Collapse all files**, then a divider and the
-  counts, so the buttons keep their place as the counts change. **Diff options** (the
+  counts, so the buttons keep their place as the counts change. The **Previous change**
+  and **Next change** arrows, **Diff options** (the
   sliders button), find, the conversation arrows and the tree toggle stay at the
   right. There, **Diff options** opens a panel with segmented controls for **Diff layout**
   and **Sort changed files** and a **Wrap long lines** switch; the Diffs review adds a

@@ -1,3 +1,4 @@
+// Where the Diffs review's change and file steps go, from the reader's place.
 import { parsePatchFiles } from "@pierre/diffs";
 import { describe, expect, it } from "vitest";
 import {
@@ -134,12 +135,9 @@ describe("adjacentChangeStop", () => {
     expect(previous({ path: "c.ts" })).toEqual({ stop: stops[2], wrapped: false });
   });
 
-  it("wraps past either end and says so", () => {
+  it("wraps past either end and says so, and starts at an end without a known place", () => {
     expect(next({ path: "c.ts", line: 4 })).toEqual({ stop: stops[0], wrapped: true });
     expect(previous({ path: "a.ts", line: 3 })).toEqual({ stop: stops[3], wrapped: true });
-  });
-
-  it("starts from the first or last stop without a known place", () => {
     expect(next(undefined)).toEqual({ stop: stops[0], wrapped: false });
     expect(previous({ path: "gone.ts", line: 2 })).toEqual({ stop: stops[3], wrapped: false });
     expect(adjacentChangeStop([], undefined, 1, order)).toBeUndefined();
@@ -149,13 +147,10 @@ describe("adjacentChangeStop", () => {
 describe("adjacentFile", () => {
   const paths = ["a.ts", "b.ts", "c.ts"];
 
-  it("steps to the next or previous file, wrapping", () => {
+  it("steps to the next or previous file, wrapping, from an end without a current file", () => {
     expect(adjacentFile(paths, "a.ts", 1)).toBe("b.ts");
     expect(adjacentFile(paths, "a.ts", -1)).toBe("c.ts");
     expect(adjacentFile(paths, "c.ts", 1)).toBe("a.ts");
-  });
-
-  it("starts at an end without a current file", () => {
     expect(adjacentFile(paths, null, 1)).toBe("a.ts");
     expect(adjacentFile(paths, "gone.ts", -1)).toBe("c.ts");
     expect(adjacentFile([], "a.ts", 1)).toBeUndefined();

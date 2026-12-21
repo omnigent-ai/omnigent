@@ -1937,8 +1937,8 @@ export function DiffReview<A = undefined>({
     const button = titleCopyButtons.current.get(path);
     return !!button?.isConnected && isShown(button);
   }, []);
-  // Next and previous change. A step starts from the last stop stepped to while it's still on
-  // screen, else from the reader's place at the view's top.
+  // Next and previous change. A step starts from the last stop stepped to while it's on screen or
+  // still being scrolled to, else from the reader's place at the view's top.
   const headerOnlyPaths = useMemo(() => {
     const paths = new Set(shownRich);
     for (const item of items) if (item.collapsed) paths.add(pathFromReviewItemId(item.id));
@@ -1949,6 +1949,22 @@ export function DiffReview<A = undefined>({
     [listedFiles, contents, headerOnlyPaths],
   );
   const changeCursor = useRef<ChangeStop | null>(null);
+  // The stop a step is still scrolling to, until it lands or the reader scrolls or clicks.
+  const stepInFlight = useRef<ChangeStop | null>(null);
+  useEffect(() => {
+    if (!shell) return;
+    const readerTookOver = () => {
+      stepInFlight.current = null;
+    };
+    const events = ["wheel", "touchstart", "pointerdown"] as const;
+    for (const event of events) {
+      shell.addEventListener(event, readerTookOver, { passive: true, capture: true });
+    }
+    return () => {
+      for (const event of events)
+        shell.removeEventListener(event, readerTookOver, { capture: true });
+    };
+  }, [shell]);
   const [stepAnnouncement, setStepAnnouncement] = useState("");
   const stopOnScreen = useCallback((stop: ChangeStop) => {
     const instance = viewer.current?.getInstance();
@@ -1956,21 +1972,34 @@ export function DiffReview<A = undefined>({
     const id = reviewItemId(stop.path);
     const element = instance?.getRenderedItems().find((rendered) => rendered.id === id)?.element;
     if (!container || !element) return false;
-    const root = element.shadowRoot;
-    const target =
-      stop.line !== undefined && stop.side
-        ? root
-          ? sideRow(root, stop.line, stop.side)
-          : undefined
-        : element;
-    if (!target) return false;
     const view = container.getBoundingClientRect();
-    const bounds = target.getBoundingClientRect();
+    // A file's stop is its header, at the file's top: once read past, the reader has moved on.
+    if (stop.line === undefined || !stop.side) {
+      const top = element.getBoundingClientRect().top;
+      return top >= view.top - 1 && top < view.bottom;
+    }
+    const root = element.shadowRoot;
+    const row = root ? sideRow(root, stop.line, stop.side) : undefined;
+    if (!row) return false;
+    const bounds = row.getBoundingClientRect();
     return bounds.bottom > view.top && bounds.top < view.bottom;
   }, []);
-  const readerPosition = useCallback((): ReviewPosition | undefined => {
+  // Steps to `stop`; the returned callback says the scroll to it has landed.
+  const startStep = useCallback((stop: ChangeStop) => {
+    changeCursor.current = stop;
+    stepInFlight.current = stop;
+    return () => {
+      if (stepInFlight.current === stop) stepInFlight.current = null;
+    };
+  }, []);
+  /** The stop last stepped to, while it's still the reader's place. */
+  const currentStop = useCallback((): ChangeStop | null => {
     const cursor = changeCursor.current;
-    if (cursor && stopOnScreen(cursor)) return { path: cursor.path, line: cursor.currentLine };
+    return cursor && (stepInFlight.current === cursor || stopOnScreen(cursor)) ? cursor : null;
+  }, [stopOnScreen]);
+  const readerPosition = useCallback((): ReviewPosition | undefined => {
+    const cursor = currentStop();
+    if (cursor) return { path: cursor.path, line: cursor.currentLine };
     const instance = viewer.current?.getInstance();
     const container = instance?.getContainerElement();
     if (!instance || !container) return undefined;
@@ -1979,15 +2008,16 @@ export function DiffReview<A = undefined>({
       instance.getRenderedItems(),
     );
     return anchor && { path: anchor.path, line: anchor.line };
-  }, [stopOnScreen]);
+  }, [currentStop]);
   const showStop = useCallback(
     (stop: ChangeStop) => {
       const previous = changeCursor.current;
-      changeCursor.current = stop;
+      const landed = startStep(stop);
       const { line, side } = stop;
       if (line === undefined || !side) {
         scrollToFile(stop.path);
         flashFileWhenRendered(stop.path);
+        afterLayout(landed);
         return;
       }
       const id = reviewItemId(stop.path);
@@ -2004,12 +2034,14 @@ export function DiffReview<A = undefined>({
             align: "center",
             behavior: "instant",
           });
+          // The row is on screen only once CodeView has laid out the scroll.
+          afterLayout(landed);
           if (previous?.path !== stop.path) flashFileWhenRendered(stop.path);
         },
         startPlacement(),
       );
     },
-    [scrollToFile, flashFileWhenRendered, revealLineThen, startPlacement],
+    [startStep, scrollToFile, flashFileWhenRendered, revealLineThen, startPlacement],
   );
   const stepChange = useCallback(
     (direction: 1 | -1) => {
@@ -2034,10 +2066,8 @@ export function DiffReview<A = undefined>({
   // line in it, else its first change.
   const editLineFor = useCallback(
     (path: string): number | undefined => {
-      const cursor = changeCursor.current;
-      if (cursor?.path === path && cursor.line !== undefined && stopOnScreen(cursor)) {
-        return cursor.currentLine;
-      }
+      const cursor = currentStop();
+      if (cursor?.path === path && cursor.line !== undefined) return cursor.currentLine;
       const fileStops = changeStops.filter((stop) => stop.path === path && stop.line !== undefined);
       const shown = fileStops.find(stopOnScreen);
       if (shown) return shown.currentLine;
@@ -2045,14 +2075,17 @@ export function DiffReview<A = undefined>({
       if (position?.path === path && position.line !== undefined) return position.line;
       return fileStops[0]?.currentLine;
     },
-    [changeStops, readerPosition, stopOnScreen],
+    [changeStops, currentStop, readerPosition, stopOnScreen],
   );
+  // Read through refs so file headers don't re-render as contents load or files fold.
   const latestEditFile = useRef(editFile);
   latestEditFile.current = editFile;
+  const latestEditLineFor = useRef(editLineFor);
+  latestEditLineFor.current = editLineFor;
   const canEditFile = editFile?.canEdit;
   const openEditor = useCallback(
-    (path: string) => latestEditFile.current?.open(path, editLineFor(path)),
-    [editLineFor],
+    (path: string) => latestEditFile.current?.open(path, latestEditLineFor.current(path)),
+    [],
   );
 
   const renderHeaderExtras = source?.renderHeaderExtras;
@@ -2237,16 +2270,15 @@ export function DiffReview<A = undefined>({
   );
   const stepFile = useCallback(
     (direction: 1 | -1) => {
-      const cursor = changeCursor.current;
-      const from = cursor && stopOnScreen(cursor) ? cursor.path : currentFile?.path;
+      const from = currentStop()?.path ?? currentFile?.path;
       const paths = listedFiles.map((file) => file.path);
       const path = adjacentFile(paths, from, direction);
       if (!path) return;
-      changeCursor.current = { path, currentLine: 0 };
+      afterLayout(startStep({ path, currentLine: 0 }));
       navigateToFile(path);
       setStepAnnouncement(`File ${paths.indexOf(path) + 1} of ${paths.length}: ${path}`);
     },
-    [currentFile, listedFiles, navigateToFile, stopOnScreen],
+    [currentFile, currentStop, listedFiles, navigateToFile, startStep],
   );
   const onReviewKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing || listedFiles.length === 0) return;

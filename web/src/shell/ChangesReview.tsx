@@ -106,6 +106,11 @@ import {
 
 const REVIEW_METADATA_KEYS = [BRANCH_COMMITS_KEY, REPOSITORY_REFS_KEY] as const;
 /** A commit's review toolbar: how its diff shows, with nothing about the session's comparison. */
+// Nothing is left to edit of a deleted file, and a binary one has no text.
+function isEditableChangedFile(file: DiffReviewFile): boolean {
+  return file.change !== "deleted" && !file.isBinary;
+}
+
 function renderCommitToolbar(toolbar: DiffReviewToolbarProps) {
   return <DiffReviewToolbar {...toolbar} />;
 }
@@ -762,7 +767,7 @@ function ChangesReviewAt({
   const editFile = useMemo(
     (): DiffReviewEditFile | undefined =>
       workingCopyHead && onEditFile
-        ? { canEdit: (file) => file.change !== "deleted" && !file.isBinary, open: onEditFile }
+        ? { canEdit: isEditableChangedFile, open: onEditFile }
         : undefined,
     [workingCopyHead, onEditFile],
   );

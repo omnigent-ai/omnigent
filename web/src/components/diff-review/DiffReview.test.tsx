@@ -1790,6 +1790,7 @@ describe("stepping through changes and files", () => {
   });
 
   it("steps from the toolbar's buttons and ⌘K, as the keys do", async () => {
+    everythingOnScreen();
     render(<DiffReview {...twoChangedFiles()} />);
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "Next change" }));
@@ -1798,10 +1799,40 @@ describe("stepping through changes and files", () => {
     fireEvent.click(screen.getByRole("button", { name: "Previous change" }));
     await settle();
     expect(stepped().at(-1)).toBe(`${SECOND}:1:deletions:center`);
+    expect(status()).toBe(`Back to the last change. Change 3 of 3: ${SECOND}, line 1`);
     expect(screen.getByRole("button", { name: "Next change" })).toHaveAttribute(
       "aria-keyshortcuts",
       "N",
     );
+
+    const command = (label: string) =>
+      toolbarCommandGroups()
+        .flatMap((group) => group.commands)
+        .find((candidate) => candidate.label === label)!;
+    act(() => command("Next change").run());
+    await settle();
+    expect(status()).toBe(`Back to the first change. Change 1 of 3: ${FIRST}, line 10`);
+    act(() => command("Previous change").run());
+    await settle();
+    expect(status()).toBe(`Back to the last change. Change 3 of 3: ${SECOND}, line 1`);
+  });
+
+  it("goes on from a step still scrolling into view when the key is pressed again", async () => {
+    render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    // Nothing is laid out on screen, so only the step in flight says where the reader is.
+    press("n");
+    press("n");
+    expect(status()).toBe(`Change 2 of 3: ${FIRST}, line 200`);
+    await settle();
+    expect(stepped().at(-1)).toBe(`${FIRST}:200:deletions:center`);
+
+    // Once it has landed off screen, or the reader scrolls, a step starts from the view's top.
+    press("n");
+    expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
+    fireEvent.wheel(screen.getByTestId("code-view"));
+    press("n");
+    expect(status()).toBe(`Change 1 of 3: ${FIRST}, line 10`);
   });
 
   it("steps through files with Shift, announcing each", async () => {
@@ -1822,11 +1853,56 @@ describe("stepping through changes and files", () => {
     expect(status()).toBe(`File 2 of 2: ${SECOND}`);
   });
 
-  it("leaves the keys to text fields and the changed-files tree", async () => {
+  it("steps on from where the reader scrolled to within a file stepped to", async () => {
+    let scrolledIntoFirst = false;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const item = this.dataset.reviewItem;
+      // Scrolled into the first file, its header above the view and its line 150 at the top.
+      const [top, bottom] = !scrolledIntoFirst
+        ? [0, 600]
+        : item === reviewItemId(FIRST)
+          ? [-1000, 1000]
+          : item
+            ? [1000, 1200]
+            : this.dataset.line === "150"
+              ? [5, 25]
+              : [0, 600];
+      return { top, bottom, left: 0, right: 0, width: 0, height: bottom - top } as DOMRect;
+    });
+    render(<DiffReview {...twoChangedFiles()} />);
+    await settle();
+    press("N");
+    await settle();
+    press("N");
+    await settle();
+    expect(status()).toBe(`File 1 of 2: ${FIRST}`);
+
+    scrolledIntoFirst = true;
+    press("n");
+    expect(status()).toBe(`Change 2 of 3: ${FIRST}, line 200`);
+  });
+
+  it("leaves the keys to text fields, menus and the changed-files tree", async () => {
     render(<DiffReview {...twoChangedFiles({ findOpen: true })} />);
     await settle();
     press("n", screen.getAllByRole("textbox")[0]!);
     press("n", screen.getByRole("tree"));
+    // A menu, a rich-text field, and a comment box inside a diff row's shadow root.
+    const view = screen.getByTestId("code-view");
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.innerHTML = "<button>Copy path</button>";
+    const row = document.createElement("div");
+    row.attachShadow({ mode: "open" }).innerHTML = "<textarea></textarea>";
+    view.append(menu, row);
+    press("n", menu.querySelector("button")!);
+    const richText = document.createElement("div");
+    richText.setAttribute("contenteditable", "true");
+    view.append(richText);
+    press("n", richText);
+    press("n", row.shadowRoot!.querySelector("textarea")!);
     await settle();
     expect(stepped()).toEqual([]);
     expect(status()).toBe("");
