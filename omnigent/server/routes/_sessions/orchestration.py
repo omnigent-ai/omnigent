@@ -3987,6 +3987,8 @@ async def _persist_external_conversation_item_unlocked(
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
+    # A mirror refused a positional guess because a saved input awaits its echo.
+    ambiguous_live_echo = False
     if drains_pending_inputs and item.type == "message" and isinstance(item.data, MessageData):
         # Match the mirror to its entry by text: a pasted message the TUI never
         # recorded leaves a stale head entry, and draining by position would
@@ -4030,12 +4032,24 @@ async def _persist_external_conversation_item_unlocked(
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
         if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
-            drained = pending_inputs.resolve_oldest(session_id, hold=True)
+            # While a saved input awaits its echo, only a lone live entry is safe to guess.
+            awaiting_saved_echo = saved_echo_waits and any(
+                awaits_saved_echo(saved) for saved in saved_inputs.values()
+            )
+            drained = pending_inputs.resolve_oldest(
+                session_id, hold=True, only_if_alone=awaiting_saved_echo
+            )
             if drained is not None:
                 match_method = "fifo_fallback"
                 # The mirror's true owner may be any entry still queued, so none
                 # of them can be declared undelivered later.
-                pending_inputs.mark_uncertain(session_id)
+                pending_inputs.mark_uncertain(session_id, exclude=saved_inputs.keys())
+            elif awaiting_saved_echo:
+                # Refused: the echo may belong to any queued live entry, so it is not
+                # typed input, and those entries must not later count as undelivered.
+                ambiguous_live_echo = (
+                    pending_inputs.mark_uncertain(session_id, exclude=saved_inputs.keys()) > 0
+                )
         if drained is not None:
             cleared_pending_id = drained.pending_id
             item = _merge_pending_file_blocks(item, drained.content)
@@ -4158,6 +4172,7 @@ async def _persist_external_conversation_item_unlocked(
         on_direct_input is not None
         and drains_pending_inputs
         and drained is None
+        and not ambiguous_live_echo
         and body.data.get("agent_message_candidate") is not True
     ):
         try:
