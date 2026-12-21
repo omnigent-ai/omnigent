@@ -81,6 +81,7 @@ export type FeatureKey =
   | "session_orchestration"
   | "workflows"
   | "session_overview"
+  | "side_chat_anchors"
   | "project_kanban"
   | "vega_lite_charts"
   | "project_repository_creation"

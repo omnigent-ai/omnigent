@@ -3261,6 +3261,47 @@ describe("WorkspacePanel sub-agent tabs", () => {
     }
   });
 
+  it("still fills a pending native side chat when the rail remounts during the fork", async () => {
+    const before = useChatStore.getState();
+    const send = vi.fn(() => Promise.resolve());
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send,
+      sideChatComposers: { "pending:one": { text: "", files: [], starting: true } },
+      awaitingSideChatDrafts: [],
+    });
+    try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["pending:one"],
+        selectedSideChatId: "pending:one",
+      });
+      const first = renderWorkspace({ rightRailTab: "sidechat" });
+      fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+      await waitFor(() => expect(send).toHaveBeenCalled());
+      first.view.unmount();
+      renderWorkspace({ rightRailTab: "sidechat" });
+
+      act(() => {
+        useChatStore.setState({ sideChatToOpen: { childId: "conv_fork", parentId: "conv_ws" } });
+      });
+
+      const rail = screen.getByRole("complementary", { name: "Workspace" });
+      expect(within(rail).queryByRole("tab", { name: "Side chat 2" })).not.toBeInTheDocument();
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+      // Its composer goes with it, so no tab is left showing Working.
+      expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
+    } finally {
+      useChatStore.setState({
+        sessionHarness: before.sessionHarness,
+        boundAgentId: before.boundAgentId,
+        send: before.send,
+        sideChatComposers: {},
+        awaitingSideChatDrafts: [],
+      });
+    }
+  });
+
   it("shows the transcript read-only without edit access", () => {
     canEditMock.mockReturnValue(false);
     writeSessionWorkspaceState("conv_ws", { openSubagentTabs: [SUBAGENT_TAB] });

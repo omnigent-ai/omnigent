@@ -24,8 +24,9 @@ let deletedWhileOff = false;
 export function pullRequestMetadataEnabled(
   serverInfo: ServerInfo | "loading" = getCachedServerInfo() ?? "loading",
 ): boolean {
+  // The flag first: while it's off, nothing else is consulted.
   return (
-    pullRequestsV2Shown(serverInfo) && isFeatureEnabled(serverInfo, "pull_request_metadata_sdk")
+    isFeatureEnabled(serverInfo, "pull_request_metadata_sdk") && pullRequestsV2Shown(serverInfo)
   );
 }
 

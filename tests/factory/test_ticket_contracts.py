@@ -515,7 +515,8 @@ def test_singleton_recipient_on_retry(
 @pytest.mark.parametrize(
     "kind,custom,expected",
     [
-        ("bug", None, "bug"),
+        ("bug", None, None),
+        ("bug", ["bug"], "bug"),
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
         ("bug", ["private prose"], None),

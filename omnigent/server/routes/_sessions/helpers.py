@@ -9554,7 +9554,13 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id", "factory_delivery"}
+            if key
+            not in {
+                "user_authored",
+                "factory_level_cap",
+                "factory_source_session_id",
+                "factory_delivery",
+            }
         }
 
     if body.type == "terminal_command":
@@ -9627,6 +9633,9 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    for payload in (persisted_payload, request_payload):
+        if isinstance(options := payload.get("startup_options"), dict):
+            options.pop("user_authored", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
@@ -12601,6 +12610,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12674,6 +12684,13 @@ def _reject_server_reserved_label_seed(
     if SIDE_CHAT_SOURCE_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {SIDE_CHAT_SOURCE_LABEL_KEY!r} is server-internal"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    if SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY!r} is server-internal"
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )

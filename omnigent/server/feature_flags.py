@@ -73,6 +73,7 @@ class Feature(StrEnum):
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
+    SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
     VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
@@ -521,6 +522,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Session cost sidebar beside chat, toggled from a header cost chip",
         owner="web",
         review_by_release="0.25.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDE_CHAT_ANCHORS,
+        description="Side chat from here on responses and a link under each to its side chats",
+        owner="web",
+        review_by_release="0.29.0",
     ),
     FeatureDefinition(
         feature=Feature.PROJECT_KANBAN,

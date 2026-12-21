@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import hashlib
 import json
@@ -3107,6 +3108,102 @@ def create_app(
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
 
+    def factory_background_open() -> bool:
+        """Read live at each pass; the Factory loops of every plane do no work while it is off."""
+        return deployment_gate_enabled(
+            app.state.factory_background_gate, "factory_background_gate"
+        )
+
+    def project_background_open() -> bool:
+        """The project plane's loops read this gate; absent counts as closed."""
+        gate = getattr(app.state, "factory_project_background_gate", None)
+        return gate is not None and deployment_gate_enabled(
+            gate, "factory_project_background_gate"
+        )
+
+    def start_factory_retention(
+        *,
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
+        project_plane: bool = False,
+    ) -> asyncio.Task[None] | None:
+        """The retention loop; each tick checks its plane's background gate before any work."""
+        if app.state.factory is None:
+            return None
+        return app.state.factory.start_beta_retention(
+            enabled=project_background_open if project_plane else factory_background_open,
+            owned_projects=factory_owned_projects,
+            stop_when_closed=stop_when_closed,
+            context=context,
+        )
+
+    async def stop_factory_retention() -> None:
+        task = app.state.factory_retention_task
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def start_project_factory_loops_after_write() -> None:
+        """A project-plane push starts the loops only while the project gate is open."""
+        if await asyncio.to_thread(project_background_open):
+            ensure_project_factory_loops()
+
+    def ensure_project_factory_loops() -> None:
+        """Project plane: start the outbox and retention loops unless running. No gate read.
+
+        Callers check the project gate first, off the event loop. Each loop runs in its own
+        copy of the startup context, so ContextVars one loop sets stay private to it. A call
+        with the gate open marks each loop, so one that read the gate closed keeps running.
+        """
+        outbox = getattr(app.state, "project_factory_notifications", None)
+        if outbox is None:
+            return
+        app.state.factory.request_project_loop_restart()
+        startup_context = app.state.project_loop_context
+        if not outbox.running:
+            outbox.start(
+                turn_end_enabled=project_background_open,
+                stop_when_closed=True,
+                context=startup_context.copy(),
+            )
+        retention = app.state.factory_retention_task
+        if retention is None or retention.done():
+            app.state.factory_retention_task = start_factory_retention(
+                stop_when_closed=True, context=startup_context.copy(), project_plane=True
+            )
+
+    def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
+        """The Factory outbox worker for this plane's owned projects; None without Factory.
+
+        A project plane's conversation store is read-only, so it does not count expired digests.
+        """
+        if app.state.factory is None:
+            return None
+        return FactoryNotifications(
+            app.state.factory,
+            deliver_factory_turn,
+            owner_scope=factory_owner_scope,
+            owned_projects=factory_owned_projects,
+            counts_expired=not project_plane,
+            board_scan_delivery=factory_board_scan_delivery,
+            elect_scanner=lambda: (
+                host_sharded
+                and deployment_gate_enabled(
+                    lambda: app.state.feature_flags.enabled(Feature.FACTORY_OUTBOX_ELECTION),
+                    "factory_outbox_election",
+                )
+            ),
+            batch_writes_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                "factory_digest_writes",
+            ),
+            # Merge checks read GitHub as the project owner's connected account.
+            github_credential=lambda user_id: github_pr_status.viewer_credential(
+                app.state, user_id
+            ),
+        )
+
     @asynccontextmanager
     async def _lifespan(
         app_inst: FastAPI,
@@ -3181,7 +3278,17 @@ def create_app(
                         scheduled_task_dispatch or ScheduledTaskDispatchHooks()
                     ).groups_events,
                 )
+            # The outbox and retention loops run only while the background gate is open. They
+            # start here when it is open, and again on a ticket push once it opens.
+            app_inst.state.project_factory_notifications = build_factory_notifications(
+                project_plane=True
+            )
+            app_inst.state.factory_retention_task = None
+            # The loops outlive the request that may start them, so they keep this context.
+            app_inst.state.project_loop_context = contextvars.copy_context()
             try:
+                if await asyncio.to_thread(project_background_open):
+                    ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
             finally:
@@ -3189,6 +3296,12 @@ def create_app(
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await metrics_publish_task
+                # Cleared first, so a push arriving during shutdown cannot start a loop.
+                outbox = app_inst.state.project_factory_notifications
+                app_inst.state.project_factory_notifications = None
+                if outbox is not None:
+                    await outbox.stop()
+                await stop_factory_retention()
                 if app_inst.state.factory is not None:
                     await app_inst.state.factory.stop_role_starts()
                 await app_inst.state.role_session_create.aclose()
@@ -3317,24 +3430,13 @@ def create_app(
 
         # Beta hooks always join; each event passes its own scoped gate. The retention
         # loop always starts; each ten-minute tick does nothing unless its gate is open.
-        def factory_background_open() -> bool:
-            return deployment_gate_enabled(
-                app.state.factory_background_gate, "factory_background_gate"
-            )
-
         if app.state.factory is not None:
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
-        app.state.factory_retention_task = (
-            app.state.factory.start_beta_retention(
-                enabled=factory_background_open, owned_projects=factory_owned_projects
-            )
-            if app.state.factory is not None
-            else None
-        )
+        app.state.factory_retention_task = start_factory_retention()
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -3525,32 +3627,7 @@ def create_app(
             else None
         )
         # Recover pending events across replicas, with every scan gated on Factory.
-        factory_notifications = (
-            FactoryNotifications(
-                app.state.factory,
-                deliver_factory_turn,
-                owner_scope=factory_owner_scope,
-                owned_projects=factory_owned_projects,
-                board_scan_delivery=factory_board_scan_delivery,
-                elect_scanner=lambda: (
-                    host_sharded
-                    and deployment_gate_enabled(
-                        lambda: app.state.feature_flags.enabled(Feature.FACTORY_OUTBOX_ELECTION),
-                        "factory_outbox_election",
-                    )
-                ),
-                batch_writes_enabled=lambda: deployment_gate_enabled(
-                    lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
-                    "factory_digest_writes",
-                ),
-                # Merge checks read GitHub as the project owner's connected account.
-                github_credential=lambda user_id: github_pr_status.viewer_credential(
-                    app.state, user_id
-                ),
-            )
-            if app.state.factory is not None
-            else None
-        )
+        factory_notifications = build_factory_notifications()
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
         from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
@@ -3601,10 +3678,7 @@ def create_app(
             await asyncio.to_thread(session_triggers.flush)
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
-            if app.state.factory_retention_task is not None:
-                app.state.factory_retention_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await app.state.factory_retention_task
+            await stop_factory_retention()
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
@@ -4001,6 +4075,9 @@ def create_app(
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
             ),
+            # Only the project plane's push starts its loops, once a write opens the gate.
+            counts_expired=plane != "project",
+            on_write=start_project_factory_loops_after_write if plane == "project" else None,
         )
         if plane != "session" and app.state.factory is not None
         else None
@@ -5996,6 +6073,8 @@ def create_app(
     # flag read to, so it asks this zero-argument gate instead. It defaults to the
     # deployment-wide factory setting; deployments can replace it.
     app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
+    # The project plane's loops follow this gate. Absent or closed, it starts none.
+    app.state.factory_project_background_gate = lambda: False
     # Whether beta storage is ready, asked by every beta path on top of the caller's flag
     # and the project's opt-in. Always, by default; deployments can replace it, for
     # example while their beta tables roll out.
