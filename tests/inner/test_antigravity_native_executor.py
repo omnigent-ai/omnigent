@@ -39,6 +39,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
     TurnCancelled,
     TurnComplete,
 )
@@ -1030,6 +1031,157 @@ def test_interrupt_ends_the_running_turn_as_cancelled(
     assert isinstance(events[0], TurnCancelled)
 
 
+def test_interrupt_after_turn_finishes_naturally(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """A completed turn and an idle cascade need no cancellation RPC."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT), _summary("IDLE", _FRESH_INPUT_AT)]
+    executor = _executor(tmp_path)
+
+    async def drive() -> tuple[list[ExecutorEvent], bool]:
+        events = await _run(executor, "count")
+        assert executor._turn_interrupt is None
+        return events, await executor.interrupt_session("main")
+
+    events, stopped = asyncio.run(drive())
+    assert isinstance(events[0], TurnComplete)
+    assert stopped is True
+    assert cancel_key == []
+
+
+def test_interrupt_after_natural_completion_before_turn_finalization(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """A fresh idle status after the turn ran needs no cancellation RPC."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT), _summary("IDLE", _FRESH_INPUT_AT)]
+    reading_idle, release = threading.Event(), threading.Event()
+
+    def before_read(index: int) -> None:
+        if index == 1:
+            reading_idle.set()
+            assert release.wait(timeout=5)
+
+    agy_status.before_read = before_read
+    executor = _executor(tmp_path)
+
+    async def drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "count"))
+        assert await asyncio.to_thread(reading_idle.wait, 5)
+        interrupt = asyncio.create_task(executor.interrupt_session("main"))
+        await poll_until_async(
+            lambda: (
+                executor._turn_interrupt is not None
+                and executor._turn_interrupt.requested.is_set()
+            ),
+            timeout_s=5,
+        )
+        release.set()
+        return await asyncio.wait_for(turn, 5), await asyncio.wait_for(interrupt, 5)
+
+    events, stopped = asyncio.run(drive())
+    assert stopped is True
+    assert isinstance(events[0], TurnComplete)
+    assert cancel_key == []
+    assert agy_status.read_timeouts[-1] == executor_mod._STOP_STATUS_READ_TIMEOUT_S
+
+
+@pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
+def test_interrupt_after_turn_registration_cleared_checks_rpc(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    status: str,
+) -> None:
+    """A cleared turn succeeds only on a readable idle status."""
+    _seed_state(tmp_path)
+    agy_status.entries = [
+        httpx.ConnectError("unavailable") if status == "unreadable" else _summary(status.upper())
+    ]
+    executor = _executor(tmp_path)
+    assert asyncio.run(executor.interrupt_session("main")) is (status == "idle")
+    assert agy_status.reads == 1
+    assert cancel_key == []
+
+
+@pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
+def test_interrupt_after_registered_turn_completed_checks_rpc(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    status: str,
+) -> None:
+    """An explicit natural-completion outcome still requires readable idle status."""
+    _seed_state(tmp_path)
+    agy_status.entries = [
+        httpx.ConnectError("unavailable") if status == "unreadable" else _summary(status.upper())
+    ]
+    executor = _executor(tmp_path)
+
+    async def drive() -> bool:
+        turn = executor_mod._TurnInterrupt()
+        turn.outcome.set_result(InterruptOutcome.ALREADY_FINISHED)
+        executor._turn_interrupt = turn
+        return await executor.interrupt_session("main")
+
+    assert asyncio.run(drive()) is (status == "idle")
+    assert agy_status.reads == 1
+    assert cancel_key == []
+
+
+def test_interrupt_of_finished_turn_rejects_another_running_root(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """The session's idle cascade cannot hide a different running root."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE", _FRESH_INPUT_AT)]
+    agy_status.other_summaries = {_NEXT_CASCADE_ID: _summary("RUNNING", _FRESH_INPUT_AT)}
+    assert asyncio.run(_executor(tmp_path).interrupt_session("main")) is False
+    assert agy_status.reads == 1
+    assert cancel_key == []
+
+
+def test_interrupt_of_finished_turn_rejects_a_newly_registered_turn(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """An idle read must not confirm a different turn that arrived during the read."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE", _FRESH_INPUT_AT)]
+    reading, release = threading.Event(), threading.Event()
+
+    def before_read(index: int) -> None:
+        reading.set()
+        assert release.wait(timeout=5)
+
+    agy_status.before_read = before_read
+    executor = _executor(tmp_path)
+
+    async def drive() -> bool:
+        interrupt = asyncio.create_task(executor.interrupt_session("main"))
+        assert await asyncio.to_thread(reading.wait, 5)
+        executor._turn_interrupt = executor_mod._TurnInterrupt()
+        release.set()
+        return await asyncio.wait_for(interrupt, 5)
+
+    assert asyncio.run(drive()) is False
+    assert cancel_key == []
+
+
 @pytest.mark.parametrize("outcome", ["still-running", "rpc-error"])
 def test_interrupt_reports_a_turn_agy_did_not_stop(
     tmp_path: Path,
@@ -1123,6 +1275,7 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     cancel_key: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Once a stop is requested, a slow status read cannot hold it up for the RPC's usual 30s.
@@ -1132,6 +1285,7 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     _seed_state(tmp_path)
     agy_status.entries = [_summary("IDLE")]
     agy_status.screens = [False, True]
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
     executor = _executor(tmp_path)
 
     async def _drive() -> tuple[bool, list[ExecutorEvent]]:
@@ -1398,6 +1552,7 @@ def test_interrupt_without_a_running_turn_presses_nothing(
     _seed_state(tmp_path)
     executor = _executor(tmp_path)
     assert asyncio.run(executor.interrupt_session("main")) is False
+    agy_status.reads = 0
     events = asyncio.run(_run(executor, "next task"))
     assert cancel_key == []
     assert len(events) == 1

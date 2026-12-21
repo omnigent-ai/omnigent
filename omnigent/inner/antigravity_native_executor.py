@@ -103,6 +103,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
     Message,
     ToolSpec,
     TurnCancelled,
@@ -142,7 +143,7 @@ class _TurnInterrupt:
     One turn's interrupt, so an overlapping later turn never takes it over.
 
     :param requested: Set by :meth:`AntigravityNativeExecutor.interrupt_session`.
-    :param stopped: Resolved once RPC status confirms IDLE.
+    :param outcome: Resolved when the turn stops, completes, or fails.
     :param typing_stop: Set with *requested*, so a delivery still typing never submits.
     :param deadline: Stop confirmation deadline, on :func:`time.monotonic`.
     :param interrupted_at: UTC time at which Stop was requested.
@@ -153,7 +154,7 @@ class _TurnInterrupt:
 
     requested: asyncio.Event = field(default_factory=asyncio.Event)
     typing_stop: threading.Event = field(default_factory=threading.Event)
-    stopped: asyncio.Future[bool] = field(
+    outcome: asyncio.Future[InterruptOutcome] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
     deadline: float | None = None
@@ -270,22 +271,15 @@ class AntigravityNativeExecutor(Executor):
         raise InjectionDeliveryAmbiguous(failure.message)
 
     async def interrupt_session(self, session_key: str) -> bool:
-        """
-        Stop the running native Antigravity turn, which then ends as cancelled.
+        """Return whether agy confirmed the turn is no longer running."""
+        return await self.interrupt_session_outcome(session_key) is not InterruptOutcome.FAILED
 
-        The turn's wait cancels its running root cascade through agy's RPC and
-        reports success only after that cascade is explicitly IDLE. A stop during
-        delivery prevents the message from being submitted; a delayed start waits
-        only until the same bounded deadline.
-
-        :param session_key: Adapter session key. Unused; the native bridge is
-            per conversation.
-        :returns: ``True`` only when agy's RPC confirms this turn is IDLE.
-        """
+    async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
+        """Stop the turn or confirm that it had already finished on its own."""
         del session_key
         turn_interrupt = self._turn_interrupt
         if turn_interrupt is None:
-            return False
+            return await self._confirm_finished_turn(None)
         requested_deadline = time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
         turn_interrupt.deadline = (
             requested_deadline
@@ -298,12 +292,31 @@ class AntigravityNativeExecutor(Executor):
         turn_interrupt.typing_stop.set()
         remaining = max(0.0, turn_interrupt.deadline - time.monotonic())
         try:
-            return await asyncio.wait_for(asyncio.shield(turn_interrupt.stopped), remaining)
+            async with asyncio.timeout(remaining):
+                outcome = await asyncio.shield(turn_interrupt.outcome)
+                if outcome is InterruptOutcome.ALREADY_FINISHED:
+                    return await self._confirm_finished_turn(turn_interrupt)
+                return outcome
         except TimeoutError:
-            if not turn_interrupt.stopped.done():
-                turn_interrupt.stopped.set_result(False)
+            if not turn_interrupt.outcome.done():
+                turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
             _logger.warning("antigravity native interrupt: RPC did not confirm IDLE in time")
-            return False
+            return InterruptOutcome.FAILED
+
+    async def _confirm_finished_turn(
+        self, turn_interrupt: _TurnInterrupt | None
+    ) -> InterruptOutcome:
+        """Confirm an ended turn is still idle without stopping a newer turn."""
+        try:
+            async with asyncio.timeout(_STOP_STATUS_READ_TIMEOUT_S):
+                status = await asyncio.to_thread(self._read_agy_run_status, stopping=True)
+        except TimeoutError:
+            return InterruptOutcome.FAILED
+        if self._turn_interrupt is not None and self._turn_interrupt is not turn_interrupt:
+            return InterruptOutcome.FAILED
+        if status is None or status.running:
+            return InterruptOutcome.FAILED
+        return InterruptOutcome.ALREADY_FINISHED
 
     async def _stop_agy_turn(self, turn_interrupt: _TurnInterrupt) -> bool:
         """Cancel one cascade and wait for its RPC status to become explicitly IDLE."""
@@ -323,7 +336,7 @@ class AntigravityNativeExecutor(Executor):
                         not_before=turn_interrupt.typed_at,
                         should_cancel=lambda: (
                             self._turn_interrupt is turn_interrupt
-                            and not turn_interrupt.stopped.done()
+                            and not turn_interrupt.outcome.done()
                         ),
                         port=turn_interrupt.rpc_port,
                         wait_for_running=not turn_interrupt.running_observed,
@@ -404,22 +417,24 @@ class AntigravityNativeExecutor(Executor):
                     turn_began=turn_began,
                     agy_command=agy_no_turn_command(text),
                 )
+                if failure is None and not turn_interrupt.outcome.done():
+                    turn_interrupt.outcome.set_result(InterruptOutcome.ALREADY_FINISHED)
         except AgyDeliveryStoppedError:
             # No running cascade appeared, so the requested stop was not confirmed.
             failure = "agy did not start the submitted turn before the interrupt deadline"
-            if not turn_interrupt.stopped.done():
-                turn_interrupt.stopped.set_result(False)
+            if not turn_interrupt.outcome.done():
+                turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
         finally:
             # A turn cancelled mid-delivery must not leave its message, or a steer, to be sent.
             turn_interrupt.typing_stop.set()
             # An overlapping later turn may already have registered its own interrupt.
             if self._turn_interrupt is turn_interrupt:
                 self._turn_interrupt = None
-            if not turn_interrupt.stopped.done():
-                turn_interrupt.stopped.set_result(False)
+            if not turn_interrupt.outcome.done():
+                turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
         if outcome is not None:
             yield outcome
-        elif turn_interrupt.stopped.result():
+        elif turn_interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
             yield TurnCancelled()
         elif failure is not None:
             # agy may still be working, so keep the executor and its session.
@@ -479,8 +494,6 @@ class AntigravityNativeExecutor(Executor):
                 if completed_turn is not None:
                     completed_input_at = _parse_activity_timestamp(completed_turn[1])
                     if completed_input_at is not None and completed_input_at >= typed_at:
-                        if turn_interrupt.requested.is_set() and not turn_interrupt.stopped.done():
-                            turn_interrupt.stopped.set_result(False)
                         return None
                 if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
                     if started and idle_reads:
@@ -512,12 +525,17 @@ class AntigravityNativeExecutor(Executor):
                         if self._status_target is not None:
                             turn_interrupt.rpc_port = self._status_target[1]
                     idle_reads = idle_reads + 1 if started else 0
-                    if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
+                    if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE or (
+                        (turn_interrupt.running_observed or fresh_input)
+                        and turn_interrupt.requested.is_set()
+                    ):
                         return None
             if turn_interrupt.requested.is_set():
                 stopped = await self._stop_agy_turn(turn_interrupt)
-                if not turn_interrupt.stopped.done():
-                    turn_interrupt.stopped.set_result(stopped)
+                if not turn_interrupt.outcome.done():
+                    turn_interrupt.outcome.set_result(
+                        InterruptOutcome.INTERRUPTED if stopped else InterruptOutcome.FAILED
+                    )
                 return None if stopped else "agy did not confirm the interrupted turn IDLE"
             if started or not agy_command or self._send_lock.locked():
                 quiet_reads = 0

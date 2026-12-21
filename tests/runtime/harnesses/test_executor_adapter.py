@@ -3697,6 +3697,31 @@ async def test_interrupt_response_requires_confirmed_executor_stop(
 
 
 @pytest.mark.asyncio
+async def test_confirmed_already_finished_turn_is_not_cancelled() -> None:
+    """Natural completion reaches the runner without cancelling the turn context."""
+    import asyncio as _aio
+
+    from omnigent.inner.executor import InterruptOutcome
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    class _FinishedStop(_ConfirmedStopExecutor):
+        async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
+            return InterruptOutcome.ALREADY_FINISHED
+
+    executor = _FinishedStop(True)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+
+    response = await adapter._handle_interrupt_event()
+
+    assert response.status_code == 200
+    assert not ctx.cancelled.is_set()
+
+
+@pytest.mark.asyncio
 async def test_confirmation_required_does_not_cancel_context_before_stop() -> None:
     """An RPC failure must not mark the active response cancelled prematurely."""
     import asyncio as _aio

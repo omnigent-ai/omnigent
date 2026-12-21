@@ -37,6 +37,7 @@ from omnigent.inner.executor import (
     ExecutorEvent,
     ExecutorWait,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
@@ -729,14 +730,16 @@ class ExecutorAdapter(HarnessApp):
         if executor is not None and executor.interrupt_requires_confirmation():
             try:
                 async with asyncio.timeout(2.8):
-                    confirmed = await executor.interrupt_session(self._session_key)
+                    outcome = await executor.interrupt_session_outcome(self._session_key)
             except Exception:
                 _logger.warning(
                     "inner session %s interrupt failed", self._session_key, exc_info=True
                 )
                 return Response(status_code=503)
-            if not confirmed:
+            if outcome is InterruptOutcome.FAILED:
                 return Response(status_code=503)
+            if outcome is InterruptOutcome.ALREADY_FINISHED:
+                return Response(status_code=200)
             if not self._in_flight:
                 return Response(status_code=204)
             return await super()._handle_interrupt_event()

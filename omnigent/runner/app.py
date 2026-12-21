@@ -5973,6 +5973,9 @@ def create_runner_app(
                             "detail": "agy's turn was not confirmed stopped.",
                         },
                     )
+                if forward_status == 200:
+                    # The harness confirmed that this turn ended without an interrupt.
+                    return Response(status_code=204)
                 if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
                     # A newer turn owns the history; do not attach the old stop to it.
                     return Response(status_code=204)
