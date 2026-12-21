@@ -786,6 +786,7 @@ def _settle(
     explicit: bool,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
+    filing: bool = False,
 ) -> _Settled:
     """Check the sign-offs a write gives, and raise or answer an ask, from locked labels.
 
@@ -799,6 +800,7 @@ def _settle(
         after,
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
+        filing=filing,
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
@@ -950,6 +952,7 @@ def create_ticket(
             reads,
             before=[],
             after=stored,
+            filing=True,
             requested_by=requester,
             latest_ask=None,
             comment=None,
@@ -973,6 +976,7 @@ def create_ticket(
             stored,
             from_reviewer=current_reads.from_reviewer,
             from_router=current_reads.from_router,
+            filing=True,
         )
 
     def choose_requester(
@@ -988,6 +992,12 @@ def create_ticket(
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
+        # Validate against the registry under the existing creation lock.
+        kind = next((label["value"] for label in stored if label["key"] == KIND_LABEL), None)
+        if kind is not None and project is not None:
+            rules = project_work_rules(factory_settings(project.config))
+            if not any(item.id == kind for item in rules.kinds):
+                raise _invalid("Choose an existing ticket kind or file without one")
         stage = stages.initial if stage_id is None else _stage(stages, stage_id)
         if stage.id != stages.initial.id:
             require_level(caller, LEVEL_EDIT)

@@ -1422,6 +1422,14 @@ export interface AppChatState {
    */
   sideChatComposers: Record<string, SideChatComposerDraft>;
   /**
+   * Draft side chat tabs waiting for a natively forked child, oldest first. Codex's
+   * child arrives later as a `session_created` with no id to pair on, so it fills the
+   * oldest draft waiting on that parent. Kept here, not in the rail, so a rail that
+   * remounts while Codex forks still rekeys the draft instead of opening the child as
+   * a second tab and leaving the draft on Working. In-memory only.
+   */
+  awaitingSideChatDrafts: { parentId: string; draftKey: string }[];
+  /**
    * Messages submitted while the agent is busy, held client-side (not yet
    * POSTed) and shown in the composer's queue strip. The head is flushed
    * FIFO — one per turn — when the session goes idle. In-memory only.
@@ -1475,6 +1483,12 @@ export interface ChatActions {
   requestSideChatFocus: (childSessionId: string) => void;
   /** Drop a side chat's unsent composer state (sent, or the tab was closed). */
   clearSideChatComposer: (childSessionId: string) => void;
+  /** Queue a draft side chat tab to take `parentId`'s next natively forked child. */
+  queueAwaitingSideChatDraft: (parentId: string, draftKey: string) => void;
+  /** Remove and return the oldest draft waiting on `parentId`'s native fork. */
+  takeAwaitingSideChatDraft: (parentId: string) => string | undefined;
+  /** Stop a draft waiting for its native fork: its send failed, or its tab closed. */
+  dropAwaitingSideChatDraft: (draftKey: string) => void;
   /**
    * Queue a message client-side instead of POSTing it now, for a send made
    * while the agent is busy. The head is flushed automatically (FIFO, one per
@@ -1947,7 +1961,14 @@ function waitForInitialDispatch(conversationId: string, tempId: string): Promise
           .then(() => {
             check();
             // A launch during the read re-armed the deadlines; the newer one applies.
-            if (armedDeadlines === armed) finish(false, new Error(message));
+            if (settled || armedDeadlines !== armed) return;
+            finish(false, new Error(message));
+            // Stop waiting for a report that never came, as a reload would: the runner
+            // waits for the CLI itself, so a retry posts instead of failing again.
+            const entry = conversationRegistry.peek(conversationId);
+            if (entry !== undefined && !entry.disposed) {
+              entrySetter(entry)({ sessionModelSeeded: false });
+            }
           });
       }, ms);
     };
@@ -2795,6 +2816,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sideChatSelectionTarget: null,
   sideChatDrafts: {},
   sideChatComposers: {},
+  awaitingSideChatDrafts: [],
   subAgentName: null,
   contextWindow: null,
   tokensUsed: null,
@@ -3328,6 +3350,28 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return {
         sideChatComposers: Object.fromEntries(
           Object.entries(s.sideChatComposers).filter(([key]) => key !== childSessionId),
+        ),
+      };
+    });
+  },
+  queueAwaitingSideChatDraft: (parentId, draftKey) => {
+    useChatStore.setState((s) => ({
+      awaitingSideChatDrafts: [...s.awaitingSideChatDrafts, { parentId, draftKey }],
+    }));
+  },
+  takeAwaitingSideChatDraft: (parentId) => {
+    const waiting = get().awaitingSideChatDrafts;
+    const index = waiting.findIndex((entry) => entry.parentId === parentId);
+    if (index === -1) return undefined;
+    useChatStore.setState({ awaitingSideChatDrafts: waiting.filter((_, i) => i !== index) });
+    return waiting[index].draftKey;
+  },
+  dropAwaitingSideChatDraft: (draftKey) => {
+    useChatStore.setState((s) => {
+      if (!s.awaitingSideChatDrafts.some((entry) => entry.draftKey === draftKey)) return {};
+      return {
+        awaitingSideChatDrafts: s.awaitingSideChatDrafts.filter(
+          (entry) => entry.draftKey !== draftKey,
         ),
       };
     });
@@ -4332,6 +4376,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Targets the session the command posted to: a backgrounded
         // conversation must still roll its echo back, and settling the VISIBLE
         // one would clobber an unrelated chat.
+        // A denied skill never ran, so its quoted draft goes back to its own composer.
+        if (opts?.replyDraft) restoreQuotedSkillDraft(sessionId, opts.replyDraft);
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -4374,6 +4420,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
+      // A quoted draft comes back only when the skill can't have run: it failed before its POST
+      // (binding the session), or the error proves the runner never got it. An unanswered POST,
+      // or a coded 5xx such as `runner_unavailable`, may have run the skill.
+      const neverPosted = postedSessionId === null;
+      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
+        restoreQuotedSkillDraft(failTarget, opts.replyDraft);
+      }
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
@@ -6046,6 +6099,12 @@ function setterFor(conversationId: string | null): Setter {
   const entry = conversationRegistry.peek(conversationId);
   if (entry === undefined) return () => {};
   return entrySetter(entry);
+}
+
+/** Hand a quoted skill that never ran back to the composer of the session it was sent to. */
+function restoreQuotedSkillDraft(conversationId: string, replyDraft: StoredReplyDraft): void {
+  const text = serializeReplyDraft(replyDraft);
+  setterFor(conversationId)({ failedSendDraft: { conversationId, text, files: [], replyDraft } });
 }
 
 /**

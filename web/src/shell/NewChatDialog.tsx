@@ -419,6 +419,7 @@ import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
 import {
   useProjectConfig,
   useProjects,
+  useProjectNameResolution,
   moveConversationToProject,
   PROJECT_LABEL_KEY,
 } from "@/hooks/useConversations";
@@ -635,6 +636,33 @@ function ConnectingText({ className }: { className?: string }) {
     <span className={className}>
       Connecting<span className="animate-pulse">…</span>
     </span>
+  );
+}
+
+export function ConnectHostDialog({
+  open,
+  onOpenChange,
+  serverUrl,
+  onSshConnected,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  serverUrl: string;
+  onSshConnected?: (hostId: string) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg" data-testid="connect-host-dialog">
+        <DialogHeader>
+          <DialogTitle>Connect a host</DialogTitle>
+        </DialogHeader>
+        <ConnectHostInstructions
+          serverUrl={serverUrl}
+          label="Run this on the machine you want to use, then pick it from the host menu:"
+          onSshConnected={onSshConnected}
+        />
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -2597,13 +2625,8 @@ function NewChatLandingContent({
   // has no config to read. Resolved before the agent catalog below so the
   // configured agent can be pinned into discovery.
   const { data: projectList, isLoading: projectListLoading } = useProjects();
-  const configProjectId = useMemo(
-    () =>
-      projectParam !== ""
-        ? ((projectList ?? []).find((p) => p.name === projectParam)?.id ?? null)
-        : null,
-    [projectList, projectParam],
-  );
+  const resolvedProject = useProjectNameResolution(projectParam, projectList);
+  const configProjectId = projectParam !== "" ? (resolvedProject?.id ?? null) : null;
   const { data: storedProjectConfig, isLoading: projectConfigLoading } =
     useProjectConfig(configProjectId);
   // The project's last start wins until its stored defaults are saved after it;
@@ -7994,6 +8017,7 @@ function NewChatLandingContent({
     info !== "loading" &&
     info.factory_available === true &&
     isFeatureEnabled(info, "factory_home_ideas");
+  const centerNewSessionHome = showNewSessionHome && info !== "loading" && !showFactoryIdeas;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
@@ -8041,7 +8065,10 @@ function NewChatLandingContent({
           floating
             ? "flex-1"
             : showNewSessionHome
-              ? "new-session-home-content"
+              ? cn(
+                  "new-session-home-content",
+                  centerNewSessionHome && "new-session-home-content-centered",
+                )
               : !onProjectHome &&
                 "max-w-[800px] items-center px-4 pt-8 pb-[max(16px,env(safe-area-inset-bottom))] md:pb-16",
         )}
@@ -9131,21 +9158,15 @@ function NewChatLandingContent({
 
       {/* Connect-host instructions, reachable from the host dropdown even when
           no hosts are online — the zero-host escape hatch. */}
-      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
-        <DialogContent className="sm:max-w-lg" data-testid="connect-host-dialog">
-          <DialogHeader>
-            <DialogTitle>Connect a host</DialogTitle>
-          </DialogHeader>
-          <ConnectHostInstructions
-            serverUrl={serverUrl}
-            label="Run this on the machine you want to use, then pick it from the host menu:"
-            onSshConnected={(hostId) => {
-              setConnectOpen(false);
-              selectHost(hostId);
-            }}
-          />
-        </DialogContent>
-      </Dialog>
+      <ConnectHostDialog
+        open={connectOpen}
+        onOpenChange={setConnectOpen}
+        serverUrl={serverUrl}
+        onSshConnected={(hostId) => {
+          setConnectOpen(false);
+          selectHost(hostId);
+        }}
+      />
 
       {fixTarget ? (
         <HarnessFixDialog

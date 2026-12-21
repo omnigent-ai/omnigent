@@ -187,7 +187,6 @@ export function FactoryProjectRules({
                   owner={owner}
                   active={active && selected !== "team"}
                   onMandate={onMandate}
-                  onTeam={() => openTeam(TEAM_ROUTING)}
                   onStages={onStages}
                   onShare={onShare}
                   onSettings={onSettings}
