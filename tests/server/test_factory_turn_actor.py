@@ -94,6 +94,7 @@ async def _deliver_runner_events(
     "case",
     [
         "opener",
+        "stage-edit",
         "non-uuid4-opener",
         "access-check-cost",
         "different-author-access-check-cost",
@@ -445,6 +446,16 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             tool, arguments = "ticket_list", {}
         elif case == "file-comments-list":
             tool, arguments = "file_comments", {"action": "list", "file_id": "0" * 32}
+        elif case == "stage-edit":
+            failed, ticket = await _call(client, agent, "ticket_create", title="Draft")
+            assert not failed, ticket
+            tool, arguments = (
+                "stages_set",
+                {
+                    "stages": [{"id": "draft", "name": "Draft"}, {"id": "done", "name": "Done"}],
+                    "moves": {"open": "draft"},
+                },
+            )
         baseline: list[str] = []
         baseline_reads: int | None = None
         if case in {
@@ -508,6 +519,12 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                 }
                 else BOB
             )
+        elif tool == "stages_set":
+            assert not result.get("isError"), result
+            failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
+            assert not failed, events
+            assert events["data"][-1]["user_id"] == opener_author
+            assert events["data"][-1]["session_id"] == session_id
         if baseline_reads is not None:
             reads = [sql for sql in statements if sql.startswith("SELECT")]
             extra_reads = 1 if case == "access-check-cost" else 3

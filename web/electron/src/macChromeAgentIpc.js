@@ -15,17 +15,12 @@
 // action running twice; it doesn't authorize one. What holds is: the sender
 // must be a server window's own top frame, only main's dialog can allow a
 // session, and every page the agent sees is held to the navigation policy
-// (macChromeWatch.js).
+// (macChromeWatch.js). That policy needs nothing of the session's host: the
+// Mac's loopback is always allowed, and other private addresses never.
 
-const { randomUUID } = require("node:crypto");
 const { createMacChromeAgent, EXPIRED_ERROR, LATE_ERROR } = require("./macChromeAgent");
 const { runStep } = require("./macChromeStep");
-const {
-  SESSION_HOST_PROTOCOL,
-  SSH_PREVIEW_PROTOCOL,
-  TRUSTED_REMOTE_PREVIEW_PROTOCOL,
-  hasHostLocalAccess,
-} = require("./hostIdentity");
+const { isLoopbackPreviewUrl } = require("./browserUrlPolicy");
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_RE = /^[A-Za-z0-9._~:-]{1,256}$/;
@@ -43,27 +38,13 @@ function sessionIdOf(args) {
   return sessionId;
 }
 
-// The renderer's routing hints for the session's host, as it sends them to the in-app browser.
-// The managed-host pair goes to the in-app browser's recovery and hint hooks by position.
-const HOST_OPTION_KEYS = [
-  "sessionHostProtocol",
-  "sshPreviewProtocol",
-  "trustedRemotePreviewProtocol",
-  "sourceHostId",
-  "sourceSshTarget",
-  "rememberedHostId",
-  "sourceIsManagedHost",
-];
-
-function hostOptionsOf(args) {
-  const given = args?.hostOptions;
-  if (!given || typeof given !== "object") return {};
-  return Object.fromEntries(
-    HOST_OPTION_KEYS.filter((key) => key in given).map((key) => [key, given[key]]),
-  );
-}
-
 const NO_CONSENT_ERROR = "this session's agent may not use your Mac's Chrome";
+// An older web app sends the session's host (`hostOptions`); a newer one, seeing
+// `loopbackAnyHost`, doesn't. The older one takes a localhost page that loads as proof that
+// the session's host is its managed host, which on Mac Chrome is no longer so: it gets that
+// navigation run in its embedded browser instead, by its own rule.
+const LEGACY_LOCALHOST_ERROR =
+  "this web app is older than the desktop's Mac Chrome; reload it to open localhost there";
 const WINDOW_CLOSED_ERROR = "the window that asked for this browser action closed";
 
 function userIdOf(args) {
@@ -73,117 +54,8 @@ function userIdOf(args) {
 
 function registerMacChromeAgentIpc(
   host,
-  { ipcMain, BrowserWindow, resolveHost, resolveProxy, localhost = {}, log = () => {} },
+  { ipcMain, BrowserWindow, resolveHost, resolveProxy, log = () => {} },
 ) {
-  /**
-   * The session's localhost rule for an action: exactly the in-app browser's. Main builds the
-   * agent context from the renderer's host hints and decides from its own records whether
-   * that host may open localhost (`localhost` is main.js's shared hooks). Without them, never.
-   */
-  function localhostPolicy(event, hostOptions) {
-    const context = localhost.getAgentContextForEvent?.(event, hostOptions) ?? {};
-    return {
-      // Asked again for every request and response, as the in-app browser asks per request: a
-      // trusted host the user removes, or a window that closes, stops localhost at once.
-      allowsLocalhost: () => {
-        try {
-          return localhost.allowsLocalhost?.(event, context) === true;
-        } catch {
-          return false;
-        }
-      },
-      sourceHostId: typeof context.sourceHostId === "string" ? context.sourceHostId : null,
-      hostLocal: hasHostLocalAccess(context),
-      // What a successful in-app navigation reports of its host (browserIpc.js): the relay
-      // remembers a managed host only when the session's host is neither of the previews.
-      hostMarkers: {
-        ...(context.hostIsThisMachine === true ? { hostIsThisMachine: true } : {}),
-        ...(context.hostIsSshPreview ? { sshPreviewHost: true } : {}),
-        ...(context.hostIsTrustedRemotePreview ? { trustedRemotePreviewHost: true } : {}),
-      },
-    };
-  }
-
-  /**
-   * Navigate, and if the session's host may not open localhost yet, recover as the in-app
-   * browser does (browserIpc.js): reconnect a managed host, or ask the user to allow the SSH preview or
-   * trust the host. An allowed one tells the renderer to check the session's host and retry.
-   */
-  async function navigateWithLocalhostRecovery(
-    event,
-    agent,
-    sessionId,
-    url,
-    deadlineAt,
-    hostOptions,
-  ) {
-    const policy = localhostPolicy(event, hostOptions);
-    let result = await agent.navigate(sessionId, url, { deadlineAt, policy });
-    if (result.ok) return { ...result, ...policy.hostMarkers };
-    if (result.localhostBlocked !== true) return result;
-    let recovered;
-    let recoveryRequested = false;
-    try {
-      recovered =
-        (await localhost.recoverAgentNavigationForEvent?.(
-          event,
-          url,
-          hostOptions.sourceHostId,
-          hostOptions.rememberedHostId,
-          hostOptions.sourceIsManagedHost,
-          () => {
-            recoveryRequested = true;
-          },
-        )) === true;
-    } catch {
-      recovered = false;
-    }
-    let allowed = false;
-    if (!recovered && hostOptions.sessionHostProtocol === SESSION_HOST_PROTOCOL) {
-      try {
-        if (hostOptions.sshPreviewProtocol === SSH_PREVIEW_PROTOCOL) {
-          allowed =
-            (await localhost.requestPreviewHostForEvent?.(event, url, hostOptions)) === true;
-        }
-        if (
-          !allowed &&
-          !recoveryRequested &&
-          hostOptions.trustedRemotePreviewProtocol === TRUSTED_REMOTE_PREVIEW_PROTOCOL
-        ) {
-          allowed =
-            (await localhost.requestTrustedRemoteHostForEvent?.(event, url, hostOptions)) === true;
-        }
-      } catch {
-        allowed = false;
-      }
-    }
-    if (allowed) {
-      // Consent may outlive a session-host change; the renderer must resolve it again.
-      return {
-        ok: false,
-        retryWithFreshHost: true,
-        navigationRetryToken: randomUUID(),
-        error: "Localhost access allowed; refresh the session host before retrying.",
-      };
-    }
-    if (recovered) {
-      const recoveredPolicy = localhostPolicy(event, hostOptions);
-      result = await agent.navigate(sessionId, url, { deadlineAt, policy: recoveredPolicy });
-      if (result.ok) return { ...result, ...recoveredPolicy.hostMarkers };
-    }
-    const hint = localhost.getAgentNavigationHintForEvent?.(
-      event,
-      url,
-      hostOptions.sourceHostId,
-      hostOptions.rememberedHostId,
-      hostOptions.sourceIsManagedHost,
-      result.localhostBlocked === true,
-      hostOptions.trustedRemotePreviewProtocol,
-    );
-    const { localhostBlocked: _blocked, ...answer } = result;
-    return hint ? { ...answer, error: `${answer.error} ${hint}` } : answer;
-  }
-
   const agents = new WeakMap();
   // Claims seen, by server, session and action: the deadline their first step fixed and their last step.
   const claims = new Map();
@@ -307,8 +179,6 @@ function registerMacChromeAgentIpc(
       owner.touch();
       const agent = await agentFor(owner, server);
       if (!granted()) return { ok: false, error: NO_CONSENT_ERROR };
-      const hostOptions = hostOptionsOf(args);
-      const policy = () => localhostPolicy(event, hostOptions);
       // Each side effect of the step goes out only while it still holds its grant and its time,
       // and its window is open: checked as each DevTools command is sent (macChromeStep.js).
       const refusal = () => {
@@ -317,9 +187,7 @@ function registerMacChromeAgentIpc(
         if (event.sender?.isDestroyed?.() === true) return WINDOW_CLOSED_ERROR;
         return null;
       };
-      const result = await runStep(refusal, () =>
-        runOp(event, agent, sessionId, args, deadlineAt, hostOptions, policy),
-      );
+      const result = await runStep(refusal, () => runOp(agent, sessionId, args, deadlineAt));
       // Nor does what it found reach a session whose grant ended meanwhile.
       return granted() ? result : { ok: false, error: NO_CONSENT_ERROR };
     } catch (error) {
@@ -333,26 +201,23 @@ function registerMacChromeAgentIpc(
     }
   });
 
-  async function runOp(event, agent, sessionId, args, deadlineAt, hostOptions, policy) {
+  async function runOp(agent, sessionId, args, deadlineAt) {
     switch (args.op) {
-      case "navigate":
-        return await navigateWithLocalhostRecovery(
-          event,
-          agent,
-          sessionId,
-          String(args.url ?? ""),
-          deadlineAt,
-          hostOptions,
-        );
+      case "navigate": {
+        const url = String(args.url ?? "");
+        if (args.hostOptions && typeof args.hostOptions === "object" && isLoopbackPreviewUrl(url)) {
+          return { ok: false, error: LEGACY_LOCALHOST_ERROR, unavailable: true };
+        }
+        return await agent.navigate(sessionId, url, { deadlineAt });
+      }
       case "screenshot":
-        return await agent.screenshot(sessionId, { deadlineAt, policy: policy() });
+        return await agent.screenshot(sessionId, { deadlineAt });
       case "perform":
         return await agent.perform(sessionId, String(args.action ?? ""), args.params ?? {}, {
           deadlineAt,
-          policy: policy(),
         });
       case "tabs":
-        return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt, policy: policy() });
+        return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt });
       default:
         return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
     }
