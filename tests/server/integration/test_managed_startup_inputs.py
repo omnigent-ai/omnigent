@@ -2004,6 +2004,74 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     )
 
 
+async def _hand_over_first_input(env: _Env) -> tuple[str, str]:
+    """Submit a launch's first input to its agent and leave it awaiting the transcript echo."""
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, _event: SessionEventInput
+    ) -> dict[str, Any]:
+        assert await context.claim(env.conv_store, session_id)
+        # Only the replica that submitted an input records it in memory; this one lists.
+        pending_id = pending_inputs.make_pending_id(session_id, context.input_id)
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    await startup.deliver_pending(env.app, session_id)
+
+    def handed_over() -> bool:
+        conv = env.conv_store.get_conversation(session_id)
+        return conv is not None and conv.labels.get(STARTUP_LABEL) == "ready"
+
+    await poll_until_async(handed_over, timeout_s=10)
+    [head] = env.conv_store.list_pending_inputs(session_id)
+    assert head.status == "incomplete"
+    assert not pending_inputs.has_pending(session_id)
+    return session_id, head.id
+
+
+@pytest.mark.parametrize("receipt", ["echo", "expiry"])
+async def test_handed_over_launch_lists_running_until_its_input_is_settled(
+    startup_env: _Env, receipt: str
+) -> None:
+    """Every replica keeps a launch running while the agent has yet to receive its first input."""
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    session_id, input_id = await _hand_over_first_input(env)
+    assert await _listed_status(env, session_id) == "running"
+
+    if receipt == "echo":
+        await _forwarder_echo(env.client, session_id, _TEXT, f"echo-{input_id}")
+        assert env.conv_store.list_pending_inputs(session_id) == []
+    else:
+        assert env.conv_store.transition_pending_input(
+            session_id, input_id, expected="incomplete", status="failed"
+        )
+    # The agent now reports its own turn; a failed input no longer holds the session.
+    assert await _listed_status(env, session_id) == "idle"
+
+
+async def test_handed_over_launch_status_follows_saved_message_delivery_live(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    session_id, _ = await _hand_over_first_input(env)
+    reads = Mock(wraps=env.conv_store.sessions_with_pending_inputs)
+    monkeypatch.setattr(env.conv_store, "sessions_with_pending_inputs", reads)
+    assert await _listed_status(env, session_id) == "idle"
+    reads.assert_not_called()
+
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    assert await _listed_status(env, session_id) == "running"
+    reads.assert_called_once_with([session_id])
+
+
 async def test_undelivered_inputs_name_the_transcript_items_around_them(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1482,6 +1482,7 @@ def _build_session_list_item(
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
+    startup_input_waiting: bool = False,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1533,6 +1534,7 @@ def _build_session_list_item(
     :param pull_requests_synced: Whether the server has imported the
         conversation's PRs, or ``None`` without PR storage.
     :param project_level: The level the session's project gives *user_id*, if any.
+    :param startup_input_waiting: Whether a saved input has yet to reach the agent.
     :returns: The assembled :class:`SessionListItem`.
     """
     # ``conv.agent_id`` is guaranteed non-None by the caller (sessions
@@ -1564,6 +1566,7 @@ def _build_session_list_item(
             _session_status_with_child_rollup(conv.id, child_session_ids, conv.live_status),
             conv.id,
             conv.labels,
+            startup_input_waiting=startup_input_waiting,
         ),
         created_at=conv.created_at,
         updated_at=conv.updated_at,
@@ -10276,6 +10279,8 @@ def _list_status_with_starting(
     status: Literal["idle", "running", "failed"],
     conversation_id: str,
     labels: Mapping[str, str] | None = None,
+    *,
+    startup_input_waiting: bool = False,
 ) -> Literal["idle", "running", "failed"]:
     """
     Promote an idle session with a message still waiting on its runner to running.
@@ -10284,12 +10289,39 @@ def _list_status_with_starting(
     :param conversation_id: Session/conversation identifier.
     :param labels: The session's labels, when loaded. A ``pending`` startup
         label marks a sandbox launch that every replica can see.
+    :param startup_input_waiting: Whether a saved input of this session has yet
+        to reach its agent, from :func:`_sessions_awaiting_startup_input`.
     :returns: ``"running"`` for a booting session, else *status* unchanged.
     """
     launching = labels is not None and labels.get(STARTUP_LABEL) == "pending"
-    if status == "idle" and (launching or _session_is_starting(conversation_id)):
+    if status == "idle" and (
+        launching or startup_input_waiting or _session_is_starting(conversation_id)
+    ):
         return "running"
     return status
+
+
+def _sessions_awaiting_startup_input(
+    conversation_store: ConversationStore, conversations: Sequence[Conversation]
+) -> frozenset[str]:
+    """
+    Find handed-over sandbox launches whose saved input has not reached the agent yet.
+
+    Only the replica that submitted an input tracks it in memory, so other replicas
+    read the saved row to keep the session running until its echo or expiry.
+
+    :param conversation_store: Store holding the sessions' saved inputs.
+    :param conversations: Listed sessions; only those labelled ``ready`` are read.
+    :returns: Ids of sessions with an input still queued or awaiting its echo.
+    """
+    ready = [conv.id for conv in conversations if conv.labels.get(STARTUP_LABEL) == "ready"]
+    return frozenset(
+        session_id
+        for offset in range(0, len(ready), 200)
+        for session_id in conversation_store.sessions_with_pending_inputs(
+            ready[offset : offset + 200]
+        )
+    )
 
 
 async def _dispatch_session_event_to_runner(

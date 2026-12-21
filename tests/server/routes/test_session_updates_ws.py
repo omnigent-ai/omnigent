@@ -31,10 +31,14 @@ import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
 import omnigent.server.session_pull_requests as server_prs
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
+from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
@@ -371,6 +375,41 @@ def test_runner_offline_pushes_changed_frame(
         # the runner with a message" from "host offline, must reconnect".
         assert items[s1]["runner_online"] is False
         assert items[s1]["host_online"] is True
+
+
+def test_handed_over_launch_streams_running_until_its_input_settles(
+    app: FastAPI, stores, fast_rescan: None
+) -> None:
+    """A launch whose first input awaits its echo stays running on replicas that didn't send it."""
+    conversation_store = stores[0]
+    session_id = _seed_session(stores, owner=ALICE, title="launch")
+    assert conversation_store.replace_label_if(
+        session_id, STARTUP_LABEL, expected=None, value="ready"
+    )
+    [saved] = conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Saved"}]),
+            )
+        ],
+    )
+    assert conversation_store.transition_pending_input(
+        session_id, saved.id, expected="in_progress", status="incomplete"
+    )
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [session_id]})
+        assert _recv_until(ws, {"snapshot"})["items"][0]["status"] == "running"
+        assert conversation_store.transition_pending_input(
+            session_id, saved.id, expected="incomplete", status="failed"
+        )
+        assert _recv_until(ws, {"changed"})["items"][0]["status"] == "idle"
 
 
 def test_list_sessions_omits_liveness_fields(
