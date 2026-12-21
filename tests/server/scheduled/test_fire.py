@@ -350,6 +350,7 @@ class FakeStartupInputs:
         headers: Headers,
         first: bool = True,
         factory_level_cap: int | None = None,
+        user_authored: bool = False,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
