@@ -172,6 +172,7 @@ class _ConversationStore:
         self.fail_child_reads = False
         self.fail_child_reads_after_fork = False
         self.fail_appends = False
+        self.fail_delete_label = False
 
     def set_labels(
         self,
@@ -507,7 +508,10 @@ class _ConversationStore:
 
         :param conversation_id: Conversation whose label is removed.
         :param key: Label key to drop; a missing key is a no-op.
+        :raises RuntimeError: When ``fail_delete_label`` is set.
         """
+        if self.fail_delete_label:
+            raise RuntimeError("label delete unavailable")
         conversation = self._convs.get(conversation_id)
         if conversation is not None and key in conversation.labels:
             labels = {name: value for name, value in conversation.labels.items() if name != key}
@@ -1977,6 +1981,33 @@ async def test_fork_survives_a_failed_sub_agent_notice(fault: str) -> None:
     assert resp.status_code == 201, f"Expected 201, got {resp.status_code}: {resp.text}"
     assert [item.id for item in store._items[resp.json()["id"]]] == ["msg_a"]
     assert [item["id"] for item in resp.json()["items"]] == ["msg_a"]
+
+
+@pytest.mark.asyncio
+async def test_fork_still_writes_the_sub_agent_notice_when_the_label_delete_fails() -> None:
+    """A failed clone-directive delete costs only the native rebuild, never the notice.
+
+    The delete runs before the note so a failed append can't leave a native
+    fork cloning a transcript without it; that ordering must not let a
+    failed delete hide the notice from the user as well.
+    """
+    source = _make_conversation()
+    running = _make_child("1a2b3c4d5e6f708192a3b4c5d6e7f801", "worker:long-task", "running")
+    store = _ConversationStore(
+        conversations={source.id: source, running.id: running},
+        items_by_conv={source.id: [_make_item("msg_a", "send the worker its task")]},
+    )
+    store.fail_delete_label = True
+    client = TestClient(_build_app(store))
+
+    resp = client.post(f"/v1/sessions/{source.id}/fork", json={})
+
+    assert resp.status_code == 201, f"Expected 201, got {resp.status_code}: {resp.text}"
+    fork_id = resp.json()["id"]
+    copied, agent_note, notice = store._items[fork_id]
+    assert copied.id == "msg_a"
+    assert agent_note.data.is_meta is True
+    assert notice.data.title == "1 sub-agent stayed with the original session"
 
 
 @pytest.mark.asyncio

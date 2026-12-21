@@ -3344,9 +3344,18 @@ async def _persist_fork_running_subagents_note(
     ]
     # Drop the clone directive first: a failed append then leaves a fork that
     # rebuilds from items, never one that clones a transcript without the note.
-    await asyncio.to_thread(
-        conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
-    )
+    # A failed delete must not cost the user the visible notice, so it's logged
+    # and the append still runs.
+    try:
+        await asyncio.to_thread(
+            conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+        )
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "failed to drop the native clone directive of fork %s; its agent may miss the note",
+            fork_id,
+            exc_info=True,
+        )
     await asyncio.to_thread(conversation_store.append, fork_id, items)
 
 
