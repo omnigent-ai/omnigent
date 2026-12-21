@@ -621,12 +621,17 @@ class ChromeProfileSetup:
             already_set_up = previous.profile_directory is not None and await asyncio.to_thread(
                 profile_signed_in, self._chrome.profile_dir, previous.profile_directory
             )
-            reason = await self._sign_in(
-                setting,
-                previous.profile_directory,
-                already_set_up,
-                close_ends_setup=close_when_done or setting.setup_done_pattern is None,
-            )
+            try:
+                reason = await self._sign_in(
+                    setting,
+                    previous.profile_directory,
+                    already_set_up,
+                    close_ends_setup=close_when_done or setting.setup_done_pattern is None,
+                )
+            except Exception:
+                # The window is stopped by now; what it signed in is still kept below.
+                _logger.exception("Chrome browser setup %s window failed", setup_id)
+                reason = REASON_FAILED
             # The profile Chrome ended signed in on, however the window ended: a work-account
             # sign-in moves to a new, managed one, which the next launch must use.
             profile_directory = await asyncio.to_thread(

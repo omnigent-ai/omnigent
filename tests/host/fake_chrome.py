@@ -17,6 +17,8 @@ in the ``--profile-directory`` profile, ``Default`` without one.
 - ``switch_without_account``: as ``switch_profile``, but no account is signed in.
 - ``switch_and_wait``: as ``switch_profile``, but the new tab stays on a sign-in page,
   then writes :data:`SWITCHED_MARKER` in the profile folder.
+- ``switch_then_error``: signs ``Profile 1`` in and closes the first tab, then
+  answers ``Target.getTargets`` with an error, as a Chrome in trouble may.
 - ``retitle``: the first tab's title keeps changing, with no page change; it writes
   :data:`RETITLED_MARKER` in the profile folder at the first change.
 - ``done_in_first_profile``: the first tab lands on :data:`DONE_URL` in its
@@ -135,6 +137,8 @@ class _SetupWindow:
         self.stop = stop
         self.targets: dict[str, dict[str, Any]] = {}
         self.signed_in: str | None = None
+        # Target.getTargets answers with an error, once the script says so.
+        self.failing = False
         self._discovering = False
         self._played = False
         self._next = 0
@@ -193,6 +197,10 @@ class _SetupWindow:
             self.navigate(first, DONE_URL)
             await asyncio.sleep(SWITCH_DELAY_S)
             self.close_tab(first)
+        elif self.script == "switch_then_error":
+            self.signed_in = "Profile 1"
+            self.failing = True
+            self.close_tab(first)
         elif self.script == "sign_in_then_close":
             self.signed_in = "Default"
             self.close_tab(first)
@@ -218,7 +226,10 @@ class _SetupWindow:
             result = {"targetInfos": list(self.targets.values())}
         elif method == "Browser.close":
             self.stop.set()
-        self.send({"id": command["id"], "result": result})
+        if self.failing and method == "Target.getTargets":
+            self.send({"id": command["id"], "error": {"message": "Internal error"}})
+        else:
+            self.send({"id": command["id"], "result": result})
         if self._discovering and not self._played:
             self._played = True
             asyncio.get_running_loop().create_task(self.play())

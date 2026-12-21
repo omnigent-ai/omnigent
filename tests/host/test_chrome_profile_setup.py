@@ -319,6 +319,23 @@ async def test_a_cancelled_setup_keeps_its_new_profile_and_a_retry_finishes_ther
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
 
 
+async def test_a_setup_that_fails_on_an_error_still_keeps_the_profile_chrome_signed_in(
+    host: ChromeBrowserHost,
+) -> None:
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Default"))
+    outcomes: list[SetupOutcome] = []
+    # Chrome answers with an error while the setup looks for the new profile's window.
+    setup = _setup(host, outcomes, "switch_then_error", last_tab_grace_s=0.1)
+
+    await setup.start("setup-1", "session-a")
+
+    assert (await _finished(outcomes)).reason == REASON_FAILED
+    state = read_state(host.state_file)
+    assert (state.profile_directory, state.setup_completed_at) == ("Profile 1", None)
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
+
+
 async def test_an_open_setup_window_waits_for_the_user_however_long_until_cancelled(
     host: ChromeBrowserHost,
 ) -> None:
