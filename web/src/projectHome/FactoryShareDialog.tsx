@@ -44,7 +44,7 @@ import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 
-const LEVEL_LABELS: Record<FactoryShareLevel, string> = {
+export const FACTORY_SHARE_LEVEL_LABELS: Record<FactoryShareLevel, string> = {
   viewer: "Viewer",
   editor: "Editor",
   manager: "Manager",
@@ -467,7 +467,7 @@ function LevelOptions() {
     <SelectContent>
       {FACTORY_SHARE_LEVELS.map((level) => (
         <SelectItem key={level} value={level}>
-          {LEVEL_LABELS[level]}
+          {FACTORY_SHARE_LEVEL_LABELS[level]}
         </SelectItem>
       ))}
     </SelectContent>

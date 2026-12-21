@@ -26,7 +26,7 @@ const sections = [
   { key: "advanced", label: "Advanced", icon: Settings2Icon },
 ] as const;
 
-/** Preserve project and panel state while selecting a member in Rules → Agent teams. */
+/** Preserve project and panel state while selecting a member in Config → Agent teams. */
 export function agentTeamsSearch(
   search: URLSearchParams,
   selection = LEAD_IDENTITY_ID,
@@ -59,7 +59,7 @@ export function FactoryProjectRules({
   onShare: () => void;
   projectId: string;
   projectName: string;
-  /** Rules is the selected view, even while a phone panel temporarily covers it. */
+  /** Config is the selected view, even while a phone panel temporarily covers it. */
   viewActive: boolean;
   active: boolean;
   reviewWorkflow: boolean;
@@ -114,9 +114,9 @@ export function FactoryProjectRules({
   return (
     <div className="@container/rules mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6">
       <div className="flex min-h-0 flex-1 flex-col @min-[48rem]/rules:grid @min-[48rem]/rules:grid-cols-[12rem_minmax(0,1fr)] @min-[48rem]/rules:gap-10">
-        <h2 className="sr-only">Rules</h2>
+        <h2 className="sr-only">Config</h2>
         <nav
-          aria-label="Rules sections"
+          aria-label="Config sections"
           className="flex shrink-0 gap-1 overflow-x-auto pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start @min-[48rem]/rules:overflow-visible"
         >
           {sections.map(({ key, label, icon: Icon }) => {
@@ -128,7 +128,7 @@ export function FactoryProjectRules({
                 key={key}
                 to={`?${next}`}
                 aria-current={selected === key ? "page" : undefined}
-                className={`flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:mt-2 @min-[48rem]/rules:border-t @min-[48rem]/rules:border-border/60 @min-[48rem]/rules:pt-4" : ""}`}
+                className={`flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:relative @min-[48rem]/rules:mt-5 @min-[48rem]/rules:before:absolute @min-[48rem]/rules:before:inset-x-0 @min-[48rem]/rules:before:-top-3 @min-[48rem]/rules:before:border-t @min-[48rem]/rules:before:border-border/60" : ""}`}
               >
                 <Icon aria-hidden className="size-4 shrink-0" />
                 {label}
@@ -142,7 +142,7 @@ export function FactoryProjectRules({
           data-testid="factory-rules-content"
           className="min-h-0 min-w-0 flex-1 overflow-y-auto pb-4 [scrollbar-gutter:stable]"
         >
-          <section aria-label="Rules content">
+          <section aria-label="Config content">
             {opened && selected === "team" && (
               <div className="space-y-4 text-sm">
                 <div className="space-y-1">
@@ -155,7 +155,7 @@ export function FactoryProjectRules({
                   </p>
                 </div>
                 {rulesRefused.data ? (
-                  <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+                  <p role="status">Config is unavailable. Reload the page to check access again.</p>
                 ) : (
                   <FactoryTeamEditor
                     projectId={projectId}
@@ -187,7 +187,6 @@ export function FactoryProjectRules({
                   owner={owner}
                   active={active && selected !== "team"}
                   onMandate={onMandate}
-                  onTeam={() => openTeam(TEAM_ROUTING)}
                   onStages={onStages}
                   onShare={onShare}
                   onSettings={onSettings}

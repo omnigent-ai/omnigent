@@ -1,7 +1,7 @@
 """Requests and replies shared by the plane interfaces."""
 
 from datetime import date
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -13,6 +13,8 @@ PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 ROLE_SESSION_PATH = "/internal/v1/role-sessions"
 DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
+TICKET_WRITE_PATH = "/internal/v1/ticket-writes"
+TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
 
 
 class PlaneError(BaseModel):
@@ -224,6 +226,7 @@ class TicketWriteRequest(BaseModel):
     workspace_id: int
     project_id: str
     actor: TicketWriteActor
+    opener_item_id: str | None = None
 
 
 class TicketCreateRequest(TicketWriteRequest):
@@ -234,6 +237,8 @@ class TicketCreateRequest(TicketWriteRequest):
     stage_id: str | None = None
     labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     related_ids: list[str] = Field(default_factory=list)
+    source_ticket_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    follow_up_for: Literal["source_owner", "caller"] | None = None
     external_ref: str | None = None
 
 
@@ -267,6 +272,7 @@ class TicketIntakeRequest(TicketWriteRequest):
     """File an attributed request from the source board to the destination."""
 
     source_project_id: str
+    ingress: Literal["mcp", "route"] = "route"
     title: str
     description: str = ""
 
@@ -282,6 +288,21 @@ class TicketReceipt(BaseModel):
     stage_id: str
     labels: list[dict[str, JsonValue]]
     last_position: int
+
+
+class TicketAskReceipt(BaseModel):
+    """An open ask's reason and the people it routes to."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    reason: str
+    responders: list[str]
+
+
+class TicketUpdateReceipt(TicketReceipt):
+    """A ticket receipt for an update, with the open ask or null."""
+
+    ask: TicketAskReceipt | None = None
 
 
 class CommentEventReceipt(BaseModel):
@@ -351,7 +372,9 @@ class TicketWrites(Protocol):
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError: ...
 
-    async def update(self, request: TicketUpdateRequest) -> TicketReceipt | TicketWriteError: ...
+    async def update(
+        self, request: TicketUpdateRequest
+    ) -> TicketUpdateReceipt | TicketWriteError: ...
 
     async def comment(
         self, request: TicketCommentRequest

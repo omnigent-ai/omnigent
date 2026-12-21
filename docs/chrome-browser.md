@@ -211,11 +211,12 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   runner is offline, the tab says so, as it does without a Mac. The one
   exception is a session whose agent acts in this Mac's Chrome (a host can own a
   Chrome its agent doesn't drive): the tab shows the Mac's Chrome, the one the
-  agent uses, from its first action until you stop the agent using it. (Each
-  desktop window learns this from the agent's actions it runs, so another window
-  or a reload shows the host's Chrome until the agent's next action; the tab
-  checks the session is still bound to this Mac each time it attaches, and
-  goes back to the host's Chrome when an action runs in the embedded Browser.)
+  agent uses, from its first action until you stop the agent using it, when it
+  goes back to the host's Chrome at once. (Each desktop window learns this from
+  the agent's actions it runs, so another window or a reload shows the host's
+  Chrome until the agent's next action; the tab checks the session is still
+  bound to this Mac each time it attaches, reconnects included, and goes back to
+  the host's Chrome when an action runs in the embedded Browser.)
 - **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
   DevTools pipe: it has no debugging port, so no other program on the Mac can
   reach it. Frames go straight from Electron to the tab and never reach the
@@ -226,18 +227,27 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 - **One profile.** All of your sessions on a server share one Chrome profile on
   the Mac, so a sign-in serves them all. Each session has its own tabs.
 - **Agents.** A session's agent uses this Chrome only after you allow it for that
-  session, on its first browser action. **⋯** > **Stop this session's agent
-  using this Chrome** takes that back, and the agent's next browser action asks
-  again; after a "Don't Allow", **⋯** > **Let this session's agent use this
-  Chrome…** asks again at once. Agents open http(s) pages only. As in the app's
-  own browser, they can open this Mac's `localhost` (`127.0.0.1`, `[::1]`,
-  `*.localhost`) only when the session runs on this Mac or on a host you allowed
-  (a managed remote host, a trusted remote host, an allowed SSH preview host), where a remote
-  host's ports arrive through its existing forward; never other private or
-  metadata addresses. Once the agent has used a tab, that tab's rule holds for
-  your own browsing in it too, and the tab says when it blocked a page.
+  session, on its first browser action; an action whose dialog is still open as
+  its time runs out tells the agent it's waiting for you. **⋯** > **Stop this
+  session's agent using this Chrome** takes that back: the agent's browser
+  actions are refused at once until you choose **⋯** > **Let this session's
+  agent use this Chrome…** (after a reload, its next action asks again). After a
+  "Don't Allow", that item asks again at once. Agents open http(s) pages only. They can always
+  open this Mac's own loopback (`localhost`, `127.0.0.0/8`, `[::1]`,
+  `*.localhost`, and names that resolve only to loopback), whichever host the
+  session runs on, so sign-in checks that call a local agent (such as Okta
+  FastPass) work. They never open other private or metadata addresses, or names
+  that resolve to them. Once the agent has used a tab, that tab's rule holds for
+  your own browsing in it too, and the tab says when it blocked a page. The
+  Mac's Chrome grants Chrome's own loopback permission to every page in it, your
+  own included, since Chrome would otherwise refuse public pages the Mac's
+  loopback; its checks for other private addresses stay on. Answers you gave
+  before this rule stay valid: a session you allowed isn't asked again.
   Agents with a limited network, and a session you share with others, always use
   the app's own browser.
+- **Downloads and dialogs.** Chrome downloads nothing; the tab says when the page
+  it shows tried to. A page's alert or confirm dialog can't show in the picture,
+  so it's answered (an alert accepted, a confirm dismissed) and the tab says so.
 - **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
   that couldn't read the session's binding, gets the usual message instead.
   Each account signed in to a server has its own profile on the Mac.
@@ -247,22 +257,40 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 Sign-ins run on the Mac, from the tab's **⋯** menu:
 
 - **Add sign-ins…** > **Sign in in a Chrome window** opens Chrome in a window on
-  the shared profile at the start page (https only). Sign in, then close the
-  window; Chrome goes back to headless, and the tab comes back.
-- **Add sign-ins…** > **Copy from my Chrome** copies your everyday Chrome's
-  cookies for the listed sites. The sites start from the server's
+  the shared profile at the start page (http or https). Sign in, then close the
+  window; Chrome goes back to headless, and the tab comes back on the page it
+  showed, after a **Cancel** too.
+- **Sites that check the device**, such as an organization's sites whose
+  identity provider accepts only a managed Chrome profile, need the Mac's Chrome
+  signed in as one. On a page that says so, the tab offers **Sign in**: the
+  sign-in window opens at Chrome's account sign-in; sign in with your work
+  account and accept when Chrome asks to make it a work profile. The Mac's
+  Chrome then uses that profile. Copying sign-ins doesn't make a profile managed.
+- **Okta Verify.** A sign-in that opens Okta Verify does so with a link of Okta
+  Verify's own scheme, which headless Chrome can't ask about. The tab hands the
+  shown page's Okta Verify link, and no other app's, to macOS, at most once
+  every 5 seconds, and says so.
+- **Import** in the toolbar (also **⋯** > **Add sign-ins…** > **Import from
+  Chrome**) brings your everyday Chrome's sign-ins over: **All sites** by
+  default, or **Only the sites I choose**. Those start from the server's
   `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
-  you can add or remove sites for this copy. As on a host, a site includes its
+  you can add or remove sites for this import. As on a host, a site includes its
   subdomains and its parent domains' cookies, and whole top-level domains or
   shared suffixes such as `co.uk` or `github.io` are refused. The desktop app
   asks you to confirm, naming the sites that have cookies and how many each has
-  (or that none has), before it touches the Keychain; macOS then asks whether Omnigent may use "Chrome Safe
-  Storage". The key and the cookies stay in the desktop app.
+  (or that none has), before it touches the Keychain; macOS then asks whether
+  Omnigent may use "Chrome Safe Storage". Choose **Allow**, not **Always
+  Allow**, which would let Omnigent read the key again without asking. The key
+  and the cookies stay in the desktop app.
 - The server's `needs_setup_patterns` and `first_setup_patterns` apply here as on
   a host: on a page they match, the tab offers the sign-in window. A
   `first_setup_patterns` page stops counting once a sign-in window has finished
-  since the desktop app started. Python-only syntax the tab can't read, and
-  patterns whose shape could take long to match, are skipped on the Mac.
+  since the desktop app started, until **Reset browser…**. The Mac runs only
+  patterns in a small grammar that can't take long to match: text, escapes,
+  `.` and character classes, at most one varying repeat of one of those besides
+  a trailing `.*`, and unrepeated groups of plain-text alternatives none of which
+  begins another, such as `(signin|remediate)`. Other patterns, Python-only
+  syntax included, are skipped on the Mac; use prefixes for anything more.
 - **Reset browser…** deletes the shared profile, signing it out everywhere.
 
 ## Make it the default browser
@@ -311,6 +339,27 @@ it yourself from the tab's menu (below), or, when the deployment has a profile
 setup setting (further below), from the card the tab shows on a page that needs
 a signed-in profile.
 
+### Okta Verify and managed profiles
+
+The host's headless Chrome grants Chrome's own loopback permission to every
+page in it, so a sign-in's device check that calls a local agent (such as Okta
+FastPass) can work. Chrome takes the grant back whenever a DevTools client that
+gave it leaves, so the host keeps its client while Chrome runs and renews the grant
+every 2 seconds. With your own Chrome (`OMNIGENT_CHROME_BROWSER_CDP_URL`, no
+host-owned Chrome), or under an older host, the tab's viewer gives and renews it
+while it's open. It's browser-wide there too, so every tab in that Chrome's profile
+can reach the loopback while a viewer is open, not only the tab's own pages. That holds for any site, not just a sign-in's: a page you
+or an agent open there can reach services on the host's loopback that don't
+check who's calling, as on the Mac's Chrome. Chrome keeps refusing other private
+addresses. When a page opens Okta Verify by its own app link
+(`com-okta-authenticator:`), which headless Chrome can't ask about, the host
+hands that link, and no other app's, to the tab, at most once every 5 seconds.
+The desktop app opens Okta Verify when the session's host is this Mac.
+Elsewhere, such as a remote host, the tab offers **Sign in** in a Chrome window
+instead. On an identity provider's page that accepts only a managed Chrome
+profile, the tab offers the same **Sign in**: sign in with your work account and
+accept when Chrome asks to make it a work profile.
+
 ### Sign in from the tab's menu
 
 Choose **⋯** > **Add sign-ins…** in the tab's toolbar. The item is
@@ -319,8 +368,9 @@ host's Omnigent is new enough. It needs no profile setup setting.
 
 The dialog lists the ways to add sign-ins:
 
-- **Copy from my Chrome** (recommended, listed first): use the sites you're
-  already signed in to in your everyday Google Chrome on the host. See below.
+- **Import from Chrome** (recommended, listed first; also **Import** in the
+  toolbar): bring your sign-ins over from your everyday Google Chrome on the
+  host. See below.
 - **Sign in in a Chrome window**, for a work-account sign-in or sites you aren't
   signed in to yet. It's offered when the host has a screen (macOS, or Linux
   with `DISPLAY` or `WAYLAND_DISPLAY`) and Google Chrome installed.
@@ -348,10 +398,14 @@ for example after the host restarts.
 
 When you are already signed in to a site in your everyday Google Chrome on the
 host, the host's Chrome can take that site's cookies instead of you signing in
-again. Choose **⋯** > **Add sign-ins…** > **Copy from my Chrome**. It works on
-macOS hosts only for now; Linux and Windows hosts aren't supported yet.
+again. Choose **Import** in the tab's toolbar, or **⋯** > **Add sign-ins…** >
+**Import from Chrome**. It works on macOS hosts only for now; Linux and Windows
+hosts aren't supported yet.
 
-The choice lists the **Sites** to copy. Each site includes its subdomains, and
+It imports **All sites** by default: every unexpired cookie of the profile,
+each counted for its own site. A host whose Omnigent predates this takes chosen
+sites only, and says so. **Only the sites I choose** lists the **Sites** to
+copy. Each site includes its subdomains, and
 the domain cookies of its parent domains, where single sign-on often keeps its
 cookie: `app.example.com` also copies `x.app.example.com` and `.example.com`'s
 domain cookies, but not `evilexample.com` or `example.com`'s host-only ones. The
@@ -362,8 +416,7 @@ site. A site is a bare domain such as `example.com`: no `https://`, path, port o
 `*`, not a top-level domain alone, and an IP address only in full.
 
 The choice also names the source: Google Chrome, the profile you used last
-(from Chrome's `Local State`; `Default` if it names none). **Copy from my
-Chrome** then:
+(from Chrome's `Local State`; `Default` if it names none). **Import** then:
 
 1. copies that profile's cookie database, with its `-wal` or `-journal` file,
    into a private temporary folder, again if Chrome wrote to it meanwhile, and
@@ -383,7 +436,7 @@ Chrome** then:
    (`Storage.setCookies`), then reads them back. Chrome doesn't restart, and
    every session's pages stay open.
 
-The tab then says "Copied N cookies for M sites", names any listed site your
+The tab then says "Imported your sign-ins for M sites", names any listed site your
 Chrome had no cookies for, any site with a cookie the host's Chrome didn't take,
 and how many cookies couldn't be read. Session cookies (ones that last only
 until Chrome closes) are copied too, and last until the host's Chrome next
@@ -441,9 +494,12 @@ or, without one, when you close the window; either way Chrome must show a
 signed-in account, or setup fails. The host then relaunches
 headless Chrome on that profile and the same port, reopens each session's
 pages. If you typed an address that bounced to the sign-in page, the tab opens
-it again. A window with no
-page change for 10 minutes, or closed without an account, ends setup: Chrome
-comes back as it was, and the tab shows why with **Try again**.
+it again. The window stays open as long as you need, through the identity
+provider's sign-in, MFA and Chrome's work-profile prompt; **Cancel** in the tab
+ends it. A window closed without an account ends setup: Chrome comes back as it
+was, and the tab shows why with **Try again**. However setup ends, Chrome's next
+launch uses the profile it ended signed in on, such as the work profile a
+sign-in created.
 
 One setup runs per host, and at most 3 start in 10 minutes, whichever way they
 start, because each one restarts the Chrome every session uses. While it runs, the Chrome browser tab

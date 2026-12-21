@@ -96,7 +96,7 @@ import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
-import { authenticatedFetch } from "@/lib/identity";
+import { fetchSideChats, sideChatsQueryKey } from "@/lib/sideChatAnchors";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
 import { InlineRenameInput } from "./InlineRenameInput";
 import { WorkspaceRailEdgeHandle } from "./WorkspaceRailResizeHandle";
@@ -1863,12 +1863,6 @@ function WorkspacePanelImpl({
   useEffect(() => {
     scrollTabIntoView(activeSideChatRef.current);
   }, [sideChats.selected, rightRailTab]);
-  // Pending tabs awaiting a real child id, in submit order. Only Codex uses this
-  // queue — its child arrives asynchronously via session_created with no id to
-  // pair on, so a signal rekeys the OLDEST awaiting tab (FIFO). A single ref
-  // would cross-assign when two launches overlap; the generic path skips the
-  // queue entirely and rekeys its own tab directly (see startPendingSideChat).
-  const awaitingPendingIdsRef = useRef<string[]>([]);
   // A side chat the server just created (Codex's native fork, or the generic
   // fork) announces itself via `sideChatToOpen`. If a pending tab is awaiting,
   // rekey it in place; otherwise open a fresh tab. AppShell reveals the rail.
@@ -1889,7 +1883,9 @@ function WorkspacePanelImpl({
       // existing session) must not take a slot in the Codex awaiting queue.
       sideChats.open(childId);
     } else {
-      const awaiting = awaitingPendingIdsRef.current.shift();
+      // Codex's fork fills the oldest pending tab waiting on this parent; the
+      // generic path rekeys its own tab directly (see startPendingSideChat).
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       if (awaiting !== undefined) {
         sideChats.rekey(awaiting, childId);
         useChatStore.getState().clearSideChatComposer(awaiting);
@@ -1909,16 +1905,8 @@ function WorkspacePanelImpl({
   const canStartSideChat = useCanStartSideChat(conversationId, permissionLevel);
   const discoverSideChats = !pending && supportsSideChat(sideChatHarness, canStartSideChat);
   const { data: savedSideChats } = useQuery({
-    queryKey: ["conversation", conversationId, "side_chats"],
-    queryFn: async ({ signal }): Promise<{ id: string }[]> => {
-      const response = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(conversationId)}/side_chats?limit=20`,
-        { signal },
-      );
-      if (response.status === 404) return [];
-      if (!response.ok) throw new Error("Could not load side chats");
-      return (await response.json()).data;
-    },
+    queryKey: sideChatsQueryKey(conversationId),
+    queryFn: ({ signal }) => fetchSideChats(conversationId, signal),
     enabled: discoverSideChats,
   });
   const restoreSideChats = sideChats.restore;
@@ -1943,7 +1931,6 @@ function WorkspacePanelImpl({
       parentAgentId,
       draftKey: pendingId,
       text,
-      awaitingDrafts: awaitingPendingIdsRef,
       onCreated: (childId) => sideChats.rekey(pendingId, childId),
     });
   // The selected side chat's pane, shown in the rail or the mobile drawer. A
