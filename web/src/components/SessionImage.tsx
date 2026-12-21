@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ImageIcon } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentHostConfig } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { ZoomableImage } from "@/components/ImageLightbox";
 
 export interface SessionImageProps {
@@ -140,6 +141,7 @@ export function InlineImage({
   // Tracked by source rather than as a bare flag, so a later block swapping in a
   // different `src` on the same slot retries instead of staying stuck failed.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const reload = useRateLimitedImageReload(downloadPath);
 
   // A truncated or corrupt `data:` URI decodes to nothing; showing the chip
   // keeps it off the lightbox.
@@ -162,7 +164,7 @@ export function InlineImage({
   return (
     <div className={variant === "userAttachment" ? USER_ATTACHMENT_BOX : PREVIEW_BOX}>
       <ZoomableImage
-        src={src}
+        src={reload.src(src)}
         alt={alt}
         className={cn(
           variant === "userAttachment" ? USER_ATTACHMENT_IMAGE : PREVIEW_IMAGE,
@@ -180,10 +182,89 @@ export function InlineImage({
         // non-data src remains available for retry on error.
         onError={() => {
           if (src !== undefined && src.startsWith("data:")) setFailedSrc(src);
+          else if (src !== undefined) reload.failed();
         }}
       />
     </div>
   );
+}
+
+/** Reloads of one image after a rate limit; past this it stays as it is. */
+const MAX_RATE_LIMITED_RELOADS = 3;
+
+/**
+ * Reload a session file image the rate limiter refused. The browser loads an `<img>`
+ * itself, so the page's rate-limit handling never sees its 429: one authenticated read
+ * learns why it failed. On a 429 the page's rate-limit recovery reads it again once the
+ * limit lets it, then the image loads again. A readable answer means the limit may have
+ * lifted since the image's load, so it loads once more; one that still fails doesn't
+ * decode, and stays as it is, as does any other failure.
+ *
+ * @param path - The image's app API path; without one nothing is reloaded.
+ */
+function useRateLimitedImageReload(path: string | undefined) {
+  const [reloads, setReloads] = useState({ path, count: 0 });
+  const count = reloads.path === path ? reloads.count : 0;
+  // Bumped when the path changes or the image goes away, so a read still in flight
+  // for the old one neither registers a recovery nor reloads it.
+  const generation = useRef(0);
+  const stopRecovery = useRef<(() => void) | null>(null);
+  const probing = useRef(false);
+  // Whether a readable answer already reloaded this image once.
+  const reloadedReadable = useRef(false);
+  useEffect(
+    () => () => {
+      generation.current += 1;
+      probing.current = false;
+      reloadedReadable.current = false;
+      stopRecovery.current?.();
+      stopRecovery.current = null;
+    },
+    [path],
+  );
+  const reload = (target: string) =>
+    setReloads((prev) => ({ path: target, count: (prev.path === target ? prev.count : 0) + 1 }));
+  const probe = async (target: string): Promise<"refused" | "readable" | "failed"> => {
+    try {
+      const { status } = await authenticatedFetch(target);
+      if (status === 429) return "refused";
+      return status >= 200 && status < 300 ? "readable" : "failed";
+    } catch {
+      return "failed";
+    }
+  };
+  return {
+    /** The image's src, made distinct on each reload so the browser asks again. */
+    src: (src: string | undefined) =>
+      src === undefined || count === 0
+        ? src
+        : `${src}${src.includes("?") ? "&" : "?"}reload=${count}`,
+    failed: () => {
+      if (path === undefined || probing.current || stopRecovery.current !== null) return;
+      if (count >= MAX_RATE_LIMITED_RELOADS) return;
+      const current = generation.current;
+      probing.current = true;
+      void probe(path).then((outcome) => {
+        if (generation.current !== current) return;
+        probing.current = false;
+        if (outcome === "readable" && !reloadedReadable.current) {
+          reloadedReadable.current = true;
+          reload(path);
+        }
+        if (outcome !== "refused") return;
+        const stop = registerRateLimitRecovery(async () => {
+          const result = await probe(path);
+          if (generation.current !== current) return false;
+          if (result === "refused") return true;
+          stop();
+          stopRecovery.current = null;
+          if (result === "readable") reload(path);
+          return false;
+        });
+        stopRecovery.current = stop;
+      });
+    },
+  };
 }
 
 type LoadState = "loading" | "loaded" | "error";

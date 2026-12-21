@@ -5,14 +5,18 @@ message reaches the session, so nothing was sent and a resend can't duplicate
 it. The chat should keep the message in the transcript as a pending message, with
 "Rate limited, retrying in …" under it, not move it to the composer's queue; send
 it again on its own; and get the agent's reply with no click, leaving no error
-card or sidebar error badge. When the limit outlasts its resends, the chat gives
-up calmly: a "Rate limited: not sent" notice that promises no wait when the
-limiter named none, the message kept in the transcript with a Retry, and still no
-error badge.
+card or sidebar error badge. Under the platform's ``Retry-After: 1``, the resends
+reach through the minute's budget rather than stopping after a few tries, with a
+last one at its edge, so a limit that lifts even late in the minute still delivers
+the message with no click. When the limit outlasts the budget, the chat gives up
+calmly: a "Rate limited: not sent" notice that promises no wait when the limiter
+named none, the message kept in the transcript with a Retry, and still no error
+badge.
 
 The test answers the send itself, standing in for the limiter: the server's
-own shape (``Retry-After`` plus a ``rate_limited`` envelope) for the resend, and
-an upstream gateway's (no ``Retry-After``) for the give-up. Everything else is
+own shape (``Retry-After`` plus a ``rate_limited`` envelope) for the resend, the
+platform proxy's (``Retry-After: 1`` and an ``error_code`` body) for the sustained
+limit, and an upstream gateway's (no ``Retry-After``) for the give-up. Everything else is
 the real server, runner and agent.
 """
 
@@ -20,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
 
 import httpx
@@ -34,8 +39,15 @@ _USER_BUBBLE = '[data-testid="message-bubble"][data-role="user"]'
 _ASSISTANT_BUBBLE = '[data-testid="message-bubble"][data-role="assistant"]'
 
 _TIMEOUT_MS = 30_000
-# The client's longest give-up: four jittered backoffs (at most 1.5 + 3 + 6 + 12 s).
-_GIVE_UP_MS = 45_000
+# The client's last resend comes at the 60 s budget's edge (59 s after the first refusal);
+# the margin covers that request and the card's render.
+_GIVE_UP_MS = 80_000
+# Sustained limits that outlast four jittered resends (at most 1.5 + 3 + 6 + 12 s, plus the
+# waits the page's own window adds): one lifts mid-budget, the other near its end, where
+# usually only the last resend, at the budget's edge, comes after it.
+_SUSTAINED_LIMITS_S = pytest.mark.parametrize("limit_s", [27.0, 48.0], ids=["27s", "48s"])
+# The last resend comes at 59 s; the margin covers the agent's reply.
+_RECOVERY_MS = 90_000
 
 _SERVER_LIMIT = {
     "headers": {"Retry-After": "1"},
@@ -46,6 +58,11 @@ _SERVER_LIMIT = {
             "limit": {"name": "session_events", "scope": "user", "retry_after_s": 1},
         }
     },
+}
+
+_PLATFORM_LIMIT = {
+    "headers": {"Retry-After": "1"},
+    "body": {"error_code": "REQUEST_LIMIT_EXCEEDED", "message": "Too many requests."},
 }
 
 _GATEWAY_LIMIT = {
@@ -87,6 +104,41 @@ def _throttle_sends(
             route.continue_()
             return
         throttled.append(body)
+        route.fulfill(
+            status=429,
+            headers={"Content-Type": "application/json", **limit["headers"]},
+            body=json.dumps(limit["body"]),
+        )
+
+    page.route(f"**/v1/sessions/{session_id}/events", _handle)
+    return throttled, delivered
+
+
+def _throttle_sends_for(
+    page: Page, session_id: str, prompt: str, limit: dict[str, dict], seconds: float
+) -> tuple[list[float], list[str]]:
+    """Answer message POSTs carrying ``prompt`` with 429 until ``seconds`` after the first.
+
+    :returns: When each throttled POST came (seconds after the first), and the bodies
+        passed through to the server once the limit lifted.
+    """
+    throttled: list[float] = []
+    delivered: list[str] = []
+    started: list[float] = []
+
+    def _handle(route: Route) -> None:
+        body = route.request.post_data or ""
+        if route.request.method != "POST" or prompt not in body:
+            route.continue_()
+            return
+        now = time.monotonic()
+        if not started:
+            started.append(now)
+        if now - started[0] >= seconds:
+            delivered.append(body)
+            route.continue_()
+            return
+        throttled.append(round(now - started[0], 1))
         route.fulfill(
             status=429,
             headers={"Content-Type": "application/json", **limit["headers"]},
@@ -212,6 +264,69 @@ def test_throttled_send_waits_and_resends_on_its_own(
 
 
 @_DESKTOP
+@_SUSTAINED_LIMITS_S
+def test_throttled_send_lands_after_a_sustained_platform_limit(
+    page: Page,
+    seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
+    limit_s: float,
+) -> None:
+    """The platform's ``Retry-After: 1`` for 27 or 48 s: the message still goes out, no click.
+
+    Four resends under a 1 s hint span about 15-24 s, so limits like these used to
+    outlast them; the resends now reach through the 60 s budget instead.
+    """
+    base_url, session_id = seeded_session
+    prompt = "sustained-limit-sentinel summarize the open incidents"
+    reply = "sustained-limit-reply-without-a-click"
+    configure_mock_llm(mock_llm_server_url, [{"text": reply}], match=prompt)
+    composer, row = _open_chat(page, base_url, session_id)
+
+    throttled, delivered = _throttle_sends_for(page, session_id, prompt, _PLATFORM_LIMIT, limit_s)
+    composer.fill(prompt)
+    page.get_by_role("button", name="Send", exact=True).click()
+
+    failures: list[str] = []
+    _soft(
+        failures,
+        "the agent's reply arrives after the limit lifts, with no click",
+        lambda: expect(page.locator(_ASSISTANT_BUBBLE).filter(has_text=reply)).to_be_visible(
+            timeout=_RECOVERY_MS
+        ),
+    )
+    print(
+        f"sustained-limit send ({limit_s:.0f} s): throttled at {throttled} s;"
+        f" delivered {len(delivered)}"
+    )
+    if len(delivered) != 1:
+        failures.append(
+            f"exactly one send reached the server after the lift: saw {len(delivered)}"
+            f" (throttled at {throttled} s)"
+        )
+    if len(throttled) > 8:
+        failures.append(f"the resends stayed paced: {len(throttled)} sends at {throttled} s")
+    on_server = _user_messages_on_server(base_url, session_id, prompt)
+    if on_server != 1:
+        failures.append(f"the server holds exactly one copy of the message: saw {on_server}")
+    _soft(
+        failures,
+        "exactly one copy of the message shows",
+        lambda: expect(page.locator(_USER_BUBBLE).filter(has_text=prompt)).to_have_count(1),
+    )
+    _soft(
+        failures,
+        "no rate-limit card is left behind",
+        lambda: expect(page.get_by_test_id("error-pill")).to_have_count(0),
+    )
+    _soft(
+        failures,
+        "sidebar row has no error badge",
+        lambda: expect(_error_badge(row)).to_have_count(0),
+    )
+    assert not failures, "sustained-limit send:\n" + "\n".join(failures)
+
+
+@_DESKTOP
 def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
     page: Page,
     seeded_session: tuple[str, str],
@@ -233,7 +348,7 @@ def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
     headline = card.get_by_test_id("error-headline")
 
     failures: list[str] = []
-    if not 2 <= len(throttled) <= 5:
+    if not 2 <= len(throttled) <= 9:
         failures.append(f"it resent on its own, a bounded number of times: {len(throttled)} sends")
     _soft(
         failures,

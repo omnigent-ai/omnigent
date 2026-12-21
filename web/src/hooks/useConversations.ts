@@ -24,9 +24,11 @@ import { revokePermission } from "@/lib/permissionsApi";
 import {
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
   type QueryClient,
+  type MutationKey,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
@@ -318,9 +320,10 @@ export interface Conversation {
    * `runner_online: false`, `host_online: true`. `null` when the session
    * has no `host_id` (not host-bound). Emitted alongside `runner_online`
    * by `GET /v1/sessions`, `GET /v1/sessions/{id}`, the
-   * `WS /v1/sessions/updates` stream, and `GET /health`. Used only by the
+   * `WS /v1/sessions/updates` stream, and `GET /health`. Used by the
    * open-session view to pick the right message when `runner_online` is
-   * false (host up vs. host down); absent (`undefined`) on older servers.
+   * false (host up vs. host down), and by the background queue flush to
+   * release sends held for an offline host; absent (`undefined`) on older servers.
    */
   host_online?: boolean | null;
   /**
@@ -390,6 +393,12 @@ export interface Conversation {
    * Per-viewer; lifts the active-row dot suppression on the client.
    */
   viewer_unread?: boolean;
+  /**
+   * Epoch-microsecond revision of the requesting user's latest read-state
+   * write, so the read-state mirror can apply a newer read or "Mark as
+   * unread" from another device and ignore an older value.
+   */
+  viewer_read_state_revision?: number | null;
   /**
    * Excerpt of the chat content that matched the current `search_query`,
    * centered on the match with `…` marking elided ends. Present only on
@@ -570,11 +579,25 @@ export function withMoveTombstone<
   };
 }
 
+// ── Pending-rename titles ─────────────────────────────────────────────
+//
+// A rename refused with 429 waits out the limit for up to a minute. A list fetch
+// or streamed row meanwhile still carries the server's old title; show the newest
+// pending one over it until the rename settles.
+const pendingTitles = new Map<string, { title: string; seq: number }>();
+
+/** Give a fetched or streamed row the title of its newest rename still pending. */
+export function withPendingTitle<T extends { id: string; title?: string | null }>(row: T): T {
+  const title = pendingTitles.get(row.id)?.title;
+  return title === undefined || row.title === title ? row : { ...row, title };
+}
+
 /** Wipe module-level tombstones between tests. */
 export function clearSessionTombstones(): void {
   unmarkSessionsDeleting();
   unmarkSessionsArchiving();
   for (const id of [...movingSessions.keys()]) unmarkSessionMoving(id);
+  pendingTitles.clear();
   clearSessionMuteState();
 }
 
@@ -596,6 +619,7 @@ function applySessionTombstones(
     deletingSessionIds.size === 0 &&
     archivingSessions.size === 0 &&
     movingSessions.size === 0 &&
+    pendingTitles.size === 0 &&
     !hasMuteEntries()
   )
     return page;
@@ -607,7 +631,7 @@ function applySessionTombstones(
       changed = true;
       continue;
     }
-    const conv = reconcileMuteLabel(withMoveTombstone(fetched), readMarker);
+    const conv = reconcileMuteLabel(withPendingTitle(withMoveTombstone(fetched)), readMarker);
     if (conv !== fetched) changed = true;
     const move = movingSessions.get(conv.id);
     if (project && move !== undefined && move.project !== project) {
@@ -1129,7 +1153,13 @@ interface TitleSnapshot {
  */
 const renameBaselines = new Map<
   string,
-  { previous: TitleSnapshot; pending: number; confirmedSeq: number }
+  {
+    previous: TitleSnapshot;
+    pending: number;
+    confirmedSeq: number;
+    landedAt: number;
+    landedSeq: number;
+  }
 >();
 let renameSeq = 0;
 
@@ -1191,9 +1221,13 @@ export function useRenameConversation() {
         previous: chain?.previous ?? previous,
         pending: (chain?.pending ?? 0) + 1,
         confirmedSeq: chain?.confirmedSeq ?? 0,
+        landedAt: chain?.landedAt ?? 0,
+        landedSeq: chain?.landedSeq ?? 0,
       });
       overlayTitle(id, title);
       renameSeq += 1;
+      // A list fetch while this waits out a 429 would bring the old title back.
+      pendingTitles.set(id, { title, seq: renameSeq });
       return { snapshot: previous, seq: renameSeq };
     },
     onError: (err, { id, title }, context) => {
@@ -1222,6 +1256,8 @@ export function useRenameConversation() {
             ? previous.session
             : previous?.backfill;
       if (restored !== undefined) overlayTitle(id, restored);
+      // Rolled back: a refresh before an older rename settles mustn't paint this title again.
+      if (context && pendingTitles.get(id)?.seq === context.seq) pendingTitles.delete(id);
       // The inline editor has unmounted by the time the PATCH settles, so
       // (like a failed delete) the toast is the only failure signal — without
       // it the row just flickers back to the old name. Keep it until dismiss
@@ -1234,13 +1270,31 @@ export function useRenameConversation() {
       // initiated this themselves. Anchor the seen-baseline to the
       // server's new updated_at so the next refetch reports not unseen.
       markConversationSeen(updated.id, updated.updated_at);
+      // An answer the server wrote before one already shown arrived late: its title is stale.
+      // `updated_at` is in seconds, so within one second the order renames were made decides.
+      const chain = renameBaselines.get(updated.id);
+      const seq = context?.seq ?? Number.MAX_SAFE_INTEGER;
+      if (
+        chain !== undefined &&
+        (updated.updated_at < chain.landedAt ||
+          (updated.updated_at === chain.landedAt && seq < chain.landedSeq))
+      ) {
+        return;
+      }
+      if (chain !== undefined) {
+        chain.landedAt = updated.updated_at;
+        chain.landedSeq = seq;
+      }
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
       if (context) confirmRename(updated.id, context.seq, updated.title);
     },
     onSettled: (_data, _error, { id }) => {
       const chain = renameBaselines.get(id);
-      if (chain !== undefined && --chain.pending === 0) renameBaselines.delete(id);
+      if (chain !== undefined && --chain.pending === 0) {
+        renameBaselines.delete(id);
+        pendingTitles.delete(id);
+      }
     },
   });
 }
@@ -2709,6 +2763,12 @@ export interface ProjectSummary {
   muted?: boolean;
 }
 
+async function fetchProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+  const res = await authenticatedFetch("/v1/sessions/projects", { signal });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return (await res.json()) as ProjectSummary[];
+}
+
 /**
  * Fetch the caller's projects from `GET /v1/sessions/projects`, which
  * dual-reads first-class projects (with id, incl. empty ones) and legacy
@@ -2720,11 +2780,7 @@ export function useProjects({
 }: { enabled?: boolean; subscribed?: boolean } = {}) {
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
-    queryFn: async ({ signal }) => {
-      const res = await authenticatedFetch("/v1/sessions/projects", { signal });
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-      return (await res.json()) as ProjectSummary[];
-    },
+    queryFn: ({ signal }) => fetchProjects(signal),
     staleTime: 30_000,
     // A `projects_changed` push reaches only the updates streams on the replica
     // that handled the write, so this poll picks up projects made elsewhere.
@@ -3509,6 +3565,67 @@ export function useCreateProject() {
   });
 }
 
+export const PROJECT_HEADER_RENAME_KEY = ["project-rename", "header"] as const;
+
+// Consumed navigation stays consumed across title remounts and expires with the mutation.
+const handledProjectRenameNavigation = new WeakMap<object, { current: boolean }>();
+
+// Attempts keep invocation order; only successful saves can own cache updates.
+let projectRenameAttempt = 0;
+const successfulProjectRenameVersions = new Map<string, number>();
+
+interface ProjectRenameVariables {
+  id: string | null;
+  oldName: string;
+  newName: string;
+}
+
+/** Header rename outcomes stay with the query client when its title unmounts. */
+export function useProjectRenames() {
+  return useMutationState({
+    filters: { mutationKey: PROJECT_HEADER_RENAME_KEY, exact: true },
+    select: (mutation) => {
+      const { state } = mutation;
+      let navigationHandled = handledProjectRenameNavigation.get(mutation);
+      if (!navigationHandled) {
+        navigationHandled = { current: false };
+        handledProjectRenameNavigation.set(mutation, navigationHandled);
+      }
+      const target = state.variables as ProjectRenameVariables | undefined;
+      return {
+        target,
+        status: state.status,
+        projectId: (state.data as string | undefined) ?? target?.id ?? null,
+        error: state.error,
+        navigationHandled,
+      };
+    },
+  });
+}
+
+/** Resolve this tab's unfinished header rename by id while its old route is still open. */
+export function useProjectNameResolution(
+  projectName: string,
+  projects: ProjectSummary[] | undefined,
+): ProjectSummary | undefined {
+  const renames = useProjectRenames();
+  const namedProject = projects?.find((project) => project.name === projectName);
+  if (namedProject) return namedProject;
+  const rename = renames
+    .filter(
+      (operation) =>
+        !operation.navigationHandled.current &&
+        operation.target?.oldName === projectName &&
+        operation.projectId !== null &&
+        (operation.status === "pending" ||
+          operation.status === "success" ||
+          operation.error instanceof ProjectMembersNotMovedError),
+    )
+    .at(-1);
+  if (!rename) return namedProject;
+  return projects?.find((project) => project.id === rename.projectId) ?? namedProject;
+}
+
 /**
  * Rename a project. A first-class project renames its row via
  * `PATCH /v1/projects/{id}`; a label-only folder (`id === null`) is promoted on
@@ -3521,27 +3638,34 @@ export function useCreateProject() {
  * members that were still matched by the legacy label don't get stranded in an
  * `oldName` folder, and nothing ends up matching two folders at once.
  */
-export function useRenameProject() {
+export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } = {}) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      id,
-      oldName,
-      newName,
-    }: {
-      id: string | null;
-      oldName: string;
-      newName: string;
-    }) => {
+    mutationKey,
+    mutationFn: async ({ id, oldName, newName }: ProjectRenameVariables) => {
+      projectRenameAttempt += 1;
+      const version = projectRenameAttempt;
       // The target project id: rename the existing row (first-class), or
       // create one on demand (label-only folder being promoted).
-      let projectId: string;
-      if (id !== null) {
-        await apiRenameProject(id, newName);
-        projectId = id;
+      let projectId = id;
+      if (projectId !== null) {
+        await apiRenameProject(projectId, newName);
       } else {
         projectId = (await apiCreateProject(newName)).id;
       }
+      const savedProjectId = projectId;
+      successfulProjectRenameVersions.set(
+        savedProjectId,
+        Math.max(successfulProjectRenameVersions.get(savedProjectId) ?? 0, version),
+      );
+      const cacheSavedName = () => {
+        if (successfulProjectRenameVersions.get(savedProjectId) !== version) return;
+        queryClient.setQueryData<ProjectSummary[]>(["projects"], (projects) =>
+          projects?.map((project) =>
+            project.id === projectId ? { ...project, name: newName } : project,
+          ),
+        );
+      };
       // Reconcile the folder's members either way. During the dual-read
       // transition a member can still sit in the oldName folder via the legacy
       // omni_project label; re-file each onto project_id and clear that label so
@@ -3549,12 +3673,13 @@ export function useRenameProject() {
       // is left behind in an oldName folder.
       // The name is saved by now, so callers can tell this failure from a refused rename.
       const membersNotMoved = (error: unknown): never => {
+        cacheSavedName();
         throw new ProjectMembersNotMovedError(
           error instanceof Error ? error.message : String(error),
         );
       };
       const members = await fetchAllProjectSessions(oldName).catch(membersNotMoved);
-      await Promise.all(
+      const moves = await Promise.allSettled(
         members
           .filter(
             (member) =>
@@ -3573,7 +3698,10 @@ export function useRenameProject() {
             // otherwise report success while leaving members behind.
             if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
           }),
-      ).catch(membersNotMoved);
+      );
+      const failedMove = moves.find((move) => move.status === "rejected");
+      if (failedMove?.status === "rejected") membersNotMoved(failedMove.reason);
+      cacheSavedName();
       // Return the resolved id so a caller promoting a label-only folder can
       // target the just-created row for a follow-up write instead of passing
       // the stale `null` and re-creating it (which 409s on the duplicate name).

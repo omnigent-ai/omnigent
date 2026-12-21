@@ -605,6 +605,49 @@ describe("DesktopDesignTools: Draw", () => {
     );
   });
 
+  it("ends a stroke being drawn, and puts down words being typed, when the overlay resizes", async () => {
+    fakeShell();
+    const overlays = fakeOverlays();
+    renderTools();
+    await open("Draw on the page");
+    const { win } = overlays.opened[0]!;
+    const resizeOverlay = async (width: number) => {
+      Object.defineProperty(win, "innerWidth", { value: width, configurable: true });
+      await act(async () => {
+        win.dispatchEvent(new Event("resize"));
+      });
+    };
+    const canvas = overlays.view().getByTestId("draw-layer");
+    fireEvent.pointerDown(canvas, { clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(canvas, { clientX: 50, clientY: 30 });
+
+    await resizeOverlay(700);
+    // The stroke ended where it was; letting go afterwards adds nothing.
+    await act(async () => {
+      fireEvent.pointerUp(win, { clientX: 90, clientY: 90 });
+    });
+    expect(tabTools(VIEW).shapes).toEqual([
+      expect.objectContaining({
+        kind: "pen",
+        points: [
+          { x: 10, y: 10 },
+          { x: 50, y: 30 },
+        ],
+      }),
+    ]);
+
+    fireEvent.click(overlays.view().getByRole("button", { name: "Text" }));
+    fireEvent.pointerDown(overlays.view().getByTestId("draw-layer"), { clientX: 40, clientY: 60 });
+    fireEvent.change(overlays.view().getByRole("textbox", { name: "Text to add" }), {
+      target: { value: "here" },
+    });
+    await resizeOverlay(600);
+    expect(overlays.view().queryByRole("textbox", { name: "Text to add" })).toBeNull();
+    expect(tabTools(VIEW).shapes.at(-1)).toEqual(
+      expect.objectContaining({ kind: "text", text: "here", points: [{ x: 40, y: 60 }] }),
+    );
+  });
+
   it("keeps a stroke that loops back to its start, and draws only with the primary button", async () => {
     fakeShell();
     const overlays = fakeOverlays();

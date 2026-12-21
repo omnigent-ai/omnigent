@@ -1,5 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
+import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
   mergeReviewComments,
   type ReviewComment,
@@ -85,6 +88,7 @@ export function usePullRequestReviewThreads(
   enabled: boolean,
 ) {
   const queryClient = useQueryClient();
+  const readBudget = isFeatureEnabled(useServerInfo(), "github_read_budget");
   const key = ["github-review-threads", conversationId, prUrl ?? "", account ?? "", revision];
   const query = useQuery<CachedThreads>({
     queryKey: key,
@@ -99,7 +103,14 @@ export function usePullRequestReviewThreads(
     },
     enabled: enabled && !!prUrl,
     retry: false,
-    refetchInterval: enabled ? 10_000 : false,
+    refetchInterval: enabled
+      ? (current) =>
+          readBudget
+            ? pacedPollInterval(current, SELECTED_PULL_REQUEST_BUDGET_POLL_MS, null, {
+                idlePaced: true,
+              })
+            : 10_000
+      : false,
     refetchIntervalInBackground: false,
   });
   const page = query.data;
