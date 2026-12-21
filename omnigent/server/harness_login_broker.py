@@ -71,6 +71,7 @@ import httpx
 
 from omnigent.server.harness_login_verifiers import (
     HarnessTenantVerifier,
+    parse_claude_auth_status,
     parse_codex_claims,
 )
 
@@ -86,20 +87,24 @@ _RATE_LIMIT_WINDOW_S = 600.0
 #: Flow kind per CLI: paste an authorization code back, or enter a device
 #: code at the vendor (nothing pasted into Omnigent).
 FLOW_KINDS: dict[str, str] = {
+    "claude": "paste_code",
     "codex": "device",
 }
 
 #: The only hosts a login CLI may reach (port 443, CONNECT only).
 EGRESS_HOSTS: dict[str, tuple[str, ...]] = {
+    "claude": ("claude.ai", "platform.claude.com", "api.anthropic.com"),
     "codex": ("auth.openai.com", "chatgpt.com", "api.openai.com"),
 }
 
 _CLI_ARGV: dict[str, tuple[str, ...]] = {
+    "claude": ("auth", "login", "--sso"),
     "codex": ("app-server",),
 }
 
 #: Credential file each CLI writes under the isolated HOME, relative to it.
 _CREDENTIAL_FILES: dict[str, str] = {
+    "claude": ".claude/.credentials.json",
     "codex": ".codex/auth.json",
 }
 
@@ -752,9 +757,12 @@ def _cli_env(cli: str, home: Path, pin: CliPin | None) -> dict[str, str]:
     }
     # Some CLIs refuse to start when their config dir does not exist yet
     # (codex: "CODEX_HOME points to ..., but that path does not exist").
-    for relative in (".config", ".cache", ".local/share", ".codex"):
+    for relative in (".config", ".cache", ".local/share", ".claude", ".codex"):
         (home / relative).mkdir(parents=True, exist_ok=True)
-    if cli == "codex":
+    if cli == "claude":
+        env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
+        env["DISABLE_AUTOUPDATER"] = "1"
+    elif cli == "codex":
         env["CODEX_HOME"] = str(home / ".codex")
     return env
 
@@ -919,7 +927,16 @@ class LoginBroker:
             if cli == "codex":
                 await self._codex_refresh_rpc(pin, env, home)
             else:
-                raise BrokerError(f"no refresh flow registered for {cli}")
+                trigger = ("auth", "status", "--json")
+                return_code, _output = await self._runner.run_once(
+                    [pin.path, *trigger],
+                    env=env,
+                    home=home,
+                    egress_hosts=EGRESS_HOSTS[cli],
+                    timeout_s=_REFRESH_TIMEOUT_S,
+                )
+                if return_code != 0:
+                    raise BrokerError(f"{cli} refresh failed; reconnect required")
             return await self._harvest(cli, home, pin, env)
         finally:
             self._refreshing.discard(key)
@@ -937,6 +954,8 @@ class LoginBroker:
     async def _start_paste_code(self, attempt: _Attempt) -> None:
         pin = self._verified_pin(attempt.cli)
         argv = [pin.path, *_CLI_ARGV[attempt.cli]]
+        if attempt.cli == "claude" and attempt.expected_email:
+            argv += ["--email", attempt.expected_email]
         attempt.process = await self._runner.spawn(
             argv,
             env=_cli_env(attempt.cli, attempt.home, pin),
@@ -1052,11 +1071,7 @@ class LoginBroker:
     # -- harvest / identity ---------------------------------------------------
 
     async def _harvest(
-        self,
-        cli: str,
-        home: Path,
-        pin: CliPin,  # noqa: ARG002 - per-harness harvest lands per layer
-        env: Mapping[str, str],  # noqa: ARG002 - per-harness harvest lands per layer
+        self, cli: str, home: Path, pin: CliPin, env: Mapping[str, str]
     ) -> dict[str, Any]:
         """Read the known credential file, attest tenant identity."""
         credential_path = home / _CREDENTIAL_FILES[cli]
@@ -1067,7 +1082,29 @@ class LoginBroker:
         if not isinstance(payload, dict):
             raise BrokerError(f"{cli} login produced a malformed credential")
         tenant: dict[str, Any] = {}
-        if cli == "codex":
+        if cli == "claude":
+            credential = payload
+            return_code, output = await self._runner.run_once(
+                [pin.path, "auth", "status", "--json"],
+                env=env,
+                home=home,
+                egress_hosts=EGRESS_HOSTS[cli],
+                timeout_s=30,
+            )
+            if return_code == 0:
+                with contextlib.suppress(ValueError):
+                    status = json.loads(output)
+                    if isinstance(status, dict):
+                        tenant = parse_claude_auth_status(status) or {}
+            if "organization_id" not in tenant:
+                oauth = payload.get("claudeAiOauth")
+                access_token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+                if isinstance(access_token, str):
+                    attested = await self._verifier(cli, {"access_token": access_token})
+                    if attested:
+                        tenant = {**attested, **tenant}
+                        tenant.setdefault("organization_id", attested.get("organization_id"))
+        elif cli == "codex":
             tokens = payload.get("tokens")
             if not isinstance(tokens, dict) or not isinstance(tokens.get("access_token"), str):
                 raise BrokerError("codex login produced no access token")
@@ -1108,6 +1145,13 @@ class LoginBroker:
                 "tokens": {
                     "access_token": credential.get("access_token"),
                     "refresh_token": credential.get("refresh_token"),
+                }
+            }
+        elif cli == "claude" and "claudeAiOauth" not in credential:
+            payload = {
+                "claudeAiOauth": {
+                    "accessToken": credential.get("access_token"),
+                    "refreshToken": credential.get("refresh_token"),
                 }
             }
         else:

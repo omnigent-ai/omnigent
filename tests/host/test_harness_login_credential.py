@@ -8,10 +8,13 @@ is not — materialization must not be sandbox-gated. A person's own host
 
 from __future__ import annotations
 
+import json
+import stat
 import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from omnigent.host import harness_login_credential as hl
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR
@@ -61,17 +64,27 @@ def test_materializes_every_harness_on_generic_managed_host(
         monkeypatch,
         {
             "codex": {"token": "codex-tok", "expires_at": expiry},
+            "claude": {"token": "claude-tok", "expires_at": expiry},
         },
     )
     result = hl.configure_host_harness_logins(
         "https://omni.example/", "host-1", home=home, environ=env
     )
-    assert result.materialized == ("codex",)
+    assert result.materialized == ("codex", "claude")
     assert {url.rsplit("/", 1)[-1] for url in seen} == set(hl.HARNESS_LOGIN_CLIS)
     assert all("/v1/hosts/host-1/credentials/" in url for url in seen)
 
     # Codex: runner env only.
     assert env["CODEX_ACCESS_TOKEN"] == "codex-tok"
+
+    # Claude: apiKeyHelper installed, token itself nowhere on disk.
+    settings = json.loads((home / ".claude" / "settings.json").read_text())
+    assert "harness_login_credential token claude" in settings["apiKeyHelper"]
+    assert settings["env"]["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] == "900000"
+    for path in home.rglob("*"):
+        if path.is_file():
+            assert "claude-tok" not in path.read_text(errors="ignore")
+            assert "refresh" not in path.read_text(errors="ignore")
 
 
 def test_own_host_without_launch_token_is_untouched(
@@ -100,6 +113,76 @@ def test_not_connected_leaves_ambient_config_alone(
     assert env["CODEX_ACCESS_TOKEN"] == "deployment-shared-tok"
     assert not (home / ".claude" / "settings.json").exists()
     assert not (home / ".gemini").exists()
+
+
+def test_existing_user_api_key_helper_is_never_clobbered(
+    monkeypatch: pytest.MonkeyPatch, host_env: tuple[Path, dict[str, str]]
+) -> None:
+    home, env = host_env
+    settings_path = home / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(json.dumps({"apiKeyHelper": "my-gateway-helper", "theme": "dark"}))
+    _broker(monkeypatch, {"claude": {"token": "claude-tok"}})
+    result = hl.configure_host_harness_logins("https://omni.example", "h", home=home, environ=env)
+    assert result.materialized == ()
+    settings = json.loads(settings_path.read_text())
+    assert settings == {"apiKeyHelper": "my-gateway-helper", "theme": "dark"}
+
+
+def test_locked_family_is_not_materialized(
+    monkeypatch: pytest.MonkeyPatch, host_env: tuple[Path, dict[str, str]], tmp_path: Path
+) -> None:
+    home, env = host_env
+    # Rendered per-owner config: anthropic locked to the gateway default,
+    # openai claimed by the owner's codex subscription.
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "litellm": {"kind": "gateway", "default": ["anthropic"]},
+                    "claude-enterprise": {"kind": "subscription", "cli": "claude"},
+                    "codex-enterprise": {
+                        "kind": "subscription",
+                        "cli": "codex",
+                        "default": ["openai"],
+                    },
+                }
+            }
+        )
+    )
+    _broker(
+        monkeypatch,
+        {"claude": {"token": "claude-tok"}, "codex": {"token": "codex-tok"}},
+    )
+    result = hl.configure_host_harness_logins(
+        "https://omni.example", "h", home=home, environ=env, config_path=config_path
+    )
+    assert result.materialized == ("codex",)
+    assert not (home / ".claude" / "settings.json").exists()
+
+
+def test_claude_helper_main_fetches_fresh_token_from_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    host_env: tuple[Path, dict[str, str]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, env = host_env
+    _broker(monkeypatch, {"claude": {"token": "claude-tok-1"}})
+    hl.configure_host_harness_logins("https://omni.example", "host-9", home=home, environ=env)
+    sidecar = home / ".omnigent" / "harness-login-broker.json"
+    assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+    assert "claude-tok-1" not in sidecar.read_text()
+
+    capsys.readouterr()  # drain host-startup logging
+    # Server refreshed the token; the helper re-vends, nothing was cached.
+    _broker(monkeypatch, {"claude": {"token": "claude-tok-2"}})
+    assert hl.main(["token", "claude", "--coords", str(sidecar)]) == 0
+    assert capsys.readouterr().out == "claude-tok-2\n"
+
+    _broker(monkeypatch, {})  # disconnected: helper prints nothing
+    assert hl.main(["token", "claude", "--coords", str(sidecar)]) == 0
+    assert capsys.readouterr().out == ""
 
 
 def test_refresh_delay_uses_earliest_expiry_minus_margin() -> None:

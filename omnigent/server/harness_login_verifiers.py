@@ -29,6 +29,11 @@ _logger = logging.getLogger(__name__)
 
 _HTTP_TIMEOUT_S = 15.0
 
+_CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+
+#: Claude plans that are personal, mirroring the payload-level check.
+_CLAUDE_PERSONAL_PLANS = frozenset({"free", "pro", "max"})
+
 
 def _string(value: Any) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
@@ -40,6 +45,70 @@ def _first_string(source: Mapping[str, Any], keys: tuple[str, ...]) -> str | Non
         if value:
             return value
     return None
+
+
+def parse_claude_auth_status(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Attest tenant identity from ``claude auth status --json`` output.
+
+    Returns ``None`` when not logged in. ``organization``/``org`` may be a
+    display name; it is recorded as ``organization_name`` and never
+    mistaken for the organization id an allowlist checks.
+    """
+    if payload.get("loggedIn") is not True:
+        return None
+    nested = payload.get("account")
+    source: Mapping[str, Any] = nested if isinstance(nested, dict) else payload
+    tenant: dict[str, Any] = {}
+    email = _first_string(source, ("email",)) or _first_string(payload, ("email",))
+    if email:
+        tenant["email"] = email
+    organization_id = _first_string(
+        source, ("organizationId", "organization_id", "orgId", "org_id")
+    ) or _first_string(payload, ("organizationId", "organization_id", "orgId", "org_id"))
+    organization = source.get("organization") or payload.get("organization")
+    if isinstance(organization, dict):
+        organization_id = organization_id or _first_string(organization, ("id", "uuid"))
+        name = _first_string(organization, ("name",))
+        if name:
+            tenant["organization_name"] = name
+    elif _string(organization):
+        tenant["organization_name"] = _string(organization)
+    if organization_id:
+        tenant["organization_id"] = organization_id
+    subscription = _first_string(source, ("subscriptionType", "plan")) or _first_string(
+        payload, ("subscriptionType", "plan")
+    )
+    if subscription:
+        tenant["subscription_type"] = subscription
+    auth_method = _first_string(payload, ("authMethod", "auth_method"))
+    if auth_method:
+        tenant["auth_method"] = auth_method
+    return tenant
+
+
+def parse_claude_profile(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Attest tenant identity from the Claude OAuth profile response."""
+    account = payload.get("account")
+    organization = payload.get("organization")
+    if not isinstance(account, dict) and not isinstance(organization, dict):
+        return None
+    tenant: dict[str, Any] = {}
+    if isinstance(account, dict):
+        email = _first_string(account, ("email", "email_address"))
+        if email:
+            tenant["email"] = email
+    if isinstance(organization, dict):
+        organization_id = _first_string(organization, ("uuid", "id"))
+        if organization_id:
+            tenant["organization_id"] = organization_id
+        name = _first_string(organization, ("name",))
+        if name:
+            tenant["organization_name"] = name
+        org_type = _first_string(organization, ("organization_type", "type"))
+        if org_type:
+            # e.g. "claude_enterprise" / "claude_team" vs personal orgs.
+            tenant["subscription_type"] = org_type.removeprefix("claude_")
+    return tenant or None
 
 
 def parse_codex_claims(access_token: str) -> dict[str, Any] | None:
@@ -95,10 +164,26 @@ class HarnessTenantVerifier:
         try:
             if cli == "codex":
                 return parse_codex_claims(access_token)
+            if cli == "claude":
+                return await self._verify_claude(access_token)
         except Exception:  # noqa: BLE001 — verification failure must fail closed, not 500
             _logger.warning("harness login tenant verification failed: provider=%s", cli)
             return None
         return None
+
+    async def _verify_claude(self, access_token: str) -> dict[str, Any] | None:
+        async with self._client() as client:
+            response = await client.get(
+                _CLAUDE_PROFILE_URL,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "anthropic-beta": "oauth-2025-04-20",
+                },
+            )
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+        return parse_claude_profile(payload) if isinstance(payload, dict) else None
 
 
 def make_tenant_verifier(

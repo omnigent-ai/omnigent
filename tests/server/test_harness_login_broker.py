@@ -14,20 +14,31 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
+import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.server.harness_login_broker import (
     BrokerConfig,
+    BrokerError,
     CliPin,
     ConnectAllowlistProxy,
+    LocalBrokerClient,
     LoginBroker,
+    SubprocessBrokerClient,
     SubprocessRunner,
     redact_sensitive,
     scrubbed_worker_env,
+)
+from omnigent.server.harness_login_verifiers import (
+    HarnessTenantVerifier,
+    parse_claude_auth_status,
 )
 
 
@@ -99,6 +110,50 @@ class FakeRunner:
         return 0, ""
 
 
+def _claude_broker(tmp_path: Path, runner: FakeRunner, **config_kwargs: Any) -> LoginBroker:
+    config = BrokerConfig(
+        pins={"claude": _pin(tmp_path)}, isolation="none", home_base=str(tmp_path), **config_kwargs
+    )
+    return LoginBroker(config, runner=runner)
+
+
+def _script_claude(
+    runner: FakeRunner, *, email: str = "alice@example.com", org_id: str = "org-example"
+) -> None:
+    runner.initial_lines = ["Open https://claude.ai/oauth/authorize?code_challenge=xyz to sign in"]
+
+    def on_code(process: FakeProcess, code: str) -> None:
+        path = process.home / ".claude" / ".credentials.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "claudeAiOauth": {
+                        "accessToken": "claude-access",
+                        "refreshToken": "claude-refresh",
+                        "expiresAt": (time.time() + 3600) * 1000,
+                        "subscriptionType": "enterprise",
+                    }
+                }
+            )
+        )
+        process.finish(0)
+
+    runner.on_code = on_code
+    runner.run_once_results["status"] = (
+        0,
+        json.dumps(
+            {
+                "loggedIn": True,
+                "authMethod": "oauth",
+                "email": email,
+                "organizationId": org_id,
+                "subscriptionType": "enterprise",
+            }
+        ),
+    )
+
+
 async def _poll_until_terminal(broker: LoginBroker, user_id: str, attempt_id: str) -> dict:
     for _ in range(100):
         result = await broker.poll(user_id=user_id, attempt_id=attempt_id)
@@ -106,6 +161,121 @@ async def _poll_until_terminal(broker: LoginBroker, user_id: str, attempt_id: st
             return result
         await asyncio.sleep(0.01)
     raise AssertionError("attempt never reached a terminal state")
+
+
+@pytest.mark.asyncio
+async def test_claude_paste_code_flow_harvests_and_wipes(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    _script_claude(runner)
+    broker = _claude_broker(tmp_path, runner)
+    attempt = await broker.start(
+        user_id="alice@example.com", cli="claude", expected_email="alice@example.com"
+    )
+    assert attempt["state"] == "awaiting_code"
+    assert attempt["verification_url"].startswith("https://claude.ai/")
+    home = runner.spawned[0][2]
+    assert home.stat().st_mode & 0o777 == 0o700
+    # CLI env is built from scratch: no server secrets inherited.
+    assert "OMNIGENT_CREDENTIAL_KMS_KEY_ID" not in runner.spawned[0][1]
+    assert runner.spawned[0][1]["DISABLE_AUTOUPDATER"] == "1"
+
+    await broker.submit_code(
+        user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="auth-code-1"
+    )
+    result = await _poll_until_terminal(broker, "alice@example.com", attempt["attempt_id"])
+    assert result["state"] == "completed"
+    assert result["result"]["tenant"]["organization_id"] == "org-example"
+    assert result["result"]["email"] == "alice@example.com"
+    assert result["result"]["credential"]["claudeAiOauth"]["accessToken"] == "claude-access"
+    assert not home.exists(), "attempt HOME must be wiped after harvest"
+    # Result is consumed exactly once.
+    with pytest.raises(BrokerError):
+        await broker.poll(user_id="alice@example.com", attempt_id=attempt["attempt_id"])
+
+
+@pytest.mark.asyncio
+async def test_code_accepted_once_and_one_attempt_per_user(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    _script_claude(runner)
+    broker = _claude_broker(tmp_path, runner)
+    attempt = await broker.start(user_id="alice@example.com", cli="claude")
+    with pytest.raises(BrokerError, match="already active"):
+        await broker.start(user_id="alice@example.com", cli="claude")
+    # Another user cannot touch Alice's attempt.
+    with pytest.raises(BrokerError, match="not found"):
+        await broker.submit_code(
+            user_id="bob@example.com", attempt_id=attempt["attempt_id"], code="x"
+        )
+    await broker.submit_code(
+        user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="code-1"
+    )
+    with pytest.raises(BrokerError):
+        await broker.submit_code(
+            user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="code-2"
+        )
+    assert runner.processes[0].written == ["code-1"]
+
+
+@pytest.mark.asyncio
+async def test_identity_mismatch_rejected_and_wiped(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    _script_claude(runner, email="mallory@example.com")
+    broker = _claude_broker(tmp_path, runner)
+    attempt = await broker.start(
+        user_id="alice@example.com", cli="claude", expected_email="alice@example.com"
+    )
+    home = runner.spawned[0][2]
+    await broker.submit_code(
+        user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="code"
+    )
+    result = await _poll_until_terminal(broker, "alice@example.com", attempt["attempt_id"])
+    assert result["state"] == "failed"
+    assert "does not match" in result["error"]
+    assert "result" not in result
+    assert not home.exists()
+
+
+@pytest.mark.asyncio
+async def test_ttl_expiry_and_rate_limit(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    _script_claude(runner)
+    now = [1000.0]
+    config = BrokerConfig(
+        pins={"claude": _pin(tmp_path)},
+        isolation="none",
+        home_base=str(tmp_path),
+        attempt_ttl_s=300,
+        rate_limit_starts=2,
+        rate_limit_window_s=600,
+    )
+    broker = LoginBroker(config, runner=runner, clock=lambda: now[0])
+    attempt = await broker.start(user_id="alice@example.com", cli="claude")
+    home = runner.spawned[0][2]
+    now[0] += 301
+    with pytest.raises(BrokerError, match="not found"):
+        await broker.poll(user_id="alice@example.com", attempt_id=attempt["attempt_id"])
+    assert not home.exists(), "expired attempt HOME must be wiped"
+    assert runner.processes[0].terminated
+
+    second = await broker.start(user_id="alice@example.com", cli="claude")
+    await broker.cancel(user_id="alice@example.com", attempt_id=second["attempt_id"])
+    with pytest.raises(BrokerError, match="too many"):
+        await broker.start(user_id="alice@example.com", cli="claude")
+
+
+@pytest.mark.asyncio
+async def test_pin_checksum_mismatch_fails_closed(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    bad_pin = CliPin(path=str(tmp_path / "claude"), sha256="0" * 64)
+    (tmp_path / "claude").write_bytes(b"tampered")
+    (tmp_path / "claude").chmod(0o755)
+    broker = LoginBroker(
+        BrokerConfig(pins={"claude": bad_pin}, isolation="none", home_base=str(tmp_path)),
+        runner=runner,
+    )
+    with pytest.raises(BrokerError, match="checksum"):
+        await broker.start(user_id="alice@example.com", cli="claude")
+    assert runner.spawned == []
 
 
 def test_redaction_strips_urls_and_tokens() -> None:
@@ -212,6 +382,41 @@ async def test_codex_device_flow(tmp_path: Path) -> None:
     assert result["result"]["credential"]["refresh_token"] == "r"
 
 
+@pytest.mark.asyncio
+async def test_refresh_by_cli_seam(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    _script_claude(runner)
+    broker = _claude_broker(tmp_path, runner)
+    # Stored-secret shape, as the server-side refresher will pass it.
+    credential = {"access_token": "old-access", "refresh_token": "old-refresh"}
+    result = await broker.refresh(user_id="alice@example.com", cli="claude", credential=credential)
+    assert result["tenant"]["organization_id"] == "org-example"
+    # Materialized credential was wiped with the refresh HOME.
+    assert not runner.spawned[-1][2].exists()
+
+
+# -- verifiers ---------------------------------------------------------------
+
+
+def test_verifier_parsers() -> None:
+    assert parse_claude_auth_status({"loggedIn": False}) is None
+    tenant = parse_claude_auth_status(
+        {"loggedIn": True, "email": "a@example.com", "organization": "Example Inc"}
+    )
+    assert tenant is not None
+    assert tenant["organization_name"] == "Example Inc"
+    assert "organization_id" not in tenant  # a name never attests an id
+
+
+@pytest.mark.asyncio
+async def test_verifier_fails_closed_on_vendor_error() -> None:
+    def vendor(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "bad token"})
+
+    verifier = HarnessTenantVerifier(transport=httpx.MockTransport(vendor))
+    assert await verifier("claude", {"access_token": "x"}) is None
+
+
 # -- egress proxy --------------------------------------------------------------
 
 
@@ -308,12 +513,140 @@ async def test_egress_proxy_chains_through_upstream() -> None:
         upstream.close()
 
 
+# -- real subprocess runner (fake CLI script, real isolation) ------------------
+
+_FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:3] == ["auth", "login"]:
+    print("Open https://claude.ai/oauth/authorize?x=1", flush=True)
+    code = sys.stdin.readline().strip()
+    assert code == "good-code", code
+    home = Path(os.environ["HOME"])
+    # Isolation evidence: server secret env must not be visible.
+    assert "OMNIGENT_CREDENTIAL_KMS_KEY_ID" not in os.environ
+    creds = home / ".claude" / ".credentials.json"
+    creds.parent.mkdir(parents=True, exist_ok=True)
+    creds.write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": "real-fake-access", "refreshToken": "r",
+        "subscriptionType": "enterprise"}}))
+elif sys.argv[1:3] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "email": "alice@example.com",
+                      "organizationId": "org-example",
+                      "subscriptionType": "enterprise"}))
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bwrap is Linux-only")
+async def test_real_runner_bwrap_isolation(tmp_path: Path) -> None:
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap not installed")
+    # Some nested-sandbox VMs cannot create bwrap namespaces at all
+    # ("loopback: Failed RTM_NEWADDR"); probe and skip there rather than
+    # faking isolation. The argv shape is covered separately below.
+    import subprocess
+
+    probe = subprocess.run(
+        [
+            "bwrap",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "/usr/bin/env",
+            "true",
+        ],
+        capture_output=True,
+        timeout=10,
+    )
+    if probe.returncode != 0:
+        pytest.skip(f"bwrap cannot start in this environment: {probe.stderr[:120]!r}")
+    cli = tmp_path / "claude"
+    cli.write_text(_FAKE_CLAUDE)
+    cli.chmod(0o755)
+    pin = CliPin(path=str(cli), sha256=hashlib.sha256(cli.read_bytes()).hexdigest())
+    os.environ["OMNIGENT_CREDENTIAL_KMS_KEY_ID"] = "should-not-leak"
+    try:
+        broker = LoginBroker(
+            BrokerConfig(pins={"claude": pin}, isolation="bwrap", home_base=str(tmp_path)),
+            runner=SubprocessRunner(isolation="bwrap"),
+        )
+        attempt = await broker.start(
+            user_id="alice@example.com", cli="claude", expected_email="alice@example.com"
+        )
+        await broker.submit_code(
+            user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="good-code"
+        )
+        result = await _poll_until_terminal(broker, "alice@example.com", attempt["attempt_id"])
+        assert result["state"] == "completed", result
+        assert result["result"]["tenant"]["organization_id"] == "org-example"
+    finally:
+        del os.environ["OMNIGENT_CREDENTIAL_KMS_KEY_ID"]
+
+
+@pytest.mark.asyncio
+async def test_worker_subprocess_round_trip(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    cli = tmp_path / "claude"
+    cli.write_text(_FAKE_CLAUDE)
+    cli.chmod(0o755)
+    pin = {"path": str(cli), "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
+    monkeypatch.setenv("OMNIGENT_HARNESS_LOGIN_BROKER", "1")
+    monkeypatch.setenv("OMNIGENT_HARNESS_LOGIN_BROKER_CLIS", json.dumps({"claude": pin}))
+    monkeypatch.setenv("OMNIGENT_HARNESS_LOGIN_BROKER_ISOLATION", "none")
+    monkeypatch.setenv("OMNIGENT_CREDENTIAL_KMS_KEY_ID", "should-not-leak")
+    config = BrokerConfig.from_env()
+    assert config is not None
+    client = SubprocessBrokerClient(config)
+    assert client.available_flows() == {"claude": "paste_code"}
+    attempt = await client.start(
+        user_id="alice@example.com", cli="claude", expected_email="alice@example.com"
+    )
+    await client.submit_code(
+        user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="good-code"
+    )
+    for _ in range(100):
+        result = await client.poll(user_id="alice@example.com", attempt_id=attempt["attempt_id"])
+        if result["state"] in {"completed", "failed"}:
+            break
+        await asyncio.sleep(0.05)
+    assert result["state"] == "completed", result
+    assert result["result"]["email"] == "alice@example.com"
+
+
 def test_cli_env_creates_config_dirs(tmp_path: Path) -> None:
     """Codex exits if CODEX_HOME does not exist; broker must create it."""
     from omnigent.server.harness_login_broker import _cli_env
 
     env = _cli_env("codex", tmp_path, None)
     assert Path(env["CODEX_HOME"]).is_dir()
+    env = _cli_env("claude", tmp_path, None)
+    assert Path(env["CLAUDE_CONFIG_DIR"]).is_dir()
+
+
+def test_available_flows_requires_executable_pin(tmp_path: Path) -> None:
+    """broker_available must not advertise a pin whose binary is absent."""
+    missing = BrokerConfig(pins={"claude": CliPin(path=str(tmp_path / "nope"))}, isolation="none")
+    assert missing.available_flows() == {}
+    present = tmp_path / "claude"
+    present.write_text("#!/bin/sh\n")
+    present.chmod(0o755)
+    configured = BrokerConfig(
+        pins={"claude": CliPin(path=str(present))},
+        isolation="none",
+    )
+    assert configured.available_flows() == {"claude": "paste_code"}
+
+
+@pytest.mark.asyncio
+async def test_local_client_delegates(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    _script_claude(runner)
+    client = LocalBrokerClient(_claude_broker(tmp_path, runner))
+    assert client.available_flows() == {"claude": "paste_code"}
 
 
 @pytest.mark.asyncio

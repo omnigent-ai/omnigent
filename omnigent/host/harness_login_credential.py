@@ -34,6 +34,7 @@ import contextlib
 import json
 import logging
 import os
+import shlex
 import sys
 import tempfile
 import threading
@@ -53,11 +54,12 @@ from omnigent.telemetry.request_headers import client_identity_headers
 _logger = logging.getLogger(__name__)
 
 #: Harness CLIs with per-user logins, in materialization order.
-HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex",)
+HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex", "claude")
 
 #: Model family each CLI serves; Copilot serves none (never a default).
 _CLI_FAMILY: dict[str, str | None] = {
     "codex": "openai",
+    "claude": "anthropic",
 }
 
 _TIMEOUT_S = 15.0
@@ -67,6 +69,11 @@ _RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0)
 # the launch token (already present in this host's environment) and a
 # fingerprint of the agy file we wrote — never a harness token.
 _SIDECAR_RELATIVE = Path(".omnigent") / "harness-login-broker.json"
+
+# Claude Code re-runs the apiKeyHelper after this TTL; the broker vends a
+# ~1h access token, so re-mint well before expiry (mirrors the gateway
+# helper cadence in the native Claude harness).
+_CLAUDE_HELPER_TTL_MS = 900_000
 
 # Re-vend this long before the earliest materialized token expires.
 _REFRESH_MARGIN_S = 300.0
@@ -234,6 +241,60 @@ def _family_routed_elsewhere(config_path: Path | None, cli: str) -> bool:
     return False
 
 
+def _claude_settings_path(home: Path, environ: Mapping[str, str]) -> Path:
+    configured = environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(configured) if configured else home / ".claude") / "settings.json"
+
+
+def _claude_helper_command(sidecar: Path) -> str:
+    module = "omnigent.host.harness_login_credential"
+    return f"python3 -m {module} token claude --coords {shlex.quote(str(sidecar))}"
+
+
+def _install_claude_helper(home: Path, environ: Mapping[str, str], sidecar: Path) -> bool:
+    """Merge the broker apiKeyHelper into Claude's user settings.
+
+    An existing helper that is not ours is the operator's/user's own
+    gateway wiring and is never clobbered — materialization is skipped.
+    """
+    path = _claude_settings_path(home, environ)
+    settings: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(loaded, dict):
+            return False
+        settings = loaded
+    helper = _claude_helper_command(sidecar)
+    existing = settings.get("apiKeyHelper")
+    if existing not in (None, "", helper):
+        _logger.info("Harness logins: Claude settings already name an apiKeyHelper; skipping")
+        return False
+    settings["apiKeyHelper"] = helper
+    env_block = settings.get("env")
+    env_block = dict(env_block) if isinstance(env_block, dict) else {}
+    env_block.setdefault("CLAUDE_CODE_API_KEY_HELPER_TTL_MS", str(_CLAUDE_HELPER_TTL_MS))
+    settings["env"] = env_block
+    return _atomic_write(path, json.dumps(settings, indent=2) + "\n")
+
+
+def _remove_claude_helper(home: Path, environ: Mapping[str, str], sidecar: Path) -> None:
+    """Remove our apiKeyHelper (only ours) after a definitive disconnect."""
+    path = _claude_settings_path(home, environ)
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(settings, dict) or settings.get("apiKeyHelper") != _claude_helper_command(
+        sidecar
+    ):
+        return
+    del settings["apiKeyHelper"]
+    _atomic_write(path, json.dumps(settings, indent=2) + "\n")
+
+
 def configure_host_harness_logins(
     server_url: str,
     host_id: str,
@@ -271,12 +332,15 @@ def configure_host_harness_logins(
         if _family_routed_elsewhere(config_path, cli):
             _logger.info("Harness logins: %s family routed elsewhere; not materializing", cli)
             continue
-        payload, _definitive = _fetch(server_url, host_id, host_token, cli)
+        payload, definitive = _fetch(server_url, host_id, host_token, cli)
         token = payload.get("token") if payload else None
         connected = bool(payload and payload.get("connected") and isinstance(token, str) and token)
         if not connected:
-            # Disconnected (or provider gone): per-harness removal of
-            # material we installed lands with each harness layer.
+            if definitive:
+                # Disconnected (or provider gone): remove only what we
+                # installed, so vending truly stops on this host.
+                if cli == "claude":
+                    _remove_claude_helper(resolved_home, env, sidecar)
             continue
         assert isinstance(token, str)
         expires_at = _expiry_epoch(payload.get("expires_at")) if payload else None
@@ -284,6 +348,10 @@ def configure_host_harness_logins(
         if cli == "codex":
             env["CODEX_ACCESS_TOKEN"] = token
             installed = True
+        elif cli == "claude":
+            # Confirm-and-discard: the token proves the connection; the
+            # helper re-fetches on demand, so nothing is stored at rest.
+            installed = _install_claude_helper(resolved_home, env, sidecar)
         if installed:
             materialized.append(cli)
             if expires_at is not None:

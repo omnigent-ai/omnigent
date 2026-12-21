@@ -49,6 +49,12 @@ const ACCESS_TOKEN: ConnectField = {
   required: true,
   placeholder: "Paste access token",
 };
+const REFRESH_TOKEN: ConnectField = {
+  key: "refresh_token",
+  label: "Refresh token (optional, enables server-side refresh)",
+  type: "password",
+  placeholder: "Paste refresh token",
+};
 /**
  * Parse an expiry exactly as pasted from a credential file: epoch seconds,
  * epoch milliseconds (Claude expiresAt), ISO-8601 (agy expiry), or
@@ -70,11 +76,48 @@ export function parsePastedExpiry(value: string): number | null {
   return Number.isNaN(parsed) ? null : parsed / 1000;
 }
 
+const EXPIRY: ConnectField = {
+  key: "expires_at",
+  label: "Access token expiry (optional)",
+  type: "text",
+  placeholder: "Paste as-is, e.g. 1797600000000 or 2026-12-18T09:00:00Z",
+  hint: "Paste as-is — epoch ms, ISO, or YYYY-MM-DD HH:MM:SS.",
+  validate: (value) => {
+    if (!value.trim()) return null;
+    const parsed = parsePastedExpiry(value);
+    if (parsed === null)
+      return "Couldn't parse that expiry — paste epoch ms, ISO, or YYYY-MM-DD HH:MM:SS.";
+    return parsed * 1000 <= Date.now() ? "Expiry is in the past." : null;
+  },
+};
+
 const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {
   codex: {
     name: "Codex",
     hint: "A ChatGPT Business/Enterprise access token. Workspace and expiry are read from the token; it is stored encrypted and only vended to your server-launched sessions.",
     fields: [{ ...ACCESS_TOKEN, label: "Codex access token" }],
+  },
+  claude: {
+    name: "Claude Code",
+    hint: "From a machine signed in with your enterprise account (claudeAiOauth in ~/.claude/.credentials.json). Refresh tokens stay on the server; sessions receive access tokens only.",
+    fields: [
+      ACCESS_TOKEN,
+      REFRESH_TOKEN,
+      EXPIRY,
+      {
+        key: "subscription_type",
+        label: "Subscription type (optional)",
+        type: "select",
+        options: [
+          { value: "", label: "Not sure" },
+          { value: "enterprise", label: "Enterprise" },
+          { value: "team", label: "Team" },
+          { value: "max", label: "Max (personal)" },
+          { value: "pro", label: "Pro (personal)" },
+          { value: "free", label: "Free (personal)" },
+        ],
+      },
+    ],
   },
 };
 
@@ -85,6 +128,7 @@ type ConnectionState = "connected" | "expiring" | "needs_relogin" | "revoked" | 
 /** Sign-in flow per CLI; the server's broker_flow wins when present. */
 const FLOW_KIND: Record<HarnessLoginCli, "paste_code" | "device"> = {
   codex: "device",
+  claude: "paste_code",
 };
 
 function connectionState(status: HarnessLoginStatus): ConnectionState {

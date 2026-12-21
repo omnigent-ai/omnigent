@@ -88,6 +88,21 @@ class FakeBrokerClient:
         raise BrokerError("not used in route tests")
 
 
+def _harvested(email: str = "alice@example.com", org_id: str = "org-example") -> dict[str, Any]:
+    return {
+        "credential": {
+            "claudeAiOauth": {
+                "accessToken": "claude-access-secret",
+                "refreshToken": "claude-refresh-secret",
+                "expiresAt": (time.time() + 3600) * 1000,
+                "subscriptionType": "enterprise",
+            }
+        },
+        "tenant": {"organization_id": org_id, "email": email},
+        "email": email,
+    }
+
+
 def _app(
     db_uri: str, broker: FakeBrokerClient | None, *, restricted: bool = True
 ) -> tuple[TestClient, HarnessLoginConnectionStore]:
@@ -108,6 +123,51 @@ def _app(
 
 
 _ALICE = {"x-test-user": "alice@example.com"}
+
+
+def test_broker_flow_connects_and_never_returns_secret(db_uri: str) -> None:
+    broker = FakeBrokerClient(_harvested())
+    client, store = _app(db_uri, broker)
+    status = client.get("/v1/connections/claude/status", headers=_ALICE)
+    assert status.json()["broker_available"] is True
+    assert status.json()["broker_flow"] == "paste_code"
+
+    start = client.post("/v1/connections/claude/login/start", headers=_ALICE)
+    assert start.status_code == 200
+    assert start.json()["verification_url"].startswith("https://claude.ai/")
+    assert broker.started[0]["expected_email"] == "alice@example.com"
+
+    code = client.post(
+        "/v1/connections/claude/login/attempt-1/code",
+        json={"code": "good-code"},
+        headers=_ALICE,
+    )
+    assert code.status_code == 200
+
+    poll = client.get("/v1/connections/claude/login/attempt-1", headers=_ALICE)
+    assert poll.status_code == 200
+    assert poll.json()["state"] == "completed"
+    assert poll.json()["connected"] is True
+    assert poll.json()["tenant"]["organization_id"] == "org-example"
+    assert "claude-access-secret" not in poll.text
+    assert "claude-refresh-secret" not in poll.text
+    stored = store.get("alice@example.com", with_tokens=True)
+    assert stored is not None and stored.secret["access_token"] == "claude-access-secret"
+
+
+def test_broker_wrong_tenant_rejected_nothing_stored(db_uri: str) -> None:
+    client, store = _app(db_uri, FakeBrokerClient(_harvested(org_id="org-other")))
+    poll = client.get("/v1/connections/claude/login/attempt-1", headers=_ALICE)
+    assert poll.json()["state"] == "failed"
+    assert "allowlist" in poll.json()["error"]
+    assert store.get("alice@example.com") is None
+
+
+def test_broker_identity_mismatch_rejected(db_uri: str) -> None:
+    client, store = _app(db_uri, FakeBrokerClient(_harvested(email="mallory@example.com")))
+    poll = client.get("/v1/connections/claude/login/attempt-1", headers=_ALICE)
+    assert poll.json()["state"] == "failed"
+    assert store.get("alice@example.com") is None
 
 
 def test_login_routes_404_without_broker(db_uri: str) -> None:

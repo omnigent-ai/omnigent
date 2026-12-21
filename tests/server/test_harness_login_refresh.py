@@ -413,3 +413,39 @@ def test_status_api_connection_status_additive(db_uri: str) -> None:
     body = client.get("/v1/connections/claude/status", headers=headers).json()
     assert body["connection_status"] == "revoked"
     assert body["status_reason"] == "revoked"
+
+
+async def test_broker_refresher_adapter_parses_harvested_credential() -> None:
+    """Broker refresh output (connect-payload shape) becomes secret+metadata."""
+    from omnigent.server.harness_login_broker import BrokerError
+    from omnigent.server.harness_logins import _broker_refresher
+
+    class FakeBroker:  # labelled fake broker client
+        async def refresh(self, *, user_id, cli, credential):
+            assert user_id == "alice@example.com" and cli == "claude"
+            return {
+                "credential": {
+                    "claudeAiOauth": {
+                        "accessToken": "new-access",
+                        "refreshToken": "new-refresh",
+                        "expiresAt": (time.time() + 3600) * 1000,
+                        "subscriptionType": "enterprise",
+                    }
+                },
+                "tenant": {"organization_id": "org-example"},
+                "email": "alice@example.com",
+            }
+
+    result = await _broker_refresher(FakeBroker())(
+        "alice@example.com", "claude", {"access_token": "old", "refresh_token": "old-r"}
+    )
+    assert result.secret == {"access_token": "new-access", "refresh_token": "new-refresh"}
+    assert result.metadata["tenant"]["organization_id"] == "org-example"
+    assert result.metadata["expires_at"] > time.time()
+
+    class FailingBroker:  # labelled fake
+        async def refresh(self, *, user_id, cli, credential):
+            raise BrokerError("refresh failed")
+
+    with pytest.raises(HarnessLoginRefreshRejected):
+        await _broker_refresher(FailingBroker())("alice@example.com", "claude", {})

@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { HarnessLoginsSettingsGroup } from "./HarnessLoginsSettingsGroup";
+import { HarnessLoginsSettingsGroup, parsePastedExpiry } from "./HarnessLoginsSettingsGroup";
 import type * as HarnessLoginsModule from "@/lib/harnessLogins";
 
 const api = vi.hoisted(() => ({
@@ -73,6 +73,106 @@ describe("HarnessLoginsSettingsGroup", () => {
     expect(screen.getByTestId("harness-login-codex-disconnect")).toBeTruthy();
   });
 
+  it("surfaces enterprise allowlist rejection as an error", async () => {
+    api.statuses = { claude: status() };
+    api.connect.mockRejectedValue(
+      new Error("Claude login is a personal plan; enterprise-only allowlist is configured"),
+    );
+    render(<HarnessLoginsSettingsGroup />);
+    const input = await screen.findByTestId("harness-login-claude-access_token");
+    expect((input as HTMLInputElement).type).toBe("password");
+    fireEvent.change(input, { target: { value: "claude-access" } });
+    fireEvent.change(screen.getByTestId("harness-login-claude-refresh_token"), {
+      target: { value: "claude-refresh" },
+    });
+    fireEvent.change(screen.getByTestId("harness-login-claude-subscription_type"), {
+      target: { value: "max" },
+    });
+    fireEvent.click(screen.getByTestId("harness-login-claude-connect"));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("personal plan");
+    // Only the necessary flat fields are submitted — no JSON blob.
+    expect(api.connect).toHaveBeenCalledWith("claude", {
+      access_token: "claude-access",
+      refresh_token: "claude-refresh",
+      subscription_type: "max",
+    });
+  });
+
+  it("accepts expiry pasted as epoch-ms / ISO text, rejects garbage", async () => {
+    api.statuses = { claude: status() };
+    api.connect.mockResolvedValue(undefined);
+    render(<HarnessLoginsSettingsGroup />);
+    const expiry = await screen.findByTestId("harness-login-claude-expires_at");
+    expect((expiry as HTMLInputElement).type).toBe("text");
+    fireEvent.change(screen.getByTestId("harness-login-claude-access_token"), {
+      target: { value: "claude-access" },
+    });
+    // Claude expiresAt pasted as-is: epoch milliseconds.
+    fireEvent.change(expiry, { target: { value: "1797584400000" } });
+    fireEvent.click(screen.getByTestId("harness-login-claude-connect"));
+    await waitFor(() =>
+      expect(api.connect).toHaveBeenCalledWith("claude", {
+        access_token: "claude-access",
+        expires_at: 1797584400,
+      }),
+    );
+    // ISO text parses too; garbage shows an inline error and blocks submit.
+    expect(parsePastedExpiry("2026-12-18T09:00:00Z")).toBe(1797584400);
+    expect(parsePastedExpiry("2026-12-18 09:00:00")).not.toBeNull();
+    expect(parsePastedExpiry("next Tuesday-ish")).toBeNull();
+  });
+
+  it("drives the broker paste-code flow and flips to connected", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.statuses = {
+        claude: status({ provider: "claude", broker_available: true, broker_flow: "paste_code" }),
+      };
+      const attempt = (state: string) => ({
+        attempt_id: "attempt-1",
+        cli: "claude",
+        flow: "paste_code",
+        state,
+        verification_url:
+          state === "awaiting_code" ? "https://claude.ai/oauth/authorize?x=1" : null,
+        user_code: null,
+        expires_at: Date.now() / 1000 + 300,
+        error: null,
+      });
+      api.startLogin.mockResolvedValue(attempt("awaiting_code"));
+      api.submitCode.mockResolvedValue(attempt("completing"));
+      api.pollLogin.mockImplementation(async () => {
+        api.statuses.claude = status({
+          provider: "claude",
+          connected: true,
+          tenant: { organization_id: "org-example" },
+          broker_available: true,
+          broker_flow: "paste_code",
+        });
+        return { ...attempt("completed"), connected: true };
+      });
+      render(<HarnessLoginsSettingsGroup />);
+      // Sign-in is primary; manual paste is collapsed behind a disclosure.
+      expect(await screen.findByTestId("harness-login-claude-signin")).toBeTruthy();
+      expect(screen.getByText(/paste the authorization code/)).toBeTruthy();
+      expect(screen.queryByTestId("harness-login-claude-access_token")).toBeNull();
+      expect(screen.queryByTestId("harness-login-claude-broker-hint")).toBeNull();
+      fireEvent.click(screen.getByTestId("harness-login-claude-signin"));
+      expect(await screen.findByTestId("harness-login-claude-url")).toBeTruthy();
+      expect(screen.getByText(/never one anyone sent you/)).toBeTruthy();
+      fireEvent.change(screen.getByTestId("harness-login-claude-code-input"), {
+        target: { value: "auth-code-1" },
+      });
+      fireEvent.click(screen.getByTestId("harness-login-claude-code-submit"));
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(await screen.findByText(/Connected/)).toBeTruthy();
+      expect(api.submitCode).toHaveBeenCalledWith("claude", "attempt-1", "auth-code-1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("expands manual paste fields from the disclosure when broker is available", async () => {
     api.statuses = {
       codex: status({ broker_available: true, broker_flow: "device" }),
@@ -122,5 +222,26 @@ describe("HarnessLoginsSettingsGroup", () => {
     await waitFor(() => expect(api.cancelLogin).toHaveBeenCalledWith("codex", "attempt-2"));
     await waitFor(() => expect(screen.queryByTestId("harness-login-codex-attempt")).toBeNull());
     expect(screen.getByTestId("harness-login-codex-signin")).toBeTruthy();
+  });
+
+  it("surfaces a failed sign-in attempt (allowlist mismatch) as an error", async () => {
+    api.statuses = {
+      claude: status({ provider: "claude", broker_available: true, broker_flow: "paste_code" }),
+    };
+    api.startLogin.mockResolvedValue({
+      attempt_id: "attempt-3",
+      cli: "claude",
+      flow: "paste_code",
+      state: "failed",
+      verification_url: null,
+      user_code: null,
+      expires_at: Date.now() / 1000 + 300,
+      error: "signed-in account is not in the enterprise allowlist",
+    });
+    render(<HarnessLoginsSettingsGroup />);
+    fireEvent.click(await screen.findByTestId("harness-login-claude-signin"));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("enterprise allowlist");
+    expect(screen.queryByTestId("harness-login-claude-attempt")).toBeNull();
   });
 });

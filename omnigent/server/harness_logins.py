@@ -55,6 +55,9 @@ HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex", "claude", "antigravity", "copilo
 #: Metadata key under which the verified tenant identity is recorded.
 _TENANT_METADATA_KEY = "tenant"
 
+#: Claude subscription types that are personal plans, never enterprise.
+_CLAUDE_PERSONAL_PLANS = frozenset({"free", "pro", "max"})
+
 
 class HarnessLoginError(ValueError):
     """A connect payload was malformed or failed the tenant allowlist.
@@ -260,10 +263,43 @@ def _parse_codex(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
     return secret, {**metadata, _TENANT_METADATA_KEY: tenant}
 
 
+def _parse_claude(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Preferred: flat fields from the Settings form (access_token,
+    # refresh_token, expires_at, subscription_type) — only what vend,
+    # refresh and the personal-plan check need. The harvested
+    # credentials-file shape (claudeAiOauth) stays accepted for the
+    # login broker and API compatibility. Tenant identity is never
+    # taken from user-typed fields; allowlists need vendor attestation.
+    oauth = payload.get("claudeAiOauth")
+    if isinstance(oauth, dict):
+        access_token = _require_string(oauth, "accessToken", label="Claude access token")
+        refresh_token = oauth.get("refreshToken")
+        expires_at = _parse_expiry_field(oauth.get("expiresAt"))
+        subscription_type = oauth.get("subscriptionType")
+    else:
+        access_token = _require_string(payload, "access_token", label="Claude access token")
+        refresh_token = payload.get("refresh_token")
+        expires_at = _parse_expiry_field(payload.get("expires_at"))
+        subscription_type = payload.get("subscription_type")
+    tenant: dict[str, Any] = {}
+    if isinstance(subscription_type, str) and subscription_type:
+        tenant["subscription_type"] = subscription_type
+    secret = {"access_token": access_token}
+    if isinstance(refresh_token, str) and refresh_token:
+        secret["refresh_token"] = refresh_token
+    metadata = {
+        "expires_at": expires_at,
+        "status": "connected",
+        _TENANT_METADATA_KEY: tenant,
+    }
+    return secret, metadata
+
+
 #: Per-harness connect parsers, registered by the harness layers that
 #: land after this core. Empty here: every connect fails closed.
 _PARSERS = {
     "codex": _parse_codex,
+    "claude": _parse_claude,
 }
 
 #: Which tenant-metadata key each allowlist field is checked against.
@@ -315,6 +351,10 @@ def _reject_personal_plan(config: HarnessLoginConfig, tenant: Mapping[str, Any])
     """
     if not config.restricted:
         return
+    if config.cli == "claude" and tenant.get("subscription_type") in _CLAUDE_PERSONAL_PLANS:
+        raise HarnessLoginError(
+            "Claude login is a personal plan; enterprise-only allowlist is configured"
+        )
     if config.cli == "codex" and tenant.get("plan_type") in {"free", "plus", "pro"}:
         raise HarnessLoginError(
             "Codex login is a personal plan; enterprise-only allowlist is configured"

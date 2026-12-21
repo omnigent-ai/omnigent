@@ -148,6 +148,112 @@ def test_codex_personal_or_mismatched_workspace_rejected(db_uri: str) -> None:
     assert store.get("alice@example.com") is None
 
 
+def test_claude_import_vends_access_only_and_personal_plan_rejected(db_uri: str) -> None:
+    config = HarnessLoginConfig(cli="claude")
+    client, _store = _app(db_uri, config)
+    credential = {
+        "claudeAiOauth": {
+            "accessToken": "claude-access",
+            "refreshToken": "claude-refresh-secret",
+            "expiresAt": (time.time() + 3600) * 1000,
+            "subscriptionType": "enterprise",
+        }
+    }
+    response = client.post(
+        "/v1/connections/claude/connect", json={"credential": credential}, headers=_ALICE
+    )
+    assert response.status_code == 200
+    vend = client.get("/v1/hosts/host1/credentials/claude", headers=_HOST)
+    assert vend.json()["token"] == "claude-access"
+    assert "claude-refresh-secret" not in vend.text
+
+    restricted = HarnessLoginConfig(
+        cli="claude", allowlists={"allowed_organization_ids": ("org-example",)}
+    )
+    client2, store2 = _app(db_uri, restricted)
+    bob = {"x-test-user": "bob@example.com"}
+    personal = {"claudeAiOauth": {**credential["claudeAiOauth"], "subscriptionType": "max"}}
+    rejected = client2.post(
+        "/v1/connections/claude/connect", json={"credential": personal}, headers=bob
+    )
+    assert rejected.status_code == 422
+    # Org allowlist cannot be verified from the payload alone: fail closed.
+    unverifiable = client2.post(
+        "/v1/connections/claude/connect", json={"credential": credential}, headers=bob
+    )
+    assert unverifiable.status_code == 422
+    assert store2.get("bob@example.com") is None
+
+
+@pytest.mark.asyncio
+async def test_claude_allowlist_with_verifier_attestation(db_uri: str) -> None:
+    async def verifier(cli: str, secret) -> dict:
+        assert cli == "claude"
+        return {"organization_id": "org-example"}
+
+    config = HarnessLoginConfig(
+        cli="claude",
+        allowlists={"allowed_organization_ids": ("org-example",)},
+        verifier=verifier,
+    )
+    client, _store = _app(db_uri, config)
+    credential = {
+        "claudeAiOauth": {
+            "accessToken": "claude-access",
+            "refreshToken": "claude-refresh",
+            "expiresAt": (time.time() + 3600) * 1000,
+            "subscriptionType": "enterprise",
+        }
+    }
+    response = client.post(
+        "/v1/connections/claude/connect", json={"credential": credential}, headers=_ALICE
+    )
+    assert response.status_code == 200
+    assert response.json()["tenant"]["organization_id"] == "org-example"
+
+
+def test_flat_field_connect_claude_and_antigravity(db_uri: str) -> None:
+    """Settings form shape: only necessary fields, no JSON blob."""
+    expires_at = time.time() + 3600
+    claude_client, _ = _app(db_uri, HarnessLoginConfig(cli="claude"))
+    response = claude_client.post(
+        "/v1/connections/claude/connect",
+        json={
+            "credential": {
+                "access_token": "claude-access",
+                "refresh_token": "claude-refresh-secret",
+                "expires_at": expires_at,
+                "subscription_type": "enterprise",
+            }
+        },
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    assert abs(response.json()["expires_at"] - expires_at) < 1
+    vend = claude_client.get("/v1/hosts/host1/credentials/claude", headers=_HOST)
+    assert vend.json()["token"] == "claude-access"
+    assert "claude-refresh-secret" not in vend.text
+
+    # Personal plan via the flat field is rejected under an allowlist,
+    # and a user-typed organization_id never satisfies the allowlist.
+    restricted, store = _app(
+        db_uri,
+        HarnessLoginConfig(
+            cli="claude", allowlists={"allowed_organization_ids": ("org-example",)}
+        ),
+    )
+    bob = {"x-test-user": "bob@example.com"}
+    for credential in (
+        {"access_token": "x", "subscription_type": "max"},
+        {"access_token": "x", "organization_id": "org-example"},
+    ):
+        rejected = restricted.post(
+            "/v1/connections/claude/connect", json={"credential": credential}, headers=bob
+        )
+        assert rejected.status_code == 422
+    assert store.get("bob@example.com") is None
+
+
 def test_flag_off_gates_routes_and_vending(db_uri: str) -> None:
     config = HarnessLoginConfig(cli="codex", enabled=lambda: False)
     client, _store = _app(db_uri, config)
@@ -200,6 +306,12 @@ def _harness_cases() -> list[_HarnessCase]:
             },
         }
     )
+    claude_oauth = {
+        "accessToken": "claude-access",
+        "refreshToken": "claude-refresh-secret",
+        "expiresAt": (time.time() + 3600) * 1000,
+        "subscriptionType": "enterprise",
+    }
     return [
         _HarnessCase(
             cli="codex",
@@ -210,6 +322,18 @@ def _harness_cases() -> list[_HarnessCase]:
             good_credential={"access_token": codex_token},
             personal_credential={"access_token": _codex_token("ws-example", "plus")},
             expired_credential={"access_token": expired_codex},
+        ),
+        _HarnessCase(
+            cli="claude",
+            allowlists={"allowed_organization_ids": ("org-example",)},
+            attested_tenant={"organization_id": "org-example"},
+            access_token="claude-access",
+            secret_material="claude-refresh-secret",
+            good_credential={"claudeAiOauth": claude_oauth},
+            personal_credential={"claudeAiOauth": {**claude_oauth, "subscriptionType": "max"}},
+            expired_credential={
+                "claudeAiOauth": {**claude_oauth, "expiresAt": (time.time() - 3600) * 1000}
+            },
         ),
     ]
 
@@ -357,6 +481,32 @@ def test_flag_off_and_allowlist_tightening_every_harness(db_uri: str, case: _Har
     assert client.get(f"/v1/connections/{case.cli}/status", headers=_ALICE).status_code == 404
     vend_off = client.get(f"/v1/hosts/host1/credentials/{case.cli}", headers=_HOST)
     assert vend_off.json() == {"connected": False}
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        1797584400,  # epoch seconds
+        1797584400000,  # epoch milliseconds (Claude expiresAt)
+        "1797584400",
+        "1797584400000",
+        "2026-12-18T09:00:00Z",  # ISO-8601 (agy expiry)
+        "2026-12-18T17:00:00+08:00",
+        "2026-12-18 09:00:00",  # space-separated, naive = UTC
+        "Fri, 18 Dec 2026 09:00:00 GMT",  # RFC 2822
+    ],
+)
+def test_connect_accepts_pasted_expiry_formats(db_uri: str, pasted: object) -> None:
+    """Expiry pasted as-is from credential files, any common format."""
+    client, _ = _app(db_uri, HarnessLoginConfig(cli="claude"))
+    response = client.post(
+        "/v1/connections/claude/connect",
+        json={"credential": {"access_token": "claude-access", "expires_at": pasted}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    # Every format above is 2026-12-18T09:00:00Z.
+    assert abs(response.json()["expires_at"] - 1797584400) < 1
 
 
 class _KmsWithoutEnvelopeWrites(SecretBox):

@@ -23,6 +23,11 @@ providers:
     cli: codex
     default: openai
     allowed_workspace_ids: ["<chatgpt-workspace-id>"]
+  claude-enterprise:
+    kind: subscription
+    cli: claude
+    default: anthropic
+    allowed_organization_ids: ["<claude-org-uuid>"]
 ```
 
 The credential store needs an encryption key
@@ -58,6 +63,7 @@ OMNIGENT_HARNESS_LOGIN_BROKER=1
 # is missing, not executable, or fails checksum verification is not
 # offered for one-click sign-in.
 OMNIGENT_HARNESS_LOGIN_BROKER_CLIS='{
+  "claude":      {"path": "/opt/clis/claude", "sha256": "<hex>"},
   "codex":       {"path": "/opt/clis/codex",  "sha256": "<hex>"},
 }'
 # Optional: bwrap (default on Linux) or none (dev / non-Linux).
