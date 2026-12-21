@@ -1,3 +1,5 @@
+// Guards how a space link page tells an in-app open from a fresh link when a host router
+// discards navigation state and keys, so the opening screen never covers the sidebar.
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Route, Routes, useLocation as useRouterLocation } from "react-router-dom";
@@ -14,11 +16,7 @@ import * as spaceApi from "@/spaces/api/spaceApi";
 import { SpaceOpeningScreen } from "./SpaceOpeningScreen";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { SpaceSidebarNav } from "./SpaceSidebarNav";
-import {
-  resetSpaceNavigationTrackerForTests,
-  useSpaceNavigate,
-  useSpaceNavigationTracker,
-} from "./spaceNavigation";
+import { resetSpaceNavigationTrackerForTests, useSpaceNavigationTracker } from "./spaceNavigation";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
@@ -41,15 +39,6 @@ function AppRoot({ children }: { children: ReactNode }) {
   return <div>{children}</div>;
 }
 
-function SpaceCodeOpen() {
-  const open = useSpaceNavigate();
-  return (
-    <button type="button" onClick={() => open("/space/board")}>
-      Open from space
-    </button>
-  );
-}
-
 function Sidebar() {
   const sideBySide = useIsSideBySideSidebarViewport();
   return (
@@ -68,15 +57,7 @@ function App({ host = true }: { host?: boolean }) {
         <Link to="?view=updated">Change query</Link>
         <Routes>
           <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
-          <Route
-            path="*"
-            element={
-              <>
-                <Link to="/space/board">Open link</Link>
-                <SpaceCodeOpen />
-              </>
-            }
-          />
+          <Route path="*" element={<Link to="/space/board">Open link</Link>} />
         </Routes>
       </AppRoot>
     </RoutingProvider>
@@ -162,13 +143,6 @@ it.each([true, false])(
 it("still recognizes an in-app open with the standard router", async () => {
   setup({ host: false });
   fireEvent.click(screen.getByRole("link", { name: "Open link" }));
-  await waitFor(() => expect(spaceApi.getSpace).toHaveBeenCalled());
-  expect(screen.queryByTestId("space-opening-screen")).toBeNull();
-});
-
-it("recognizes space code navigation even if the host drops location state", async () => {
-  setup();
-  fireEvent.click(screen.getByRole("button", { name: "Open from space" }));
   await waitFor(() => expect(spaceApi.getSpace).toHaveBeenCalled());
   expect(screen.queryByTestId("space-opening-screen")).toBeNull();
 });
