@@ -47,6 +47,7 @@ from omnigent.native.elicitation_reattach import (
 from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runtime import session_stream
 from omnigent.server._elicitation_registry import (
+    _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
     _PreResolvedHarnessElicitation,
 )
@@ -4344,6 +4345,71 @@ async def test_hook_returns_verdict_when_disconnect_poll_swallows_its_cancel(
             "watcher never saw (and swallowed) a cancellation — the gate "
             "cleanup did not cancel the disconnect watcher"
         )
+    finally:
+        stop_watcher.set()
+        if not hook_task.done():
+            hook_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hook_task
+
+
+async def test_verdict_landing_after_the_wait_ended_is_not_read_back_as_the_winner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A verdict that completes the Future while the gate is already unwinding
+    is never returned to the hook, so the readback must not report it.
+
+    The wait ends on the terminal-resolved signal; its cleanup then holds
+    on a disconnect watcher that swallows its cancel. An accept posted in
+    that window completes the still-registered Future, which the gate no
+    longer reads. A client whose reply to that accept was lost must see
+    the verdict as unknown (Retry), not as Approved.
+    """
+    swallowed_cancel = asyncio.Event()
+    stop_watcher = asyncio.Event()
+
+    async def _cancellation_immune_poll(_request: Any) -> None:
+        while not stop_watcher.is_set():
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                swallowed_cancel.set()
+
+    monkeypatch.setattr(sessions_route, "_poll_request_disconnect", _cancellation_immune_poll)
+    monkeypatch.setattr(sessions_route, "_RACE_TASK_REAP_TIMEOUT_S", 5.0, raising=False)
+
+    agent = await create_test_agent(client, "test-permission-late-verdict-readback")
+    session_id = await _create_session(client, agent["id"])
+    payload = await _claude_permission_payload()
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    try:
+        elicitation_id = (await drain_task)["elicitation_id"]
+        # Answered in the terminal: the wait ends without a web verdict.
+        _harness_parked_elicitations[elicitation_id].resolved_elsewhere.set()
+        async with asyncio.timeout(5.0):
+            await swallowed_cancel.wait()
+        verdict = await _post_approval(client, session_id, elicitation_id, "accept")
+        assert verdict.status_code == 202, verdict.text
+        stop_watcher.set()
+
+        async with asyncio.timeout(10.0):
+            resp = await hook_task
+        assert resp.status_code == 200, resp.text
+        # The gate fell back to the terminal: no allow reached the agent.
+        assert "allow" not in resp.text
+
+        data = (
+            await client.get(f"/v1/sessions/{session_id}/elicitations/{elicitation_id}")
+        ).json()
+        assert data["status"] == "resolved"
+        assert "action" not in data
     finally:
         stop_watcher.set()
         if not hook_task.done():
