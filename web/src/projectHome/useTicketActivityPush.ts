@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
 import { factorySettingsSocket, factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
@@ -89,10 +89,17 @@ export function useOwnerSettingsPush(projectId: string, enabled: boolean): boole
   const info = useServerInfo();
   const capable = info !== "loading" && info.factory_project_settings_changes === true;
   const watching = enabled && capable;
+  // A failed settings read keeps the timed re-read on until a later read succeeds.
+  const settingsFailed = useSyncExternalStore(
+    useCallback((listener: () => void) => client.getQueryCache().subscribe(listener), [client]),
+    () => client.getQueryState(factoryKeys.settings(projectId))?.status === "error",
+    () => false,
+  );
   const live = useSyncExternalStore(
     subscribeSettingsStatus,
     () =>
       watching &&
+      !settingsFailed &&
       factorySettingsSocket.routesToProject() &&
       factorySettingsSocket.acceptsChanges("settings"),
     () => false,

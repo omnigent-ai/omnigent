@@ -23,6 +23,7 @@ import math
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import dataclass
 from itertools import islice
 from typing import Any, TypeVar
 
@@ -74,6 +75,14 @@ class _Unknown:
 UNKNOWN_OWNER = _Unknown()
 
 
+class ProjectSubscriptionEnded(Exception):
+    """A settings subscription ends; the socket closes with *code* and the client reconnects."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class OwnerUnresolvedError(Exception):
     """A socket's first read of a project failed before any owner was observed.
 
@@ -123,6 +132,7 @@ class SocketTickets:
         self._changes: frozenset[str] = frozenset()
         self._pending_changes: set[str] = set()
         self._last_change_sent: dict[str, float] = {}
+        self._ended_code: int | None = None
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -169,6 +179,16 @@ class SocketTickets:
         else:
             self._changes = frozenset(kind for kind in kinds if kind in CHANGE_KINDS)
         self._pending_changes &= self._changes
+
+    @property
+    def ended_code(self) -> int | None:
+        return self._ended_code
+
+    def end(self, code: int) -> None:
+        """End this subscription; its serve loop closes the socket with *code*."""
+        if self._ended_code is None:
+            self._ended_code = code
+        self._wake.set()
 
     def accepted_changes(self) -> list[str]:
         """The change kinds this socket accepted, for its watch's acknowledgment."""
@@ -771,18 +791,14 @@ def _read_settings_state(
     return project.user_id, settings_digest(project.config)
 
 
-def _owner_may_receive(runtime: FactoryRuntime, project_id: str, user_id: str | None) -> bool:
-    """Whether *user_id* owns *project_id* right now, so may receive its settings frame.
+def _owner_check(runtime: FactoryRuntime, project_id: str, user_id: str | None) -> bool:
+    """Whether *user_id* owns *project_id* live. A denial or a missing project is ``False``.
 
-    Rechecked at send time so a transfer or revocation stops the frame. A denial or a
-    missing project is no frame.
+    Any other error propagates: an operational failure is not an authorization answer.
     """
     try:
         project_access(runtime, project_id, user_id, owner_only=True)
     except OmnigentError:
-        return False
-    except Exception:
-        _logger.warning("Project change access check failed", exc_info=True)
         return False
     return True
 
@@ -792,14 +808,28 @@ def _owner_live(runtime: FactoryRuntime, owner_id: str | None) -> bool:
     return runtime.enabled_for(owner_id) and _owner_background_enabled(runtime, owner_id)
 
 
-class ProjectChangeScanner:
-    """One process's reader of settings for the project sockets that opted in to them.
+@dataclass
+class _Eviction:
+    """Sockets a project's pass ends: all of them, or all but *owner*'s after a transfer.
 
-    A settings write on another server changes the stored settings digest. Each tick
-    reads a project only while its last-read owner is live in memory, and each read
-    compares the digest once for all of the project's sockets. A change, or a project's
-    first read, marks the owner's sockets, a budgeted number per pass, rotating through
-    the project's members. It runs only while an opted-in socket is open.
+    *remaining* counts the member visits still owed across passes.
+    """
+
+    code: int
+    owner: str | None
+    keep_owner: bool
+    remaining: int
+
+
+class ProjectChangeScanner:
+    """One process's settings reader for the project sockets that opted in to them.
+
+    A settings write on another server changes the stored settings digest. A project is
+    read only while its last-read owner has Factory and background work on, checked in
+    memory. A read that finds the project missing or inactive, or a gate that is off,
+    ends that project's subscriptions. A change, or a project's first read, marks the
+    owner's sockets, and an owner change ends the former owner's. Both walk members in a
+    per-pass budget that resumes next pass. It runs only while an opted-in socket is open.
     """
 
     def __init__(self, state: Any) -> None:
@@ -811,8 +841,8 @@ class ProjectChangeScanner:
         self._digests: dict[tuple[int, str], str] = {}
         # Member visits still owed after a change, per project, in turn.
         self._owed: OrderedDict[tuple[int, str], int] = OrderedDict()
-        # Projects whose last read found no Factory row, until a socket joins them again.
-        self._dormant: set[tuple[int, str]] = set()
+        # Projects whose sockets are ending, in turn, with what to end.
+        self._evicting: OrderedDict[tuple[int, str], _Eviction] = OrderedDict()
         # Projects in turn: each pass takes from the front and moves them to the back.
         self._turns: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._task: asyncio.Task[None] | None = None
@@ -839,7 +869,6 @@ class ProjectChangeScanner:
         self._key_of[tickets] = key
         self._members.setdefault(key, OrderedDict())[tickets] = None
         self._turns.setdefault(key, None)
-        self._dormant.discard(key)
 
     def _detach(self, tickets: SocketTickets) -> None:
         key = self._key_of.pop(tickets, None)
@@ -848,12 +877,26 @@ class ProjectChangeScanner:
         members = self._members[key]
         members.pop(tickets, None)
         if not members:
-            del self._members[key]
-            self._owner.pop(key, None)
-            self._digests.pop(key, None)
-            self._owed.pop(key, None)
-            self._dormant.discard(key)
-            self._turns.pop(key, None)
+            self._forget(key)
+
+    def _forget(self, key: tuple[int, str]) -> None:
+        del self._members[key]
+        self._owner.pop(key, None)
+        self._digests.pop(key, None)
+        self._owed.pop(key, None)
+        self._evicting.pop(key, None)
+        self._turns.pop(key, None)
+
+    def _end_all(self, key: tuple[int, str]) -> None:
+        self._evicting[key] = _Eviction(
+            status.WS_1000_NORMAL_CLOSURE, None, False, len(self._members[key])
+        )
+        self._owed.pop(key, None)
+
+    def _evict_others(self, key: tuple[int, str], owner: str | None) -> None:
+        self._evicting[key] = _Eviction(
+            status.WS_1000_NORMAL_CLOSURE, owner, True, len(self._members[key])
+        )
 
     def _reconcile(self) -> None:
         if not self._members:
@@ -887,13 +930,14 @@ class ProjectChangeScanner:
             self._turns.move_to_end(key)
             taken.append(key)
         for key in taken:
-            if key in self._dormant or not self._members.get(key):
+            if key in self._evicting or not self._members.get(key):
                 continue
             owner = self._owner.get(key, UNKNOWN_OWNER)
-            # With the owner known, a read needs its live gate, checked in memory first.
+            # A known owner's gate answers in memory; an off gate reads nothing and ends it.
             if not isinstance(owner, _Unknown) and not await asyncio.to_thread(
                 _owner_live, runtime, owner
             ):
+                self._end_all(key)
                 continue
             reader = next(iter(self._members[key]))
             try:
@@ -902,13 +946,13 @@ class ProjectChangeScanner:
                 _logger.warning("Project settings scan read failed", exc_info=True)
                 continue
             if state is None:
-                self._owner.pop(key, None)
-                self._digests.pop(key, None)
-                self._owed.pop(key, None)
-                self._dormant.add(key)
+                # Missing, inactive or off: its sockets close, and a reconnect is refused.
+                self._end_all(key)
                 continue
-            owner, digest = state
-            self._owner[key] = owner
+            read_owner, digest = state
+            if isinstance(owner, _Unknown) or owner != read_owner:
+                self._evict_others(key, read_owner)
+            self._owner[key] = read_owner
             previous, self._digests[key] = self._digests.get(key), digest
             # A project's first read marks its owner too, so no write before the baseline is lost.
             if previous is None or previous != digest:
@@ -916,7 +960,29 @@ class ProjectChangeScanner:
         await self._fan_out(runtime)
 
     async def _fan_out(self, runtime: FactoryRuntime) -> None:
-        """Mark owed owner sockets, at most ``SWEEP_SOCKETS_PER_PASS`` visits per pass."""
+        """Walk members owed a mark or an end, at most ``SWEEP_SOCKETS_PER_PASS`` per pass."""
+        budget = SWEEP_SOCKETS_PER_PASS
+        for key in list(self._evicting):
+            if budget <= 0:
+                break
+            eviction = self._evicting[key]
+            members = self._members.get(key)
+            if not members:
+                self._evicting.pop(key, None)
+                continue
+            while eviction.remaining > 0 and budget > 0 and members:
+                member = next(iter(members))
+                members.move_to_end(member)
+                eviction.remaining -= 1
+                budget -= 1
+                if eviction.keep_owner and member.user_id == eviction.owner:
+                    continue
+                self._detach(member)
+                member.end(eviction.code)
+            if eviction.remaining <= 0 or key not in self._members:
+                self._evicting.pop(key, None)
+            else:
+                self._evicting.move_to_end(key)
         budget = SWEEP_SOCKETS_PER_PASS
         for key in list(self._owed):
             if budget <= 0:
@@ -1017,10 +1083,13 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     continue
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
+                accepted = (
+                    await admitted_changes(message["changes"]) if "changes" in message else None
+                )
                 async with emit_lock:
                     ack: dict[str, Any] = {"type": "snapshot", "items": []}
-                    if "changes" in message:
-                        tickets.set_changes(message["changes"])
+                    if accepted is not None:
+                        tickets.set_changes(accepted)
                         scanner.update(tickets)
                         if project_id is not None:
                             # Tells the client which kinds this connection accepted, so a
@@ -1035,15 +1104,38 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
         sweep = _sweep_for(websocket.app.state)
         scanner = _project_change_scanner_for(websocket.app.state)
 
+        async def admitted_changes(requested: Any) -> list[str]:
+            """The change kinds this watch may subscribe to; settings only for its owner."""
+            if project_id is None or not isinstance(requested, list):
+                return []
+            if CHANGE_SETTINGS not in requested:
+                return []
+            try:
+                owner = await asyncio.to_thread(
+                    tickets.in_context, _owner_check, runtime, project_id, user_id
+                )
+            except Exception as error:
+                # Not an answer: close, so the client's reconnect asks again.
+                raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
+            return [CHANGE_SETTINGS] if owner else []
+
         async def send_project_changes() -> None:
             kinds, _wait = tickets.take_project_changes(time.monotonic())
             for kind in kinds:
-                project_id = tickets.project_id
-                if project_id is None or not await asyncio.to_thread(
-                    tickets.in_context, _owner_may_receive, runtime, project_id, user_id
-                ):
+                project_id_ = tickets.project_id
+                if project_id_ is None:
                     continue
-                await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id})
+                try:
+                    owner = await asyncio.to_thread(
+                        tickets.in_context, _owner_check, runtime, project_id_, user_id
+                    )
+                except Exception as error:
+                    # The pending change isn't lost: the reconnect's ack refreshes settings.
+                    raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
+                if not owner:
+                    # The viewer no longer owns the project; the client's reconnect sees no opt-in.
+                    raise ProjectSubscriptionEnded(status.WS_1000_NORMAL_CLOSURE)
+                await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id_})
 
         async def rejoin() -> None:
             # A read may have just observed an owner: with the rescan off, join now rather
@@ -1101,6 +1193,8 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
         async def wakes() -> None:
             while True:
                 await tickets.wait()
+                if tickets.ended_code is not None:
+                    raise ProjectSubscriptionEnded(tickets.ended_code)
                 async with emit_lock:
                     # A hint rereads; a sweep's handover is sent without another read.
                     await emit(read=tickets.take_read_needed())
@@ -1116,7 +1210,9 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             await asyncio.gather(*pending, return_exceptions=True)
             for task in done:
                 error = task.exception()
-                if isinstance(error, OwnerUnresolvedError):
+                if isinstance(error, ProjectSubscriptionEnded):
+                    close_code = error.code
+                elif isinstance(error, OwnerUnresolvedError):
                     # The client reconnects with backoff and resends its watch.
                     close_code = status.WS_1011_INTERNAL_ERROR
                     _logger.warning(
