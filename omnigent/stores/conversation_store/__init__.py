@@ -9,6 +9,9 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+from omnigent.chrome_browser_desktop_binding import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+)
 from omnigent.entities import (
     Agent,
     Conversation,
@@ -59,12 +62,13 @@ class LabelChange:
 
 @dataclass(frozen=True)
 class DeliveryClaim:
-    """Complete a pinned receipt atomically with its destination input."""
+    """Validate a pinned receipt and optionally complete it with its destination input."""
 
     conversation_id: str
     label_key: str
     expected: str
     completed: str
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -335,6 +339,15 @@ def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
     return conversation.live_status == "running" and not conversation.archived
 
 
+def failed_unbound_startup(conversation: Conversation) -> bool:
+    """A failed initial launch that never attached a host, excluding failed moves."""
+    return (
+        conversation.host_id is None
+        and conversation.labels.get(STARTUP_LABEL) == "failed"
+        and STARTUP_SETTLED_BY_LABEL not in conversation.labels
+    )
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -469,6 +482,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    # A fork is a new session; its owner binds it to a device separately.
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
@@ -1415,6 +1430,13 @@ class ConversationStore(ABC):
         """
         ...
 
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        """Server-only receipt evidence for a Factory input that no longer has an item."""
+        del conversation_id, item_id, candidate
+        return False
+
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         """The exclusive transcript position after an observed item, or None if absent."""
         del conversation_id, item_id
@@ -1523,8 +1545,8 @@ class ConversationStore(ABC):
         :param startup_failure_claim: Append a failure note only if this launch
             is still failed under the conversation lock. An empty string identifies
             a claimless launch. Return no items if recovery has superseded it.
-        :param delivery_claim: When provided, conditionally complete this receipt in
-            the same transaction as the input save. A lost claim raises CONFLICT
+        :param delivery_claim: Validate this receipt in the input save transaction,
+            completing it only when complete is True. A lost claim raises CONFLICT
             without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
@@ -1928,6 +1950,8 @@ class ConversationStore(ABC):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -1969,6 +1993,9 @@ class ConversationStore(ABC):
             audit trails aligned with the enforcement site
             rather than wall-clock drift between evaluate()
             and the actual DB write.
+        :param require_conversation: Raise :class:`ConversationNotFoundError`, writing
+            nothing, when the conversation is gone, as of the write itself, so a write
+            racing a delete leaves no label behind.
         """
         ...
 
@@ -3209,6 +3236,7 @@ class ConversationStore(ABC):
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -3351,6 +3379,13 @@ class ConversationStore(ABC):
             metadata. Its copied items get ids starting with the fork's first
             ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` id characters, so the side chat can
             hide them.
+        :param forked_by_owner: Whether the forking user owns the source's tree,
+            decided by the caller while Mac Chrome provenance is tracked. ``False``
+            gives the fork the foreign-input mark, since its history is another
+            person's input; ``True`` marks it only when the source's root is
+            marked. Either way the fork is tracked when the source's root is.
+            ``None`` (tracking off) reads nothing beyond the source's own labels,
+            so only a fork of a root keeps its tracked stamp.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.

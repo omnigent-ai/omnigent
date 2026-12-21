@@ -1675,7 +1675,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!takesChromeBrowserLinks) return;
     return registerChromeBrowserLinkHandler(conversationId, (url) => {
-      queueChromeBrowserLink(conversationId, url);
+      if (url !== null) queueChromeBrowserLink(conversationId, url);
       openChromeBrowserRef.current();
       return true;
     });

@@ -399,6 +399,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const sidebarData = useContext(SidebarDataContext);
   const identityReady = sidebarData?.identityReady ?? true;
   const sidebarIds = sidebarData?.watchedIds;
+  const summarySessionIds = sidebarData?.summarySessionIds;
+  const summarySessionIdsRef = useRef(summarySessionIds);
+  summarySessionIdsRef.current = summarySessionIds;
+  const summaryOnlyIdsRef = useRef(new Set<string>());
   const sidebarIdsRef = useRef(sidebarIds);
   sidebarIdsRef.current = sidebarIds;
 
@@ -492,6 +496,16 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         }
       }
     }
+    // Roster-only rows receive updates without being discovered as new list members.
+    if (summarySessionIdsRef.current?.length) {
+      const listed = new Set(ids);
+      summaryOnlyIdsRef.current = new Set(
+        summarySessionIdsRef.current.filter((id) => !listed.has(id)),
+      );
+      ids.push(...summaryOnlyIdsRef.current);
+    } else {
+      summaryOnlyIdsRef.current.clear();
+    }
     sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
   }, [queryClient]);
 
@@ -501,7 +515,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // watch-set (and an already-watched id no-ops via setWatched).
   useEffect(() => {
     pushWatched();
-  }, [pushWatched, activeId, sidebarIds, reducedPolling]);
+  }, [pushWatched, activeId, sidebarIds, summarySessionIds, reducedPolling]);
 
   // Start on identity alone so a slow or failing list cannot delay pushes. The
   // first successful own list latches the modal host; routing refreshes only if
@@ -680,8 +694,13 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "snapshot":
         case "changed": {
-          noteStreamPendingState(frame.items);
-          syncCommentsFingerprints(frame.items);
+          const items = summaryOnlyIdsRef.current.size
+            ? frame.items.filter(
+                (item) => !summaryOnlyIdsRef.current.has(item.id) || discovered.includes(item.id),
+              )
+            : frame.items;
+          noteStreamPendingState(items);
+          syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
@@ -709,7 +728,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             queryClient
               .getQueryCache()
               .find({ queryKey: childSessionsQueryKey(parentId), exact: true });
-          for (const item of frame.items) {
+          for (const item of items) {
             if (!item.parent_session_id) continue;
             const fingerprint = JSON.stringify(item);
             fingerprints.set(item.id, fingerprint);
@@ -732,7 +751,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           }
           // A refetched list re-reads all its rows, so restamp them together. Invalidation
           // only marks an unmounted list stale and joins a first fetch, so wait for data.
-          for (const item of frame.items) {
+          for (const item of items) {
             if (!item.parent_session_id || !parentIds.has(item.parent_session_id)) continue;
             const parentList = findParentList(item.parent_session_id);
             if (parentList?.isActive() && parentList.state.data !== undefined) {
@@ -747,7 +766,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
           const targets = applyItemsToCache(
             queryClient,
-            frame.items,
+            items,
             activeIdRef.current,
             getCurrentUserId(),
             snapshotArchivedRef.current,
@@ -760,7 +779,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           // activity update. The refetch is authoritative, so the keep-alive
           // must not re-inject the row over it.
           const active = activeIdRef.current;
-          const activeItem = active ? frame.items.find((item) => item.id === active) : undefined;
+          const activeItem = active ? items.find((item) => item.id === active) : undefined;
           let activePermissionChanged = false;
           if (active && activeItem) {
             const level = activeItem.permission_level ?? null;

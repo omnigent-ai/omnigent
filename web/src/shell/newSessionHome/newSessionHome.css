@@ -50,6 +50,12 @@
   padding: clamp(48px, 10vh, 104px) 40px 40px;
 }
 
+.new-session-home-content-centered {
+  /* Auto margins center short content but collapse when it needs to scroll. */
+  margin-block: auto;
+  padding-block: 40px;
+}
+
 .new-session-home-heading {
   --text-3xl: calc(var(--ui-ramp-anchor) * 2);
   display: flex;
