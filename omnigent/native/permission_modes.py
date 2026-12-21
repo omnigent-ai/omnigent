@@ -60,6 +60,10 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
         "smart": ["--permission-mode", "smart"],
         "dangerous": ["--permission-mode", "dangerous"],
     },
+    # Omnigent's Pi extension registers this flag; in it the server asks a person
+    # before Pi's own tools but reads, and before filing on another board. Other
+    # Factory tools follow Omnigent policy only. Without the flag, Pi never asks.
+    "pi-native": {"ask": ["--omnigent-approval=ask"]},
 }
 
 # Shared by every rejection of an automation's permission_mode.

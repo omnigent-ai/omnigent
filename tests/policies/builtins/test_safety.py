@@ -21,7 +21,12 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from omnigent.policies.builtins.safety import ask_on_os_tools, block_skills
+from omnigent.policies.builtins.safety import (
+    ask_before_pi_bridged_changes,
+    ask_before_pi_changes,
+    ask_on_os_tools,
+    block_skills,
+)
 from omnigent.policies.schema import PolicyEvent
 from tests.policies.builtins.helpers import tool_call_event as tc
 
@@ -144,6 +149,42 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
     assert result["result"] == "ASK"
     assert tool in result["reason"]
     assert expected_preview in result["reason"]
+
+
+# ── ask_before_pi_changes: a Pi session's ask mode ──────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "reason"),
+    [
+        ("bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
+        ("edit", {"path": "main.py"}, "Pi wants to run edit('main.py'). Approve?"),
+        ("write", {"path": "out.txt"}, "Pi wants to run write('out.txt'). Approve?"),
+        ("web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
+    ],
+)
+def test_ask_before_pi_changes_asks_for_tools_that_arent_reads(
+    tool: str, args: dict[str, str], reason: str
+) -> None:
+    # Every shell command asks, a read-only one too, like Claude Code's default mode.
+    assert ask_before_pi_changes(tc(tool, args)) == {"result": "ASK", "reason": reason}
+
+
+@pytest.mark.parametrize("tool", ["read", "grep", "find", "ls", "manage_todo_list"])
+def test_ask_before_pi_changes_lets_reads_and_the_task_list_run(tool: str) -> None:
+    assert ask_before_pi_changes(tc(tool, {"path": "."}))["result"] == "ALLOW"
+    assert ask_before_pi_changes({"type": "request", "data": {}})["result"] == "ALLOW"
+
+
+def test_ask_before_pi_bridged_changes_asks_only_before_filing_on_another_board() -> None:
+    filing = tc("_omnigent_factory__project_ticket_file", {"project_id": "p2", "title": "Fix"})
+    assert ask_before_pi_bridged_changes(filing) == {
+        "result": "ASK",
+        "reason": "Pi wants to file a ticket on another board, project 'p2'. Approve?",
+    }
+    # Board work and a foreign read follow Omnigent policy only.
+    for tool in ("_omnigent_factory__ticket_comment", "_omnigent_factory__project_board_read"):
+        assert ask_before_pi_bridged_changes(tc(tool, {"project_id": "p2"}))["result"] == "ALLOW"
 
 
 # ── ask_on_os_tools: Goose native tools (developer__ namespace) ───────────────

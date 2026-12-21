@@ -18,6 +18,7 @@ from omnigent.entities.scheduled_task import (
     ScheduledTask,
     create_uses_default_automation_project,
 )
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -490,6 +491,69 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             "reason": f"Agent wants to call {tool}({preview!r}). Approve?",
         }
     return _ALLOW
+
+
+# Pi's built-in reads, and the task list Omnigent's extension adds. Keep aligned with
+# ``PI_NO_ASK_TOOLS`` in omnigent_pi_native_extension.js, which runs them without an ask.
+PI_NATIVE_NO_ASK_TOOLS: frozenset[str] = frozenset(
+    {"read", "grep", "find", "ls", "manage_todo_list"}
+)
+
+
+def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
+    """ASK before a Pi session in its ``ask`` mode runs a tool that can change things.
+
+    The builder adds this guard for a pi-native session launched in ``ask`` mode,
+    on its tool hook's evaluations. ``bash``, ``edit``, ``write`` and any tool
+    another Pi package adds ask; :data:`PI_NATIVE_NO_ASK_TOOLS` run. Omnigent's bridged
+    tools skip this hook; the server's tool proxy applies their policies.
+
+    :param event: Policy event dict.
+    :returns: ASK for a tool call outside the no-ask set, ALLOW otherwise.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    data = event.get("data")
+    tool = data.get("name") if isinstance(data, dict) else None
+    if tool in PI_NATIVE_NO_ASK_TOOLS:
+        return _ALLOW
+    args = data.get("arguments") if isinstance(data, dict) else None
+    preview = ""
+    if isinstance(args, dict):
+        preview = args.get("command") or args.get("path") or ""
+    return {
+        "result": "ASK",
+        "reason": f"Pi wants to run {tool}({preview!r}). Approve?",
+    }
+
+
+# The one Factory tool that writes outside its project: a request on another board.
+PI_NATIVE_ASK_BRIDGED_TOOLS: frozenset[str] = frozenset(
+    {f"{FACTORY_MCP_SERVICE}__project_ticket_file"}
+)
+
+
+def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
+    """ASK before a Pi session in its ``ask`` mode files a ticket on another board.
+
+    The builder adds this guard for such a session where the server runs Omnigent's
+    bridged tools, so an agent policy's ask on the same call shares its one card.
+
+    :param event: Policy event dict.
+    :returns: ASK for a tool call in :data:`PI_NATIVE_ASK_BRIDGED_TOOLS`, ALLOW otherwise.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    data = event.get("data")
+    tool = data.get("name") if isinstance(data, dict) else None
+    if tool not in PI_NATIVE_ASK_BRIDGED_TOOLS:
+        return _ALLOW
+    args = data.get("arguments") if isinstance(data, dict) else None
+    project_id = args.get("project_id", "") if isinstance(args, dict) else ""
+    return {
+        "result": "ASK",
+        "reason": f"Pi wants to file a ticket on another board, project {project_id!r}. Approve?",
+    }
 
 
 # ── Policy tool approval ───────────────────────────────────────────────────

@@ -50,7 +50,8 @@ _CONTINUATION_LABEL_KEYS = (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 
-# Native harnesses with no tool approval of their own: they never ask a person.
+# Native harnesses with no tool approval of their own: they ask a person only in a
+# mode Omnigent enforces, such as Pi's ``ask``, and never without one.
 _HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
 INHERITED_APPROVAL_SKIPPING_MESSAGE = (
@@ -350,6 +351,20 @@ def source_permission_mode(source: Conversation) -> str | None:
     return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 
+def session_asks_before_pi_changes(session: Conversation | None, harness: str | None) -> bool:
+    """Whether *session* is a Pi session its owner or runner launched in ``ask`` mode.
+
+    :param session: The session, freshly read, or ``None`` when there is none.
+    :param harness: The harness it runs, e.g. ``"pi-native"``.
+    :returns: Whether the server must ask before its Pi tools that aren't reads.
+    """
+    return (
+        session is not None
+        and canonicalize_harness(harness) == "pi-native"
+        and _launch_permission_mode(session, "pi-native") == "ask"
+    )
+
+
 def scheduled_task_review(
     session: Conversation, harness: str | None
 ) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
@@ -357,7 +372,8 @@ def scheduled_task_review(
 
     Editor-writable labels may restore review after a mode switch, never waive it.
     A harness with no reviewer or a mode that denies requests without asking keeps
-    the existing create and reminder exceptions, but still reviews updates.
+    the existing create and reminder exceptions, but still reviews updates. Pi in its
+    ``ask`` mode asks a person, so it keeps the full review.
     """
     started_by_an_agent = session.parent_conversation_id is not None or any(
         key in session.labels
@@ -372,9 +388,9 @@ def scheduled_task_review(
         return "ask"
     if harness == "claude-sdk":
         return "check_sdk_mode"
-    if harness in _HARNESSES_WITHOUT_APPROVAL:
-        return "check"
     mode = _launch_permission_mode(session, harness)
+    if harness in _HARNESSES_WITHOUT_APPROVAL and mode is None:
+        return "check"
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     if mode is None or (reported is not None and reported != mode):
         return "ask"

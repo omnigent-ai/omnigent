@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from omnigent.policies.builtins.safety import PI_NATIVE_NO_ASK_TOOLS
 
 
 def test_pi_native_extension_js_unit_suite() -> None:
@@ -3596,8 +3599,17 @@ global.clearTimeout = () => {};
 global.setInterval = () => ({ fakeInterval: true });
 
 const handlers = {};
+// CLI flags the extension registers, and the values a test launches Pi with.
+const registeredFlags = {};
+const flagValues = {};
 const pi = {
   registerCommand() {},
+  registerFlag(name, options) {
+    registeredFlags[name] = options;
+  },
+  getFlag(name) {
+    return name in registeredFlags ? flagValues[name] : undefined;
+  },
   on(eventName, handler) {
     handlers[eventName] = handler;
   },
@@ -3736,6 +3748,70 @@ def test_policy_ask_parks_then_resolves_deny(tmp_path: Path) -> None:
 });
 """
     _run_policy_node_script(_extension_path(), tmp_path, body)
+
+
+def test_ask_mode_needs_the_server_to_confirm_it_asked(tmp_path: Path) -> None:
+    """In ask mode an ALLOW runs a change only when the server says it asked.
+
+    A server without Pi's ask mode allows ``edit`` without asking, so that ALLOW
+    blocks; a read still runs on it. Without a server to ask, a change blocks too.
+    """
+    body = r"""
+(async () => {
+  assert.equal(registeredFlags["omnigent-approval"].type, "string");
+  const call = (toolName) =>
+    handlers.tool_call({ toolCallId: toolName, toolName, input: { path: "a.txt" } }, ctx);
+  const confirmed = (_b) =>
+    makeJsonResponse({ result: "POLICY_ACTION_ALLOW", permission_mode: "ask" });
+  const unconfirmed = (_b) => makeJsonResponse({ result: "POLICY_ACTION_ALLOW" });
+  const answer = (...responses) => {
+    responders = responses;
+    evalCallCount = 0;
+  };
+
+  // Launched without the flag: an ordinary ALLOW runs every tool.
+  answer(unconfirmed);
+  assert.equal(await call("edit"), undefined);
+
+  flagValues["omnigent-approval"] = "ask";
+  answer(unconfirmed, unconfirmed, unconfirmed, unconfirmed);
+  const blocked = await call("edit");
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /didn't confirm it asked/);
+  assert.equal(await call("read"), undefined);
+  assert.equal(await call("manage_todo_list"), undefined);
+  assert.equal((await call("bash")).block, true);
+
+  answer(confirmed);
+  assert.equal(await call("edit"), undefined);
+
+  // A value this extension doesn't know asks too.
+  flagValues["omnigent-approval"] = "something-newer";
+  answer(unconfirmed);
+  assert.equal((await call("write")).block, true);
+
+  // No server to ask: the change blocks, a read runs.
+  flagValues["omnigent-approval"] = "ask";
+  global.fetch = undefined;
+  const unlinked = await call("edit");
+  assert.equal(unlinked.block, true);
+  assert.match(unlinked.reason, /isn't linked/);
+  assert.equal(await call("ls"), undefined);
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    _run_policy_node_script(_extension_path(), tmp_path, body)
+
+
+def test_ask_mode_runs_the_same_tools_without_an_ask_as_the_server() -> None:
+    """The extension's no-ask tools match the server guard's, so neither side blocks them."""
+    match = re.search(
+        r"const PI_NO_ASK_TOOLS = new Set\(\[([^\]]*)\]\);", _extension_path().read_text()
+    )
+    assert match is not None
+    assert set(re.findall(r'"([^"]+)"', match.group(1))) == PI_NATIVE_NO_ASK_TOOLS
 
 
 def test_policy_park_abort_reattaches_same_id(tmp_path: Path) -> None:

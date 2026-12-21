@@ -34,7 +34,10 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
-from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import (
+    PI_NATIVE_NO_ASK_TOOLS,
+    SCHEDULED_TASK_APPROVAL_TOOLS,
+)
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
@@ -142,6 +145,28 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
 )
 _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
 
+# A Pi session in its ``ask`` mode asks before every Pi tool but a read, on its tool hook.
+ASK_BEFORE_PI_CHANGES_POLICY = "__ask_before_pi_changes"
+_ASK_BEFORE_PI_CHANGES_SPEC = FunctionPolicySpec(
+    name=ASK_BEFORE_PI_CHANGES_POLICY,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_before_pi_changes",
+        arguments=None,
+    ),
+)
+# Where the server runs Omnigent's bridged tools, it asks before filing on another board.
+_ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC = FunctionPolicySpec(
+    name="__ask_before_pi_bridged_changes",
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_before_pi_bridged_changes",
+        arguments=None,
+    ),
+)
+
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_ADD_POLICY_SPEC,
@@ -150,32 +175,62 @@ _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
 
 
 def _required_approval_specs(
-    conversation: Conversation | None, harness: str | None
+    conversation: Conversation | None, harness: str | None, *, native_tool_hook: bool = False
 ) -> tuple[FunctionPolicySpec, ...]:
     """
     The approval guards appended to *conversation*'s engine.
 
     Adding a policy always asks. A session whose harness doesn't ask a person, in a
-    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
-    check instead of the review, so malformed changes are still refused. Native Claude
-    Code and Codex sessions otherwise keep the review for everything but a reminder.
+    mode that skips approval, in an automatic mode, or in Pi without its ``ask`` mode,
+    gets the scheduled-task check instead of the review, so malformed changes are still
+    refused. Native Claude Code and Codex sessions otherwise keep the review for
+    everything but a reminder. A Pi session in ``ask`` mode also asks, on its native
+    tool hook before every tool but a read, and elsewhere before filing on another board.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.
     :param harness: The harness the session runs, e.g. ``"claude-native"``.
+    :param native_tool_hook: Whether the engine evaluates the native CLI's own tool
+        calls, as ``POST /policies/evaluate`` does, not Omnigent's bridged tools.
     :returns: The guard specs, in evaluation order.
     """
-    from omnigent.server.scheduled.harness_settings import scheduled_task_review
+    from omnigent.server.scheduled.harness_settings import (
+        scheduled_task_review,
+        session_asks_before_pi_changes,
+    )
 
     review = scheduled_task_review(conversation, harness) if conversation is not None else "ask"
     if review == "check_sdk_mode":
-        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC)
-    if review == "check_updates":
-        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_UPDATES_SPEC)
-    if review == "check":
-        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
-    if canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
-        return (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
-    return _REQUIRED_APPROVAL_SPECS
+        specs = (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC)
+    elif review == "check_updates":
+        specs = (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_UPDATES_SPEC)
+    elif review == "check":
+        specs = (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+    elif canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
+        specs = (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
+    else:
+        specs = _REQUIRED_APPROVAL_SPECS
+    if session_asks_before_pi_changes(conversation, harness):
+        if native_tool_hook:
+            return (*specs, _ASK_BEFORE_PI_CHANGES_SPEC)
+        return (*specs, _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC)
+    return specs
+
+
+def asks_before_pi_changes(spec: AgentSpec, conversation: Conversation | None) -> bool:
+    """
+    Whether *conversation* is a Pi session that asks before every Pi tool but a read.
+
+    :param spec: The spec the caller resolved for the session, the root bundle's for
+        a sub-agent.
+    :param conversation: The conversation row, or ``None`` when there is none.
+    :returns: Whether its native tool hook's calls need the ``ask`` guard.
+    """
+    from omnigent.server.scheduled.harness_settings import session_asks_before_pi_changes
+
+    child_spec = _resolve_sub_agent_spec(spec, conversation)
+    return session_asks_before_pi_changes(
+        conversation, _session_harness(conversation, child_spec or spec)
+    )
 
 
 def _session_harness(conversation: Conversation | None, spec: AgentSpec) -> str | None:
@@ -518,6 +573,7 @@ def any_policies_apply(
     phase: Phase | None = None,
     tool_name: str | None = None,
     conversation: Conversation | None = None,
+    native_tool_hook: bool = False,
 ) -> bool:
     """Return ``True`` when this evaluation may need to run policies.
 
@@ -542,6 +598,8 @@ def any_policies_apply(
         whose only policies live on a sub-agent is not fast-path skipped. It
         also names the root whose session policies a sub-agent inherits, so
         pass a row read in the current request.
+    :param native_tool_hook: Whether the event is the native CLI's own tool call, as
+        on ``POST /policies/evaluate``; a Pi session in ``ask`` mode asks for those.
     :returns: ``False`` when the engine would have an empty policy list and
         ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
     """
@@ -550,6 +608,13 @@ def any_policies_apply(
     # or the scheduled-task mutation tools.
     if phase == Phase.TOOL_CALL and (
         tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
+    ):
+        return True
+    if (
+        native_tool_hook
+        and phase == Phase.TOOL_CALL
+        and tool_name not in PI_NATIVE_NO_ASK_TOOLS
+        and asks_before_pi_changes(spec, conversation)
     ):
         return True
     if spec.guardrails and spec.guardrails.policies:
@@ -623,6 +688,7 @@ def build_policy_engine(
     policy_store: PolicyStore | None = None,
     server_llm: LLMConfig | None = None,
     host_connection: dict[str, str] | None = None,
+    native_tool_hook: bool = False,
 ) -> PolicyEngine:
     """
     Construct the :class:`PolicyEngine` for one workflow.
@@ -705,6 +771,9 @@ def build_policy_engine(
         calls are billed to the request caller rather than a static
         service credential. ``None`` falls back to the server-level
         connection.
+    :param native_tool_hook: Whether the engine evaluates the native CLI's own tool
+        calls, as ``POST /policies/evaluate`` does; a Pi session in ``ask`` mode then
+        asks before every Pi tool but a read, and otherwise before filing on another board.
     :returns: A :class:`PolicyEngine` ready for evaluation.
     """
     guardrails = spec.guardrails
@@ -836,7 +905,9 @@ def build_policy_engine(
     child_spec = _resolve_sub_agent_spec(spec, conv)
     # Mandatory approval guards, appended even when no guardrails are declared.
     # Chosen from the refreshed row: the scheduled-task review follows its mode.
-    required_specs = _required_approval_specs(conv, _session_harness(conv, child_spec or spec))
+    required_specs = _required_approval_specs(
+        conv, _session_harness(conv, child_spec or spec), native_tool_hook=native_tool_hook
+    )
     all_policy_specs.extend(required_specs)
     child_guardrails = child_spec.guardrails if child_spec is not None else None
     if child_guardrails is not None and child_guardrails.policies:

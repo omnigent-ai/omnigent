@@ -991,6 +991,61 @@ async def test_scheduled_changes_skip_the_review_in_a_session_whose_mode_does_no
     assert response.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
+@pytest.mark.parametrize(("action", "verdict"), [("accept", "ALLOW"), ("decline", "DENY")])
+async def test_a_pi_ask_session_asks_before_a_change_and_confirms_it_asked(
+    client: httpx.AsyncClient, action: str, verdict: str
+) -> None:
+    """Pi in ask mode parks an edit on a card; the approval says the server asked.
+
+    Its extension blocks an ALLOW without ``permission_mode``, as from an older server.
+    A read and an ordinary Pi session's edit run without asking.
+    """
+    from omnigent.runtime import get_conversation_store
+
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    ordinary_id = await _create_session(client, agent["id"])
+    store = get_conversation_store()
+    await asyncio.to_thread(
+        store.update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    await asyncio.to_thread(store.update_conversation, ordinary_id, harness_override="pi-native")
+
+    def evaluate(target: str, tool: str) -> Any:
+        return client.post(
+            f"/v1/sessions/{target}/policies/evaluate",
+            json=_tool_call_request(tool, {"path": "a.txt"}),
+        )
+
+    for target, tool in ((session_id, "read"), (ordinary_id, "edit")):
+        # A regression that asks here would park the request; fail fast instead.
+        response = await asyncio.wait_for(evaluate(target, tool), timeout=5)
+        assert response.json() == {"result": "POLICY_ACTION_ALLOW"}, (target, tool)
+
+    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    await asyncio.sleep(0.05)
+    parked = asyncio.create_task(evaluate(session_id, "edit"))
+    try:
+        elicitation_id = await asyncio.wait_for(drain, timeout=5)
+        assert not parked.done()
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": action},
+        )
+        assert response.status_code == 202, response.text
+        body = (await asyncio.wait_for(parked, timeout=5)).json()
+        assert body["result"] == f"POLICY_ACTION_{verdict}"
+        assert (body.get("permission_mode") == "ask") is (verdict == "ALLOW")
+    finally:
+        for task in (drain, parked):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(drain, parked, return_exceptions=True)
+
+
 @pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])
 async def test_schedule_read_and_removal_do_not_require_new_approval(
     client: httpx.AsyncClient,

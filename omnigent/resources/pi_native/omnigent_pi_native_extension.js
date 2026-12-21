@@ -57,6 +57,24 @@ const _ROUTE_TURN_TIMEOUT_MS = 8_000;
 const _FAIL_CLOSED_REASON =
   "blocked: Omnigent policy server unreachable — failing closed (PHASE_TOOL_CALL)";
 
+// Omnigent launches Pi with --omnigent-approval=ask to have the server ask a person
+// before Pi's own tools that can change things. Keep PI_NO_ASK_TOOLS aligned with
+// PI_NATIVE_NO_ASK_TOOLS in omnigent/policies/builtins/safety.py.
+const _APPROVAL_FLAG = "omnigent-approval";
+const PI_NO_ASK_TOOLS = new Set(["read", "grep", "find", "ls", "manage_todo_list"]);
+const _UNCONFIRMED_ASK_REASON =
+  "blocked: the Omnigent server didn't confirm it asked before this tool, " +
+  "which this session's ask mode needs; update the Omnigent server";
+const _UNLINKED_ASK_REASON =
+  "blocked: this session's ask mode needs the Omnigent server to ask before this tool, " +
+  "and the session isn't linked to one";
+
+// Any value asks, so a mode this extension doesn't know never runs a change unasked.
+function launchedInAskMode(pi) {
+  const value = typeof pi.getFlag === "function" ? pi.getFlag(_APPROVAL_FLAG) : undefined;
+  return value !== undefined && value !== false;
+}
+
 function failClosedVerdict() {
   return { block: true, reason: _FAIL_CLOSED_REASON };
 }
@@ -385,7 +403,9 @@ async function evalNativePolicyHttp(config, toolName, args) {
     if (json.result === "POLICY_ACTION_DENY") {
       return { block: true, reason: json.reason || "blocked by Omnigent policy" };
     }
-    if (json.result === "POLICY_ACTION_ALLOW") return { block: false, reason: "" };
+    if (json.result === "POLICY_ACTION_ALLOW") {
+      return { block: false, reason: "", permissionMode: json.permission_mode };
+    }
     if (json.result !== "POLICY_ACTION_ASK") return failClosedVerdict();
     if (round + 1 < _MAX_RAW_ASK_ROUNDS) await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS);
   }
@@ -1743,6 +1763,12 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  if (typeof pi.registerFlag === "function") {
+    pi.registerFlag(_APPROVAL_FLAG, {
+      description: "Omnigent approval mode; ask: ask before Pi's own tools that change things",
+      type: "string",
+    });
+  }
   const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
   if (appendInstructionsPath) {
     const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
@@ -2753,16 +2779,21 @@ module.exports = function (pi) {
     // happens immediately for pi-native — just enqueue + TurnComplete), so
     // the verdict is always evaluated against live session policies regardless
     // of whether an Omnigent turn is currently in flight.
-    const verdict = await evalNativePolicyHttp(
-      config,
-      (event && event.toolName) || "",
-      (event && event.input) || {},
-    );
+    const toolName = (event && event.toolName) || "";
+    const verdict = await evalNativePolicyHttp(config, toolName, (event && event.input) || {});
     if (verdict && verdict.block) {
       return {
         block: true,
         reason: verdict.reason || "blocked by Omnigent policy",
       };
+    }
+    // In ask mode an ALLOW counts only from a server that says it asked: an older
+    // one would allow the change without asking.
+    if (launchedInAskMode(pi) && !PI_NO_ASK_TOOLS.has(toolName)) {
+      if (!verdict) return { block: true, reason: _UNLINKED_ASK_REASON };
+      if (verdict.permissionMode !== "ask") {
+        return { block: true, reason: _UNCONFIRMED_ASK_REASON };
+      }
     }
   });
 

@@ -547,8 +547,9 @@ the header menu), and each place is a separate entry point.
   project** send the `setup-project` skill, with any queued brief, every line of
   it, as its arguments. A terminal Lead gets it in its own syntax:
   `$setup-project` in Codex, `/skill:setup-project` in Pi, `/setup-project`
-  elsewhere. Pi Leads can't start yet: Factory roles keep approvals, and Pi has
-  no approval prompts.
+  elsewhere. A Pi Lead starts in Omnigent's `ask` mode: the server asks before
+  Pi's own tools but reads, and before `project_ticket_file` files on another
+  board. Other Factory tools follow Omnigent policy only.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session

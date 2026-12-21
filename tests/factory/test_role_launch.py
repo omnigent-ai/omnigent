@@ -25,7 +25,7 @@ ROLE = {PROJECT_IDENTITY_LABEL_KEY: "reviewer"}
 @pytest.mark.parametrize("mode", [None, "default", "normal"])
 @pytest.mark.parametrize(
     ("harness", "expected_mode"),
-    [("codex-native", "approve-for-me"), ("claude-native", "default")],
+    [("codex-native", "approve-for-me"), ("claude-native", "default"), ("pi-native", "ask")],
 )
 def test_role_defaults_keep_approval_review(
     harness: str, mode: str | None, expected_mode: str
@@ -44,7 +44,7 @@ def test_explicit_codex_role_modes_survive_relaunch(mode: str) -> None:
 
 @pytest.mark.parametrize("harness", [agent.harness for agent in NATIVE_CODING_AGENTS])
 def test_native_default_is_explicit_or_refused(harness: str) -> None:
-    if harness in {"claude-native", "codex-native"}:
+    if harness in {"claude-native", "codex-native", "pi-native"}:
         args = role_permission_args(harness, None)
         assert args
         assert role_relaunch_args(harness, ROLE, args) == args
@@ -63,12 +63,27 @@ def test_native_default_is_explicit_or_refused(harness: str) -> None:
         ("codex-native", "read-only"),
         ("cursor-native", "ask"),
         ("devin-native", "smart"),
+        ("pi-native", "ask"),
     ],
 )
 def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:
     args = role_permission_args(harness, mode)
     assert args == PERMISSION_LAUNCH_ARGS[harness][mode]
     assert role_relaunch_args(harness, ROLE, args) == args
+
+
+def test_pi_role_args_are_refused_by_a_runner_without_the_pi_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A runner from before Pi's ask mode re-validates the stored args and doesn't know them.
+    from omnigent.factory import role_launch
+
+    args = role_permission_args("pi-native", None)
+    assert args == ["--omnigent-approval=ask"]
+    monkeypatch.delitem(PERMISSION_LAUNCH_ARGS, "pi-native")
+    monkeypatch.delitem(role_launch._DEFAULT_MODES, "pi-native")
+    with pytest.raises(OmnigentError, match="launch args"):
+        role_relaunch_args("pi-native", ROLE, args)
 
 
 @pytest.mark.parametrize(
