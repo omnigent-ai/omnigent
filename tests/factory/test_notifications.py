@@ -1310,6 +1310,39 @@ async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
 
 
 @pytest.mark.asyncio
+async def test_one_projects_read_error_does_not_stall_other_projects(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project whose read raises is skipped for that pass and delivered once the error clears."""
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
+    broken = board.project("0" * 31 + "1")
+    active = board.project("f" * 32)
+    broken_lead = board.lead(broken)
+    active_lead = board.lead(active)
+    board.comment(broken, board.ticket(broken), "Broken project")
+    board.comment(active, board.ticket(active), "Active project")
+    real_scope = notifications.project_background_scope
+    failing = {"broken": True}
+
+    def flaky_scope(runtime: Any, workspace_id: int, project_id: str) -> Any:
+        if failing["broken"] and project_id == broken.id:
+            raise RuntimeError("no workspace request context is set")
+        return real_scope(runtime, workspace_id, project_id)
+
+    monkeypatch.setattr(notifications, "project_background_scope", flaky_scope)
+    await board.worker.run_pass()
+    assert board.sent.to() == [active_lead]
+    pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+    assert {event.project_id for event in pending} == {broken.id}
+    failing["broken"] = False
+    passes = 0
+    while broken_lead not in board.sent.to() and passes < 5:
+        await board.worker.run_pass()
+        passes += 1
+    assert board.sent.to() == [active_lead, broken_lead]
+
+
+@pytest.mark.asyncio
 async def test_delivered_text_is_fenced_and_cant_close_its_block(board: _Board) -> None:
     project = board.project()
     board.lead(project)
@@ -2434,8 +2467,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                     fault.setattr(
                         board.factory.tickets, "set_notification_state", crash_settlement
                     )
-                    with pytest.raises(SQLAlchemyError):
-                        await writer.run_pass()
+                    # The pass skips the failed project; the handoff must still recover.
+                    await writer.run_pass()
             pending = board.factory.tickets.first_event(project.id, ticket, "comment")
             assert pending is not None
             assert pending.notification_state == NOTIFICATION_HANDOFF_PENDING
