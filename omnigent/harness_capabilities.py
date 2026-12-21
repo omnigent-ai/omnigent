@@ -141,6 +141,8 @@ class HarnessCapabilities:
     :param instruction_delivery: Whether and how ``AgentSpec.instructions``
         reach the vendor agent. Defaults to ``UNKNOWN`` for undeclared/
         third-party harnesses.
+    :param automatic_task_changes: Supports routine scheduled changes without
+        another approval in a trusted automatic mode. Independent policies still apply.
     :param workspace_file_mentions: Whether the agent opens a workspace-relative
         ``[Attached: <path>]`` marker in a user message with its own file tools.
         Enables the web composer's ``@``-file mentions and the file viewer's
@@ -165,6 +167,7 @@ class HarnessCapabilities:
     shell_tool_prompt: str | None = None
     instruction_delivery: InstructionDelivery = InstructionDelivery.UNKNOWN
     workspace_file_mentions: bool | None = None
+    automatic_task_changes: bool | None = None
 
     def as_dict(self) -> dict[str, str | bool | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
@@ -187,4 +190,5 @@ class HarnessCapabilities:
             "shell_tool_prompt": self.shell_tool_prompt,
             "instruction_delivery": self.instruction_delivery.value,
             "workspace_file_mentions": self.workspace_file_mentions,
+            **({"automatic_task_changes": True} if self.automatic_task_changes else {}),
         }
