@@ -442,6 +442,9 @@ class FactoryNotifications:
         on. Zero or anything else that isn't a number keeps the built-in waits.
     :param scan_interval: Seconds between board scans, read before each scan. A negative
         value turns the scan off; zero or a non-number keeps ``SCAN_SECONDS``.
+    :param counts_expired: Whether an expired digest is counted in its session's store. A
+        plane whose conversation store is read-only sets this to ``False``.
+    :param on_write: Awaited before each push of ticket writes, to start loops lazily.
     """
 
     def __init__(
@@ -462,8 +465,13 @@ class FactoryNotifications:
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         interval_scale: Callable[[], float] | None = None,
         scan_interval: Callable[[], float] | None = None,
+        counts_expired: bool = True,
+        on_write: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._runtime = runtime
+        self._counts_expired = counts_expired
+        self._on_write = on_write
+        self._stop_when_closed = False
         self._deliver = deliver
         self._owner_scope = owner_scope
         self._clock = clock
@@ -517,12 +525,35 @@ class FactoryNotifications:
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
-    def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
-        """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
+    def start(
+        self,
+        *,
+        turn_end_enabled: Callable[[], bool],
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
+    ) -> None:
+        """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag.
+
+        With *stop_when_closed*, the loop ends at the first pass that finds the flag closed,
+        and a later start resubscribes it. *context* is the task's context; None copies the
+        caller's.
+        """
         self._enabled = turn_end_enabled
+        self._stop_when_closed = stop_when_closed
         if self._owned_projects is not None:
             # Local writes are already durable. Coalesce them into the next scheduled pass.
-            self._task = asyncio.create_task(self._poll_projects(), name="factory-notifications")
+            self._task = asyncio.create_task(
+                self._poll_projects(), name="factory-notifications", context=context
+            )
+            return
+        self._subscribe()
+        self._task = asyncio.create_task(
+            self._run(), name="factory-notifications", context=context
+        )
+
+    def _subscribe(self) -> None:
+        """Wake the loop on local ticket events and turn ends; owned-project loops need neither."""
+        if self._owned_projects is not None:
             return
         self._loop = asyncio.get_running_loop()
         self._stops = [
@@ -530,10 +561,9 @@ class FactoryNotifications:
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
                 enabled=lambda: True,
-                eligible=turn_end_enabled,
+                eligible=self._enabled,
             ),
         ]
-        self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
     def wake(self) -> None:
         """Ask for a pass soon. Safe from any thread; runs no query."""
@@ -541,9 +571,44 @@ class FactoryNotifications:
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._wake.set)
 
-    async def stop(self) -> None:
-        for stop in self._stops:
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def _unsubscribe(self) -> None:
+        stops, self._stops = self._stops, []
+        for stop in stops:
             stop()
+
+    async def _retire_when_closed(self) -> bool:
+        """Project plane: end the loop once the gate is closed; True when it ended.
+
+        A push that sees the gate open during a closed read marks the loop, and the loop keeps
+        running. The mark check and the return have no await between them, so each push either
+        marks a loop that is still running or finds its task done and starts a new one.
+        """
+        if not self._stop_when_closed:
+            return False
+        restarts_before_read = self._runtime.project_loop_restarts
+        if (
+            await asyncio.to_thread(self._enabled)
+            or restarts_before_read != self._runtime.project_loop_restarts
+        ):
+            return False
+        self._unsubscribe()
+        restarts_before_read = self._runtime.project_loop_restarts
+        if (
+            await asyncio.to_thread(self._enabled)
+            or restarts_before_read != self._runtime.project_loop_restarts
+        ):
+            self._subscribe()
+            self.wake()
+            return False
+        _logger.info("Stopped the Factory outbox loop: the background gate is closed")
+        return True
+
+    async def stop(self) -> None:
+        self._unsubscribe()
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -564,6 +629,8 @@ class FactoryNotifications:
         """
         if not await asyncio.to_thread(self._background_enabled):
             return
+        if self._on_write is not None:
+            await self._on_write()
         if self._push_admitted >= PUSH_QUEUE_MAX:
             _logger.warning(
                 "Skipped %d ticket activity pushes: the queue is full; the outbox delivers them",
@@ -676,6 +743,8 @@ class FactoryNotifications:
                 await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
+            if await self._retire_when_closed():
+                return
             await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
     async def _run(self) -> None:
@@ -706,6 +775,8 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
+            if await self._retire_when_closed():
+                return
             interval *= self._scale
             now = self._monotonic()
             due_at = now + interval if timed else min(due_at, now + interval)
@@ -1334,7 +1405,15 @@ class FactoryNotifications:
             refused = self._latest_delivery.get(retry_key) is False
             settled = await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
             self._forget_batch(retry_key)
-            if settled and expired and refused and not saved and access is not None and not own:
+            if (
+                settled
+                and expired
+                and refused
+                and not saved
+                and access is not None
+                and not own
+                and self._counts_expired
+            ):
                 try:
                     session = await asyncio.to_thread(
                         self._runtime.project_session, project, batch.session_id, label_keys=()
