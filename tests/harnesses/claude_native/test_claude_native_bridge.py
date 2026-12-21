@@ -6551,26 +6551,40 @@ def test_unknown_command_rejection_redelivers_escaped(
     assert payloads[1].startswith(b" /not-a-real-skill hello world")
 
 
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("/my-real-skill do the thing", b"/my-real-skill do the thing"),
+        # A project brief after the command keeps every line, each break as the CR a paste carries.
+        (
+            "/setup-project Triage support escalations.\nAsk me for the repos.",
+            b"/setup-project Triage support escalations.\rAsk me for the repos.",
+        ),
+    ],
+)
 def test_unknown_name_accepted_as_skill_is_not_redelivered(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: bytes,
 ) -> None:
     """
     An unknown-to-the-bridge name Claude Code accepts runs exactly once.
 
     A real skill invocation prints no rejection, so the watch must lapse
-    without a second paste — re-delivering would run the skill twice.
+    without a second paste — re-delivering would run the skill twice. The
+    one paste carries the command's arguments as typed.
     """
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
-        content="/my-real-skill do the thing",
+        content=content,
         reject_name=None,
     )
     assert len(payloads) == 1, (
         f"Expected a single paste for an accepted skill; got {len(payloads)}."
     )
-    assert payloads[0].startswith(b"/my-real-skill")
+    assert payloads[0] == pasted
 
 
 def test_plain_text_skips_the_rejection_watch(
