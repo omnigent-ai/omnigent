@@ -94,16 +94,20 @@ function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
   let openInset = 0;
   // A touch ended with the keyboard partway down, so UIKit is closing it (or bringing it back).
   let dragClosing = false;
+  let disposed = false;
   let observed: HTMLElement | null = null;
   const observer = new ResizeObserver(() => sync());
+  // The shell takes its new height a frame after the keyboard moves (useIOSViewportLock), carrying
+  // the composer up without resizing it, so measure again once that layout lands.
+  observer.observe(scrollEl.closest<HTMLElement>(".app-shell") ?? scrollEl);
   const sync = () => {
-    if (touching) return;
+    if (touching || disposed) return;
     // The composer may mount later or be portaled out of the chat surface.
     const composer =
       scrollEl.closest("[data-chat-surface]")?.querySelector<HTMLElement>("[data-chat-composer]") ??
       document.querySelector<HTMLElement>("[data-chat-composer]");
     if (composer !== observed) {
-      observer.disconnect();
+      if (observed) observer.unobserve(observed);
       if (composer) observer.observe(composer);
       observed = composer;
     }
@@ -143,6 +147,7 @@ function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
   document.addEventListener("touchend", onTouchEnd, touchOptions);
   document.addEventListener("touchcancel", onTouchEnd, touchOptions);
   return () => {
+    disposed = true;
     unsubscribe();
     document.removeEventListener("touchstart", onTouchStart, touchOptions);
     document.removeEventListener("touchend", onTouchEnd, touchOptions);

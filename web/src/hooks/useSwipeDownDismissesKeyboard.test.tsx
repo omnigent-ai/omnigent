@@ -299,6 +299,13 @@ describe("composerDismissPadding", () => {
 describe("useSwipeDownDismissesKeyboard in an iOS app that dismisses natively", () => {
   let setInteractiveKeyboardDismiss: ReturnType<typeof vi.fn>;
   let surface: HTMLDivElement;
+  let composerTop: number;
+  let resizeObservers: { callback: () => void; targets: Set<Element> }[];
+
+  /** Deliver a resize to the observers watching `target`, as layout does. */
+  function resize(target: Element) {
+    for (const observer of resizeObservers) if (observer.targets.has(target)) observer.callback();
+  }
 
   beforeEach(() => {
     setInteractiveKeyboardDismiss = vi.fn();
@@ -307,15 +314,30 @@ describe("useSwipeDownDismissesKeyboard in an iOS app that dismisses natively", 
     surface.setAttribute("data-chat-surface", "");
     const form = document.createElement("form");
     form.setAttribute("data-chat-composer", "");
-    form.getBoundingClientRect = () => ({ top: 400 }) as DOMRect;
+    composerTop = 400;
+    form.getBoundingClientRect = () => ({ top: composerTop }) as DOMRect;
     surface.append(scroller, form);
     form.append(composer);
     document.body.append(surface);
+    resizeObservers = [];
     vi.stubGlobal(
       "ResizeObserver",
       class {
-        observe() {}
-        disconnect() {}
+        targets = new Set<Element>();
+        callback: () => void;
+        constructor(callback: () => void) {
+          this.callback = callback;
+          resizeObservers.push(this);
+        }
+        observe(target: Element) {
+          this.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.targets.delete(target);
+        }
+        disconnect() {
+          this.targets.clear();
+        }
       },
     );
   });
@@ -323,8 +345,16 @@ describe("useSwipeDownDismissesKeyboard in an iOS app that dismisses natively", 
   afterEach(() => surface.remove());
 
   it("starts UIKit's dismissal at the composer and leaves the drag to UIKit", async () => {
+    surface.classList.add("app-shell");
+    // When the keyboard's frame arrives, the shell hasn't shrunk yet: the composer is still low.
+    composerTop = 780;
     renderSwipe();
     await openKeyboard();
+    expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(0);
+
+    // A frame later the shell takes its new height and carries the same-sized composer up.
+    composerTop = 400;
+    resize(surface);
 
     expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(844 - 300 - 400);
     expect(prevented(drag(scroller, { dy: 60 }))).toBe(false);
