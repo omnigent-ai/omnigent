@@ -35,21 +35,49 @@ let lastReachableIndex: number | null = null;
 /** How long requested steps have to land before the next one counts from the current entry. */
 const STEP_LANDING_TIMEOUT_MS = 1_000;
 
-/** Steps requested but not landed yet, and the entry they reach at the least. */
-let pendingSteps: { count: number; index: number; requestedAt: number } | null = null;
+interface PendingSteps {
+  /** The entry the last step landed on, or the current one when the first was requested. */
+  landedIndex: number;
+  /** The last entry known to exist, so Forward up to it moves. */
+  lastKnownIndex: number;
+  /** Requested steps that have not landed, in the order they land. */
+  steps: HistoryNavigationDirection[];
+  requestedAt: number;
+}
+let pendingSteps: PendingSteps | null = null;
 
-function unlandedSteps(): typeof pendingSteps {
+function unlandedSteps(): PendingSteps | null {
   if (!pendingSteps || performance.now() - pendingSteps.requestedAt >= STEP_LANDING_TIMEOUT_MS) {
     return null;
   }
+  // A push moves to a new entry without a popstate and drops the entries after it.
+  const current = historyIndex();
+  if (current !== pendingSteps.landedIndex) {
+    pendingSteps.landedIndex = current;
+    pendingSteps.lastKnownIndex = current;
+  }
   return pendingSteps;
+}
+
+/** The entry the requested steps reach at the least: Forward past the known entries may find none. */
+function lowestReach({ landedIndex, lastKnownIndex, steps }: PendingSteps): number {
+  let index = landedIndex;
+  for (const step of steps) if (step === -1 || index < lastKnownIndex) index += step;
+  return index;
 }
 
 /** Each step that moves lands with one popstate, before React renders it. */
 function recordLandedStep(): void {
   if (!pendingSteps) return;
-  pendingSteps.count -= 1;
-  if (pendingSteps.count === 0) pendingSteps = null;
+  const landed = historyIndex();
+  const { steps } = pendingSteps;
+  // Steps land in order, so a Forward still ahead of a later landing found no entry.
+  while (steps[0] === 1 && landed !== pendingSteps.landedIndex + 1) steps.shift();
+  // A popstate from elsewhere moves the start of the remaining steps instead.
+  if (steps.length > 0 && landed === pendingSteps.landedIndex + steps[0]) steps.shift();
+  pendingSteps.landedIndex = landed;
+  pendingSteps.lastKnownIndex = Math.max(pendingSteps.lastKnownIndex, landed);
+  if (steps.length === 0) pendingSteps = null;
 }
 
 interface HistoryNavigationAvailability {
@@ -112,15 +140,16 @@ export function useHistoryNavigation(isMac = isMacPlatform()): void {
     (delta: HistoryNavigationDirection) => {
       // Steps land asynchronously, so a repeat counts from where the earlier ones go.
       const pending = unlandedSteps();
-      const from = pending?.index ?? historyIndex();
+      const from = pending ? lowestReach(pending) : historyIndex();
       if (delta === -1 && from <= firstAppEntry) return;
-      // Entries up to the current one exist; Forward from it may find none, so it isn't counted.
-      const moves = delta === -1 || from < historyIndex();
-      pendingSteps = {
-        count: (pending?.count ?? 0) + 1,
-        index: moves ? from + delta : from,
-        requestedAt: performance.now(),
+      pendingSteps = pending ?? {
+        landedIndex: from,
+        lastKnownIndex: from,
+        steps: [],
+        requestedAt: 0,
       };
+      pendingSteps.steps.push(delta);
+      pendingSteps.requestedAt = performance.now();
       void navigate(delta);
     },
     [navigate],
