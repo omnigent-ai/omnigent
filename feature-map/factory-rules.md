@@ -141,9 +141,9 @@ for the project's live owner, and the connection sends `settings_changed` for a 
 made on this server (settings, stage edits, identity retirement, cleanup); the board re-reads on
 it. Writes made on another server are not pushed: the 30 s clock picks them up as before. The
 connection ends with a normal close when Factory is turned off for the deployment or for the
-owner, and a failed ownership check closes with 1011. The PR adds no background job, loop or
-recurring read. Other viewers never opt in. Ticket writes don't push a project-level frame yet. A
-shared project gets no Home space guidance from the Lead.
+owner, and a failed ownership check closes with 1011. Nothing runs on a timer for it. Other
+viewers never opt in. Ticket writes don't push a project-level frame yet. A shared project gets no
+Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

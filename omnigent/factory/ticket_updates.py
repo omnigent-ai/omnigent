@@ -878,7 +878,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         tickets.in_context, _owner_check, runtime, project_id_, user_id
                     )
                 except Exception as error:
-                    # The pending change isn't lost: the reconnect's ack refreshes settings.
+                    # Close rather than drop it silently; the timed re-read reconciles.
                     raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
                 if not owner:
                     # The viewer no longer owns the project; the client's reconnect sees no opt-in.
