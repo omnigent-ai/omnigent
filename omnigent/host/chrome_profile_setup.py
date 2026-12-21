@@ -253,6 +253,23 @@ def signed_in_profile(profile_dir: Path) -> str | None:
     return None
 
 
+def ended_on_profile(profile_dir: Path) -> str | None:
+    """The profile folder Chrome last used, when it's signed in to an account; else None.
+
+    Unlike :func:`signed_in_profile`, never another signed-in profile: what a window ended
+    on, not any account the profile folder holds.
+    """
+    profiles = _local_state_profiles(profile_dir)
+    if profiles is None:
+        return None
+    profile, info_cache = profiles
+    name = profile.get("last_used")
+    if isinstance(name, str) and name in info_cache:
+        if _signed_in(profile_dir, name, info_cache[name]):
+            return name
+    return None
+
+
 class _PipeTransport:
     """DevTools over ``--remote-debugging-pipe``: NUL-terminated JSON messages."""
 
@@ -633,9 +650,11 @@ class ChromeProfileSetup:
                 _logger.exception("Chrome browser setup %s window failed", setup_id)
                 reason = REASON_FAILED
             # The profile Chrome ended signed in on, however the window ended: a work-account
-            # sign-in moves to a new, managed one, which the next launch must use.
+            # sign-in moves to a new, managed one, which the next launch must use. Short of
+            # success, only the one the window ended on: another signed-in profile isn't it.
             profile_directory = await asyncio.to_thread(
-                signed_in_profile, self._chrome.profile_dir
+                signed_in_profile if reason is None else ended_on_profile,
+                self._chrome.profile_dir,
             )
             if reason is None:
                 if profile_directory is None:

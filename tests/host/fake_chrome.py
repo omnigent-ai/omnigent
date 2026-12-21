@@ -235,10 +235,17 @@ class _SetupWindow:
             asyncio.get_running_loop().create_task(self.play())
 
     def write_local_state(self) -> None:
-        info_cache: dict[str, dict[str, str]] = {"Default": {}}
+        # As Chrome does: other profiles' entries stay, and the last one used is named.
+        try:
+            before = json.loads((self.profile / "Local State").read_text(encoding="utf-8"))
+            info_cache = dict(before["profile"]["info_cache"])
+        except (OSError, ValueError, KeyError, TypeError):
+            info_cache = {}
+        info_cache.setdefault("Default", {})
         if self.signed_in is not None:
             info_cache[self.signed_in] = {"user_name": "user@example.com"}
-        local_state = {"profile": {"info_cache": info_cache, "last_used": self.signed_in}}
+        last_used = self.signed_in or self.first_profile
+        local_state = {"profile": {"info_cache": info_cache, "last_used": last_used}}
         (self.profile / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
 
 

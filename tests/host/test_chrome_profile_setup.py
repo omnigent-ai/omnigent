@@ -336,6 +336,29 @@ async def test_a_setup_that_fails_on_an_error_still_keeps_the_profile_chrome_sig
     assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
 
 
+async def test_a_cancelled_setup_never_moves_to_another_signed_in_profile(
+    host: ChromeBrowserHost,
+) -> None:
+    """An older profile signed in elsewhere in the folder isn't what the window ended on."""
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    info_cache = {"Default": {}, "Profile 1": {"gaia_id": "123"}, "Profile 2": {}}
+    (host.profile_dir / "Local State").write_text(
+        json.dumps({"profile": {"info_cache": info_cache, "last_used": "Profile 2"}}),
+        encoding="utf-8",
+    )
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: setup.child_pid is not None)
+    await setup.cancel()
+
+    assert (await _finished(outcomes)).reason == REASON_CANCELLED
+    assert read_state(host.state_file).profile_directory == "Profile 2"
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 2" in psutil.Process(host.pid).cmdline()
+
+
 async def test_an_open_setup_window_waits_for_the_user_however_long_until_cancelled(
     host: ChromeBrowserHost,
 ) -> None:
