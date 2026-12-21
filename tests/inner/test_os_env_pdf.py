@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -183,3 +184,23 @@ def test_read_pdf_pages_single_page_over_cap_says_so(
     result = read_pdf_pages(make_pdf(tmp_path, ["Alpha", "Beta"]), None)
     assert "Page 1 alone exceeds" in result["error"]
     assert "smaller" not in result["error"]
+
+
+def test_read_pdf_pages_boundary_page_counts(tmp_path: Path) -> None:
+    whole = read_pdf_pages(make_pdf(tmp_path, ["a"] * 10), None)
+    assert len(whole["pages"]) == 10
+    ranged = read_pdf_pages(make_pdf(tmp_path, ["a"] * 21, "big.pdf"), "1-20")
+    assert len(ranged["pages"]) == 20
+
+
+def test_read_pdf_pages_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os_env_pdf, "PDF_READ_TIMEOUT_SECONDS", -1)
+    result = read_pdf_pages(make_pdf(tmp_path, ["a", "b"]), None)
+    assert "exceeded" in result["error"]
+    assert result["total_pages"] == 2
+
+
+def test_read_pdf_pages_missing_pypdfium2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)  # makes the import raise ImportError
+    result = read_pdf_pages(make_pdf(tmp_path, ["a"]), None)
+    assert "omnigent[pdf]" in result["error"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import time
 from pathlib import Path
 
 from omnigent.util.json_types import JsonObject
@@ -25,6 +26,8 @@ PDF_PNG_MAX_BYTES: int = 1024 * 1024
 # The Claude CLI may echo a tool result twice in one message, and the SDK rejects
 # messages over 10 MiB, so keep one copy well under half of that.
 PDF_MAX_RESULT_BYTES_PER_READ: int = 4 * 1024 * 1024
+# Checked between pages: a single page stuck inside pdfium is not interrupted.
+PDF_READ_TIMEOUT_SECONDS: float = 30.0
 _JPEG_QUALITY = 80
 
 _PDF_MAGIC = b"%PDF-"
@@ -64,8 +67,11 @@ def read_pdf_pages(path: Path, pages: str | None) -> JsonObject:
     size = path.stat().st_size
     if size > MAX_PDF_UPLOAD_BYTES:
         return {"error": f"PDF too large ({size} bytes; limit {MAX_PDF_UPLOAD_BYTES})."}
-    # Lazy: the helper runtime must start even when optional native wheels fail.
-    import pypdfium2 as pdfium
+    # Lazy: the helper runtime must start even when the optional wheel is missing.
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return {"error": "PDF reading requires `pip install 'omnigent[pdf]'`."}
 
     try:
         document = pdfium.PdfDocument(path)
@@ -90,7 +96,16 @@ def read_pdf_pages(path: Path, pages: str | None) -> JsonObject:
                 return {"error": str(exc), "total_pages": total_pages}
         rendered: list[JsonObject] = []
         result_bytes = 0
+        deadline = time.monotonic() + PDF_READ_TIMEOUT_SECONDS
         for number in selected:
+            if time.monotonic() > deadline:
+                return {
+                    "error": (
+                        f"PDF read exceeded {PDF_READ_TIMEOUT_SECONDS:g}s; "
+                        "pass a smaller pages range."
+                    ),
+                    "total_pages": total_pages,
+                }
             page = {"page": number, **_render_page(document[number - 1])}
             # JSON-escaped text can be several times its length; budget it like the images.
             result_bytes += len(str(page["image_base64"])) + len(json.dumps(page["text"]))
