@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.db import utils as db_utils
 from omnigent.factory.beta.kinds import EVENT_STREAMS
 from omnigent.factory.beta.store import DAY_RANGE_MAX, PAGE_MAX, BetaStoreError, day_of
+from omnigent.factory.runtime import factory_background_context
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -71,7 +72,7 @@ class UsageDelivery:
 
     def submit(self, call: Callable[[], None]) -> None:
         """Capture the caller's workspace and authority without sharing SQL sessions."""
-        context = contextvars.copy_context()
+        context = factory_background_context()
         context.run(db_utils._shared_read_sessions.set, None)
         try:
             self._queue.put_nowait((context, call))
@@ -175,6 +176,8 @@ def record(
 
 def record_turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
     """Record a captured turn boundary once, including across callback retries."""
+    if not contextvars.Context().run(runtime.background_enabled):
+        return
     conversation = event.conversation
     boundary = conversation.next_position
     store = runtime.conversation_store

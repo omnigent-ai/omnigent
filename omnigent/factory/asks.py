@@ -41,6 +41,7 @@ QUESTION = "question"
 ASK_RESPONDERS_MAX = 20
 #: Most grants read to find who an ask can be routed to.
 ASK_MEMBERS_MAX = 200
+#: Longest stored question, in code points. web/src/lib/ticketUpdateMessage.ts assumes it.
 ASK_QUESTION_MAX_CHARS = 500
 _ASKS_FOR_PRODUCT_OK = re.compile(r"product[\s-]*ok|product\s+(?:approv|sign[\s-]*off)", re.I)
 
@@ -122,6 +123,7 @@ def route_ask(
     asker: str | None,
     question: str | None,
     roles: Iterable[str] = (),
+    settings: Mapping[str, Any] | None = None,
 ) -> Ask:
     """The ask a ticket with *labels* raises, routed among *members* (user to level).
 
@@ -129,11 +131,11 @@ def route_ask(
     :param question: What it asks: the comment that raises it, else the label's value.
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner)
+    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
-    # On a feature only owed product-ok, an agent's question that isn't about it is a question.
+    # When only product approval is owed, an unrelated agent question stays a question.
     product_question = (
         pending == [PRODUCT_OK_LABEL]
         and asker is None
@@ -177,6 +179,7 @@ def open_ask(
     *,
     requested_by: str | None,
     owner: str | None,
+    settings: Mapping[str, Any] | None = None,
 ) -> Ask | None:
     """The ticket's open ask: its latest ``ask`` event while ``needs-human`` is set.
 
@@ -187,8 +190,11 @@ def open_ask(
         return None
     if latest is not None:
         return Ask.from_event(latest)
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner)
-    reason = next((key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)), QUESTION)
+    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    reason = next(
+        (key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)),
+        QUESTION,
+    )
     return Ask(reason, (owner,) if owner else (), needs_human(labels) or None)
 
 
