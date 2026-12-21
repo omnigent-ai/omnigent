@@ -1505,9 +1505,11 @@ async def test_serve_tunnel_once_sends_bearer_header(
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
     assert CAP_SIDE_CHAT_SETTINGS in hello.capabilities
-    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME
+    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, CAP_GENIE_PERMISSION_MODES
 
     assert CAP_CODEX_SIDE_CHAT_RESUME in hello.capabilities
+    # The server refuses to start a Genie session that asks on a runner without it.
+    assert CAP_GENIE_PERMISSION_MODES in hello.capabilities
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
 
     assert CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS in hello.capabilities

@@ -16,6 +16,7 @@ import pytest
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host.frames import CAP_GENIE_PERMISSION_MODES
 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
 from omnigent.runner.session_init_protocol import (
     LaunchWindowState,
@@ -498,6 +499,41 @@ async def test_initializer_checks_retained_files_before_posting_to_runner(
 ) -> None:
     """Reconnect cannot start a cold rebuild that silently loses new file formats."""
     initializer, conversation, _, client = _attachment_initializer(db_uri, filename, capabilities)
+    client.release.set()
+    if allowed:
+        response = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+        assert response.status_code == 201
+        assert len(client.calls) == 1
+    else:
+        with pytest.raises(OmnigentError, match="Update Omnigent") as error:
+            await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+        assert error.value.code == ErrorCode.CONFLICT
+        assert not client.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "launch_args,capabilities,allowed",
+    [
+        ([], [], True),
+        (["--genie-permission-mode", "full-access"], [], True),
+        (["--genie-permission-mode", "ask-for-approval"], [], False),
+        (["--genie-permission-mode", "approve-for-me"], [], False),
+        (["--genie-permission-mode", "ask-for-approval"], [CAP_GENIE_PERMISSION_MODES], True),
+    ],
+)
+async def test_initializer_refuses_a_genie_mode_an_older_runner_would_ignore(
+    launch_args: list[str], capabilities: list[str], allowed: bool
+) -> None:
+    """An older runner runs every Genie session with full access, whatever its mode says.
+
+    Starting a session that asks there would leave the server trusting a mode nobody
+    enforces, so whoever started it (a person, an agent, an automation) gets the error.
+    """
+    registry, client = _Registry(), _Client()
+    registry.connection = _AdvertisedRunner(capabilities)
+    initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
+    conversation = replace(_conversation(), terminal_launch_args=launch_args)
     client.release.set()
     if allowed:
         response = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
