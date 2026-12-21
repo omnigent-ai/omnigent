@@ -4176,9 +4176,17 @@ class _ClaimedRunRecorder:
         """Return a timer's firing unsent, for the replica that owns *host_id* to claim."""
         await self._lease.hand_back_timer_firing(host_id)
 
-    async def defer_timer_firing(self, retry_at: int, *, error: str, error_code: str) -> None:
-        """Return a timer's firing unsent, due again at *retry_at* on the same host."""
-        await self._lease.defer_timer_firing(retry_at, error=error, error_code=error_code)
+    async def defer_timer_firing(
+        self, retry_at: int, *, deadline: int, error: str, error_code: str
+    ) -> bool:
+        """Return a timer's firing unsent, due again at *retry_at* on the same host.
+
+        :returns: ``False``, with nothing written, if the write would make it due after
+            *deadline*.
+        """
+        return await self._lease.defer_timer_firing(
+            retry_at, deadline=deadline, error=error, error_code=error_code
+        )
 
     async def finish(
         self,
@@ -4470,7 +4478,16 @@ def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
     due = task.created_at + timer_interval(task.rrule)
     attempt = 1 + sum(now - due >= step for step in DEFERRED_START_STEPS_S)
     retry_at = math.ceil(now + deferred_start_delay_s(attempt))
-    return retry_at if retry_at <= due + DEFERRED_START_DEADLINE_S else None
+    return retry_at if retry_at <= _timer_identity_deadline(task) else None
+
+
+def _timer_identity_deadline(task: ScheduledTask) -> int:
+    """The latest a one-shot timer may be due again after its owner couldn't be acted for.
+
+    :param task: A ``kind="timer"`` task with ``COUNT=1``.
+    :returns: ``DEFERRED_START_DEADLINE_S`` after the timer was due, as a Unix time.
+    """
+    return task.created_at + timer_interval(task.rrule) + DEFERRED_START_DEADLINE_S
 
 
 class TimerWakeRefused(Exception):
@@ -4642,12 +4659,15 @@ class ClaimedRunExecutor:
                 if retry_at is not None and await asyncio.to_thread(
                     _timer_identity_retries_enabled, self._deps
                 ):
-                    await recorder.defer_timer_firing(
+                    # The write checks the deadline again, since it can commit well after
+                    # *retry_at* was chosen; past it, the firing fails below.
+                    if await recorder.defer_timer_firing(
                         retry_at,
+                        deadline=_timer_identity_deadline(task),
                         error="Could not act as the timer's owner; the firing tries again.",
                         error_code="owner_identity_unavailable",
-                    )
-                    return
+                    ):
+                        return
                 await recorder.finish(
                     "failed",
                     error="Could not act as the automation's owner. "

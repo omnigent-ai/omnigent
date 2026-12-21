@@ -3771,6 +3771,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         *,
         now: Callable[[], float],
         retry_at: int,
+        deadline: int,
         error: str,
         error_code: str,
     ) -> ScheduledTaskRun | None:
@@ -3794,6 +3795,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 or row.lease_expires_at <= timestamp
             ):
                 return None
+            # Later than the claimed occurrence, so the next claim gets its own trigger key.
+            # The commit can come well after *retry_at* was chosen, so the deadline is
+            # checked against this time.
+            due_at = max(retry_at, timestamp + 1)
+            if due_at > deadline:
+                return _run_to_entity(row)
             row.status = encode_scheduled_task_run_status("skipped")
             row.lease_expires_at = None
             row.finished_at = timestamp
@@ -3805,7 +3812,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 return result
             row.error = error
             row.error_code = error_code
-            task.next_run_at = max(retry_at, timestamp + 1)
+            task.next_run_at = due_at
             if task.state == encode_scheduled_task_state("completed"):
                 task.state = encode_scheduled_task_state("active")
             task.updated_at = timestamp

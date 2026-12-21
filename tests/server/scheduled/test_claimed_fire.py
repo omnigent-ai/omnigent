@@ -1527,6 +1527,44 @@ async def test_with_timer_identity_retries_off_a_one_shot_timer_fails_as_before(
     assert store.get(claimed.task.id) is None
 
 
+async def test_a_one_shot_timer_whose_deferral_commits_at_its_deadline_fails(
+    store, caplog
+) -> None:
+    """The deadline holds at the deferral's commit, which can come long after the retry was
+    chosen, e.g. after a slow feature read or a wait for the lease lock."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    task = _set_timer(store, repeat=False)
+    assert task.next_run_at is not None
+    deadline = task.next_run_at + DEFERRED_START_DEADLINE_S
+    # Claimed late, with its lease still live at the deadline.
+    clock = FakeClock(deadline - 100)
+    claimed_at = int(clock.now())
+    run = store.claim_scheduled_run(
+        task,
+        now=claimed_at,
+        next_run_at=next_scheduled_time(task, claimed_at),
+        host_id=_HOST_ID,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+    clock.advance(100)
+    # The retry is chosen 300 s before the commit, so even the longest last wait lands
+    # within the deadline; but the commit is at the deadline, and a second later is past it.
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_identity_retries(True)),
+        fire_identity=_failing_identity(ConnectionError("token service unavailable")),
+        launch_dispatch=AsyncMock(),
+        now=lambda: deadline - 300,
+    )
+    await executor.fire(task, lease)
+
+    assert _startup_outcomes(caplog) == [("failed", "owner_identity_unavailable")]
+    # The spent one-shot leaves nothing behind, as when the retry itself would be too late.
+    assert store.get(task.id) is None
+    assert _runs(store, task) == []
+
+
 async def test_a_repeating_timer_whose_owner_cannot_be_acted_for_fails(store) -> None:
     claimed = _claim_timer(store, repeat=True)
     executor = ClaimedRunExecutor(

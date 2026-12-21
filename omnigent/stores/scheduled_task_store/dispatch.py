@@ -327,6 +327,7 @@ class ScheduledTaskDispatchStore(Protocol):
         *,
         now: Callable[[], float],
         retry_at: int,
+        deadline: int,
         error: str,
         error_code: str,
     ) -> ScheduledTaskRun | None:
@@ -341,8 +342,12 @@ class ScheduledTaskDispatchStore(Protocol):
         :param now: The clock the commit reads, e.g. ``time.time``.
         :param retry_at: When the timer is due again, as a Unix time; at least a second
             after the commit, so the next claim gets its own trigger key.
+        :param deadline: The latest the timer may be due again, as a Unix time. If the
+            commit would make it due later, nothing is written.
         :param error: Why the firing went unsent, e.g. ``"Could not act as the timer's owner."``.
         :param error_code: Its code, e.g. ``"owner_identity_unavailable"``.
-        :returns: The finished run, or ``None`` when the run's lease no longer matches.
+        :returns: The finished run; the run still ``starting``, for the caller to finish,
+            when the timer would be due after *deadline*; or ``None`` when the run's lease
+            no longer matches.
         """
         ...
