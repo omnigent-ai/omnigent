@@ -3737,6 +3737,90 @@ async def test_antigravity_stop_after_natural_completion_does_not_mark_interrupt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+@pytest.mark.parametrize(
+    ("scenario", "outcome", "expected_status"),
+    [
+        ("idle", "idle", 200),
+        ("finished", "idle", 200),
+        ("terminal-turn", "stopped", 204),
+        ("unconfirmed", "still-running", 503),
+    ],
+)
+async def test_antigravity_idle_and_terminal_turn_control_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    control: str,
+    scenario: str,
+    outcome: str,
+    expected_status: int,
+) -> None:
+    """Only an RPC-confirmed cancellation of a running terminal turn leaves a marker."""
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.app import _session_histories_ref
+    from tests._helpers.native_bridge import isolate_native_bridge_roots
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _sse
+    from tests.runner.test_native_interrupt_runner import _install_agy_rpc, _seed_agy_bridge
+
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    # This test exercises an existing terminal through mocked RPC, not terminal launch.
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    conv_id = uuid.uuid4().hex
+    _seed_agy_bridge(agy_bridge.bridge_dir_for_bridge_id(conv_id), session_id=conv_id)
+    methods = _install_agy_rpc(monkeypatch, outcome=outcome)
+    harness = _ScriptedHarnessClient(
+        [_sse({"type": "response.completed", "response": {"id": "finished"}})]
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    server = _EventRecordingServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201
+        if scenario == "finished":
+            sent = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "count"}],
+                },
+            )
+            assert sent.status_code == 202
+            turn = app.state.active_turns.get(conv_id)
+            if turn is not None:
+                await asyncio.wait_for(turn, timeout=5)
+        response = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
+        assert response.status_code == expected_status, response.text
+        if outcome == "stopped":
+            await poll_until_async(
+                lambda: any("[System: interrupted]" in str(item) for item in server.posted_items),
+                timeout_s=5,
+            )
+        assert (methods.count("CancelCascadeInvocation") == 1) is (outcome != "idle")
+        assert any(
+            "[System: interrupted]" in str(item)
+            for item in _session_histories_ref.get(conv_id, [])
+        ) is (outcome == "stopped")
+        assert any("[System: interrupted]" in str(item) for item in server.posted_items) is (
+            outcome == "stopped"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
 @pytest.mark.parametrize("native_response", [True, False])
 async def test_antigravity_stop_does_not_mark_a_newer_turn(
     monkeypatch: pytest.MonkeyPatch, control: str, native_response: bool

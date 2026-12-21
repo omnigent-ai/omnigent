@@ -46,7 +46,7 @@ def stop_running_agy_turn(
     should_cancel: Callable[[], bool] | None = None,
     idle_stop_confirmed: bool = False,
 ) -> str | None:
-    """Return the running cascade id only after its cancellation is confirmed IDLE.
+    """Return the cancelled cascade id, an empty string for already idle, or None on failure.
 
     A pending turn waits for a RUNNING cascade; idle or unreadable state alone
     cannot establish that a newly submitted turn was stopped. The lock prevents
@@ -54,7 +54,7 @@ def stop_running_agy_turn(
 
     :param idle_stop_confirmed: Caller knows no submitted turn is pending. One
         successful read showing no RUNNING cascade then confirms the stop without
-        a cancel; a non-None return means confirmed, though no cascade was cancelled.
+        a cancel.
     """
     if time.monotonic() >= deadline:
         return None
@@ -142,9 +142,8 @@ def _stop_with_lock(
                 and not cancel_sent
                 and _running_root_cascade_id(summaries) is None
             ):
-                # Nothing is running and the caller knows nothing was submitted, so there is
-                # nothing to cancel; a non-None return is the confirmation.
-                return target_cascade_id or ""
+                # An empty result distinguishes already idle from a cancelled cascade.
+                return ""
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
             status = summary.get("status") if isinstance(summary, dict) else None
             if status == _CASCADE_RUN_STATUS_IDLE and cancel_sent:

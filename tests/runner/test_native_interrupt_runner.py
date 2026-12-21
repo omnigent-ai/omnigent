@@ -239,11 +239,17 @@ def _seed_agy_bridge(bridge_dir: Path, *, session_id: str = "conv_agy") -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("control", ["interrupt", "stop"])
-@pytest.mark.parametrize("outcome", ["stopped", "missing-port", "still-running", "rpc-error"])
+@pytest.mark.parametrize(
+    "outcome", ["idle", "stopped", "missing-port", "still-running", "rpc-error"]
+)
 async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str, outcome: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    control: str,
+    outcome: str,
 ) -> None:
-    """Both controls return success only after RPC cancellation and IDLE."""
+    """Both controls distinguish an already idle session from a confirmed cancel."""
     isolate_native_bridge_roots(tmp_path, monkeypatch)
     bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("shared-bridge")
     _seed_agy_bridge(bridge_dir)
@@ -253,10 +259,14 @@ async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
         get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
     )
     runner, _ = _make_runner(server_client=client, has_live_turn=lambda _conv_id: False)
-    response = await getattr(runner, control)("antigravity-native", "conv_agy")
+    with caplog.at_level(logging.INFO, logger="test.interrupt"):
+        response = await getattr(runner, control)("antigravity-native", "conv_agy")
     assert response is not None
-    assert response.status_code == (204 if outcome == "stopped" else 503)
-    assert methods.count("CancelCascadeInvocation") == (0 if outcome == "missing-port" else 1)
+    assert response.status_code == {"idle": 200, "stopped": 204}.get(outcome, 503)
+    assert methods.count("CancelCascadeInvocation") == (
+        0 if outcome in {"idle", "missing-port"} else 1
+    )
+    assert ("antigravity native stop: RPC confirmed IDLE" in caplog.text) is (outcome == "stopped")
     assert "HandleCascadeUserInteraction" not in methods
 
 
@@ -1102,6 +1112,6 @@ async def test_confirm_native_stop_confirms_an_idle_agy_without_cancelling(
     began = time.monotonic()
     response = await runner.confirm_native_stop("antigravity-native", "conv_agy", began=began)
     assert response is not None
-    assert response.status_code == 204
+    assert response.status_code == 200
     assert time.monotonic() - began < 1.0
     assert "CancelCascadeInvocation" not in methods

@@ -462,8 +462,9 @@ def test_new_owner_during_rpc_preparation_is_not_cancelled(
     assert not any(r.url.path.endswith("/CancelCascadeInvocation") for r in requests)
 
 
+@pytest.mark.parametrize("expected_cascade_id", [None, _CONVERSATION_ID])
 def test_idle_agy_with_no_submitted_input_confirms_the_stop_without_a_cancel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected_cascade_id: str | None
 ) -> None:
     """A session with nothing running and nothing submitted stops at once, with no cancel."""
     _bridge(tmp_path)
@@ -476,11 +477,12 @@ def test_idle_agy_with_no_submitted_input_confirms_the_stop_without_a_cancel(
     stopped = interrupt_module.stop_running_agy_turn(
         tmp_path,
         deadline=time.monotonic() + 4.5,
+        expected_cascade_id=expected_cascade_id,
         wait_for_running=False,
         idle_stop_confirmed=True,
     )
 
-    assert stopped is not None
+    assert stopped == ""
     assert time.monotonic() - started < 1.0
     assert not [
         request for request in requests if request.url.path.endswith("/CancelCascadeInvocation")

@@ -9741,7 +9741,7 @@ def create_runner_app(
             if _interrupt_resp is not None:
                 if (
                     _harness == "antigravity-native"
-                    and _interrupt_resp.status_code < 400
+                    and _interrupt_resp.status_code == 204
                     and not _had_live_turn
                     and not _has_live_turn(conversation_id)
                     and _turn_bind_epoch.get(conversation_id, 0) == _interrupt_epoch
@@ -10012,7 +10012,7 @@ def create_runner_app(
                         _interrupted_sessions.discard(conversation_id)
                 elif (
                     _harness == "antigravity-native"
-                    and _stop_resp.status_code < 400
+                    and _stop_resp.status_code == 204
                     and not _had_live_turn
                     and not _has_live_turn(conversation_id)
                     and _turn_bind_epoch.get(conversation_id, 0) == _interrupt_epoch

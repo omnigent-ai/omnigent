@@ -979,9 +979,9 @@ class NativeInterruptRunner:
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
             bridge_root,
-            interrupt_turn_via_tui,
             read_bridge_state,
         )
+        from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
 
         bridge_dir = None if self._cached_bridge_dir is None else self._cached_bridge_dir(conv_id)
         state = None
@@ -1051,18 +1051,19 @@ class NativeInterruptRunner:
                 # No in-process turn holds the session here (checked above), so nothing this
                 # runner submitted is still waiting to start; an idle agy can confirm at once.
                 stopped = await asyncio.to_thread(
-                    interrupt_turn_via_tui,
+                    stop_running_agy_turn,
                     bridge_dir,
                     deadline=deadline,
-                    should_send=_should_send,
+                    should_cancel=_should_send,
                     interrupted_at=interrupted_at,
                     wait_for_running=False,
+                    idle_stop_confirmed=True,
                 )
         except TimeoutError:
-            stopped = False
+            stopped = None
         if declined:
             return self._declined_for_newer_message(conv_id)
-        if not stopped:
+        if stopped is None:
             self._logger.warning(
                 "antigravity-native stop did not confirm IDLE for session=%s", conv_id
             )
@@ -1073,6 +1074,9 @@ class NativeInterruptRunner:
                     "detail": "agy's turn was not confirmed stopped before the deadline.",
                 },
             )
+        if not stopped:
+            return Response(status_code=200)
+        self._logger.info("antigravity native stop: RPC confirmed IDLE")
         return Response(status_code=204)
 
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:
