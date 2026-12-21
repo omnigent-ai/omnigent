@@ -121,6 +121,9 @@ _HOOKS_FILE = "hooks.jsonl"
 _REWIND_HOOK_TAIL_BYTES = 1024 * 1024
 _REWIND_SEARCH_PAGE_SIZE = 100
 _REWIND_SEARCH_PAGES = 10
+# How long a new, unsent prompt id waits for its draft: the statusLine can report
+# a restore before Claude Code refills the input box.
+_REWIND_DRAFT_WAIT_S = 5.0
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
 
 # Keep child-history requests below the server's 10 MiB API ceiling to bound
@@ -1758,7 +1761,10 @@ async def forward_claude_transcript_to_session(
                         # context.json (one stat when nothing changed).
                         previous_status_sig = status_raw_sig
                         status_raw_sig = sync_raw_status_context(bridge_dir, status_raw_sig)
-                        if status_raw_sig != previous_status_sig:
+                        if (
+                            status_raw_sig != previous_status_sig
+                            or rewind_watch.draft_wait_until is not None
+                        ):
                             rotation = await _maybe_rotate_session_on_terminal_rewind(
                                 client=client,
                                 session_id=current_session_id,
@@ -4463,6 +4469,9 @@ class _TerminalRewindWatch:
     """The statusLine prompt id the forwarder saw last, to notice a terminal ``/rewind``."""
 
     prompt_id: str | None = None
+    #: Monotonic deadline for re-reading the input box while that prompt id has
+    #: no hook and no draft yet, or ``None`` once it is settled.
+    draft_wait_until: float | None = None
 
 
 @dataclass(frozen=True)
@@ -4486,29 +4495,39 @@ async def _maybe_rotate_session_on_terminal_rewind(
 
     The restore writes no hook or transcript record. Claude Code starts a new
     prompt id, which the statusLine reports, and puts the dropped prompt back
-    in the input box. When the chat holds that prompt, the chat moves to a fork
-    cut just before it and the old chat redirects there, as a web ``/rewind`` does.
+    in the input box, sometimes after the statusLine reports the new id, so an
+    unsettled id is checked again on each poll for ``_REWIND_DRAFT_WAIT_S``.
+    When the chat holds that prompt, the chat moves to a fork cut just before
+    it and the old chat redirects there, as a web ``/rewind`` does.
 
     :param client: Omnigent HTTP client.
     :param session_id: Currently active Omnigent session id, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
-    :param watch: Prompt id seen by the previous call; updated in place.
+    :param watch: Prompt id seen by the previous call and whether it still
+        waits for a draft; updated in place.
     :param agent_name: Agent name stamped on the old session's notice.
     :returns: The rewound session id, or ``None`` when nothing was rewound
         or the rotation failed (it is not retried for the same prompt id).
     """
     prompt_id = await asyncio.to_thread(read_claude_status_prompt_id, bridge_dir)
-    if prompt_id is None or prompt_id == watch.prompt_id:
+    now = time.monotonic()
+    if watch.draft_wait_until is not None and now > watch.draft_wait_until:
+        watch.draft_wait_until = None
+    if prompt_id is None:
         return None
-    previous_prompt_id, watch.prompt_id = watch.prompt_id, prompt_id
-    if previous_prompt_id is None or await asyncio.to_thread(
-        _recent_hooks_mention, bridge_dir, prompt_id
-    ):
+    if prompt_id != watch.prompt_id:
+        previous_prompt_id, watch.prompt_id = watch.prompt_id, prompt_id
+        watch.draft_wait_until = None if previous_prompt_id is None else now + _REWIND_DRAFT_WAIT_S
+    if watch.draft_wait_until is None:
+        return None
+    if await asyncio.to_thread(_recent_hooks_mention, bridge_dir, prompt_id):
+        watch.draft_wait_until = None
         return None
     draft = await asyncio.to_thread(read_composer_draft, bridge_dir)
     if not draft:
         return None
+    watch.draft_wait_until = None
     try:
         cut = await _terminal_rewind_cut(client, session_id=session_id, draft=draft)
         if cut is None:

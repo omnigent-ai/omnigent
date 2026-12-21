@@ -7,6 +7,7 @@ import itertools
 import json
 import threading
 import time
+from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -973,6 +974,9 @@ async def _observe_terminal_prompt_change(
     draft: str | None,
     next_prompt_id: str = "prompt-rewound",
     submitted: bool = False,
+    later_drafts: Sequence[str | None] = (),
+    submitted_later: bool = False,
+    watch: forwarder._TerminalRewindWatch | None = None,
 ) -> tuple[str | None, list[tuple[str, str, dict[str, Any] | None]], Path]:
     """
     Let the forwarder see one statusLine prompt id, then *next_prompt_id*.
@@ -982,6 +986,10 @@ async def _observe_terminal_prompt_change(
     :param draft: Input-box text the pane shows after the change.
     :param next_prompt_id: Prompt id of the second statusLine render.
     :param submitted: Whether a hook reports that prompt id, as a sent prompt does.
+    :param later_drafts: Input-box text of each later poll without a statusLine
+        change, made until one rotates.
+    :param submitted_later: Whether a hook reports the prompt id before those polls.
+    :param watch: Watch to observe with, so the caller can inspect it.
     :returns: The rotation result, the requests made, and the bridge dir.
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
@@ -1014,7 +1022,8 @@ async def _observe_terminal_prompt_change(
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(forwarder, "read_composer_draft", lambda _bridge_dir: draft)
-    watch = forwarder._TerminalRewindWatch()
+    if watch is None:
+        watch = forwarder._TerminalRewindWatch()
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
         for prompt_id in ("prompt-before", next_prompt_id):
@@ -1039,6 +1048,24 @@ async def _observe_terminal_prompt_change(
             if prompt_id == "prompt-before":
                 assert rotated_to is None
                 assert calls == []
+        if submitted_later:
+            record_hook_event(
+                bridge_dir,
+                {"hook_event_name": "UserPromptSubmit", "prompt_id": next_prompt_id},
+            )
+        for later_draft in later_drafts:
+            if rotated_to is not None:
+                break
+            monkeypatch.setattr(
+                forwarder, "read_composer_draft", lambda _bridge_dir, text=later_draft: text
+            )
+            rotated_to = await forwarder._maybe_rotate_session_on_terminal_rewind(
+                client=client,
+                session_id="conv_old",
+                bridge_dir=bridge_dir,
+                watch=watch,
+                agent_name="claude-native-ui",
+            )
     return rotated_to, calls, bridge_dir
 
 
@@ -1136,6 +1163,54 @@ async def test_terminal_rewind_to_the_first_prompt_moves_the_chat_to_an_empty_se
     assert writes[5][2]["data"]["item_data"]["content"][0]["text"] == (
         _TERMINAL_REWIND_NOTICE.format(session_id="conv_new")
     )
+
+
+@pytest.mark.asyncio
+async def test_terminal_rewind_waits_for_the_input_box_to_refill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The statusLine can report the restore before the input box shows the prompt again."""
+    watch = forwarder._TerminalRewindWatch()
+
+    rotated_to, _calls, bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path, monkeypatch, draft="", later_drafts=[None, "Secondprompt"], watch=watch
+    )
+
+    assert rotated_to == "conv_fork"
+    assert read_active_session_id(bridge_dir) == "conv_fork"
+    assert watch.draft_wait_until is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("submitted_later", "draft_wait_s"),
+    [(True, 5.0), (False, -1.0)],
+    ids=["prompt-sent", "wait-over"],
+)
+async def test_terminal_prompt_change_settles_before_a_later_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    submitted_later: bool,
+    draft_wait_s: float,
+) -> None:
+    """A prompt id a hook reports, or whose wait ran out, stops reading the input box."""
+    monkeypatch.setattr(forwarder, "_REWIND_DRAFT_WAIT_S", draft_wait_s)
+    watch = forwarder._TerminalRewindWatch()
+
+    rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path,
+        monkeypatch,
+        draft="",
+        later_drafts=["Secondprompt"],
+        submitted_later=submitted_later,
+        watch=watch,
+    )
+
+    assert rotated_to is None
+    assert calls == []
+    assert read_active_session_id(bridge_dir) == "conv_old"
+    assert watch.draft_wait_until is None
 
 
 @pytest.mark.asyncio
