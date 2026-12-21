@@ -605,6 +605,25 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     );
   });
 
+  it("forgets the last view's wall card when the next view comes back on the same page", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    server.device = THIS_MAC;
+    await hostHasNoChrome();
+    await viewerCount(1);
+    const okta = { ...STATE, url: "https://example.okta.com/oauth2/v1/authorize?x=1" };
+    await goLive(viewers[0], okta);
+    await act(async () => viewers[0].json({ type: "sign_in_wall", reason: "managed_profile" }));
+    expect(await screen.findByText("This site needs a managed work profile.")).toBeVisible();
+    // Signed in meanwhile: the next view starts with no wall, so it tells none.
+    await act(async () => viewers[0].close(4409, "Signing in"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    await viewerCount(2);
+    await goLive(viewers[1], okta);
+    expect(screen.queryByText("This site needs a managed work profile.")).not.toBeInTheDocument();
+  });
+
   it("resets the Mac's Chrome from the ⋯ menu, not the host's", async () => {
     server.device = THIS_MAC;
     await hostHasNoChrome();

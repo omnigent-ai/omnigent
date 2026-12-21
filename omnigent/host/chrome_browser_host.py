@@ -861,41 +861,10 @@ class ChromeBrowserHost:
             except BaseException:
                 await self._terminate(process)
                 raise
-            await self._grant_loopback()
             await asyncio.to_thread(self._record_launched)
             self._ready_pid = process.pid
             _logger.info("Chrome browser started (pid %s) on %s", process.pid, self.cdp_url)
             return process
-
-    async def _grant_loopback(self) -> None:
-        """Let pages reach this host's own loopback through Chrome's Local Network Access check.
-
-        Headless Chrome can't ask, so it refuses public pages that call a local agent, such as
-        a sign-in's device check (Okta FastPass). The agent's tabs are held to the host's watch
-        as before, which allows loopback; Chrome keeps its checks for other private addresses.
-        A Chrome without the permission keeps refusing those pages; it still runs.
-        """
-        try:
-            cdp = await asyncio.wait_for(
-                connect_cdp(await resolve_browser_websocket_url(self.cdp_url)),
-                timeout=_PROBE_TIMEOUT_S,
-            )
-        except Exception as exc:  # noqa: BLE001 - the grant is best-effort
-            _logger.info("Chrome browser loopback access not granted: %s", exc)
-            return
-        try:
-            await asyncio.wait_for(
-                cdp.command(
-                    "Browser.setPermission",
-                    {"permission": {"name": "loopback-network"}, "setting": "granted"},
-                ),
-                timeout=_PROBE_TIMEOUT_S,
-            )
-        except Exception as exc:  # noqa: BLE001
-            _logger.info("Chrome browser loopback access not granted: %s", exc)
-        finally:
-            with contextlib.suppress(Exception):
-                await cdp.close()
 
     async def _wait_until_answering(self, process: asyncio.subprocess.Process, port: int) -> None:
         deadline = time.monotonic() + self._startup_timeout_s

@@ -613,7 +613,7 @@ _SOURCE_COOKIES = [
     _cookie("app.example.com", "sid", value="host-value"),
     _cookie(".example.com", "sso", value="parent-value", samesite=0),
     _cookie("app.example.com", "session", value="session-value", expires=0),
-    _cookie("evilexample.com", "look-alike"),
+    _cookie("example.com.evil.test", "look-alike"),
 ]
 
 
@@ -662,7 +662,7 @@ async def test_every_site_is_copied_when_all_are_asked_for(tmp_path: Path) -> No
     result = await _copier(root, cdp)[0].copy("session-a", ["unrelated.test"], all_sites=True)
 
     assert (result.status, result.copied) == ("ok", 4)
-    assert result.domains == ("app.example.com", "evilexample.com", "example.com")
+    assert result.domains == ("app.example.com", "example.com", "example.com.evil.test")
     assert result.domains_copied == result.domains
     assert result.domains_without_cookies == ()
     assert {name for _domain, name, _path in cdp.jar} == {"sid", "sso", "session", "look-alike"}

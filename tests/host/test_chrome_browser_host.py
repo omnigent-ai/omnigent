@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import shutil
@@ -60,7 +59,6 @@ from omnigent.runner.chrome_browser_state import (
 )
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
-from tests.host.fake_chrome import PERMISSIONS_FILE
 from tests.runner.test_chrome_browser import _FakeViewer
 
 _FAKE_CHROME = Path(__file__).with_name("fake_chrome.py")
@@ -130,12 +128,6 @@ async def test_start_prepares_a_private_profile_and_a_saved_port(
         CHROME_BROWSER_STATE_FILE_ENV: str(host.state_file),
     }
     assert await _answers(host.cdp_url)
-    # Pages may call this host's own loopback, as a sign-in's device check does: headless
-    # Chrome can't ask, so the host grants it at launch.
-    grants = (root / "profile" / PERMISSIONS_FILE).read_text().splitlines()
-    assert [json.loads(line) for line in grants] == [
-        {"permission": {"name": "loopback-network"}, "setting": "granted"}
-    ]
 
 
 async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reattaches(

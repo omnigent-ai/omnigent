@@ -986,6 +986,8 @@ export function ChromeBrowserPane({
         : new WebSocket(attachUrl(conversationId, readOnly, keyless));
       setOnMacChrome(onMac);
       setMacStalled(false);
+      // A viewer tells only changes from no wall, so the last viewer's wall isn't this one's.
+      setSignInWall(null);
       if (onMac && macBridge !== null) {
         macProfileShown = "ready";
         void Promise.all([
@@ -1809,7 +1811,6 @@ export function ChromeBrowserPane({
             This Mac
           </span>
         )}
-        {/* The way most users bring their sign-ins over, so it isn't hidden in the menu. */}
         {canAskSignIn && copySignInsAvailable && (
           <Button
             variant="outline"

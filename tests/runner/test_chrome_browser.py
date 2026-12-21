@@ -2178,6 +2178,45 @@ async def test_only_an_okta_verify_link_goes_to_the_viewer_and_not_too_often() -
     await _finish(viewer, task)
 
 
+async def test_only_okta_pages_may_reach_the_hosts_loopback_each_by_its_own_origin() -> None:
+    """On a remote host loopback holds the host's and runners' services; no page gets it all."""
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    assert chrome.sent("Browser.setPermission") == []
+
+    for url in (
+        "https://example.okta.com/signin",
+        "https://example.okta.com/again",
+        "https://okta.com:8443/x",
+        "http://other.okta.com/",
+        "https://okta.com.evil.example/",
+        "https://example.com/",
+    ):
+        chrome.emit(
+            "Page.frameRequestedNavigation",
+            {"frameId": "main-frame", "url": url, "reason": "scriptInitiated"},
+        )
+    # A navigation in a frame of the page isn't the page's.
+    chrome.emit(
+        "Page.frameRequestedNavigation",
+        {"frameId": "child", "url": "https://child.okta.com/", "reason": "scriptInitiated"},
+    )
+    chrome.emit(
+        "Page.frameNavigated", {"frame": {"id": "main-frame", "url": "https://tenant.okta.com/"}}
+    )
+    await _settle()
+
+    assert chrome.sent("Browser.setPermission") == [
+        {"permission": {"name": "loopback-network"}, "setting": "granted", "origin": origin}
+        for origin in (
+            "https://example.okta.com",
+            "https://okta.com:8443",
+            "https://tenant.okta.com",
+        )
+    ]
+    await _finish(viewer, task)
+
+
 async def test_a_view_only_viewer_never_gets_an_app_link() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome, read_only=True)

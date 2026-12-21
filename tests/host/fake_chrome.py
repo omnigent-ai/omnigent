@@ -4,8 +4,7 @@ Run as ``python fake_chrome.py --remote-debugging-port=N --user-data-dir=DIR ...
 Like Chrome it refuses a profile another process has locked, holds
 ``SingletonLock`` while running, and serves ``/json/version``,
 ``/json/close/<id>`` and a browser-level DevTools WebSocket that answers the
-Target and Page commands the runner bridge sends, and records the host's
-``Browser.setPermission`` grants in :data:`PERMISSIONS_FILE`. It opens one ``about:blank``
+Target and Page commands the runner bridge sends. It opens one ``about:blank``
 tab at startup, as Chrome does.
 
 With ``--remote-debugging-pipe`` it is the visible setup window instead: DevTools
@@ -45,8 +44,6 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.http11 import Request, Response
 
 DONE_URL = "https://done.example.com/home"
-# Each ``Browser.setPermission`` the headless browser took, one JSON line per grant.
-PERMISSIONS_FILE = "fake-permissions.jsonl"
 SWITCH_DELAY_S = 0.3
 WINDOW_CLOSED_MARKER = "fake-window-closed"
 
@@ -60,9 +57,8 @@ def _flag(name: str, default: str | None = None) -> str:
 
 
 class _Browser:
-    def __init__(self, port: int, profile: Path) -> None:
+    def __init__(self, port: int) -> None:
         self.port = port
-        self.profile = profile
         self.targets: dict[str, dict[str, Any]] = {}
         self.connections: set[ServerConnection] = set()
         self._next = 0
@@ -118,9 +114,6 @@ class _Browser:
             return {"frameTree": {"frame": {"id": "main"}}}
         if method == "Page.getNavigationHistory":
             return {"currentIndex": 0, "entries": [{"id": 1, "url": "about:blank", "title": ""}]}
-        if method == "Browser.setPermission":
-            with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as granted:
-                granted.write(json.dumps(params) + "\n")
         return {}
 
 
@@ -262,7 +255,7 @@ async def _main() -> None:
             window.write_local_state()
             return
         port = int(_flag("remote-debugging-port"))
-        browser = _Browser(port, profile)
+        browser = _Browser(port)
         async with serve(browser.devtools, "127.0.0.1", port, process_request=browser.http):
             await stop.wait()
     finally:
