@@ -6,22 +6,28 @@ import {
   useTerminals,
 } from "@/hooks/useTerminals";
 import {
+  type WorkspaceChangedFile,
   useWorkspaceChangedFiles,
   useWorkspaceEnvironment,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { isEditorLevel } from "@/lib/permissionsApi";
+
+const NO_CHANGED_FILES: readonly WorkspaceChangedFile[] = [];
 
 /** Shared discovery for the full-session shell and grid workspaces. */
 export function useWorkspaceResources({
   sessionId,
   permissionLevel,
   shareWorkspaceFiles,
+  workspace,
   terminalFirst = false,
   terminalPending = false,
 }: {
   sessionId: string | undefined;
   permissionLevel: number | null;
   shareWorkspaceFiles?: boolean;
+  /** The session's bound workspace, which chat links fall back to before the environment answers. */
+  workspace?: string | null;
   terminalFirst?: boolean;
   terminalPending?: boolean;
 }) {
@@ -44,8 +50,12 @@ export function useWorkspaceResources({
   return {
     canBrowseWorkspace,
     environmentQuery,
+    // Until the environment answers (an asleep host), the server reports the bound workspace as root.
+    pendingWorkspaceRoot:
+      canBrowseWorkspace && !environmentQuery.data && workspace?.startsWith("/") ? workspace : null,
     showFilesPanel: canBrowseWorkspace && environmentQuery.data?.available !== false,
     changedCount: changedFiles.data?.data.length ?? 0,
+    changedFiles: changedFiles.data?.data ?? NO_CHANGED_FILES,
     isChangedPath,
     terminals,
     agentTerminal,

@@ -8,6 +8,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -316,7 +317,21 @@ def test_get_models_preserves_context_and_cache_pricing_metadata() -> None:
         ("system.ai.kimi-k3", "databricks", "databricks-kimi-k3"),
         ("SYSTEM.AI.KIMI-K3", "databricks", "databricks-kimi-k3"),
         ("system.ai.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
+        ("my_catalog.my_schema.kimi-k3", "databricks", "databricks-kimi-k3"),
+        ("My_Catalog.Default.KIMI-K3", "databricks", "databricks-kimi-k3"),
+        ("my_catalog.my_schema.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
+        ("my_catalog.my_schema.claude-opus-4-8", "anthropic", "claude-opus-4-8"),
+        ("system.ai.kimi-k3:0", "databricks", "databricks-kimi-k3"),
+        ("system.ai.claude-opus-4-8:0[1m]", "anthropic", "claude-opus-4-8"),
         ("kimi-k3-databricks", "moonshot", "kimi-k3"),
+        ("claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
+        ("CLAUDE-OPUS-4-8[1M]", "anthropic", "claude-opus-4-8"),
+        ("anthropic/claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
+        ("databricks-claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
+        ("us.anthropic.claude-opus-4-8-v1:0[1m]", "anthropic", "claude-opus-4-8"),
+        ("us.anthropic.claude-opus-4-8-v1[1m]:0", "anthropic", "claude-opus-4-8"),
+        ("claude-opus-4-8[1m]:0", "anthropic", "claude-opus-4-8"),
+        ("claude-opus-4-8-20990101", "anthropic", "claude-opus-4-8"),
     ],
 )
 def test_find_catalog_models_resolves_provider_and_vendor_namespaces(
@@ -330,22 +345,26 @@ def test_find_catalog_models_resolves_provider_and_vendor_namespaces(
     assert [(match.provider, match.name) for match in matches] == [(provider, name)]
 
 
-def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
+@pytest.mark.parametrize(
+    "namespace",
+    ["system.ai", "my_catalog.my_schema"],
+)
+def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog(namespace: str) -> None:
     """The ids the kimi-native forwarder reports resolve through the catalog.
 
-    ``system.ai.kimi-k3`` (Databricks Unity Catalog system model) prices at
-    its ``databricks-kimi-k3`` serving row; a kimi CLI alias such as
+    A Unity Catalog name such as ``system.ai.kimi-k3`` prices at its
+    ``databricks-kimi-k3`` serving row; a kimi CLI alias such as
     ``kimi-k3-databricks`` resolves to the Moonshot family row.
     """
     from omnigent.llms.context_window import fetch_model_pricing, find_model_context_window
 
-    databricks = fetch_model_pricing("system.ai.kimi-k3")
+    databricks = fetch_model_pricing(f"{namespace}.kimi-k3")
     assert databricks is not None
     assert databricks.input_per_token == pytest.approx(2.99999e-6)
     assert databricks.output_per_token == pytest.approx(15.00002e-6)
     assert databricks.cache_read_per_token == pytest.approx(0.30002e-6)
     assert databricks.cache_write_per_token == pytest.approx(2.99999e-6)
-    assert find_model_context_window("system.ai.kimi-k3") == 1_000_000
+    assert find_model_context_window(f"{namespace}.kimi-k3") == 1_000_000
 
     moonshot = fetch_model_pricing("kimi-k3-databricks")
     assert moonshot is not None
@@ -355,7 +374,106 @@ def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
     assert moonshot.cache_write_per_token is None
     assert find_model_context_window("kimi-k3-databricks") == 262_144
 
-    assert fetch_model_pricing("system.ai.no-such-model") is None
+    assert fetch_model_pricing(f"{namespace}.no-such-model") is None
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "claude-opus-4-9",
+        "claude-opus-4-20990101",
+        "claude-opus-4-9[1m]",
+    ],
+)
+def test_find_catalog_models_family_fallback_does_not_cross_versions(model_id: str) -> None:
+    """An unlisted version never borrows a different version's catalog row."""
+    assert find_catalog_models(model_id) == []
+
+
+@pytest.mark.parametrize(
+    ("model_id", "expected_names"),
+    [
+        ("gpt-4o-2024-08-07", ["gpt-4o-2024-08-06"]),
+        ("gemini-2.5-pro-preview-05-07", ["gemini-2.5-pro-preview-05-06"]),
+        ("claude-sonnet-4-20990101", []),
+        ("anthropic/claude-sonnet-4-20990101", []),
+        ("gpt-4-20990101", []),
+    ],
+)
+def test_find_catalog_models_family_fallback_handles_dates_and_dotted_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    model_id: str,
+    expected_names: list[str],
+) -> None:
+    """Hyphenated dates keep the fallback; dotted or concatenated siblings never match."""
+
+    def _catalog(*names: str) -> dict[str, Any]:
+        return {"schema_version": "1.0", "models": {name: {"mode": "chat"} for name in names}}
+
+    monkeypatch.setitem(_FAKE_CATALOG, "openai", _catalog("gpt-4o", "gpt-4o-2024-08-06"))
+    monkeypatch.setitem(_FAKE_CATALOG, "gemini", _catalog("gemini-2.5-pro-preview-05-06"))
+    monkeypatch.setitem(_FAKE_CATALOG, "anthropic", _catalog("claude-sonnet-4.5"))
+    monkeypatch.setitem(
+        _FAKE_CATALOG, "openrouter", _catalog("anthropic/claude-sonnet-4.5", "openai/gpt-4o")
+    )
+
+    assert [match.name for match in find_catalog_models(model_id)] == expected_names
+
+
+def test_fetch_model_pricing_prices_1m_marker_as_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Claude ``[1m]`` id prices like its base model, not a sibling version."""
+    from omnigent.llms.context_window import fetch_model_pricing
+
+    def _priced(input_price: float, output_price: float) -> dict[str, Any]:
+        return {
+            "mode": "chat",
+            "pricing": {
+                "input_per_million_tokens": input_price,
+                "output_per_million_tokens": output_price,
+            },
+        }
+
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "anthropic",
+        {
+            "schema_version": "1.0",
+            "models": {
+                "claude-sonnet-4-5": _priced(3.0, 15.0),
+                "claude-sonnet-4-6": _priced(4.0, 20.0),
+            },
+        },
+    )
+
+    base = fetch_model_pricing("claude-sonnet-4-5")
+    assert base is not None
+    assert base.input_per_token == pytest.approx(3e-6)
+    assert fetch_model_pricing("claude-sonnet-4-5[1m]") == base
+    assert fetch_model_pricing("anthropic/claude-sonnet-4-5[1M]") == base
+    assert fetch_model_pricing("us.anthropic.claude-sonnet-4-5-v1:0[1m]") == base
+    assert fetch_model_pricing("us.anthropic.claude-sonnet-4-5-v1[1m]:0") == base
+
+
+@pytest.mark.parametrize(
+    ("model_id", "expected"),
+    [
+        ("claude-sonnet-4-5[1m]", ("claude-sonnet-4-5", True)),
+        (" Claude-Sonnet-4-5[1M] ", ("Claude-Sonnet-4-5", True)),
+        ("us.anthropic.claude-sonnet-4-5-v1:0[1m]", ("us.anthropic.claude-sonnet-4-5-v1:0", True)),
+        ("us.anthropic.claude-sonnet-4-5-v1[1m]:0", ("us.anthropic.claude-sonnet-4-5-v1:0", True)),
+        ("claude-sonnet-4-5[1M]:0", ("claude-sonnet-4-5:0", True)),
+        ("claude-sonnet-4-5", ("claude-sonnet-4-5", False)),
+        ("gpt-5.4[1m]", ("gpt-5.4[1m]", False)),
+        ("gpt-5.4[1m]:0", ("gpt-5.4[1m]:0", False)),
+        ("claude-gateway/my-model[1m]", ("claude-gateway/my-model[1m]", False)),
+        ("claude-gateway/my-model[1m]:0", ("claude-gateway/my-model[1m]:0", False)),
+    ],
+)
+def test_split_anthropic_1m_context_marker(model_id: str, expected: tuple[str, bool]) -> None:
+    """Only a marker on a Claude model name is stripped, preserving its revision."""
+    assert _providers_mod.split_anthropic_1m_context_marker(model_id) == expected
 
 
 def test_find_catalog_models_matches_vendor_namespaced_families() -> None:
@@ -1018,6 +1136,22 @@ def test_unknown_provider_gets_default_api_key_mode() -> None:
 )
 def test_fireworks_catalog_lookup_scope(model: str, target: tuple[str, str]) -> None:
     assert _providers_mod._catalog_lookup_targets(model)[0] == target
+
+
+@pytest.mark.parametrize(
+    ("model", "unity_catalog"),
+    [
+        ("my_catalog.my_schema.gpt-6-1-sol", True),
+        ("my-catalog.my-schema.gpt-6-1-sol", True),
+        ("global.openai.gpt-6.1-sol", False),
+        ("us.amazon.nova-pro-v1:0", False),
+        ("qwen3.5.1-coder", False),
+    ],
+)
+def test_unity_catalog_lookup_scope(model: str, unity_catalog: bool) -> None:
+    """Only ``<catalog>.<schema>.<model>`` names look up a Databricks serving row."""
+    providers = {provider for provider, _ in _providers_mod._catalog_lookup_targets(model)}
+    assert ("databricks" in providers) is unity_catalog
 
 
 def test_find_catalog_models_prices_fireworks_gateway_id() -> None:
