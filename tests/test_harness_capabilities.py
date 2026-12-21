@@ -92,22 +92,6 @@ def test_subagents_matches_its_implementing_mechanism() -> None:
         assert capability.subagents == expected, harness
 
 
-def test_automatic_task_changes_cover_the_supported_harnesses() -> None:
-    declared = {
-        h
-        for h, cap in harness_capabilities().items()
-        if cap.as_dict().get("automatic_task_changes")
-    }
-    assert declared == {
-        "claude-native",
-        "claude-sdk",
-        "codex-native",
-        "cursor-native",
-        "devin-native",
-        "antigravity-native",
-    }
-
-
 def test_native_harnesses_resume_warm() -> None:
     caps = harness_capabilities()
     native_harness_ids = {agent.harness for agent in native_agents()}

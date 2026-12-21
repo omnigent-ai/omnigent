@@ -16581,7 +16581,7 @@ async def _can_guard_task_change(
     request: Request,
     tool_name: str,
     arguments: dict[str, Any],
-    session_id: str,
+    caller: Conversation,
     user_id: str | None,
     conversations: ConversationStore,
 ) -> bool:
@@ -16606,7 +16606,7 @@ async def _can_guard_task_change(
             if (
                 arguments.get("session_mode") != "continue"
                 or not isinstance(target, str)
-                or target == session_id
+                or target == caller.id
                 or "project_name" in arguments
             ):
                 return False
@@ -16619,8 +16619,9 @@ async def _can_guard_task_change(
             await require_automation_scope(request, target, project, rrule=rule)
             return await asyncio.to_thread(
                 owned_project_continuation,
-                session_id,
+                caller.id,
                 target,
+                loaded_caller=caller,
                 owner=owner,
                 project_id=project,
                 agent_id=arguments.get("agent_id"),
@@ -16657,7 +16658,8 @@ async def _can_guard_task_change(
             owned_task_update_allowed,
             task,
             arguments,
-            session_id,
+            caller.id,
+            loaded_caller=caller,
             conversations=conversations,
             permissions=permissions,
         )
@@ -16821,7 +16823,7 @@ async def _handle_mcp_tools_call(
                 request,
                 namespaced_name,
                 arguments,
-                session_id,
+                conv,
                 credential_user,
                 conversation_store,
             )

@@ -373,6 +373,9 @@ async def test_registered_sdk_mode_uses_the_spawn_environment(
         assert manager.claude_sdk_preapproved("conv_sdk", client) is preapproved
         await manager.release("conv_sdk")
         assert not manager.claude_sdk_preapproved("conv_sdk", client)
+        replacement = await manager.get_client("conv_sdk", "claude-sdk", env={key: "auto"})
+        assert manager.claude_sdk_preapproved("conv_sdk", replacement)
+        assert not manager.claude_sdk_preapproved("conv_sdk", client)
     finally:
         await manager.shutdown()
 

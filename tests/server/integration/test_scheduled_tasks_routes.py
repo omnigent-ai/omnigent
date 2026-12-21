@@ -799,6 +799,7 @@ async def _scheduled_task_mcp(
     use_proxy: bool = False,
     legacy: bool = False,
     sdk_preapproved: bool = False,
+    before_accept: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Only the runner tunnel is substituted. The real runner calls the authenticated server."""
     from omnigent.server.routes import sessions
@@ -813,7 +814,8 @@ async def _scheduled_task_mcp(
         runner = Harness(server_client=server)
         runner.spec_cache[source] = AgentSpec(spec_version=1, name="triage")
         async with runner.client() as tunnel:
-            monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=tunnel))
+            get_runner = AsyncMock(return_value=tunnel)
+            monkeypatch.setattr(sessions, "_get_runner_client", get_runner)
             if use_proxy:
                 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 
@@ -863,6 +865,9 @@ async def _scheduled_task_mcp(
                 )
                 assert response.status_code == 200, response.text
                 reply = response.json()
+                if before_accept and request_id == 2:
+                    get_runner.assert_not_awaited()
+                    return reply["error"]
                 assert "result" in reply, reply
                 return reply["result"]
 
@@ -875,8 +880,14 @@ async def _scheduled_task_mcp(
                     assert "guardedTaskChange" not in execution
 
                 tunnel.event_hooks["request"].append(require_original_request)
+            if legacy or before_accept:
                 review = await call(1)
-                assert "__check_scheduled_task_change" in str(review), review
+                if before_accept:
+                    assert "Required review" in str(review), review
+                    assert "__check_scheduled_task_change" not in str(review), review
+                    before_accept()
+                else:
+                    assert "__check_scheduled_task_change" in str(review), review
                 state = review["requestState"]
                 params["requestState"] = state
                 params["inputResponses"] = {
@@ -983,6 +994,35 @@ async def test_guarded_project_continuation(
         arguments = {"scheduled_task_id": created.json()["id"], "reasoning_effort": "medium"}
         if operation == "update":
             arguments.update(prompt=initial["prompt"], permission_mode=initial["permission_mode"])
+
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+    )
+    from omnigent.stores.conversation_store import (
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+
+    projection = {
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        CLOSED_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    }
+    reads: list[str] = []
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def record_read(self, conversation_id, *, label_keys=None):
+        if label_keys and set(label_keys) == projection:
+            reads.append(conversation_id)
+        return get_conversation(self, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record_read)
     reply = await _scheduled_task_mcp(
         auth_app,
         auth_client,
@@ -994,6 +1034,8 @@ async def test_guarded_project_continuation(
         use_proxy=True,
         sdk_preapproved=caller_mode == "sdk",
     )
+    # Only eligibility reuses the caller. Updates also recheck both sessions under lock.
+    assert reads == [peer] + [source, peer] * (1 if operation == "create" else 2)
     assert "content" in reply and "requestState" not in reply, reply
     result = json.loads(reply["content"][0]["text"])
     assert "error" not in result, result
@@ -1007,6 +1049,19 @@ async def test_guarded_project_continuation(
         assert saved[field] == initial[field]
 
 
+def _write_before_task_lock(monkeypatch: pytest.MonkeyPatch, write: Callable[[], object]) -> None:
+    """Let another transaction commit after validation and before the guarded write."""
+    from omnigent.server.routes import scheduled_tasks
+
+    check = scheduled_tasks.require_agent_keeps_shared_target
+
+    async def check_then_write(*args, **kwargs):
+        await check(*args, **kwargs)
+        await asyncio.to_thread(write)
+
+    monkeypatch.setattr(scheduled_tasks, "require_agent_keeps_shared_target", check_then_write)
+
+
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize(
     "case",
@@ -1018,6 +1073,7 @@ async def test_guarded_project_continuation(
         "scope",
         "race",
         "task_owner",
+        "retry",
         "actor",
         "task_project",
     ],
@@ -1063,7 +1119,7 @@ async def test_guarded_project_continuation_rechecks_authority(
     arguments = _create_body(
         session_mode="continue", session_id=peer, permission_mode=None, reasoning_effort="medium"
     )
-    if case in {"scope", "race", "task_owner", "task_project"}:
+    if case in {"scope", "race", "task_owner", "task_project", "retry"}:
         operation = "update"
         owner = "bob@example.com" if case == "task_owner" else "alice@example.com"
         if case == "task_owner":
@@ -1097,19 +1153,34 @@ async def test_guarded_project_continuation_rechecks_authority(
             )
             conversations.set_labels(source, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
         if case == "race":
-            store = auth_app.state.scheduled_task_store
-            update = store.update
+            _write_before_task_lock(
+                monkeypatch, lambda: conversations.set_conversation_project(peer, None)
+            )
+        if case == "retry":
+            from omnigent.runtime import get_caps
+            from tests.runtime.policies.conftest import make_fixed_function_policy_spec
 
-            def move_before_lock(*args, **kwargs):
-                conversations.set_conversation_project(peer, None)
-                return update(*args, **kwargs)
-
-            monkeypatch.setattr(store, "update", move_before_lock)
+            admin = make_fixed_function_policy_spec(
+                "admin",
+                fn_path="tests.runtime.policies.test_scheduled_task_approval_gate._admin_approval",
+            )
+            monkeypatch.setattr(get_caps(), "default_policies", [admin])
     reply = await _scheduled_task_mcp(
-        auth_app, auth_client, monkeypatch, source, token, operation, arguments
+        auth_app,
+        auth_client,
+        monkeypatch,
+        source,
+        token,
+        operation,
+        arguments,
+        before_accept=(lambda: conversations.set_conversation_project(peer, None))
+        if case == "retry"
+        else None,
     )
     if case == "race":
         assert json.loads(reply["content"][0]["text"])["error"] == "server returned 409", reply
+    elif case == "retry":
+        assert "Retry for review" in reply["message"], reply
     else:
         assert "requestState" in reply and "__check_scheduled_task_change" in str(reply), reply
     if operation == "update":
@@ -1171,17 +1242,13 @@ async def test_guarded_partial_update_checks_the_stored_target(
         )
     if target in {"race", "pause_race"}:
         # Another writer changes the target or prompt between validation and the row lock.
-        store = auth_app.state.scheduled_task_store
-        update = store.update
-
-        def edit_then_update(*args, **kwargs):
-            if target == "race":
-                update(task_id, session_id=other)
-            else:
-                update(task_id, prompt="Another writer's instructions.")
-            return update(*args, **kwargs)
-
-        monkeypatch.setattr(store, "update", edit_then_update)
+        writer = SqlAlchemyScheduledTaskStore(db_uri)
+        edit = (
+            {"session_id": other}
+            if target == "race"
+            else {"prompt": "Another writer's instructions."}
+        )
+        _write_before_task_lock(monkeypatch, lambda: writer.update(task_id, **edit))
     reply = await _scheduled_task_mcp(
         auth_app,
         auth_client,

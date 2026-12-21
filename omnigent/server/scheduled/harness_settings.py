@@ -45,6 +45,11 @@ _REPORTED_PERMISSION_MODE_LABEL_KEYS: dict[str, str] = {
     "codex-native": _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 }
 
+_CONTINUATION_LABEL_KEYS = (
+    *_REPORTED_PERMISSION_MODE_LABEL_KEYS.values(),
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+)
+
 # Native harnesses with no tool approval of their own: they never ask a person.
 _HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
@@ -398,6 +403,7 @@ def owned_project_continuation(
     agent_id: object,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
+    loaded_caller: Conversation | None = None,
 ) -> bool:
     """Check a peer continuation using stored ownership, filing and launch settings.
 
@@ -411,8 +417,26 @@ def owned_project_continuation(
     if not isinstance(target_id, str) or not owner or permissions is None:
         return False
     try:
-        source = require_owned_session(caller_id, owner, conversations, permissions)
-        target = require_owned_session(target_id, owner, conversations, permissions)
+        # Only MCP eligibility supplies a caller. Each write check starts with a fresh cache.
+        cache: dict[str, Conversation | None] = {}
+        if loaded_caller is not None:
+            cache[loaded_caller.id] = loaded_caller
+        source = require_owned_session(
+            caller_id,
+            owner,
+            conversations,
+            permissions,
+            label_keys=_CONTINUATION_LABEL_KEYS,
+            conversation_cache=cache,
+        )
+        target = require_owned_session(
+            target_id,
+            owner,
+            conversations,
+            permissions,
+            label_keys=_CONTINUATION_LABEL_KEYS,
+            conversation_cache=cache,
+        )
     except OmnigentError:
         return False
     if (
@@ -447,6 +471,7 @@ def owned_task_update_allowed(
     *,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
+    loaded_caller: Conversation | None = None,
 ) -> bool:
     """Use the task's saved continuation when the client sends only the changed fields."""
     from omnigent.policies.builtins.safety import routine_task_update
@@ -462,6 +487,7 @@ def owned_task_update_allowed(
         agent_id=task.agent_id,
         conversations=conversations,
         permissions=permissions,
+        loaded_caller=loaded_caller,
     ):
         return False
     return routine_task_update(task, fields, caller, verified_peer=peer)

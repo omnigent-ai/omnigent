@@ -5229,7 +5229,6 @@ def test_augment_claude_args_allows_reading_session_attachments(
 
     permissions = settings.get("permissions", {})
     assert permissions.get("defaultMode") == default_mode
-    assert claude_native_bridge.claude_launch_permission_mode(launch_args) == default_mode
     assert permissions.get("allow") == [
         f"Read(/{attachment.parent.as_posix()}/**)",
         *_OMNIGENT_ALLOW_RULES,

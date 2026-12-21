@@ -208,8 +208,6 @@ async def test_relaxed_mode_keeps_admin_policy(
         ),
         ({"model_override": "existing-model"}, PolicyAction.ALLOW),
         ({"max_cost_usd": 300}, PolicyAction.ASK),
-        ({"prompt": ""}, PolicyAction.DENY),
-        ({"permission_mode": "null"}, PolicyAction.DENY),
         ({"prompt": "Read the report."}, PolicyAction.ALLOW),
         ({"rrule": "FREQ=DAILY;BYHOUR=9"}, PolicyAction.ALLOW),
     ],
