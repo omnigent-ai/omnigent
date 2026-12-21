@@ -50,7 +50,7 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -162,6 +162,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
         return session_id
 
     lead_session = bind(LEAD_IDENTITY_UUID)
+    conversations.set_labels(lead_session, {LATEST_ACTIVITY_ERROR_LABEL_KEY: "error"})
     role = identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
     role_session = bind(role.id)
     conversations.set_pending_elicitation_count(role_session, 2)
@@ -210,15 +211,30 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
             }
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
+            assert rows[LEAD]["active_session"]["state"] == "error"
+            assert rows[LEAD]["active_session"]["blocked_on"] is None
             assert rows[foreign.id]["active_session"] is None
             assert rows[closed.id]["active_session"] is None
             assert rows[failed.id]["active_session"]["id"] == failed_session
             assert rows[failed.id]["active_session"]["state"] == "error"
+            assert rows[failed.id]["active_session"]["blocked_on"] is None
             assert rows[starting.id]["active_session"]["id"] == starting_session
             extra_counts.append(len(rich_sql) - len(plain_sql))
     assert extra_counts[0] > 0
     assert extra_counts[0] == extra_counts[2]
     assert extra_counts[1] == extra_counts[3]
+
+    # Restricted sharing keeps the project visible but hides sessions in unknown directories.
+    app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    restricted = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
+    assert restricted.status_code == 200, restricted.text
+    restricted_rows = {row["id"]: row for row in restricted.json()["data"]}
+    assert restricted_rows[role.id]["active_session"] is None
+    assert restricted_rows[LEAD]["active_session"] is None
+    app.state.factory_sharing_mode = lambda: SharingMode.OFF
+    denied = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
+    assert denied.status_code == 404, denied.text
+    app.state.factory_sharing_mode = lambda: SharingMode.ON
 
     # A start older than the timeout is no longer live, though its label still says pending.
     stalled = identities.create_identity(project_id, actor_user_id=ALICE, name="Stalled")
