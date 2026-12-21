@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
-from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -141,6 +141,24 @@ class UserSettingsStore:
 
         run_write_transaction(self._session_immediate, "save_coding_agent_mode", write)
         return mode
+
+    def settle_coding_agent_mode(
+        self, mode: CodingAgentMode, *, user_id: str | None
+    ) -> CodingAgentMode:
+        """Save ``mode`` only if the user has no choice yet, and return the stored choice."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            insert_preference_row_if_missing(
+                session,
+                user_id=preference_user_id,
+                key=CODING_AGENT_MODE_PREFERENCE_KEY,
+                value=mode,
+            )
+
+        run_write_transaction(self._session_immediate, "settle_coding_agent_mode", write)
+        return self.get_coding_agent_mode(user_id=user_id) or mode
 
     def get_session_title_instructions(self, *, user_id: str | None) -> str | None:
         """Return the user's saved title instructions, or ``None`` when unset or invalid."""
