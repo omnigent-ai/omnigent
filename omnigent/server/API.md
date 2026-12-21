@@ -1425,7 +1425,10 @@ note drops its `omnigent.fork.source_external_session_id` directive, so
 the runner rebuilds the native transcript from the fork's items, note
 included, instead of cloning the source's own transcript. Such a fork
 keeps only what the item rebuild carries. At most 10 children are named,
-each title folded to one line and capped at 80 characters. The notice is the last item so the fork does
+each title folded to one printable line and capped at 80 characters.
+Only the source's newest 1000 children are checked, once before and once
+after the copy, so a running child older than those isn't named. The
+notice is the last item so the fork does
 not look like an unanswered turn when it binds a runner. Only children
 created no later than the fork's newest copied item are named — a fork
 truncated with `up_to_response_id` omits later dispatches, and so does a

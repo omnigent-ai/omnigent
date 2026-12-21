@@ -3076,37 +3076,39 @@ async def _persist_model_change_note(
     _publish_external_conversation_item(session_id, persisted_items[0])
 
 
+#: Newest sub-agent children a fork checks for an in-flight turn: one page,
+#: so a parent with thousands of children costs one bounded read per check.
+_FORK_RUNNING_CHILD_SCAN_LIMIT = 1000
+
+
 def _running_child_conversations(
     session_id: str,
     conversation_store: ConversationStore,
 ) -> list[Conversation]:
     """
-    Return the sub-agent children of *session_id* whose turn is still in flight.
+    Return the newest sub-agent children of *session_id* whose turn is still in flight.
 
-    Status comes from the relay-fed cache first, then the persisted
+    Reads one page of the :data:`_FORK_RUNNING_CHILD_SCAN_LIMIT` newest
+    children, so a running child older than that is not reported. Status
+    comes from the relay-fed cache first, then the persisted
     ``live_status`` mirror, so a replica without the runner tunnel agrees.
 
     :param session_id: Parent session id, e.g. ``"conv_parent987"``.
     :param conversation_store: Store the children are read from.
-    :returns: The ``running``/``waiting`` children, oldest first.
+    :returns: The ``running``/``waiting`` children among the newest page,
+        oldest first.
     """
-    running: list[Conversation] = []
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            limit=1000,
-            after=after,
-            kind="sub_agent",
-            parent_conversation_id=session_id,
-            order="asc",
-        )
-        for child in page.data:
-            status = _session_status_cache.get(child.id, child.live_status)
-            if status in _MID_TURN_STATUSES:
-                running.append(child)
-        if not page.has_more or page.last_id is None:
-            return running
-        after = page.last_id
+    page = conversation_store.list_conversations(
+        limit=_FORK_RUNNING_CHILD_SCAN_LIMIT,
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        order="desc",
+    )
+    return [
+        child
+        for child in reversed(page.data)
+        if _session_status_cache.get(child.id, child.live_status) in _MID_TURN_STATUSES
+    ]
 
 
 def _children_dispatched_in_copied_history(
@@ -3340,10 +3342,12 @@ async def _persist_fork_running_subagents_note(
             data=_fork_running_subagents_notice(source_id, children),
         ),
     ]
-    await asyncio.to_thread(conversation_store.append, fork_id, items)
+    # Drop the clone directive first: a failed append then leaves a fork that
+    # rebuilds from items, never one that clones a transcript without the note.
     await asyncio.to_thread(
         conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
     )
+    await asyncio.to_thread(conversation_store.append, fork_id, items)
 
 
 async def _resolve_native_delivery(

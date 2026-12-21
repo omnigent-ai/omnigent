@@ -3649,3 +3649,44 @@ async def test_fork_notice_names_children_on_one_printable_line(db_uri: str) -> 
     assert labels[1] == f"{children[1].id} (session {children[1].id})"
     long_title = labels[2].removesuffix(f" (session {children[2].id})")
     assert len(long_title) == orchestration._FORK_NOTICE_TITLE_MAX_CHARS
+
+
+async def test_fork_running_child_check_reads_one_newest_page(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The fork's running-child check reads one bounded page of the newest children.
+
+    A parent with thousands of sub-agents is forked by a user on demand, and
+    the route checks twice; paging through every child would read them all
+    each time. A running child older than the page is the accepted miss.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    parent = conv_store.create_conversation()
+    children = [
+        _seed_child(conv_store=conv_store, parent_id=parent.id, title=f"claude:worker-{index}")
+        for index in range(3)
+    ]
+    calls: list[dict[str, Any]] = []
+    real_list = conv_store.list_conversations
+
+    def counting_list(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real_list(**kwargs)
+
+    monkeypatch.setattr(conv_store, "list_conversations", counting_list)
+    monkeypatch.setattr(orchestration, "_FORK_RUNNING_CHILD_SCAN_LIMIT", 2)
+    for child in children:
+        sessions_module._session_status_cache[child.id] = "running"
+    try:
+        running = orchestration._running_child_conversations(parent.id, conv_store)
+    finally:
+        for child in children:
+            sessions_module._session_status_cache.pop(child.id, None)
+
+    assert len(calls) == 1
+    assert [child.id for child in running] == [children[1].id, children[2].id]

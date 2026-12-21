@@ -501,6 +501,18 @@ class _ConversationStore:
         existing.extend(persisted)
         return persisted
 
+    def delete_label(self, conversation_id: str, key: str) -> None:
+        """
+        Remove one label from a stored conversation, as the real store does.
+
+        :param conversation_id: Conversation whose label is removed.
+        :param key: Label key to drop; a missing key is a no-op.
+        """
+        conversation = self._convs.get(conversation_id)
+        if conversation is not None and key in conversation.labels:
+            labels = {name: value for name, value in conversation.labels.items() if name != key}
+            self._convs[conversation_id] = conversation.model_copy(update={"labels": labels})
+
 
 class _FileStore:
     """In-memory file store stub scoped like the real one.
