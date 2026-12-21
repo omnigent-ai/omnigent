@@ -53,6 +53,8 @@ function duplicateProjectMessage(): string {
 }
 
 const FACTORY_OFF_MESSAGE = "The project was created, but Factory is off, so no Lead was started.";
+// While Factory stays off, Try again is hidden, so say when it returns.
+const FACTORY_WAITS_MESSAGE = `${FACTORY_OFF_MESSAGE} Try again appears once Factory is back on for you.`;
 
 const ONE_REPOSITORY_MESSAGE =
   "A project works in one repository. Keep one in the sandbox's repositories to create it.";
@@ -243,7 +245,7 @@ export function useHomeProject({
     draft,
     phase,
     busy: phase !== null,
-    error: setupWaits ? { message: FACTORY_OFF_MESSAGE, retryable: false } : error,
+    error: setupWaits ? { message: FACTORY_WAITS_MESSAGE, retryable: false } : error,
     /** The project already exists, so its name and folder can't change. */
     saved: savedProject !== null,
     modeReset,

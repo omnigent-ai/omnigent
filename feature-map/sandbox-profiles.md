@@ -87,6 +87,11 @@ integration evidence separately; the browser test does not exercise them.
 - The composer starts on the profile last picked on that provider (saved on pick, per
   provider in `localStorage`), resolved by id on its current revision, ahead of the
   default. A profile the provider no longer lists falls back to the default.
+- In the home composer's [project mode](composer.md#how-to-get-to-it-user-pov) the
+  picker shows the provider's default and can't change, ahead of any remembered pick,
+  because the project's sandboxes use the default. A provider with no default, or a
+  default it no longer lists, is refused before anything is created, and the picker
+  reads **No default profile**.
 - Discovery is scoped to the selected provider so unrelated outages do not block
   ordinary launches. Listing is advisory; the server reauthorizes selection.
 - A stale or revoked choice requires explicit reselection. Saved sessions cannot
