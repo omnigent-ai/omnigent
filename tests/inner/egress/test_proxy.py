@@ -1836,6 +1836,54 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
 
 
 @pytest.mark.asyncio
+async def test_without_h2_an_unnegotiated_http2_preface_is_refused_before_any_upstream(
+    ca_paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "h2", None)
+    monkeypatch.setitem(sys.modules, "h2.connection", None)
+    cert_path, key_path, bundle_path = ca_paths
+    host = "agent.example.com"
+    accepted: list[bool] = []
+
+    async def _upstream(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        accepted.append(True)
+        writer.close()
+
+    upstream = await asyncio.start_server(_upstream, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules([f"* {host}/**"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
+
+    try:
+        # The client offers no ALPN and sends the HTTP/2 preface anyway.
+        observed = await asyncio.wait_for(
+            asyncio.to_thread(
+                _mitm_client_send_inner,
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                bundle_path,
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            ),
+            timeout=15,
+        )
+        assert b"403 Forbidden" in observed
+        assert b"omnigent[linux-bwrap]" in observed
+        assert accepted == []
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_connect_enforces_rules_on_http2_for_path_restricted_host(
     ca_paths: tuple[Path, Path, Path],
 ) -> None:

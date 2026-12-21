@@ -1,7 +1,18 @@
+import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  DropdownMenuCheckboxItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu";
+import { Link, useSearchParams } from "@/lib/routing";
+import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { randomUUID } from "@/lib/randomUUID";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
   factoryKeys,
@@ -10,6 +21,7 @@ import {
   type ApprovalRule,
   type ApprovalCondition,
   type FactoryWorkRules,
+  type FactorySettings,
 } from "@/lib/factoryApi";
 
 const requesters = {
@@ -19,18 +31,17 @@ const requesters = {
   external: "External requester",
 };
 type DraftCondition = ApprovalCondition & { rowId: string };
-type DraftRule = Omit<ApprovalRule, "when"> & { rowId: string; when: DraftCondition[] };
+type DraftRule = Omit<ApprovalRule, "when"> & { when: DraftCondition[] };
 
 function editable(rule: ApprovalRule): DraftRule {
   return {
     ...rule,
-    rowId: randomUUID(),
     when: rule.when.map((item) => ({ ...item, rowId: randomUUID() })),
   };
 }
 
 const any: ApprovalCondition = { kinds: [], risk: null, requester: "any" };
-const selectStyle = "rounded-md border bg-background p-2";
+
 function signer(key: string) {
   if (key === "approved") return "Owner or reviewer · exact commit";
   if (key === "owner-ok") return "Owner · exact commit";
@@ -38,10 +49,17 @@ function signer(key: string) {
   return "Project owner";
 }
 
-function describe(condition: ApprovalCondition) {
+function kindNames(condition: ApprovalCondition, work: FactoryWorkRules) {
+  if (condition.no_kind) return "No kind";
+  return condition.kinds
+    .map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id)
+    .join(", ");
+}
+
+function describe(condition: ApprovalCondition, work: FactoryWorkRules) {
   return (
     [
-      condition.kinds.join(", "),
+      kindNames(condition, work),
       condition.requester !== "any" && requesters[condition.requester],
       condition.risk !== null && (condition.risk ? "With risk" : "Without risk"),
     ]
@@ -50,274 +68,545 @@ function describe(condition: ApprovalCondition) {
   );
 }
 
-function approvalDocument(work: FactoryWorkRules, draft: DraftRule[]): FactoryWorkRules {
-  const approvals = draft.map(({ key, name, enabled, required, when }) => ({
-    key,
-    name,
-    enabled,
-    required,
-    when: when.map(({ requester, kinds, risk }) => ({ requester, kinds, risk })),
-  }));
-  if (work.format === 2) return { ...work, approvals };
-  // The server included every legacy profile requirement in the initial rules.
+const timing = {
+  info: "Show only",
+  start: "Ask before starting",
+  completion: "Ask before completing",
+};
+
+function action(rule: ApprovalRule) {
+  return rule.required ? (rule.ask_at ?? "completion") : "info";
+}
+
+function savedRule({ when, ...rule }: DraftRule): ApprovalRule {
   return {
-    ...work,
-    format: 2,
-    approvals,
-    kinds: work.kinds.map((kind) => ({
-      ...kind,
-      land: {
-        owner: { allowed: kind.land?.owner?.allowed ?? true, requires: [] },
-        non_owner: kind.land?.non_owner ? { ...kind.land.non_owner, requires: [] } : null,
-      },
-    })),
+    ...rule,
+    enabled: true,
+    name: rule.name.trim(),
+    when: when.map(({ requester, kinds, no_kind, risk }) => ({ requester, kinds, no_kind, risk })),
   };
+}
+
+function KindSelector({
+  work,
+  condition,
+  edit,
+}: {
+  work: FactoryWorkRules;
+  condition: ApprovalCondition;
+  edit: (fields: Partial<ApprovalCondition>) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <ComposerHarnessTrigger
+          label="Ticket kinds"
+          model={kindNames(condition, work) || "All tickets"}
+          className="min-h-9 gap-1.5 text-foreground md:min-h-9"
+        />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-56">
+        <DropdownMenuCheckboxItem
+          checked={!condition.no_kind && !condition.kinds.length}
+          onSelect={() => edit({ no_kind: false, kinds: [] })}
+        >
+          All tickets
+        </DropdownMenuCheckboxItem>
+        <DropdownMenuCheckboxItem
+          checked={condition.no_kind === true}
+          onSelect={() => edit({ no_kind: true, kinds: [] })}
+        >
+          No kind
+        </DropdownMenuCheckboxItem>
+        {!!work.kinds.length && <DropdownMenuSeparator />}
+        {work.kinds.map((kind) => (
+          <DropdownMenuCheckboxItem
+            key={kind.id}
+            checked={condition.kinds.includes(kind.id)}
+            onSelect={(event) => event.preventDefault()}
+            onCheckedChange={(checked) =>
+              edit({
+                no_kind: false,
+                kinds: checked
+                  ? [...condition.kinds, kind.id]
+                  : condition.kinds.filter((id) => id !== kind.id),
+              })
+            }
+          >
+            {kind.name}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function SoftwareTemplate({
+  work,
+  template,
+  apply,
+  cancel,
+  remaining,
+  busy,
+}: {
+  work: FactoryWorkRules;
+  template: FactoryWorkRules;
+  apply: (next: FactoryWorkRules) => void;
+  cancel: () => void;
+  remaining: number;
+  busy: boolean;
+}) {
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const toggle = (id: string) =>
+    setExcluded((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  // Preserve stable IDs on rename. Reuse a same-name custom kind on first import.
+  const templateIds = new Set(template.kinds.map((kind) => kind.id));
+  const conflicts = new Map<string, string>();
+  const resolved = template.kinds.map((kind) => {
+    const sameId = work.kinds.find((item) => item.id === kind.id);
+    if (sameId) return sameId;
+    const matches = work.kinds.filter(
+      (item) => item.name.trim().toLowerCase() === kind.name.toLowerCase(),
+    );
+    if (matches.length === 1 && !templateIds.has(matches[0].id)) return matches[0];
+    if (matches.length) conflicts.set(kind.id, kind.name);
+    return kind;
+  });
+  const ids = new Map(template.kinds.map((kind, index) => [kind.id, resolved[index].id]));
+  const rules = (template.approvals ?? []).map((rule) => ({
+    ...rule,
+    when: rule.when.map((condition) => ({
+      ...condition,
+      kinds: condition.kinds.map((id) => ids.get(id) ?? id),
+    })),
+  }));
+  const kindIds = (rule: ApprovalRule) => rule.when.flatMap((item) => item.kinds);
+  const conflict = (rule: ApprovalRule) =>
+    kindIds(rule)
+      .map((id) => conflicts.get(id))
+      .find(Boolean);
+  const selected = rules.filter((rule) => !conflict(rule) && !excluded.includes(rule.key));
+  const needed = new Set(selected.flatMap(kindIds));
+  const additions = resolved.filter((kind) => needed.has(kind.id) && !work.kinds.includes(kind));
+  return (
+    <fieldset className="min-w-0 space-y-4" disabled={busy}>
+      <div className="space-y-1">
+        <h4 className="font-medium">Software development approvals</h4>
+        <p className="text-muted-foreground">
+          Select the approvals to add. Tickets can still move to Done while approval is pending.
+        </p>
+      </div>
+      <div className="divide-y rounded-lg border">
+        {rules.map((rule) => (
+          <label key={rule.key} className="flex items-start gap-3 p-3">
+            <Checkbox
+              className="mt-0.5"
+              aria-label={rule.name}
+              disabled={!!conflict(rule)}
+              checked={selected.includes(rule)}
+              onCheckedChange={() => toggle(rule.key)}
+            />
+            <span className="min-w-0 space-y-1 break-words">
+              <span className="block font-medium">{rule.name}</span>
+              <span className="block">
+                <span className="text-muted-foreground">Conditions · </span>
+                {rule.when
+                  .map((condition) => describe(condition, { ...template, kinds: resolved }))
+                  .join(" or ")}
+              </span>
+              <span className="block">
+                <span className="text-muted-foreground">Rule · </span>
+                {timing[action(rule)]} · {signer(rule.key)}
+              </span>
+              {conflict(rule) && (
+                <span className="block text-destructive">
+                  Rename the conflicting ticket kind “{conflict(rule)}” to include this approval.
+                </span>
+              )}
+            </span>
+          </label>
+        ))}
+      </div>
+      {!!additions.length && (
+        <p role="status" className="break-words">
+          <span className="font-medium">Ticket kinds to create</span> ·{" "}
+          {additions.map((kind) => kind.name).join(", ")}
+        </p>
+      )}
+      {selected.length > remaining && <p role="alert">Select at most {remaining} approvals.</p>}
+      <div className="flex justify-end gap-2">
+        <Button size="sm" variant="outline" onClick={cancel}>
+          Cancel
+        </Button>
+        <Button
+          size="sm"
+          disabled={selected.length > remaining || !selected.length}
+          onClick={() =>
+            apply({ ...work, kinds: [...work.kinds, ...additions], approvals: selected })
+          }
+        >
+          Apply template
+        </Button>
+      </div>
+    </fieldset>
+  );
 }
 
 export function FactoryApprovalRules({
   projectId,
   work,
-  defaults,
+  template,
+  limits,
   rules,
   fingerprint,
 }: {
   projectId: string;
   work: FactoryWorkRules;
-  defaults: ApprovalRule[];
+  template?: FactoryWorkRules;
+  limits?: FactorySettings["approval_limits"];
   rules: ApprovalRule[];
   fingerprint?: string;
 }) {
   const client = useQueryClient();
-  const [draft, setDraft] = useState<{ rules: DraftRule[]; fingerprint: string } | null>(null);
+  const [previewRevision, setPreview] = useState<string | null>(null);
+
+  const [search] = useSearchParams();
+  const [draft, setDraft] = useState<{
+    mode: "add" | "edit" | "delete";
+    rule: DraftRule;
+    revision: string;
+  } | null>(null);
   const save = useMutation({
-    mutationFn: (next: NonNullable<typeof draft>) =>
-      updateWorkRules(projectId, approvalDocument(work, next.rules), next.fingerprint),
+    mutationFn: ({ next, revision }: { next: FactoryWorkRules; revision: string }) =>
+      updateWorkRules(projectId, next, revision),
     onError: () => client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
     onSuccess: async (settings) => {
       const queryKey = factoryKeys.settings(projectId);
       await client.cancelQueries({ queryKey, exact: true });
       client.setQueryData(queryKey, settings);
       void client.invalidateQueries({ queryKey: ["project-config", projectId] });
+      setPreview(null);
       setDraft(null);
     },
   });
-  if (!draft || !fingerprint)
+  const remaining = Math.max(
+    0,
+    (limits?.ordinary ?? 20) - rules.filter((rule) => rule.key !== limits?.confirmation_key).length,
+  );
+  const kindsLink = new URLSearchParams(search);
+  kindsLink.set("tab", "rules");
+  kindsLink.set("rules_section", "kinds");
+
+  function open(mode: "add" | "edit" | "delete", rule: ApprovalRule) {
+    if (!fingerprint) return;
+    save.reset();
+    setDraft({ mode, rule: editable(rule), revision: fingerprint });
+  }
+
+  if (draft && fingerprint) {
+    const { mode, rule, revision } = draft;
+    const stale = revision !== fingerprint;
+    const deleting = mode === "delete";
+    const duplicate =
+      !deleting &&
+      rules.some(
+        (item) =>
+          item.key !== rule.key &&
+          item.name.trim().toLowerCase() === rule.name.trim().toLowerCase(),
+      );
+    function submit() {
+      const next = savedRule(rule);
+      const approvals =
+        mode === "add"
+          ? [...rules, next]
+          : mode === "delete"
+            ? rules.filter((item) => item.key !== rule.key)
+            : rules.map((item) => (item.key === rule.key ? next : item));
+      save.mutate({ next: { ...work, approvals }, revision });
+    }
+    return (
+      <fieldset disabled={save.isPending} className="min-w-0 space-y-5">
+        {deleting ? (
+          <div className="space-y-1">
+            <h4 className="font-medium break-words">Delete “{rule.name}”?</h4>
+            <p className="text-muted-foreground">
+              Tickets will stop requesting this approval. Past decisions stay in ticket history.
+            </p>
+          </div>
+        ) : (
+          <ApprovalForm
+            rule={rule}
+            work={work}
+            adding={mode === "add"}
+            update={(fields) => {
+              if (save.isError) save.reset();
+              setDraft({ ...draft, rule: { ...rule, ...fields } });
+            }}
+          />
+        )}
+        {duplicate && <p role="alert">Choose a different approval name. This one is in use.</p>}
+        {stale ? (
+          <p role="alert">Settings changed. Cancel and reopen to see the latest rules.</p>
+        ) : (
+          save.isError && (
+            <p role="alert" className="text-destructive">
+              {writeErrorMessage(save.error)}
+            </p>
+          )
+        )}
+        <div className="flex justify-end gap-2 border-t pt-4">
+          <Button size="sm" variant="outline" onClick={() => setDraft(null)}>
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant={deleting ? "destructive" : "default"}
+            disabled={stale || duplicate || (!deleting && !rule.name.trim())}
+            onClick={submit}
+          >
+            {deleting ? "Delete approval" : rule.enabled ? "Save" : "Save and activate"}
+          </Button>
+        </div>
+      </fieldset>
+    );
+  }
+
+  if (previewRevision && template && fingerprint && rules.length === 0) {
+    const cancel = () => setPreview(null);
+    if (previewRevision !== fingerprint) {
+      return (
+        <>
+          <p role="alert">Settings changed. Cancel and reopen the preview to review additions.</p>
+          <Button size="sm" variant="outline" onClick={cancel}>
+            Cancel
+          </Button>
+        </>
+      );
+    }
     return (
       <>
-        <p>Required approvals guide landing. Pending approvals never block Done.</p>
-        {rules.length === 0 && <p>No approvals configured.</p>}
-        {rules.map((rule) => (
-          <div className="space-y-1 border-t pt-3" key={rule.key}>
-            <p className="break-words">
-              <strong>{rule.name}</strong> ·{" "}
-              {!rule.enabled ? "Disabled" : rule.required ? "Required to land" : "Informational"}
-            </p>
-            <p>{rule.when.map(describe).join(" or ")}</p>
-            <p className="text-muted-foreground">{signer(rule.key)}</p>
-          </div>
-        ))}
-        {fingerprint && (
+        <SoftwareTemplate
+          work={work}
+          template={template}
+          remaining={remaining}
+          busy={save.isPending}
+          cancel={cancel}
+          apply={(next) => save.mutate({ next, revision: previewRevision })}
+        />
+        {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="min-w-48 flex-1 text-muted-foreground">
+          Choose which tickets need review and when agents should ask. Pending approvals never block
+          Done.
+        </p>
+        {template && fingerprint && rules.length === 0 && (
           <Button
             variant="outline"
             size="sm"
             onClick={() => {
               save.reset();
-              setDraft({ rules: rules.map(editable), fingerprint });
+              setPreview(fingerprint);
             }}
+            disabled={save.isPending}
           >
-            Edit approvals
+            Preview software development template
           </Button>
         )}
-      </>
-    );
-  const current = draft.rules;
-  const change = (next: DraftRule[]) => setDraft({ ...draft, rules: next });
-  const stale = fingerprint !== draft.fingerprint;
-  const missing = defaults.filter((rule) => !current.some((item) => item.key === rule.key));
-  return (
-    <fieldset disabled={save.isPending} className="space-y-3">
-      <p>
-        Renaming keeps existing decisions. Removing an approval keeps its history. Disable it to
-        pause requests.
-      </p>
-      {draft.rules.map((rule, index) => {
-        function update(fields: Partial<DraftRule>) {
-          change(current.map((item, i) => (index === i ? { ...item, ...fields } : item)));
-        }
-        return (
-          <fieldset key={rule.rowId} className="min-w-0 space-y-3 rounded-lg border p-3">
-            <legend>Approval {index + 1}</legend>
-            <label className="grid gap-1">
-              Approval name
-              <Input
-                value={rule.name}
-                maxLength={80}
-                onChange={(e) => update({ name: e.target.value })}
-              />
-            </label>
-            <p className="text-muted-foreground">{signer(rule.key)}</p>
-            <div className="flex flex-wrap items-center gap-3">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={rule.enabled}
-                  onChange={(e) => update({ enabled: e.target.checked })}
-                />{" "}
-                Enabled
-              </label>
-              <label>
-                Effect{" "}
-                <select
-                  className={selectStyle}
-                  value={rule.required ? "required" : "info"}
-                  onChange={(e) => update({ required: e.target.value === "required" })}
-                >
-                  <option value="info">Informational</option>
-                  <option value="required">Required to land</option>
-                </select>
-              </label>
-            </div>
-            {rule.when.map((condition, position) => {
-              function edit(fields: Partial<ApprovalCondition>) {
-                update({
-                  when: rule.when.map((item, i) =>
-                    position === i ? { ...item, ...fields } : item,
-                  ),
-                });
-              }
-              return (
-                <div key={condition.rowId} className="space-y-2 border-t pt-2">
-                  <p>{position ? "Or when" : "Applies when"}</p>
-                  <div className="flex flex-wrap gap-2">
-                    <select
-                      aria-label="Requester"
-                      className={selectStyle}
-                      value={condition.requester}
-                      onChange={(e) =>
-                        edit({ requester: e.target.value as ApprovalCondition["requester"] })
-                      }
-                    >
-                      {Object.entries(requesters).map(([value, name]) => (
-                        <option key={value} value={value}>
-                          {name}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="Risk label"
-                      className={selectStyle}
-                      value={String(condition.risk)}
-                      onChange={(e) =>
-                        edit({ risk: e.target.value === "null" ? null : e.target.value === "true" })
-                      }
-                    >
-                      <option value="null">Any risk</option>
-                      <option value="true">With risk</option>
-                      <option value="false">Without risk</option>
-                    </select>
-                  </div>
-                  <details>
-                    <summary className="cursor-pointer">
-                      Ticket kinds · {condition.kinds.join(", ") || "All kinds"}
-                    </summary>
-                    <div className="flex flex-wrap gap-3 py-2">
-                      {work.kinds.map((kind) => (
-                        <label key={kind.id}>
-                          <input
-                            type="checkbox"
-                            checked={condition.kinds.includes(kind.id)}
-                            onChange={(e) =>
-                              edit({
-                                kinds: e.target.checked
-                                  ? [...condition.kinds, kind.id]
-                                  : condition.kinds.filter((k) => k !== kind.id),
-                              })
-                            }
-                          />{" "}
-                          {kind.name}
-                        </label>
-                      ))}
-                    </div>
-                  </details>
-                  {rule.when.length > 1 && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => update({ when: rule.when.filter((_, i) => i !== position) })}
-                    >
-                      Remove condition
-                    </Button>
-                  )}
-                </div>
-              );
-            })}
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={rule.when.length >= 8}
-                onClick={() => update({ when: [...rule.when, { ...any, rowId: randomUUID() }] })}
-              >
-                Add alternative
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => change(draft.rules.filter((_, i) => i !== index))}
-              >
-                Remove approval
-              </Button>
-            </div>
-          </fieldset>
-        );
-      })}
-      {missing.length > 0 && (
-        <div className="space-y-2">
-          <p>
-            Restoring a built-in approval reuses its existing ticket labels and signer permissions.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {missing.map((rule) => (
-              <Button
-                key={rule.key}
-                size="sm"
-                variant="outline"
-                disabled={current.length >= 20}
-                onClick={() => change([...current, editable(rule)])}
-              >
-                Restore {rule.name}
-              </Button>
-            ))}
-          </div>
-        </div>
-      )}
-      {stale && <p role="alert">Work rules changed. Cancel and reopen before saving.</p>}
-      {save.isError && <p role="alert">{writeErrorMessage(save.error)}</p>}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={draft.rules.length >= 20}
-          onClick={() =>
-            change([
-              ...draft.rules,
-              editable({ key: "", name: "", enabled: true, required: false, when: [any] }),
-            ])
-          }
-        >
-          Add approval
-        </Button>
-        <Button
-          size="sm"
-          disabled={stale || draft.rules.some((rule) => !rule.name.trim())}
-          onClick={() => save.mutate(draft)}
-        >
-          Save approvals
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => setDraft(null)}>
-          Cancel
-        </Button>
+        {fingerprint && (
+          <Button
+            size="sm"
+            disabled={remaining <= 0 || save.isPending}
+            onClick={() =>
+              open("add", { key: "", name: "", enabled: true, required: false, when: [any] })
+            }
+          >
+            Add approval
+          </Button>
+        )}
       </div>
-    </fieldset>
+      {rules.length === 0 && <p>No approvals configured.</p>}
+      {rules.map((rule) => (
+        <div
+          key={rule.key}
+          className="flex flex-wrap items-start justify-between gap-3 border-t pt-4"
+        >
+          <div className="min-w-0 flex-1 space-y-1 break-words">
+            <p className="font-medium">{rule.name}</p>
+            <p>{rule.when.map((condition) => describe(condition, work)).join(" or ")}</p>
+            <p className="text-muted-foreground">
+              {!rule.enabled && "Paused · "}
+              {timing[action(rule)]} · {signer(rule.key)}
+            </p>
+          </div>
+          {fingerprint && (
+            <div className="flex gap-1">
+              <Button
+                size="sm"
+                variant="outline"
+                aria-label={`Edit ${rule.name}`}
+                onClick={() => open("edit", rule)}
+              >
+                Edit
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="text-destructive"
+                aria-label={`Delete ${rule.name}`}
+                onClick={() => open("delete", rule)}
+              >
+                Delete
+              </Button>
+            </div>
+          )}
+        </div>
+      ))}
+      {fingerprint && !remaining && (
+        <p className="text-muted-foreground">Approval limit reached.</p>
+      )}
+      {!work.kinds.length && fingerprint && (
+        <Link className="block underline" to={`?${kindsLink}`}>
+          Create a ticket kind
+        </Link>
+      )}
+    </>
+  );
+}
+
+function ApprovalForm({
+  rule,
+  work,
+  adding,
+  update,
+}: {
+  rule: DraftRule;
+  work: FactoryWorkRules;
+  adding: boolean;
+  update: (fields: Partial<DraftRule>) => void;
+}) {
+  return (
+    <>
+      <div className="space-y-3">
+        <h4 className="font-medium">{adding ? "New approval" : "Edit approval"}</h4>
+        {!rule.enabled && (
+          <p className="text-muted-foreground">This approval is paused. Saving will activate it.</p>
+        )}
+        <label className="grid gap-1.5">
+          Approval name
+          <Input
+            autoFocus
+            value={rule.name}
+            maxLength={80}
+            placeholder="e.g. Publishing review"
+            onChange={(event) => update({ name: event.target.value })}
+          />
+        </label>
+      </div>
+      <div className="space-y-3 border-t pt-4">
+        <div className="space-y-1">
+          <h4 className="font-medium">Conditions</h4>
+          <p className="text-muted-foreground">
+            {rule.when.length > 1
+              ? "A ticket matches if it meets all the conditions in any one group."
+              : "All filters below must match. Add a group to match other tickets too."}
+          </p>
+        </div>
+        {rule.when.map((condition, position) => {
+          function edit(fields: Partial<ApprovalCondition>) {
+            update({
+              when: rule.when.map((item, i) => (i === position ? { ...item, ...fields } : item)),
+            });
+          }
+          return (
+            <div key={condition.rowId} className="space-y-2">
+              {position > 0 && <div className="text-xs font-medium text-muted-foreground">OR</div>}
+              <div className="flex flex-wrap items-end gap-3 rounded-lg bg-muted/40 p-3">
+                <div className="min-w-0">
+                  <p className="px-2 text-xs text-muted-foreground">Ticket kinds</p>
+                  <KindSelector work={work} condition={condition} edit={edit} />
+                </div>
+                <div>
+                  <p className="px-2 text-xs text-muted-foreground">Requester</p>
+                  <FactoryRuleMenu
+                    label="Requester"
+                    value={condition.requester}
+                    options={requesters}
+                    onChange={(value) =>
+                      edit({ requester: value as ApprovalCondition["requester"] })
+                    }
+                  />
+                </div>
+                <div>
+                  <p className="px-2 text-xs text-muted-foreground">Risk label</p>
+                  <FactoryRuleMenu
+                    label="Risk label"
+                    value={String(condition.risk)}
+                    options={{ null: "Any risk", true: "With risk", false: "Without risk" }}
+                    onChange={(value) => edit({ risk: value === "null" ? null : value === "true" })}
+                  />
+                </div>
+                {rule.when.length > 1 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Remove group ${position + 1}`}
+                    onClick={() => update({ when: rule.when.filter((_, i) => i !== position) })}
+                  >
+                    Remove group
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {rule.when.length < 8 && (
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto px-0"
+            onClick={() =>
+              update({
+                when: [...rule.when, { ...rule.when[rule.when.length - 1], rowId: randomUUID() }],
+              })
+            }
+          >
+            Add another group (OR)
+          </Button>
+        )}
+      </div>
+      <div className="space-y-2 border-t pt-4">
+        <h4 className="font-medium">Rule</h4>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-muted-foreground">Action</span>
+          <FactoryRuleMenu
+            label="Action"
+            value={action(rule)}
+            options={timing}
+            onChange={(value) =>
+              update({
+                required: value !== "info",
+                ask_at: value === "start" ? "start" : "completion",
+              })
+            }
+          />
+        </div>
+        <p className="text-muted-foreground">
+          {rule.required
+            ? "Agents ask for a decision, but tickets can still move to Done."
+            : "Matching tickets show this approval without asking for a decision."}
+        </p>
+        <p className="text-muted-foreground">
+          <span className="font-medium text-foreground">Approver</span> · {signer(rule.key)}
+        </p>
+      </div>
+    </>
   );
 }
