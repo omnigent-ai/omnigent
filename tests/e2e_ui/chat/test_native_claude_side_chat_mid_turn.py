@@ -1,10 +1,4 @@
-"""A Claude native side chat opened mid-turn must fence the parent's partial context.
-
-The main turn runs a shell tool, then its follow-up model reply is held on the
-mock gate. A side chat opened at that point clones the main transcript as far as
-it was written. The side chat's first model request must carry the parent's task
-and tool result, then exactly one reference-only boundary, then the side question.
-"""
+"""Guard native side-chat fencing when the parent is paused after a tool result."""
 
 from __future__ import annotations
 
