@@ -4827,18 +4827,17 @@ describe("Set up my project", () => {
 
   const BRIEF = "Triage support escalations.\nAsk me for the repos.";
 
+  // A native terminal gets the text in its own skill syntax, which it reads itself.
   it.each([
     ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill", ""],
-    ["the text when the session doesn't offer it yet", [], "claude-sdk", "text", ""],
-    [
-      "the text to a native terminal, which reads it itself",
-      ["setup-project"],
-      "claude-native",
-      "text",
-      "",
-    ],
+    ["the text when the session doesn't offer it yet", [], "claude-sdk", "/setup-project", ""],
+    ["Claude Code's command", ["setup-project"], "claude-native", "/setup-project", ""],
+    ["Codex's skill mention", ["setup-project"], "codex-native", "$setup-project", ""],
+    ["Pi's skill command", ["setup-project"], "pi-native", "/skill:setup-project", ""],
     ["a queued brief as the skill's args", ["setup-project"], "claude-sdk", "skill", BRIEF],
-    ["a queued brief after the command's text", ["setup-project"], "claude-native", "text", BRIEF],
+    ["a queued brief after Claude Code's command", [], "claude-native", "/setup-project", BRIEF],
+    ["a queued brief after Codex's skill mention", [], "codex-native", "$setup-project", BRIEF],
+    ["a queued brief after Pi's skill command", [], "pi-native", "/skill:setup-project", BRIEF],
   ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent, brief) => {
     const roster = serveRoster();
     const leadChat = serveLeadChat([...skills], harness);
@@ -4866,7 +4865,7 @@ describe("Set up my project", () => {
       );
       expect(send).not.toHaveBeenCalled();
     } else {
-      const text = brief ? `/setup-project ${brief}` : "/setup-project";
+      const text = brief ? `${sent} ${brief}` : sent;
       await waitFor(() =>
         // Not the composer's own message, so its retry state stays as it is.
         expect(send).toHaveBeenCalledExactlyOnceWith(text, "agent-lead", undefined, {

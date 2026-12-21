@@ -12,6 +12,7 @@ import {
   isNativeOpenCodeHarness,
   missingHarnessCredentialCopy,
   resolveSetupSteps,
+  nativeSkillCommand,
   skillInvocationPrefix,
 } from "./harnessSetup";
 import type { SetupStepWire } from "@/lib/agentLabels";
@@ -570,5 +571,18 @@ describe("skillInvocationPrefix", () => {
   it("returns / for null and undefined", () => {
     expect(skillInvocationPrefix(null)).toBe("/");
     expect(skillInvocationPrefix(undefined)).toBe("/");
+  });
+});
+
+describe("nativeSkillCommand", () => {
+  it("uses each native terminal's own skill syntax", () => {
+    expect(nativeSkillCommand("claude-native", "setup-project")).toBe("/setup-project");
+    expect(nativeSkillCommand("codex-native", "setup-project")).toBe("$setup-project");
+    expect(nativeSkillCommand("pi-native", "setup-project")).toBe("/skill:setup-project");
+  });
+
+  it("falls back to a slash command for other and unknown harnesses", () => {
+    expect(nativeSkillCommand("cursor-native", "setup-project")).toBe("/setup-project");
+    expect(nativeSkillCommand(null, "setup-project")).toBe("/setup-project");
   });
 });
