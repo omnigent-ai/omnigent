@@ -1096,10 +1096,9 @@ def _add_to_host_trust_record(workspace: str) -> None:
             record[_TRUSTED_WORKSPACES_KEY] = [*entries, workspace]
             _write_private_json(record_path, record)
         _logger.info(
-            "Recorded agy workspace trust for %s in %s (`omni agy --forget-trusted-folders` "
-            "clears it)",
+            "Omnigent will remember that you trusted %s for later Antigravity sessions on this "
+            "host. Run `omni agy --forget-trusted-folders` to forget it.",
             workspace,
-            record_path,
         )
     except OSError:
         _logger.warning("Could not record agy trust for %s", workspace, exc_info=True)
@@ -1244,8 +1243,9 @@ def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> 
     Sources are the user's real agy ``settings.json`` (read only, honored as agy wrote
     it) and the host record of answers seen at agy's trust menu. Seeding never writes
     the record, and a seeded entry never shows the menu, so it is never recorded as a
-    decision. Entries are compared verbatim, never resolved, so trust does not follow a
-    moved symlink. Merge-only; malformed files are left untouched and failures logged.
+    decision. Entries are compared verbatim, never resolved; retargeting a symlink therefore
+    keeps the trust, matching agy's own trust list. Merge-only; malformed files are left untouched
+    and failures logged.
 
     :param bridge_dir: Native Antigravity bridge directory being seeded.
     :param real_home: The user's real home directory, read only.
