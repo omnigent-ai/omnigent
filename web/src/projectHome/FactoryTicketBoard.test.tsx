@@ -12808,6 +12808,7 @@ describe("Config contents", () => {
         extraSettings: () => ({
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
+          kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
           approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
@@ -12829,17 +12830,31 @@ describe("Config contents", () => {
                 },
               ];
             const { work_rules } = body as {
-              work_rules: FactoryWorkRules | { action: string; value: string };
+              work_rules:
+                | FactoryWorkRules
+                | { action: "add" | "remove"; value: string }
+                | {
+                    action: "add_kinds";
+                    kinds: { name: string; start: { instructions: string } }[];
+                  };
             };
-            const current = server.saved ?? defaults;
+            const current = server.saved ?? (unified ? template : defaults);
             server.saved =
               "action" in work_rules
                 ? {
                     ...current,
                     kinds:
-                      work_rules.action === "add"
-                        ? [...current.kinds, { id: "kind-generated", name: work_rules.value }]
-                        : current.kinds.filter((kind) => kind.id !== work_rules.value),
+                      work_rules.action === "add_kinds"
+                        ? [
+                            ...current.kinds,
+                            ...work_rules.kinds.map((kind, index) => ({
+                              ...kind,
+                              id: "kind-" + index,
+                            })),
+                          ]
+                        : work_rules.action === "add"
+                          ? [...current.kinds, { id: "kind-generated", name: work_rules.value }]
+                          : current.kinds.filter((kind) => kind.id !== work_rules.value),
                   }
                 : work_rules;
             server.revision++;
@@ -12853,6 +12868,7 @@ describe("Config contents", () => {
                 mandate: "",
                 work_rules: server.saved,
                 software_template: software,
+                kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
                 approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
@@ -12953,6 +12969,41 @@ describe("Config contents", () => {
       return { client, rules, click, change };
     }
 
+    it("imports only selected missing ticket kinds with guidance in one conditional save", async () => {
+      const { server, writes, preconditions } = serveWorkRules(true);
+      renderHome(true, entry);
+      const kinds = within(await screen.findByRole("region", { name: "Ticket kinds" }));
+      const preview = () =>
+        fireEvent.click(
+          kinds.getByRole("button", { name: "Preview software development template" }),
+        );
+      preview();
+      expect(kinds.queryByRole("checkbox", { name: "Feature" })).toBeNull();
+      fireEvent.click(kinds.getByText("Cancel"));
+      expect(writes()).toEqual([]);
+      preview();
+      server.revision++;
+      fireEvent.click(kinds.getByText("Apply template"));
+      await kinds.findByText(/Settings changed/);
+      expect(kinds.getByText("Apply template")).toBeDisabled();
+      fireEvent.click(kinds.getByText("Cancel"));
+      preview();
+      fireEvent.click(kinds.getByRole("checkbox", { name: "Design" }));
+      fireEvent.click(kinds.getByText("Apply template"));
+      await kinds.findByRole("heading", { name: "Performance" });
+      expect(preconditions).toEqual(['"0"', '"1"']);
+      expect(writes()[1]).toEqual({
+        work_rules: {
+          action: "add_kinds",
+          kinds: [
+            { name: "Performance", start: { instructions: expect.stringContaining("baseline") } },
+            { name: "Documentation", start: { instructions: expect.stringContaining("examples") } },
+          ],
+        },
+      });
+      expect(server.saved?.approvals).toEqual(template.approvals);
+    });
+
     it("discards a cancelled draft without writing settings", async () => {
       const { writes } = serveWorkRules();
       const { rules, click, change } = await openEditor();
@@ -13027,8 +13078,8 @@ describe("Config contents", () => {
       click("Create kind");
       await rules.findByRole("heading", { name: "Incident" });
       expect(writes()[2]).toEqual({ work_rules: { action: "add", value: "Incident" } });
-      click("Remove Incident");
-      fireEvent.click(await rules.findByRole("button", { name: "Confirm removal" }));
+      click("Delete Incident");
+      fireEvent.click(await rules.findByRole("button", { name: "Delete kind" }));
       await waitFor(() => expect(rules.queryByRole("heading", { name: "Incident" })).toBeNull());
       expect(writes()[3]).toEqual({ work_rules: { action: "remove", value: "kind-generated" } });
       expect(preconditions).toEqual(['"0"', '"1"', '"2"', '"3"']);

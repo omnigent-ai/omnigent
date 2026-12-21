@@ -250,6 +250,8 @@ export function FactoryRulesOverview({
               rules={work}
               canEdit={(owner || manage) && !!settings.work_rules_fingerprint}
               limitReached={settings.kind_limit_reached}
+              slots={settings.kind_slots_available}
+              fingerprint={settings.work_rules_fingerprint}
             />
           )}
         </Section>
