@@ -78,7 +78,7 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
 /**
  * An owner's displayed board keeps its settings connection open, and re-reads the project's
  * settings when the server pushes a change made on this server. A write made on another server
- * is picked up by the board's timed re-read only while no Home space is linked, as on main;
+ * is picked up by the board's timed re-read only while no Home space is linked;
  * otherwise it shows on the board's next settings read, such as a reopen or a reload.
  */
 export function useOwnerSettingsPush(projectId: string, enabled: boolean): void {
