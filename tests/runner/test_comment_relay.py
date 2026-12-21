@@ -2222,6 +2222,54 @@ async def test_a_host_owning_chrome_asks_the_server_nothing_more_while_the_flags
 
 
 @pytest.mark.asyncio
+async def test_the_servers_chrome_browser_answer_reaches_the_mac_chrome_stamp_live(
+    tmp_path: Path,
+) -> None:
+    """With host Chrome's agent tools off, chrome_browser alone flips on the runner's messages."""
+    from omnigent.runner.chrome_browser_agent_routing import mac_chrome_eligible
+
+    class CountingClient(_SwitchableServerClient):
+        info_reads = 0
+
+        async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if url == "/v1/info":
+                self.info_reads += 1
+            return await super().get(url, **kwargs)
+
+    agent_id = "ag_mac_chrome_flip"
+    server_client = CountingClient(agent_id)
+    spec = _spec_without_terminals()
+    app = _switch_app(
+        tmp_path,
+        server_client,
+        {agent_id: spec},
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        # The initial connection reads the flags; chrome_browser is off.
+        await app.state.catch_up_scan()
+        assert await mac_chrome_eligible(server_client, spec) is False
+        reads = server_client.info_reads
+
+        async def server_says(message: dict[str, object]) -> bool:
+            sent = await client.post(
+                "/v1/sessions/conv_elsewhere/events", json={"type": "btw_dismiss", **message}
+            )
+            assert sent.status_code == 204, sent.text
+            return await mac_chrome_eligible(server_client, spec)
+
+        assert await server_says({"chrome_browser_agent_tools": False, "chrome_browser": True})
+        assert not await server_says(
+            {"chrome_browser_agent_tools": False, "chrome_browser": False}
+        )
+        # An older server's message leaves the answer as it was.
+        assert not await server_says({"chrome_browser_agent_tools": False})
+        assert server_client.info_reads == reads
+
+
+@pytest.mark.asyncio
 async def test_a_reconnect_to_a_server_with_chrome_browser_off_stops_idle_tab_watches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

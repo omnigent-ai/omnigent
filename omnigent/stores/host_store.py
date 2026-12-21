@@ -1064,6 +1064,20 @@ class HostStore:
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
 
+    def get_hosts(self, host_ids: set[str]) -> dict[str, Host]:
+        """Fetch the requested non-deleted hosts in the current workspace."""
+        if not host_ids:
+            return {}
+        with self._session("load_hosts") as session:
+            rows = session.scalars(
+                select(SqlHost).where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id.in_(host_ids),
+                    SqlHost.deleted_at.is_(None),
+                )
+            )
+            return {row.host_id: _row_to_host(row) for row in rows}
+
     def get_host(self, host_id: str, *, include_deleted: bool = False) -> Host | None:
         """
         Fetch a single host by ID.

@@ -1,9 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { stubIOSKeyboard } from "@/test/iosKeyboard";
 import {
+  closeSpaceComposerDock,
   openSpaceComposerDock,
+  reopenSpaceComposerDock,
   resetSpaceComposerDock,
   useSpaceComposerDock,
 } from "@/lib/spaceComposerDock";
@@ -13,12 +16,24 @@ import {
   MobileHeaderControlsProvider,
   useSessionControlSlotOffered,
 } from "@/shell/MobileHeaderControlsSlot";
-import { SpaceComposerPopover, SpaceDraftBadge } from "./SpaceComposerPopover";
+import {
+  HostedSpaceComposerPopover,
+  SpaceComposerPopover,
+  SpaceDraftBadge,
+} from "./SpaceComposerPopover";
 
-const entry = vi.hoisted(() => ({ failedUploads: [] as unknown[] }));
+const entry = vi.hoisted(() => ({
+  failedUploads: [] as unknown[],
+  failedSendDraft: null as unknown,
+  restoredSendDraft: null as unknown,
+}));
 const device = vi.hoisted(() => ({ mobile: false }));
 vi.mock("@/hooks/useConversationEntryState", () => ({
-  useConversationEntryState: () => ({ failedUploads: entry.failedUploads }),
+  useConversationEntryState: () => ({
+    failedUploads: entry.failedUploads,
+    failedSendDraft: entry.failedSendDraft,
+    restoredSendDraft: entry.restoredSendDraft,
+  }),
 }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
 
@@ -41,6 +56,8 @@ function fillScreen() {
 
 beforeEach(() => {
   entry.failedUploads = [];
+  entry.failedSendDraft = null;
+  entry.restoredSendDraft = null;
   device.mobile = false;
 });
 
@@ -319,6 +336,119 @@ describe("the session's composer over a full screen space", () => {
   });
 });
 
+describe("moving the composer over the space", () => {
+  // jsdom lays nothing out: the space is 1000 × 700 and the popover 576 × 200.
+  let AREA = { width: 1000, height: 700 };
+  const SIZE = { width: 576, height: 200 };
+  // The popover re-measures on its observers; a test resizes the space through them.
+  let resized: () => void = () => {};
+  beforeEach(() => {
+    AREA = { width: 1000, height: 700 };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resized = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => AREA.width);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => AREA.height);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "space-composer-popover" ? SIZE.width : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.dataset.testid === "space-composer-popover" ? SIZE.height : 0;
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const popover = () => screen.getByTestId("space-composer-popover");
+  const at = () => ({ left: popover().style.left, top: popover().style.top });
+  const handle = () => screen.getByTestId("space-composer-drag-handle");
+  const dragFrom = (element: Element, by: { x: number; y: number }) => {
+    fireEvent.pointerDown(element, { pointerId: 1, button: 0, clientX: 300, clientY: 300 });
+    fireEvent.pointerMove(handle(), {
+      pointerId: 1,
+      clientX: 300 + by.x,
+      clientY: 300 + by.y,
+    });
+    fireEvent.pointerUp(handle(), { pointerId: 1, clientX: 300 + by.x, clientY: 300 + by.y });
+  };
+  function openByReply() {
+    fillScreen();
+    renderPopover();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    // By the selection: centered under it, kept inside the space.
+    expect(at()).toEqual({ left: "8px", top: "86px" });
+  }
+
+  it("moves by its top row, staying inside the space", () => {
+    openByReply();
+    dragFrom(handle(), { x: 120, y: 200 });
+    expect(at()).toEqual({ left: "128px", top: "286px" });
+    // Past the space's edges it stops at the margin.
+    dragFrom(handle(), { x: 5000, y: 5000 });
+    expect(at()).toEqual({
+      left: `${AREA.width - SIZE.width - 8}px`,
+      top: `${AREA.height - SIZE.height - 8}px`,
+    });
+    // The space shrinks: the moved popover is kept inside it still.
+    AREA = { width: 800, height: 500 };
+    act(() => resized());
+    expect(at()).toEqual({ left: "216px", top: "292px" });
+  });
+
+  it("moves from anywhere on its top row, but not from the row's own button", () => {
+    openByReply();
+    // The row's empty middle, between the keyboard Move control and Exit.
+    dragFrom(handle().querySelector(":scope > span")!, { x: 40, y: 40 });
+    expect(at()).toEqual({ left: "48px", top: "126px" });
+    dragFrom(screen.getByRole("button", { name: "Exit full screen, keeping the draft" }), {
+      x: 200,
+      y: 200,
+    });
+    expect(at()).toEqual({ left: "48px", top: "126px" });
+  });
+
+  it("moves with the grip's arrow keys, and goes back by the selection on a double-click", () => {
+    openByReply();
+    const grip = screen.getByRole("button", { name: "Move the reply box" });
+    fireEvent.keyDown(grip, { key: "ArrowRight" });
+    fireEvent.keyDown(grip, { key: "ArrowDown", shiftKey: true });
+    expect(at()).toEqual({ left: "24px", top: "150px" });
+    fireEvent.doubleClick(handle());
+    expect(at()).toEqual({ left: "8px", top: "86px" });
+    expect(useSpaceComposerDock.getState().moved).toBeNull();
+  });
+
+  it("keeps where it was moved when reopened, and a new Reply opens it by its selection", () => {
+    openByReply();
+    dragFrom(handle(), { x: 100, y: 100 });
+    act(() => closeSpaceComposerDock());
+    act(() => reopenSpaceComposerDock(sessionId, "g1"));
+    expect(at()).toEqual({ left: "108px", top: "186px" });
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(at()).toEqual({ left: "8px", top: "86px" });
+  });
+
+  it("doesn't move on a phone, where it is a sheet", () => {
+    device.mobile = true;
+    fillScreen();
+    renderPopover();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.queryByRole("button", { name: "Move the reply box" })).toBeNull();
+    dragFrom(handle(), { x: 100, y: 100 });
+    expect(useSpaceComposerDock.getState().moved).toBeNull();
+  });
+});
+
 describe("the draft badge on the Open session button", () => {
   it("shows Couldn't send once a send from the closed popover parks its upload, with an empty draft", () => {
     fillScreen();
@@ -385,5 +515,202 @@ describe("the draft badge on the Open session button", () => {
       open: true,
       anchor,
     });
+  });
+});
+
+describe("a session's composer over a space shown outside any session", () => {
+  const sent = vi.fn();
+  // Each send it makes is s1, s2, ... in turn.
+  let submissions = 0;
+  beforeEach(() => {
+    submissions = 0;
+  });
+  function HeldComposer({
+    sessionId: held,
+    onSent,
+    onSubmission,
+  }: {
+    sessionId: string;
+    onSent: () => void;
+    onSubmission: (stableId: string) => void;
+  }) {
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          sent(held);
+          onSubmission(`s${(submissions += 1)}`);
+          onSent();
+        }}
+      >
+        Send to {held}
+      </button>
+    );
+  }
+  function renderHosted() {
+    const area = createRef<HTMLDivElement>();
+    return render(
+      <div ref={area}>
+        <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={HeldComposer} />
+      </div>,
+    );
+  }
+
+  it("opens by Reply with the space session's composer in it, not the session page's", () => {
+    renderHosted();
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+    // Another space's dock shows nothing here.
+    act(() => openSpaceComposerDock(sessionId, "g2", anchor));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.getByRole("dialog", { name: "Reply" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+    // The session page's composer isn't asked to render here, and there's no full screen to leave.
+    expect(useSpaceComposerDock.getState().element).toBeNull();
+    expect(screen.queryByRole("button", { name: /Exit full screen/ })).toBeNull();
+  });
+
+  it("closes once its composer sends, and from its close button", () => {
+    renderHosted();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    expect(sent).toHaveBeenCalledWith(sessionId);
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  });
+
+  it("opens again when a send it closed for can't upload, offering the session's Retry", () => {
+    const area = createRef<HTMLDivElement>();
+    const hosted = () => (
+      <MemoryRouter>
+        <div ref={area}>
+          <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={HeldComposer} />
+        </div>
+      </MemoryRouter>
+    );
+    const view = render(hosted());
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    // The upload fails after the popover closed: the message is parked in the session.
+    entry.failedUploads = [{ tempId: "upload", stableId: "s1" }];
+    view.rerender(hosted());
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t send a message");
+    expect(screen.getByRole("link", { name: "Open session to retry" })).toHaveAttribute(
+      "href",
+      `/c/${sessionId}`,
+    );
+    expect(screen.queryByRole("button", { name: "Leave full screen to retry" })).toBeNull();
+  });
+
+  it("opens again when a text send it closed for fails, saying the draft is back once it is", () => {
+    const area = createRef<HTMLDivElement>();
+    const hosted = (active = true) => (
+      <div ref={area}>
+        <HostedSpaceComposerPopover
+          spaceId="g1"
+          areaRef={area}
+          Composer={HeldComposer}
+          active={active}
+        />
+      </div>
+    );
+    const view = render(hosted());
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    // The send's request fails: the session keeps its text for the composer to restore.
+    const failed = { conversationId: sessionId, text: "Ship it", files: [], stableId: "s1" };
+    entry.failedSendDraft = failed;
+    view.rerender(hosted());
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    // The composer puts the text back.
+    entry.failedSendDraft = null;
+    entry.restoredSendDraft = { ...failed, delivered: false };
+    view.rerender(hosted());
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t send the message; it’s back in the draft.",
+    );
+
+    // Closed again, the notice goes with it.
+    fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // A failure the composer couldn't put back, as the viewer had typed since, says only that.
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    entry.failedSendDraft = { ...failed, stableId: "s2" };
+    view.rerender(hosted());
+    entry.failedSendDraft = null;
+    view.rerender(hosted());
+    expect(screen.getByRole("alert")).toHaveTextContent(/^Couldn’t send the message\.$/);
+  });
+
+  it("closes while its page hides the space, and shows a failure from then once the space is back", () => {
+    const area = createRef<HTMLDivElement>();
+    const hosted = (active: boolean) => (
+      <div ref={area}>
+        <HostedSpaceComposerPopover
+          spaceId="g1"
+          areaRef={area}
+          Composer={HeldComposer}
+          active={active}
+        />
+      </div>
+    );
+    const view = render(hosted(true));
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+
+    view.rerender(hosted(false));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+    expect(useSpaceComposerDock.getState().open).toBe(false);
+    // The send fails while the space is hidden: nothing opens over the hidden page.
+    const failed = { conversationId: sessionId, text: "Ship it", files: [], stableId: "s1" };
+    entry.failedSendDraft = failed;
+    view.rerender(hosted(false));
+    expect(useSpaceComposerDock.getState().open).toBe(false);
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+    // The session's chat panel, still showing, puts the text back into the shared draft.
+    entry.failedSendDraft = null;
+    entry.restoredSendDraft = { ...failed, delivered: false };
+    view.rerender(hosted(false));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    view.rerender(hosted(true));
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t send the message; it’s back in the draft.",
+    );
+  });
+
+  it("leaves an Escape that cancels IME composition to the input method", () => {
+    renderHosted();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    const control = screen.getByRole("button", { name: `Send to ${sessionId}` });
+    fireEvent.keyDown(control, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(control, { key: "Escape", keyCode: 229 });
+    // Composing, as the input method reports it to the popover.
+    fireEvent.compositionStart(control);
+    fireEvent.keyDown(control, { key: "Escape" });
+    expect(screen.getByTestId("space-composer-popover")).toBeInTheDocument();
+    fireEvent.compositionEnd(control);
+    fireEvent.keyDown(control, { key: "Escape" });
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  });
+
+  it("closes when the page showing the space goes", async () => {
+    const view = renderHosted();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    view.unmount();
+    await waitFor(() => expect(useSpaceComposerDock.getState().open).toBe(false));
   });
 });
