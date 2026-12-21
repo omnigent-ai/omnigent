@@ -18,6 +18,7 @@ tickets of removed stages.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -181,6 +182,17 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     """
     settings = config.get(FACTORY_CONFIG_KEY)
     return open_factory_settings(settings) if isinstance(settings, dict) else {}
+
+
+def settings_digest(config: Mapping[str, Any]) -> str:
+    """A digest of a project's stored Factory settings, without opening the seal.
+
+    It hashes the stored block as written, so it changes exactly when a settings write
+    does, and a reader of the project row needs no key call to compare it.
+    """
+    stored = config.get(FACTORY_CONFIG_KEY)
+    encoded = json.dumps(stored, sort_keys=True, default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def factory_enabled(config: Mapping[str, Any]) -> bool:
@@ -461,9 +473,15 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(
-        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+        self,
+        storage_location: str,
+        *,
+        session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        on_committed: Callable[[str], None] | None = None,
     ) -> None:
         self._session_ids = session_ids
+        # Called with the project id after a settings write commits.
+        self._on_committed = on_committed
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
         )
@@ -694,7 +712,10 @@ class SqlAlchemyFactorySettingsStore:
             flush_envelope_rows(session)
             return project_entity(row)
 
-        return run_write_transaction(self._session, "update_factory_settings", write)
+        project = run_write_transaction(self._session, "update_factory_settings", write)
+        if project is not None and self._on_committed is not None:
+            self._on_committed(project_id)
+        return project
 
     def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
         """Disable an owned project even when partial deletion already removed its Lead."""

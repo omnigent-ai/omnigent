@@ -6,6 +6,10 @@ replicas, using bounded primary-key reads without loading activity or ticket tex
 A deployment that pushes other replicas' writes as activity hints turns that rescan
 off. One sweep per process then rereads every open socket's watched tickets about
 once a minute, batched by project, as a safety net for a lost hint.
+
+A per-project socket may also opt in to project change frames with ``changes`` on its
+watch message. ``settings_changed`` goes only to the project's owner; ``tickets_changed``
+to any reader. A process-wide scanner finds settings writes made on other servers.
 """
 
 from __future__ import annotations
@@ -35,7 +39,13 @@ from omnigent.factory.access import (
     project_access,
 )
 from omnigent.factory.board_scan import seconds_or_off
-from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint, factory_background_context
+from omnigent.factory.project_settings import settings_digest
+from omnigent.factory.runtime import (
+    FactoryRuntime,
+    SettingsHint,
+    TicketActivityHint,
+    factory_background_context,
+)
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
@@ -49,6 +59,12 @@ SWEEP_INTERVAL_S = 60.0
 SWEEP_PROJECTS_PER_PASS = 100
 SWEEP_SOCKETS_PER_PASS = 1000
 SWEEP_USERS_PER_PASS = 500
+# The shortest gap between two project change frames of one kind on one socket.
+PROJECT_CHANGE_GAP_S = 1.0
+CHANGE_SETTINGS = "settings"
+CHANGE_TICKETS = "tickets"
+CHANGE_KINDS = frozenset((CHANGE_SETTINGS, CHANGE_TICKETS))
+CHANGE_FRAME_TYPES = {CHANGE_SETTINGS: "settings_changed", CHANGE_TICKETS: "tickets_changed"}
 _logger = logging.getLogger(__name__)
 
 
@@ -103,6 +119,11 @@ class SocketTickets:
         # The watch generation whose unknown owners this socket last asked a read for.
         self._owner_read_generation = -1
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
+        self._unsubscribe_settings = runtime.on_settings_changed(self._settings_hinted)
+        # Opted-in project changes, and those pending or last sent per kind.
+        self._changes: frozenset[str] = frozenset()
+        self._pending_changes: set[str] = set()
+        self._last_change_sent: dict[str, float] = {}
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -114,6 +135,8 @@ class SocketTickets:
     def _changed(self, hint: TicketActivityHint) -> None:
         if self._closed:
             return
+        if self._project_id == hint.project_id and CHANGE_TICKETS in self._changes:
+            self.mark_change(CHANGE_TICKETS)
         if any(
             project_id == hint.project_id
             and (hint.ticket_ids is None or ticket_id in hint.ticket_ids)
@@ -121,6 +144,62 @@ class SocketTickets:
         ):
             self._read_needed = True
             self._wake.set()
+
+    def _settings_hinted(self, hint: SettingsHint) -> None:
+        if hint.workspace_id == self._workspace:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(
+                    self._settings_changed, hint, context=factory_background_context()
+                )
+
+    def _settings_changed(self, hint: SettingsHint) -> None:
+        if not self._closed and self._project_id == hint.project_id:
+            if CHANGE_SETTINGS in self._changes:
+                self.mark_change(CHANGE_SETTINGS)
+
+    def mark_change(self, kind: str) -> None:
+        self._pending_changes.add(kind)
+        self._wake.set()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    def set_changes(self, kinds: Any) -> None:
+        """Replace this socket's opted-in project change kinds; only on a per-project socket."""
+        if not isinstance(kinds, list) or self._project_id is None:
+            self._changes = frozenset()
+        else:
+            self._changes = frozenset(kind for kind in kinds if kind in CHANGE_KINDS)
+        self._pending_changes &= self._changes
+
+    def scan_key(self) -> tuple[int, str] | None:
+        """The (workspace, project) whose settings the process scanner reads for this socket."""
+        if self._project_id is None or CHANGE_SETTINGS not in self._changes or self._closed:
+            return None
+        return (self._workspace, self._project_id)
+
+    def take_project_changes(self, now: float) -> tuple[list[str], float | None]:
+        """The change kinds to send now, and the wait before a pending one may go.
+
+        A kind sent less than ``PROJECT_CHANGE_GAP_S`` ago waits, so a burst of writes
+        yields at most one frame per gap.
+        """
+        ready: list[str] = []
+        wait: float | None = None
+        for kind in sorted(self._pending_changes):
+            last = self._last_change_sent.get(kind)
+            if last is None or now - last >= PROJECT_CHANGE_GAP_S:
+                ready.append(kind)
+            else:
+                remaining = PROJECT_CHANGE_GAP_S - (now - last)
+                wait = remaining if wait is None else min(wait, remaining)
+        for kind in ready:
+            self._pending_changes.discard(kind)
+            self._last_change_sent[kind] = now
+        if wait is not None:
+            self._loop.call_later(wait, self._wake.set)
+        return ready, wait
 
     def offer(
         self,
@@ -348,6 +427,7 @@ class SocketTickets:
     def close(self) -> None:
         self._closed = True
         self._unsubscribe()
+        self._unsubscribe_settings()
 
     def attach(self, sweep: TicketSweep | None) -> None:
         self._sweep = sweep
@@ -673,6 +753,139 @@ async def _sweep_eligible(tickets: SocketTickets) -> bool:
     return False
 
 
+def _read_settings_state(
+    runtime: FactoryRuntime, project_id: str, reader: SocketTickets
+) -> tuple[str | None, str] | None:
+    """The project's owner and settings digest, or ``None`` when Factory is off for it.
+
+    Runs on a worker thread in the reader's request context, with the same project read
+    as the socket's own access check.
+    """
+    try:
+        project, _is_active = reader.in_context(gated_project, runtime, project_id)
+    except OmnigentError as error:
+        if error.code != ErrorCode.NOT_FOUND:
+            raise
+        return None
+    return project.user_id, settings_digest(project.config)
+
+
+def _change_allowed(
+    runtime: FactoryRuntime, project_id: str, user_id: str | None, kind: str
+) -> bool:
+    """Whether *user_id* may receive a *kind* change frame for *project_id* right now.
+
+    Settings go only to the owner, rechecked here so a transfer or revocation stops them.
+    Ticket changes need read access. A denial or a missing project is no frame.
+    """
+    try:
+        project_access(runtime, project_id, user_id, owner_only=kind == CHANGE_SETTINGS)
+    except OmnigentError:
+        return False
+    except Exception:
+        _logger.warning("Project change access check failed", exc_info=True)
+        return False
+    return True
+
+
+class ProjectChangeScanner:
+    """One process's reader of settings for the project sockets that opted in to them.
+
+    A settings write on another server changes the stored settings digest, which this
+    scanner compares once per project per tick, shared by all the project's sockets.
+    The first read of a project only sets its baseline. It runs only while such a socket
+    is open, and stops with the last one.
+    """
+
+    def __init__(self, state: Any) -> None:
+        self._state = state
+        self._members: dict[tuple[int, str], dict[SocketTickets, None]] = {}
+        self._key_of: dict[SocketTickets, tuple[int, str]] = {}
+        self._digests: dict[tuple[int, str], str] = {}
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def update(self, tickets: SocketTickets) -> None:
+        """Join, move or leave *tickets* after its opt-in changed; on the loop only."""
+        wanted = tickets.scan_key()
+        current = self._key_of.get(tickets)
+        if wanted == current:
+            return
+        if current is not None:
+            del self._key_of[tickets]
+            members = self._members[current]
+            members.pop(tickets, None)
+            if not members:
+                del self._members[current]
+                self._digests.pop(current, None)
+        if wanted is not None:
+            self._key_of[tickets] = wanted
+            self._members.setdefault(wanted, {})[tickets] = None
+        if not self._members:
+            if self._task is not None:
+                self._task.cancel()
+                self._task = None
+        elif not self.running:
+            self._task = asyncio.create_task(
+                self._run(), name="factory-project-change-scanner", context=contextvars.Context()
+            )
+
+    def leave(self, tickets: SocketTickets) -> None:
+        if tickets in self._key_of:
+            self.update(tickets)
+
+    async def _run(self) -> None:
+        while self._members:
+            seconds = await _rescan_seconds(self._state)
+            # A deployment with its rescan off still gets the slower sweep cadence here.
+            await asyncio.sleep(RESCAN_INTERVAL_S if seconds is None else seconds)
+            if not self._members:
+                break
+            try:
+                await self.scan()
+            except Exception:
+                _logger.warning("Project change scan failed; retrying next tick", exc_info=True)
+
+    async def scan(self) -> None:
+        runtime = getattr(self._state, "factory", None)
+        if runtime is None or not await asyncio.to_thread(runtime.may_be_enabled):
+            return
+        for key in list(self._members)[:SWEEP_PROJECTS_PER_PASS]:
+            members = list(self._members.get(key, ()))
+            if not members:
+                continue
+            _workspace, project_id = key
+            try:
+                state = await asyncio.to_thread(
+                    _read_settings_state, runtime, project_id, members[0]
+                )
+            except Exception:
+                _logger.warning("Project settings scan read failed", exc_info=True)
+                continue
+            if state is None:
+                # Factory is off for the project: its next readable state is a new baseline.
+                self._digests.pop(key, None)
+                continue
+            owner, digest = state
+            previous, self._digests[key] = self._digests.get(key), digest
+            if previous is None or previous == digest:
+                continue
+            for member in members:
+                if member.user_id == owner:
+                    member.mark_change(CHANGE_SETTINGS)
+
+
+def _project_change_scanner_for(state: Any) -> ProjectChangeScanner:
+    scanner = getattr(state, "factory_project_change_scanner", None)
+    if scanner is None:
+        scanner = ProjectChangeScanner(state)
+        state.factory_project_change_scanner = scanner
+    return scanner
+
+
 def _sweep_for(state: Any) -> TicketSweep:
     sweep = getattr(state, "factory_updates_sweep", None)
     if sweep is None:
@@ -739,6 +952,9 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
                 async with emit_lock:
+                    if "changes" in message:
+                        tickets.set_changes(message["changes"])
+                        scanner.update(tickets)
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
                     await send({"type": "snapshot", "items": []})
                     if tickets.watch(message):
@@ -746,6 +962,17 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 await rejoin()
 
         sweep = _sweep_for(websocket.app.state)
+        scanner = _project_change_scanner_for(websocket.app.state)
+
+        async def send_project_changes() -> None:
+            kinds, _wait = tickets.take_project_changes(time.monotonic())
+            for kind in kinds:
+                project_id = tickets.project_id
+                if project_id is None or not await asyncio.to_thread(
+                    tickets.in_context, _change_allowed, runtime, project_id, user_id, kind
+                ):
+                    continue
+                await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id})
 
         async def rejoin() -> None:
             # A read may have just observed an owner: with the rescan off, join now rather
@@ -806,6 +1033,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 async with emit_lock:
                     # A hint rereads; a sweep's handover is sent without another read.
                     await emit(read=tickets.take_read_needed())
+                    await send_project_changes()
                 await rejoin()
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
@@ -829,6 +1057,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     _logger.warning("Factory updates task failed", exc_info=error)
         finally:
             sweep.leave(tickets)
+            scanner.leave(tickets)
             tickets.close()
             for task in tasks:
                 task.cancel()
