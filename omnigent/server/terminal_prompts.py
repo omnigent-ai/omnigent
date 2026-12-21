@@ -197,6 +197,8 @@ class TerminalPromptTracker:
 
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         """
+        from omnigent.server.routes._sessions.helpers import _ancestor_elicitation_mirror_lock
+
         key = (current_workspace_id(), session_id)
         with self._lock:
             current = self._prompts.pop(key, None)
@@ -205,7 +207,11 @@ class TerminalPromptTracker:
             if current.timer is not None:
                 current.timer.cancel()
             if current.published:
-                pending_elicitations.evict(session_id, current.elicitation_id)
+                # A mirror looks the prompt up and copies it to ancestors under this lock, so
+                # it either lands before the eviction, which removes it, or finds nothing.
+                # Lock order: the tracker's, then the mirror's; a mirror never takes the tracker's.
+                with _ancestor_elicitation_mirror_lock:
+                    pending_elicitations.evict(session_id, current.elicitation_id)
 
     def _schedule(self, key: tuple[int, str], prompt: _Prompt) -> None:
         # Off the event loop, a thread timer has no request context: run it in this one.

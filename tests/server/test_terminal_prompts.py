@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
+import threading
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -10,6 +13,7 @@ import pytest
 from omnigent.db.db_models import workspace_scope
 from omnigent.harnesses.opencode_native.forwarder import provider_retry_label
 from omnigent.runtime import pending_elicitations
+from omnigent.server.routes._sessions import helpers
 from omnigent.server.routes._sessions.common import _HOOK_ELICITATION_ID_RE
 from omnigent.server.routes.sessions import _publish_status
 from omnigent.server.terminal_prompts import (
@@ -169,6 +173,57 @@ def test_a_replica_that_loses_the_session_neither_publishes_nor_keeps_its_prompt
     assert _prompts("conv_parent") == []
     assert writes == []
     assert sorted(heard) == sorted([_SID, "conv_parent"])
+
+
+def test_a_mirror_in_flight_when_the_session_is_lost_leaves_nothing_in_the_parent(
+    timers: _Timers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _publish_status(_SID, "running", blocked_on=_PROMPT)
+    timers.fire_all()
+    [shown] = pending_elicitations.snapshot_for(_SID)
+    conversations = {
+        _SID: SimpleNamespace(
+            parent_conversation_id="conv_parent", root_conversation_id="conv_parent"
+        ),
+        "conv_parent": SimpleNamespace(
+            parent_conversation_id=None, root_conversation_id="conv_parent"
+        ),
+    }
+    store = SimpleNamespace(get_conversation=conversations.get)
+    looked_up = threading.Event()
+    resume = threading.Event()
+    targeted = helpers._targeted_elicitation_event
+
+    def pause_after_lookup(event: dict[str, Any], *, target_session_id: str) -> dict[str, Any]:
+        # The mirror has read the child's prompt and is about to copy it into the parent.
+        looked_up.set()
+        resume.wait(timeout=5)
+        return targeted(event, target_session_id=target_session_id)
+
+    monkeypatch.setattr(helpers, "_targeted_elicitation_event", pause_after_lookup)
+    mirror = threading.Thread(
+        target=context_run(helpers._publish_elicitation_request_to_ancestors),
+        args=(store, _SID, shown),
+    )
+    mirror.start()
+    assert looked_up.wait(timeout=5)
+    handoff = threading.Thread(target=context_run(terminal_prompts.relinquish), args=(_SID,))
+    handoff.start()
+    # Without a shared fence the eviction finishes here, before the mirror resumes.
+    handoff.join(timeout=0.5)
+    resume.set()
+    mirror.join(timeout=5)
+    handoff.join(timeout=5)
+    assert not mirror.is_alive() and not handoff.is_alive()
+
+    assert _prompts(_SID) == []
+    assert _prompts("conv_parent") == []
+
+
+def context_run(fn: Callable[..., None]) -> Callable[..., None]:
+    """Run *fn* on another thread in this test's context, as the live-state worker does."""
+    context = contextvars.copy_context()
+    return lambda *args: context.run(fn, *args)
 
 
 def test_a_hook_request_id_with_the_same_prefix_still_takes_a_verdict(timers: _Timers) -> None:
