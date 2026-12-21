@@ -2590,6 +2590,23 @@ def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(
     assert not isinstance(raised.value, AgyMessageNotSentError)
 
 
+def test_matching_draft_on_unframed_approval_menu_is_not_submitted(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A menu replacing a matching draft gets no Enter or Alt+M."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _IDLE
+    agy_pane.reactions = {"paste-buffer": "Run `echo ok`?\n> 1. Yes\n  2. No\n"}
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="1. Yes", timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
 def test_leftover_draft_starting_with_a_number_is_quoted_as_an_earlier_draft(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
 ) -> None:
