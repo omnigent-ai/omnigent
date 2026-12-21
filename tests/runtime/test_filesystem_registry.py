@@ -772,6 +772,45 @@ def test_git_list_changed_files_raises_on_nonzero_exit(tmp_path: Path, monkeypat
         reg.list_changed_files("any-conv", limit=100)
 
 
+def test_git_list_changed_files_reports_a_missing_checkout(tmp_path: Path) -> None:
+    """A ``--no-checkout`` clone must not list every committed file as deleted."""
+    source = tmp_path / "source"
+    source.mkdir()
+    _init_git_with_commit(source, "one.txt", "one")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", "--no-checkout", str(source), str(clone))
+    reg = GitFilesystemRegistry(watch_path=clone, git_root=clone)
+    with pytest.raises(GitStatusUnavailable, match="no checked-out files; check out a branch"):
+        reg.list_changed_files("any-conv", limit=100)
+    with pytest.raises(GitStatusUnavailable, match="no checked-out files; check out a branch"):
+        reg.get_changed_file("any-conv", "one.txt")
+
+    _git(clone, "checkout", "-q", "HEAD")
+    (clone / "one.txt").write_text("edited")
+    rows = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
+    assert rows == {"one.txt": "modified"}
+    assert reg.get_changed_file("any-conv", "one.txt")["status"] == "modified"
+
+
+def test_git_missing_checkout_with_an_unreadable_commit_reports_the_status_error(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _init_git_with_commit(source, "one.txt", "one")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", "--no-checkout", str(source), str(clone))
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=clone, capture_output=True, check=True, text=True
+    ).stdout.strip()
+    commit_object = clone / ".git" / "objects" / commit[:2] / commit[2:]
+    commit_object.chmod(0o644)
+    commit_object.unlink()
+    reg = GitFilesystemRegistry(watch_path=clone, git_root=clone)
+    with pytest.raises(GitStatusUnavailable, match="exited 128"):
+        reg.list_changed_files("any-conv", limit=100)
+
+
 def test_git_get_changed_file_raises_on_timeout(tmp_path: Path, monkeypatch) -> None:
     """A ``git status`` timeout in the single-file lookup must raise, not return ``None``.
 
@@ -1334,9 +1373,11 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
 
     seen: dict[str, float | None] = {}
 
-    def _capture(*_args, **kwargs):
+    def _capture(argv, **kwargs):
         seen["timeout"] = kwargs.get("timeout")
-        return subprocess.CompletedProcess(args="git", returncode=0, stdout=b"", stderr=b"")
+        # A new repository has no commit for ``git show`` to read.
+        returncode = 128 if "show" in argv else 0
+        return subprocess.CompletedProcess(argv, returncode, stdout=b"", stderr=b"")
 
     monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _capture)
 
@@ -2108,20 +2149,32 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
         "orphaned_worktree",
         pytest.param("unreadable", marks=pytest.mark.posix_only),
         pytest.param("fifo_link", marks=pytest.mark.posix_only),
+        "no_checkout_clone",
+        "no_checkout_worktree",
     ],
 )
-def test_multi_repo_entries_git_cannot_read_are_plain_folders(
+def test_multi_repo_entries_without_a_readable_checkout_are_plain_folders(
     tmp_path: Path, entry_kind: str
 ) -> None:
-    """A sibling git cannot read as a repository must not fail every repository's listing."""
+    """A sibling git can't read, or one with no checkout, must not fail or flood the listing."""
     if entry_kind == "unreadable" and os.geteuid() == 0:
         pytest.skip("root enters every directory")
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_git_with_commit(repo, "file.txt", "original")
     (repo / "file.txt").write_text("changed")
+    expected = {"repo/file.txt": "repo", "tooling/notes.txt": None}
     entry = tmp_path / "tooling"
-    if entry_kind == "stray_git_directory":
+    if entry_kind == "no_checkout_worktree":
+        _git(repo, "worktree", "add", "-q", "--no-checkout", "-b", "linked", str(entry))
+    elif entry_kind == "no_checkout_clone":
+        _git(tmp_path, "clone", "-q", "--no-checkout", str(repo), str(entry))
+        # A new repository has no index either, but has no commit to list as deleted.
+        (tmp_path / "fresh").mkdir()
+        _git(tmp_path / "fresh", "init", "-q")
+        (tmp_path / "fresh" / "new.txt").write_text("new")
+        expected["fresh/new.txt"] = "fresh"
+    elif entry_kind == "stray_git_directory":
         (entry / ".git").mkdir(parents=True)
     elif entry_kind == "orphaned_worktree":
         entry.mkdir()
@@ -2141,12 +2194,43 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
             r["path"]: r.get("repository_root")
             for r in reader.list_changed_files("session", limit=100)
         }
-        assert rows == {"repo/file.txt": "repo", "tooling/notes.txt": None}
+        assert rows == expected
         record = reader.get_changed_file("session", "repo/file.txt")
         assert record is not None and record["repository_root"] == "repo"
         assert reader.get_baseline("repo/file.txt") == "original"
+        if entry_kind.startswith("no_checkout"):
+            registry = MultiRepositoryFilesystemRegistry(tmp_path)
+            assert registry.needs_snapshot("tooling/file.txt")
+            # Routing notices a later checkout, which leaves a worktree's `.git` link as is.
+            _git(entry, "checkout", "-q", "HEAD")
+            assert not registry.needs_snapshot("tooling/file.txt")
     finally:
         entry.chmod(0o755)
+
+
+@pytest.mark.posix_only
+def test_multi_repo_checkout_is_decided_by_the_session_git_not_linked_refs(
+    tmp_path: Path,
+) -> None:
+    """A child's refs may link outside the session, so only the session's Git reads them."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("0 refs/heads/guess\n")
+    workspace = tmp_path / "workspace"
+    child = workspace / "child"
+    child.mkdir(parents=True)
+    _git(child, "init", "-q")
+    (child / ".git" / "HEAD").write_text("ref: refs/heads/guess\n")
+    (child / ".git" / "packed-refs").symlink_to(outside)
+    calls: list[list[str]] = []
+
+    def denied(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 128, b"", b"fatal: Permission denied\n")
+
+    reader = MultiRepositoryFilesystemRegistry(workspace).with_git_runner(denied)
+    with pytest.raises(GitStatusUnavailable, match="Repository 'child'"):
+        reader.list_changed_files("session", limit=100)
+    assert calls[0] == ["show", "--no-patch", "--format=", "HEAD", "--"]
 
 
 @pytest.mark.posix_only
