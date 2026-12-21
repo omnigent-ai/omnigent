@@ -257,6 +257,27 @@ async def test_failed_rewind_move_is_not_retried_every_poll(
 
 
 @pytest.mark.asyncio
+async def test_fork_that_never_received_the_terminal_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused transfer must not leave the new fork behind in the sidebar."""
+    new_prompt = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, reworded"},
+    }
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [new_prompt])
+    server = _Server(refuse_transfer=True)
+
+    assert await _rotate(server, bridge_dir, state, forwarder._ForwardDedupeState()) is None
+
+    assert ("DELETE", "/v1/sessions/conv_fork") in server.paths()
+    # The old session was never re-keyed or released.
+    assert ("PATCH", "/v1/sessions/conv_old") not in server.paths()
+
+
+@pytest.mark.asyncio
 async def test_no_rewind_without_a_cursor_or_a_new_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

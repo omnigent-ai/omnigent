@@ -4422,10 +4422,10 @@ async def _create_fork_replacement_session(
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
 
-    if up_to_response_id is not None:
-        # A truncated fork carries no bridge id of its own. Without the live
-        # terminal's, binding the runner would launch a second Claude beside it
-        # and the transfer below would be refused.
+    try:
+        # The fork may carry no bridge id of its own. Without the live terminal's,
+        # binding the runner would launch a second Claude beside it and the
+        # transfer below would be refused.
         label_resp = await wait_out_rate_limits(
             lambda: client.patch(
                 f"/v1/sessions/{url_component(new_session_id)}",
@@ -4434,22 +4434,25 @@ async def _create_fork_replacement_session(
         )
         label_resp.raise_for_status()
 
-    if isinstance(runner_id, str) and runner_id:
-        bind_resp = await client.patch(
-            f"/v1/sessions/{url_component(new_session_id)}",
-            json={"runner_id": runner_id},
-        )
-        bind_resp.raise_for_status()
+        if isinstance(runner_id, str) and runner_id:
+            bind_resp = await client.patch(
+                f"/v1/sessions/{url_component(new_session_id)}",
+                json={"runner_id": runner_id},
+            )
+            bind_resp.raise_for_status()
 
-    terminal_id = terminal_resource_id("claude", "main")
-    transfer_resp = await client.post(
-        (
-            f"/v1/sessions/{url_component(old_session_id)}"
-            f"/resources/terminals/{url_component(terminal_id)}/transfer"
-        ),
-        json={"target_session_id": new_session_id},
-    )
-    transfer_resp.raise_for_status()
+        terminal_id = terminal_resource_id("claude", "main")
+        transfer_resp = await client.post(
+            (
+                f"/v1/sessions/{url_component(old_session_id)}"
+                f"/resources/terminals/{url_component(terminal_id)}/transfer"
+            ),
+            json={"target_session_id": new_session_id},
+        )
+        transfer_resp.raise_for_status()
+    except BaseException:
+        await _discard_unplaced_fork(client, new_session_id)
+        raise
 
     write_active_session_id(bridge_dir, new_session_id)
     # Re-key the old session as /clear does, so resuming it never shares the
@@ -4476,6 +4479,32 @@ async def _create_fork_replacement_session(
             extra={"session_id": old_session_id},
         )
     return new_session_id
+
+
+async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> None:
+    """
+    Delete a fork whose terminal never moved to it, so it is not left in the sidebar.
+
+    Best effort and not retried: the rotation has already failed and is only
+    being reported.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The fork to remove, e.g. ``"conv_fork"``.
+    """
+    try:
+        resp = await wait_out_rate_limits(
+            lambda: client.delete(f"/v1/sessions/{url_component(session_id)}")
+        )
+        resp.raise_for_status()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.warning(
+            "Failed to remove the unplaced fork %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 async def _maybe_rotate_session_on_rewind(
