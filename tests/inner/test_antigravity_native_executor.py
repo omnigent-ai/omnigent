@@ -1436,18 +1436,23 @@ def test_interrupt_stops_a_steer_still_being_typed(
 
 
 @pytest.mark.parametrize("starts", [True, False], ids=["turn-appears", "bound-reached"])
+@pytest.mark.parametrize(
+    "input_at", [_STALE_INPUT_AT, _FRESH_INPUT_AT], ids=["old-input", "new-input"]
+)
 def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
     starts: bool,
+    input_at: str,
 ) -> None:
-    """An idle old snapshot is not mistaken for the delayed turn having stopped."""
+    """An idle snapshot does not prove a delayed turn has finished."""
     from omnigent.harnesses.antigravity_native import interrupt, rpc
 
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("IDLE")]
+    agy_status.entries = [_summary("IDLE", input_at)]
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
     calls: list[str] = []
     reads = 0
 

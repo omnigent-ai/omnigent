@@ -525,10 +525,10 @@ class AntigravityNativeExecutor(Executor):
                         if self._status_target is not None:
                             turn_interrupt.rpc_port = self._status_target[1]
                     idle_reads = idle_reads + 1 if started else 0
-                    if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE or (
-                        (turn_interrupt.running_observed or fresh_input)
-                        and turn_interrupt.requested.is_set()
-                    ):
+                    if turn_interrupt.requested.is_set():
+                        if turn_interrupt.running_observed:
+                            return None
+                    elif idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
                         return None
             if turn_interrupt.requested.is_set():
                 stopped = await self._stop_agy_turn(turn_interrupt)
