@@ -255,11 +255,10 @@ export function FactoryRulesOverview({
         </Section>
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Approvals</h3>
-        {work && approvals ? (
-          <Section title="Approval rules">
+        <Section title="Approvals">
+          {work && approvals ? (
             <FactoryApprovalRules
-              key={projectId}
+              key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
@@ -267,12 +266,13 @@ export function FactoryRulesOverview({
               limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
             />
-          </Section>
-        ) : (
-          <p className="text-muted-foreground">
-            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
-          </p>
-        )}
+          ) : (
+            <p className="text-muted-foreground">
+              Effective sign-off policy: Not available yet. Check the ticket for current
+              requirements.
+            </p>
+          )}
+        </Section>
       </div>
       <div hidden={selected !== "people"} className="space-y-4">
         <Section
