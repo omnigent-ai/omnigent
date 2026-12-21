@@ -1538,6 +1538,11 @@
       "ChromeBrowserCopySignInsRequest": {
         "description": "Optional body for copying sign-ins.",
         "properties": {
+          "all_sites": {
+            "default": false,
+            "title": "All Sites",
+            "type": "boolean"
+          },
           "domains": {
             "anyOf": [
               {
@@ -11871,7 +11876,7 @@
               }
             ],
             "default": null,
-            "description": "Optional active response id for terminal-backed integrations, e.g. `\"codex_turn_abc123\"`.",
+            "description": "Id of the turn the Stop targeted, when the server knew it, e.g. `\"resp_abc123\"` or `\"codex_turn_abc123\"`. Clients ignore the event for display when it names a different active turn.",
             "title": "Response Id"
           }
         },
@@ -16377,6 +16382,18 @@
             "description": "Fixed resource type, always `\"side_chat\"`.",
             "title": "Object",
             "type": "string"
+          },
+          "source_response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The parent response the side chat was forked from, e.g. `\"resp_abc123\"`; the parent's transcript links the side chat under it. `None` when the side chat was not started from a response.",
+            "title": "Source Response Id"
           },
           "title": {
             "anyOf": [

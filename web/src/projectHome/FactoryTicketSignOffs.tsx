@@ -110,7 +110,9 @@ export function FactoryTicketSignOffs({
                   {!row.applies
                     ? "No longer applies"
                     : row.required
-                      ? "Required to land"
+                      ? row.ask_at === "start"
+                        ? "Before starting"
+                        : "Before completing"
                       : "Informational"}
                   {commit ? (
                     <span className="break-all">

@@ -44,6 +44,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Show session cost and token usage in a sidebar beside chat.",
   },
   {
+    feature: "side_chat_anchors",
+    label: "Side chats from a response",
+    description:
+      "Start a side chat from a response, and link each response to the side chats forked from it. An older server may not support it.",
+  },
+  {
     feature: "project_kanban",
     label: "Project home",
     description:
@@ -74,6 +80,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     feature: "pull_requests_v2",
     label: "Pull Requests v2",
     description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
+  },
+  {
+    feature: "pull_request_metadata_sdk",
+    label: "Pull request metadata catalog",
+    description:
+      "Keep pull request list fields in one catalog in this browser. Off deletes the catalog. Nothing reads it yet.",
   },
   {
     feature: "comparison_patch_diffs",

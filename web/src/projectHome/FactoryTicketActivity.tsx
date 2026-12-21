@@ -56,6 +56,8 @@ interface ProgrammaticScroll {
   top: number;
 }
 
+const LEGACY_SEEK_PAGE_LIMIT = 30;
+
 function sameEntries(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>) {
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
 }
@@ -125,7 +127,9 @@ export function FactoryTicketActivity({
   /** A new request each time someone asks to be taken to the entry at *position*. */
   scrollRequest?: { position: number; count: number } | null;
 }) {
-  const query = useFactoryTicketActivity(projectId, ticketId);
+  const [search] = useSearchParams();
+  const target = parseEventPosition(search.get("event"));
+  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
@@ -133,8 +137,6 @@ export function FactoryTicketActivity({
     () => identityRoleMentions(identities.isError ? undefined : identities.data),
     [identities.data, identities.isError],
   );
-  const [search] = useSearchParams();
-  const target = parseEventPosition(search.get("event"));
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
@@ -200,13 +202,18 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
+  useMarkSeen(
+    projectId,
+    ticketId,
+    query.windowActive ? undefined : entries.at(-1)?.position,
+    viewerId,
+  );
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
     regionRef,
     recordAdjustment,
-    query.isFetchingNextPage,
+    query.isFetching,
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {
@@ -225,14 +232,21 @@ export function FactoryTicketActivity({
     (query.loadsOlder
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);
+  const seekLimitReached =
+    target !== null &&
+    !reached &&
+    !query.windowActive &&
+    (query.data?.pages.length ?? 0) >= LEGACY_SEEK_PAGE_LIMIT;
   const seeking =
+    !seekLimitReached &&
+    !query.windowActive &&
     target !== null &&
     !reached &&
     query.hasNextPage &&
     (lastPosition === undefined || target <= lastPosition);
   useEffect(() => {
     if (seeking && !query.isFetching && !query.isError) void fetchNextPage();
-  }, [seeking, query.isFetching, query.isError, fetchNextPage]);
+  }, [seeking, query.isFetching, query.isError, fetchNextPage, entries]);
   useEffect(() => {
     if (shownTarget === null) {
       lastScrolled.current = null;
@@ -262,7 +276,7 @@ export function FactoryTicketActivity({
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
       {query.isPending && <Spinner aria-label="Loading activity" />}
-      {query.isError && !query.isFetchNextPageError && (
+      {query.isLoadError && (
         <p role="alert" className="text-sm text-muted-foreground">
           Couldn’t load activity.{" "}
           <Button variant="link" size="sm" onClick={() => void query.refetch()}>
@@ -275,6 +289,18 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={loadEarlier}
           programmaticScroll={programmaticScroll}
+          automatic={!query.windowActive && !seekLimitReached}
+        />
+      )}
+      {!query.loadsOlder && query.oppositePage && (
+        <ActivityPageLoader
+          query={query.oppositePage}
+          loadMore={() => {
+            keepPlace();
+            return query.oppositePage!.fetchNextPage();
+          }}
+          programmaticScroll={programmaticScroll}
+          automatic={false}
         />
       )}
       {target !== null &&
@@ -283,7 +309,9 @@ export function FactoryTicketActivity({
         !query.isError &&
         !entries.some((entry) => entry.position === target) && (
           <p role="status" className="text-sm text-muted-foreground">
-            This activity item is unavailable.
+            {seekLimitReached && query.hasNextPage
+              ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
+              : "This activity item is unavailable."}
           </p>
         )}
       <ol
@@ -335,6 +363,15 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={query.fetchNextPage}
           programmaticScroll={programmaticScroll}
+          automatic={!query.windowActive && !seekLimitReached}
+        />
+      )}
+      {query.loadsOlder && query.oppositePage && (
+        <ActivityPageLoader
+          query={query.oppositePage}
+          loadMore={query.oppositePage.fetchNextPage}
+          programmaticScroll={programmaticScroll}
+          automatic={false}
         />
       )}
     </section>
@@ -373,7 +410,7 @@ function ActivityEntry({
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40 aria-[current=true]:ring-offset-4 aria-[current=true]:ring-offset-background"
+      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40"
       aria-current={current ? "true" : undefined}
     >
       <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">
@@ -469,11 +506,21 @@ function ActivityPageLoader({
   query,
   loadMore,
   programmaticScroll,
+  automatic = true,
 }: {
-  query: ReturnType<typeof useFactoryTicketActivity>;
+  query: Pick<
+    ReturnType<typeof useFactoryTicketActivity>,
+    | "loadsOlder"
+    | "hasNextPage"
+    | "isFetching"
+    | "isError"
+    | "isFetchNextPageError"
+    | "isFetchingNextPage"
+  >;
   /** Loads the next page; for earlier activity, keeping the reader's place. */
   loadMore: () => unknown;
   programmaticScroll: RefObject<ProgrammaticScroll | null>;
+  automatic?: boolean;
 }) {
   const which = query.loadsOlder ? "earlier" : "more";
   // The panel's own scroll box clips this edge, so it is the observer's root; the margin then
@@ -493,7 +540,7 @@ function ActivityPageLoader({
     budget,
     limit: 1,
     scopeKey: String(scrolls),
-    paused: query.isError,
+    paused: query.isError || !automatic,
     pauseAfterError: true,
   });
   const { hasNextPage } = query;
@@ -528,7 +575,7 @@ function ActivityPageLoader({
       {/* Keep the focused control mounted through loading, failure, and the final page. */}
       <button
         type="button"
-        className={`${failed ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+        className={`${failed ? "underline underline-offset-2 " : automatic ? "sr-only " : ""}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
         aria-disabled={!query.hasNextPage || query.isFetching}
         aria-busy={query.isFetching}
         onFocus={() => setControlFocused(true)}

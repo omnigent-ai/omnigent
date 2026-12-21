@@ -130,6 +130,24 @@ def test_fork_drops_import_provenance_labels(
     assert IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY not in fork.labels
 
 
+def test_a_label_write_requiring_its_conversation_writes_nothing_once_it_is_gone(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Labels have no foreign key, so the plain write leaves an orphan; the required one
+    refuses."""
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    gone = conversation_store.create_conversation()
+    asyncio.run(conversation_store.delete_conversation(gone.id))
+
+    with pytest.raises(ConversationNotFoundError):
+        conversation_store.set_labels(gone.id, {"k": "v"}, require_conversation=True)
+    assert conversation_store.get_labels(gone.id, ("k",)) == {}
+    live = conversation_store.create_conversation()
+    conversation_store.set_labels(live.id, {"k": "v"}, require_conversation=True)
+    assert conversation_store.get_labels(live.id, ("k",)) == {"k": "v"}
+
+
 @pytest.mark.parametrize("value", ["new", None])
 def test_replace_label_if_changes_only_the_expected_value(
     conversation_store: SqlAlchemyConversationStore, value: str | None

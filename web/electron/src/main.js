@@ -6843,7 +6843,7 @@ function registerIpc() {
     const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
     macChromeHost = createMacChromeHost({
       userDataPath: app.getPath("userData"),
-      showConsentDialog: macChromeConsentDialog(dialog),
+      showConsentDialog: macChromeConsentDialog(dialog, { app }),
       isServerSender: isPinnedOriginSender,
       log: macChromeLog,
     });
@@ -6865,6 +6865,7 @@ function registerIpc() {
       dialog,
       BrowserWindow,
       log: macChromeLog,
+      openExternal: (url) => shell.openExternal(url),
     });
   }
   registerBrowserIpc({
