@@ -3493,6 +3493,7 @@ async def _fork_with_native_source(
     db_uri: str,
     *,
     child_running: bool,
+    harness: str = "claude-native",
 ) -> tuple[str, str, Conversation, SqlAlchemyConversationStore]:
     """
     Fork a source that owns a native CLI session and one sub-agent child.
@@ -3500,11 +3501,19 @@ async def _fork_with_native_source(
     :param client: The test HTTP client.
     :param db_uri: Per-test SQLite database URI.
     :param child_running: Whether the child's turn is in flight at fork time.
+    :param harness: The source agent's native harness, e.g. ``"hermes-native"``.
     :returns: ``(source_id, fork_id, child, store)``.
     """
     from omnigent.server.routes import sessions as sessions_module
 
-    source = await _create_parent_session(client)
+    agent = await create_test_agent(
+        client,
+        name=f"fork-{harness}",
+        executor={"type": "omnigent", "config": {"harness": harness}},
+    )
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    source = created.json()
     conv_store = SqlAlchemyConversationStore(db_uri)
     conv_store.set_external_session_id(source["id"], "native-source-session")
     child = _seed_child(
@@ -3537,33 +3546,43 @@ async def _fork_with_native_source(
     return source["id"], fork.json()["id"], child, conv_store
 
 
-@pytest.mark.parametrize("child_running", [True, False])
+@pytest.mark.parametrize(
+    ("harness", "child_running", "drops_directive"),
+    [
+        ("claude-native", True, True),
+        ("codex-native", True, True),
+        ("claude-native", False, False),
+        ("hermes-native", True, False),
+    ],
+)
 async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_children(
     client: httpx.AsyncClient,
     db_uri: str,
+    harness: str,
     child_running: bool,
+    drops_directive: bool,
 ) -> None:
     """
-    A native fork that names running sub-agents rebuilds its transcript instead of cloning.
+    A Claude or Codex native fork that names running sub-agents rebuilds instead of cloning.
 
     Cloning the source's own CLI transcript would skip the hidden note, so
     the fork's agent would keep waiting on its copied inbox receipts. A fork
-    with nothing to note keeps the faithful clone.
+    with nothing to note keeps the faithful clone, and so does Hermes, which
+    carries fork history only by cloning and has no rebuild from items.
     """
     from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
 
     _source_id, fork_id, child, conv_store = await _fork_with_native_source(
-        client, db_uri, child_running=child_running
+        client, db_uri, child_running=child_running, harness=harness
     )
     fork = conv_store.get_conversation(fork_id)
     assert fork is not None
     items = (await client.get(f"/v1/sessions/{fork_id}/items")).json()["data"]
     notes = [item for item in items if item.get("is_meta") and child.id in json.dumps(item)]
-    if child_running:
-        assert len(notes) == 1
+    assert len(notes) == (1 if child_running else 0)
+    if drops_directive:
         assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels
     else:
-        assert notes == []
         assert fork.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY) == "native-source-session"
 
 
@@ -3669,8 +3688,9 @@ async def test_fork_running_child_check_reads_one_newest_page(
     parent = conv_store.create_conversation()
     children = [
         _seed_child(conv_store=conv_store, parent_id=parent.id, title=f"claude:worker-{index}")
-        for index in range(3)
+        for index in range(4)
     ]
+    conv_store.update_conversation(children[3].id, archived=True)
     calls: list[dict[str, Any]] = []
     real_list = conv_store.list_conversations
 
@@ -3679,7 +3699,7 @@ async def test_fork_running_child_check_reads_one_newest_page(
         return real_list(**kwargs)
 
     monkeypatch.setattr(conv_store, "list_conversations", counting_list)
-    monkeypatch.setattr(orchestration, "_FORK_RUNNING_CHILD_SCAN_LIMIT", 2)
+    monkeypatch.setattr(orchestration, "_FORK_RUNNING_CHILD_SCAN_LIMIT", 3)
     for child in children:
         sessions_module._session_status_cache[child.id] = "running"
     try:
@@ -3689,4 +3709,5 @@ async def test_fork_running_child_check_reads_one_newest_page(
             sessions_module._session_status_cache.pop(child.id, None)
 
     assert len(calls) == 1
+    assert calls[0]["include_archived"] is True
     assert [child.id for child in running] == [children[1].id, children[2].id]

@@ -1424,9 +1424,11 @@ the user. A same-family native fork (Claude Code, Codex) that writes this
 note drops its `omnigent.fork.source_external_session_id` directive, so
 the runner rebuilds the native transcript from the fork's items, note
 included, instead of cloning the source's own transcript. Such a fork
-keeps only what the item rebuild carries. At most 10 children are named,
+keeps only what the item rebuild carries. Other native harnesses, such as
+Hermes, carry history only by cloning, so they keep the directive and
+their agent sees the note only after a later rebuild. At most 10 children are named,
 each title folded to one printable line and capped at 80 characters.
-Only the source's newest 1000 children are checked, once before and once
+Only the source's newest 200 children are checked, once before and once
 after the copy, so a running child older than those isn't named. The
 notice is the last item so the fork does
 not look like an unanswered turn when it binds a runner. Only children

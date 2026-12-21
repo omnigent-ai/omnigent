@@ -3078,7 +3078,8 @@ async def _persist_model_change_note(
 
 #: Newest sub-agent children a fork checks for an in-flight turn: one page,
 #: so a parent with thousands of children costs one bounded read per check.
-_FORK_RUNNING_CHILD_SCAN_LIMIT = 1000
+#: Kept under the 500-key ``IN`` cap of the page's bulk label read.
+_FORK_RUNNING_CHILD_SCAN_LIMIT = 200
 
 
 def _running_child_conversations(
@@ -3098,16 +3099,20 @@ def _running_child_conversations(
     :returns: The ``running``/``waiting`` children among the newest page,
         oldest first.
     """
+    # Archived rows are skipped here, not in SQL, so the read stays on the
+    # parent index.
     page = conversation_store.list_conversations(
         limit=_FORK_RUNNING_CHILD_SCAN_LIMIT,
         kind="sub_agent",
         parent_conversation_id=session_id,
         order="desc",
+        include_archived=True,
     )
     return [
         child
         for child in reversed(page.data)
-        if _session_status_cache.get(child.id, child.live_status) in _MID_TURN_STATUSES
+        if not child.archived
+        and _session_status_cache.get(child.id, child.live_status) in _MID_TURN_STATUSES
     ]
 
 
@@ -3292,11 +3297,21 @@ def _fork_running_subagents_notice(source_id: str, children: list[Conversation])
     )
 
 
+#: Native harnesses whose fork launch rebuilds the CLI transcript from the
+#: fork's items when no clone directive is set. Hermes and others only carry
+#: history by cloning the source session, so they keep the directive.
+_NOTE_REBUILD_NATIVE_HARNESSES: frozenset[str] = frozenset(
+    {"claude-native", "native-claude", "codex-native", "native-codex"}
+)
+
+
 async def _persist_fork_running_subagents_note(
     fork_id: str,
     source_id: str,
     children: list[Conversation],
     conversation_store: ConversationStore,
+    *,
+    rebuild_native_transcript: bool,
 ) -> None:
     """
     Append the running-sub-agents notice to a freshly forked session.
@@ -3310,15 +3325,19 @@ async def _persist_fork_running_subagents_note(
     which would start a model turn as soon as the fork binds a runner.
 
     A same-family native fork would otherwise clone the source's own CLI
-    transcript, which lacks the note. Dropping that one-shot directive makes
-    the runner's carry-history path rebuild the transcript from the fork's
-    items, note included, as it already does for truncated and cross-family
-    forks.
+    transcript, which lacks the note. For a harness in
+    :data:`_NOTE_REBUILD_NATIVE_HARNESSES`, dropping that one-shot directive
+    makes the runner's carry-history path rebuild the transcript from the
+    fork's items, note included, as it already does for truncated and
+    cross-family forks. Other harnesses keep the clone and their history.
 
     :param fork_id: The fork's session id, e.g. ``"conv_fork123"``.
     :param source_id: The forked session's id, e.g. ``"conv_src456"``.
     :param children: The source's in-flight children; must be non-empty.
     :param conversation_store: Store used to append the items.
+    :param rebuild_native_transcript: Drop the fork's clone directive so its
+        native transcript is rebuilt from items; only for harnesses in
+        :data:`_NOTE_REBUILD_NATIVE_HARNESSES`.
     """
     response_id = generate_task_id()
     items = [
@@ -3347,9 +3366,10 @@ async def _persist_fork_running_subagents_note(
     # A failed delete must not cost the user the visible notice, so it's logged
     # and the append still runs.
     try:
-        await asyncio.to_thread(
-            conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
-        )
+        if rebuild_native_transcript:
+            await asyncio.to_thread(
+                conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+            )
     except Exception:
         logging.getLogger(__name__).warning(
             "failed to drop the native clone directive of fork %s; its agent may miss the note",
@@ -18234,6 +18254,7 @@ def _read_session_snapshot_inputs(
 
 __all__ = [
     "FORK_SOURCE_SUBAGENTS_RUNNING_CODE",
+    "_NOTE_REBUILD_NATIVE_HARNESSES",
     "_accumulate_session_usage",
     "_archive_stop",
     "_best_effort_stop",

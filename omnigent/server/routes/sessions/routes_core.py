@@ -204,6 +204,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
     SessionLiveness,
+    _agent_canonical_harness,
     _agent_carries_cursor_fork_history,
     _agent_carries_native_fork_history,
     _agent_forks_opencode_native_session,
@@ -266,6 +267,7 @@ from omnigent.server.routes._sessions.helpers import (
     tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _NOTE_REBUILD_NATIVE_HARNESSES,
     HOST_OFFLINE_HOLD_S,
     _best_effort_stop,
     _build_session_list_item,
@@ -7231,8 +7233,15 @@ def register_core_routes(
                     conversation_store,
                 )
                 if noted_children:
+                    fork_harness = continuation_harness or await asyncio.to_thread(
+                        _agent_canonical_harness, base_agent
+                    )
                     await _persist_fork_running_subagents_note(
-                        new_conv.id, source_id, noted_children, conversation_store
+                        new_conv.id,
+                        source_id,
+                        noted_children,
+                        conversation_store,
+                        rebuild_native_transcript=fork_harness in _NOTE_REBUILD_NATIVE_HARNESSES,
                     )
             except Exception:
                 _logger.warning(
