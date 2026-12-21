@@ -1750,20 +1750,30 @@ async def _reset_state(client: httpx.AsyncClient, session_id: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["registry", "http"])
-@pytest.mark.parametrize("fail_once", [False, True])
+@pytest.mark.parametrize(
+    ("fail_once", "opening_id"),
+    [(False, "a" * 32), (True, "a" * 32), (False, None)],
+    ids=["available", "retry-discovery", "no-headers"],
+)
 async def test_native_relay_discovers_session_mcp_tools_through_gateway(
     tmp_path: Path,
     transport: Literal["registry", "http"],
     fail_once: bool,
+    opening_id: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native relays recover discovery on turns and withdraw tools on agent changes."""
     requests: list[str] = []
+    tool_headers: list[dict[str, str]] = []
 
     class GatewayClient(_SwitchableServerClient):
         """Return per-service schemas for registry tools and session schemas otherwise."""
 
         async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
             """Simulate discovery success or a temporary gateway outage."""
+            if kwargs.get("json", {}).get("method") == "tools/call":
+                tool_headers.append(kwargs["headers"])
+                return self._Response({"result": {"content": []}})
             if kwargs.get("json", {}).get("method") != "tools/list":
                 return self._Response({})
             requests.append(url)
@@ -1820,6 +1830,16 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
     bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
     relay_file = bridge_dir / _TOOL_RELAY_FILE
+    original_frames = _ScriptedHarnessClient._StreamHandle.aiter_text
+
+    async def call_during_turn(handle: Any) -> AsyncIterator[str]:
+        async for frame in original_frames(handle):
+            yield frame
+            if json.loads(frame.removeprefix("data: "))["type"] == "response.created":
+                call = {"name": "github__get_me", "arguments": {}}
+                await asyncio.to_thread(bridge._handle_mcp_request, "tools/call", call, bridge_dir)
+
+    monkeypatch.setattr(_ScriptedHarnessClient._StreamHandle, "aiter_text", call_during_turn)
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://runner"
@@ -1845,11 +1865,18 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
                         "type": "message",
                         "role": "user",
                         "agent_id": "with-mcp",
+                        "persisted_item_id": opening_id,
                         "content": [{"type": "input_text", "text": "Try again"}],
                     },
                 )
                 assert response.status_code == 202, response.text
                 await asyncio.wait_for(turn_finished.wait(), timeout=5.0)
+                [headers] = tool_headers
+                assert headers.get("X-Omnigent-Turn-Id") == ("resp_1" if opening_id else None)
+                assert headers.get("X-Omnigent-Turn-Item-Id") == opening_id
+                assert headers.get("X-Omnigent-Session-Id") == (
+                    session_id if transport == "registry" else None
+                )
                 assert len(harness_client.posted_bodies) == 1
                 assert {"github__get_me", "list_comments"} <= _relay_tool_names(relay_file)
                 if transport == "http":
@@ -2192,6 +2219,54 @@ async def test_a_host_owning_chrome_asks_the_server_nothing_more_while_the_flags
                 await client.delete(f"/v1/sessions/{session_id}")
     finally:
         shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_the_servers_chrome_browser_answer_reaches_the_mac_chrome_stamp_live(
+    tmp_path: Path,
+) -> None:
+    """With host Chrome's agent tools off, chrome_browser alone flips on the runner's messages."""
+    from omnigent.runner.chrome_browser_agent_routing import mac_chrome_eligible
+
+    class CountingClient(_SwitchableServerClient):
+        info_reads = 0
+
+        async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if url == "/v1/info":
+                self.info_reads += 1
+            return await super().get(url, **kwargs)
+
+    agent_id = "ag_mac_chrome_flip"
+    server_client = CountingClient(agent_id)
+    spec = _spec_without_terminals()
+    app = _switch_app(
+        tmp_path,
+        server_client,
+        {agent_id: spec},
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        # The initial connection reads the flags; chrome_browser is off.
+        await app.state.catch_up_scan()
+        assert await mac_chrome_eligible(server_client, spec) is False
+        reads = server_client.info_reads
+
+        async def server_says(message: dict[str, object]) -> bool:
+            sent = await client.post(
+                "/v1/sessions/conv_elsewhere/events", json={"type": "btw_dismiss", **message}
+            )
+            assert sent.status_code == 204, sent.text
+            return await mac_chrome_eligible(server_client, spec)
+
+        assert await server_says({"chrome_browser_agent_tools": False, "chrome_browser": True})
+        assert not await server_says(
+            {"chrome_browser_agent_tools": False, "chrome_browser": False}
+        )
+        # An older server's message leaves the answer as it was.
+        assert not await server_says({"chrome_browser_agent_tools": False})
+        assert server_client.info_reads == reads
 
 
 @pytest.mark.asyncio

@@ -836,6 +836,7 @@ async def test_unbound_pending_entry_is_rejected_before_policy_or_dispatch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("execution", ["runner", "callback"])
 @pytest.mark.parametrize(
     ("retry_action", "reviewed_transform", "retry_transform", "changed_arguments", "approval"),
     [
@@ -859,13 +860,21 @@ async def test_retry_dispatches_policy_owned_arguments(
     retry_transform: dict[str, str] | None,
     changed_arguments: bool,
     approval: str,
+    execution: str,
 ) -> None:
     """Approval preserves the reviewed call; ALLOW uses the current policy result."""
+    from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
+
     eid = "elicit_reviewed_call"
     original_arguments = {"value": "original"}
     dispatched: list[dict[str, Any]] = []
     store, _conv, engine = approval_state
     evaluations: list[EvaluationContext] = []
+    execution_actors: list[dict[str, str] | None] = []
+    alice = "alice@example.test"
+    initial_actor = {"run_as": alice, LEVEL_CAP_ACTOR_KEY: "2"}
+    retry_actor = {"run_as": "bob@example.test", LEVEL_CAP_ACTOR_KEY: "1"}
+    approved_actor = {"run_as": alice, LEVEL_CAP_ACTOR_KEY: "1"}
 
     call_results = iter(
         [
@@ -900,6 +909,11 @@ async def test_retry_dispatches_policy_owned_arguments(
         dispatched.append(json.loads(request.content))
         return httpx.Response(200, json={"result": {"output": "ok"}})
 
+    async def execute_callback(arguments, actor):
+        dispatched.append({"params": {"arguments": arguments}})
+        execution_actors.append(actor)
+        return {"result": {"output": "ok"}}
+
     monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "spec")
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
     monkeypatch.setattr(orchestration, "_register_policy_elicitation", register)
@@ -913,7 +927,7 @@ async def test_retry_dispatches_policy_owned_arguments(
 
         monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
 
-        async def call(params):
+        async def call(params, actor):
             response = await _handle_mcp_tools_call(
                 rpc_id=1,
                 session_id=_SESSION_ID,
@@ -921,11 +935,15 @@ async def test_retry_dispatches_policy_owned_arguments(
                 conversation_store=store,
                 agent_store=_StubAgentStore(),  # type: ignore[arg-type]
                 runner_router=None,
+                actor=actor,
+                execute_tool=execute_callback if execution == "callback" else None,
             )
             return json.loads(bytes(response.body))
 
         try:
-            initial = await call({"name": "example__lookup", "arguments": original_arguments})
+            initial = await call(
+                {"name": "example__lookup", "arguments": original_arguments}, initial_actor
+            )
             assert "result" in initial, initial
             assert not dispatched
             assert store.get_conversation(_SESSION_ID).labels == {}
@@ -938,7 +956,8 @@ async def test_retry_dispatches_policy_owned_arguments(
                     "arguments": {"value": "changed"} if changed_arguments else original_arguments,
                     "requestState": json.dumps(state),
                     "inputResponses": {eid: {"action": approval}},
-                }
+                },
+                retry_actor,
             )
             rejected = (
                 retry_action == PolicyAction.DENY or changed_arguments or approval != "accept"
@@ -946,6 +965,7 @@ async def test_retry_dispatches_policy_owned_arguments(
             if rejected:
                 assert "error" in result
                 assert not dispatched
+                assert not execution_actors
                 assert store.get_conversation(_SESSION_ID).labels == {}
                 if changed_arguments:
                     assert "do not match" in result["error"]["message"]
@@ -953,6 +973,7 @@ async def test_retry_dispatches_policy_owned_arguments(
                 assert "error" not in result
                 expected = retry_transform if retry_transform is not None else original_arguments
                 assert len(dispatched) == 1
+                assert execution_actors == ([approved_actor] if execution == "callback" else [])
                 assert dispatched[0]["params"]["arguments"] == expected
                 assert evaluations[-1].request_data == {
                     "name": "example__lookup",
@@ -961,6 +982,9 @@ async def test_retry_dispatches_policy_owned_arguments(
                 if retry_action == PolicyAction.ASK:
                     assert store.get_conversation(_SESSION_ID).labels == {"review": "accepted"}
                     assert eid not in _pending_policy_ask_writes
+            assert evaluations[0].actor == initial_actor
+            assert all(context.actor == approved_actor for context in evaluations[1:])
+            assert retry_actor["run_as"] == "bob@example.test"
             saved = store.get_conversation(_SESSION_ID)
             assert saved is not None
             assert saved.session_state == (

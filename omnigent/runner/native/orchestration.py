@@ -148,6 +148,7 @@ _OMNIGENT_PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
 _NATIVE_TERMINAL_START_FAILED_CODE = "native_terminal_start_failed"
 _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES = {
     ErrorCode.SESSION_AGENT_MISSING,
+    ErrorCode.SUB_AGENT_UNRESOLVED,
     ErrorCode.WORKSPACE_MISSING,
 }
 
@@ -783,6 +784,8 @@ class _CodexNativeLaunchConfig:
         ``["--config", "approval_policy=on-request"]``.
     :param model_override: Persisted model override, e.g.
         ``"gpt-5.4-mini"``.
+    :param reported_model: The model the harness last reported running, e.g.
+        ``"gpt-5.6-sol"``; ``None`` when none is recorded.
     :param external_session_id: Existing Codex thread id to resume, e.g.
         ``"thread_abc123"``.
     :param fork_source_id: SOURCE conversation id stamped on a forked
@@ -854,6 +857,7 @@ class _CodexNativeLaunchConfig:
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
+    reported_model: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1754,6 +1758,7 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
+        reported_model=_snapshot_reported_model(snapshot),
     )
 
 
@@ -2377,6 +2382,7 @@ async def _auto_create_opencode_terminal(
                     server.auth_secret,
                     xdg_data_home=server.xdg_data_home,
                     xdg_config_home=server.xdg_config_home,
+                    xdg_state_home=server.xdg_state_home,
                 ),
                 scrollback=100_000,
                 tmux_allow_passthrough=True,
@@ -2748,7 +2754,9 @@ async def _rehydrate_opencode_session_from_transcript(
         "it as history; do not re-run prior actions.]\n\n" + transcript
     )
     try:
-        await opencode_client.seed_context(opencode_session_id, text)
+        await opencode_client.seed_context(
+            opencode_session_id, text, description="Earlier conversation restored as context"
+        )
     except Exception:
         _logger.warning(
             "opencode resume: rehydration seed failed for %s", omnigent_session_id, exc_info=True
@@ -2808,6 +2816,7 @@ def _build_pi_native_args(
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
+    skill_dirs: Sequence[Path] = (),
 ) -> list[str]:
     """
     Build Pi CLI args for a runner-owned native TUI session.
@@ -2819,10 +2828,13 @@ def _build_pi_native_args(
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
+    :param skill_dirs: Omnigent skill directories Pi loads with ``--skill``.
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
     args = ["--extension", str(extension_path)]
+    for skill_dir in skill_dirs:
+        args.extend(["--skill", str(skill_dir)])
     # A user append suppresses Pi discovery, so retain CLI ordering in that case.
     # Otherwise the extension appends our instructions after Pi resolves trust.
     if system_prompt_mode == "replace" or "--append-system-prompt" in user_args:
@@ -2839,6 +2851,23 @@ def _build_pi_native_args(
             args.extend(["--session", external_session_id])
     args.extend(user_args)
     return args
+
+
+def _pi_native_session_skill_dirs(session_id: str, spec: AgentSpec | None) -> list[Path]:
+    """The skills the server offers *session_id* at this launch, e.g. ``setup-project``.
+
+    Read on every launch, so a relaunch drops a skill the server stopped offering.
+    Pi gets only these; it has no bundle that carries Omnigent's other framework skills.
+    """
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS, framework_skills
+
+    if spec is None:
+        return []
+    return [
+        skill.skill_dir
+        for skill in framework_skills(spec, session_skills=latest_session_skills(session_id))
+        if skill.name in SESSION_FRAMEWORK_SKILLS and skill.skill_dir is not None
+    ]
 
 
 async def _resolve_pi_resume_session(
@@ -3170,6 +3199,8 @@ async def _auto_create_pi_terminal(
     pi_env_unset = pi_native_env_unset(os.environ)
     pi_env = {
         PI_NATIVE_CONFIG_ENV_VAR: str(config),
+        # Set unconditionally so a host-inherited value can never name another conversation.
+        "OMNIGENT_SESSION_ID": session_id,
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
         "OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS": (
             str(instructions_path)
@@ -3254,6 +3285,7 @@ async def _auto_create_pi_terminal(
         system_prompt_mode=system_prompt_mode,
         session_dir=session_dir,
         external_session_id=resume_session_id,
+        skill_dirs=_pi_native_session_skill_dirs(session_id, pi_spec),
     )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
@@ -5986,9 +6018,32 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
+            # A Default resume keeps its reported model while a fresh list offers it,
+            # or its unique namesake across the system.ai boundary; a stale list may
+            # still name a model retired since it was cached.
+            _resumed_slug = (
+                (
+                    codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                    or qualified_codex_namesake(launch_config.reported_model, _codex_catalog)
+                )
+                if launch_config.reported_model
+                and launch_config.external_session_id is not None
+                and launch_config.model_override is None
+                and unpinned_model is None
+                and not _codex_catalog_was_stale
+                else None
+            )
+            if _resumed_slug is not None:
+                _logger.info(
+                    "codex session=%s resumes on its reported model %r",
+                    session_id,
+                    _resumed_slug,
+                    extra={"session_id": session_id},
+                )
+                _codex_launch = dataclasses.replace(_codex_launch, model=_resumed_slug)
             # Same staleness rule as the claude branch: never convert a stale
             # entry's default into an explicit model pin.
-            if _codex_catalog_was_stale:
+            elif _codex_catalog_was_stale:
                 _logger.info(
                     "codex catalog for session=%s is stale; deferring the Default "
                     "launch to codex's own default model",
@@ -6283,14 +6338,25 @@ async def _auto_create_codex_terminal(
         from omnigent.inner.hook_scripts.subagent_router import smart_routing_spawn_note
 
         _codex_routing_note = smart_routing_spawn_note("codex-native")
-    # Decided before the instructions are composed, since the offer goes into them.
-    _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
+    _codex_memory_guidance_task = _start_memory_guidance_prefetch(
         agent_spec,
         server_client,
-        session_id=session_id,
-        offer=not launch_config.has_parent,
-        preference=memory_preference,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_preference is not False,
     )
+    # Decided before the instructions are composed, since the offer goes into them.
+    try:
+        _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
+            agent_spec,
+            server_client,
+            session_id=session_id,
+            offer=not launch_config.has_parent,
+            preference=memory_preference,
+        )
+    except BaseException:
+        await _discard_memory_guidance_prefetch(_codex_memory_guidance_task)
+        raise
     _codex_developer_instructions = await _native_startup_instructions(
         agent_spec,
         server_client,
@@ -6299,6 +6365,7 @@ async def _auto_create_codex_terminal(
         _codex_memory_import,
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
+        memory_guidance_task=_codex_memory_guidance_task,
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
@@ -8437,6 +8504,7 @@ async def _native_startup_instructions(
     *launch_notes: str | None,
     workspace: str | Path | None = None,
     memory_suppressed: bool = False,
+    memory_guidance_task: asyncio.Task[str | None] | None = None,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
@@ -8452,24 +8520,71 @@ async def _native_startup_instructions(
     :param launch_notes: Additional framework notes, in order; ``None`` skipped.
     :param workspace: The session's working directory, which names its project
         in the memory guidance.
+    :param memory_guidance_task: A task from :func:`_start_memory_guidance_prefetch`
+        for this launch, awaited instead of reading the memory index again.
     :returns: The joined text.
     """
+    if memory_suppressed:
+        memory_guidance = None
+    elif memory_guidance_task is not None:
+        memory_guidance = await memory_guidance_task
+    else:
+        memory_guidance = await memory_startup_guidance(
+            server_client,
+            session_id,
+            _memory_skill_spec(agent_spec, False),
+            workspace=workspace,
+        )
     parts = [
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
-        (
-            None
-            if memory_suppressed
-            else await memory_startup_guidance(
-                server_client,
-                session_id,
-                _memory_skill_spec(agent_spec, False),
-                workspace=workspace,
-            )
-        ),
+        memory_guidance,
         latest_session_instructions(session_id),
     ]
     return "\n\n".join(part for part in parts if part)
+
+
+def _start_memory_guidance_prefetch(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    server_client: httpx.AsyncClient | None,
+    session_id: str,
+    *,
+    workspace: str | Path | None,
+    memory_suppressed: bool,
+) -> asyncio.Task[str | None] | None:
+    """
+    Start reading the memory index so it overlaps the launch's other server reads.
+
+    The index is a few sequential round trips to the server, and the launch's
+    feature, preference and import-offer checks do not depend on it. Pass the
+    task to :func:`_native_startup_instructions`. Never raises, like
+    :func:`memory_startup_guidance`, so an unawaited task ends on its own.
+
+    :param agent_spec: The session's agent spec, or ``None``.
+    :param server_client: The runner's client for the Omnigent server.
+    :param session_id: The session being launched.
+    :param workspace: The session's working directory.
+    :param memory_suppressed: Whether the launch leaves memory out.
+    :returns: The task, or ``None`` when the launch has no memory index.
+    """
+    if memory_suppressed or server_client is None:
+        return None
+    return asyncio.create_task(
+        memory_startup_guidance(
+            server_client,
+            session_id,
+            _memory_skill_spec(agent_spec, False),
+            workspace=workspace,
+        )
+    )
+
+
+async def _discard_memory_guidance_prefetch(task: asyncio.Task[str | None] | None) -> None:
+    """Stop an unconsumed prefetch and wait for it, so a failed launch leaves no task behind."""
+    if task is None or task.done():
+        return
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 # Claude Code's own setting for its machine-local auto memory.
@@ -9481,6 +9596,12 @@ def _native_terminal_start_error_payload(
                     f"Error ID: {error_id}."
                 ),
             }
+        if lifecycle_code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            return {
+                "code": ErrorCode.SUB_AGENT_UNRESOLVED,
+                "error_id": error_id,
+                "message": f"{exc} Error ID: {error_id}.",
+            }
         return {
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
@@ -9521,6 +9642,7 @@ def _native_terminal_start_error_payload(
         output: str | None = None
         diagnosis = None
         with contextlib.suppress(Exception):
+            from omnigent.inner.terminal import process_start_refused_recently
             from omnigent.runner.launch_failure import classify_terminal_failure
 
             output = _startup_terminal_output(exc.instance)
@@ -9528,6 +9650,8 @@ def _native_terminal_start_error_payload(
                 command=exc.instance.command,
                 exit_status=exc.instance.last_exit_status(),
                 output=output,
+                exit_signal=exc.instance.last_exit_signal(),
+                process_start_refused=process_start_refused_recently(),
             )
         if diagnosis is not None:
             message = f"{diagnosis.title}: {diagnosis.cause}"
@@ -9874,6 +9998,8 @@ class _ClaudeSessionLaunchMetadata:
     fork_carry_history: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
     resume_cost_usd: float | None = None
+    #: The model the harness last reported running; a Default resume relaunches on it.
+    reported_model: str | None = None
     #: Both routing fields come from ``routing_class_from_snapshot``, so an
     #: auto-harness session always reads as routing-enabled too. Deriving them
     #: separately was the bug: a sub-agent child of a routed parent carries the
@@ -9901,6 +10027,7 @@ def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.models.model_metadata import concrete_reported_model
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -9928,6 +10055,7 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
+        reported_model=concrete_reported_model(snapshot.reported_model),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10000,6 +10128,7 @@ async def _load_legacy_claude_launch_metadata(
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
+        reported_model=_snapshot_reported_model(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10098,6 +10227,18 @@ async def _clear_session_model_override(
             session_id,
             exc_info=True,
         )
+
+
+def _snapshot_reported_model(snapshot: Mapping[str, object]) -> str | None:
+    """
+    Return the model a session snapshot says its harness last reported running.
+
+    :param snapshot: Session snapshot, e.g. ``{"reported_model": "gpt-5.6-sol"}``.
+    :returns: The model, or ``None`` when none is recorded.
+    """
+    from omnigent.models.model_metadata import concrete_reported_model
+
+    return concrete_reported_model(snapshot.get("reported_model"))
 
 
 async def _auto_create_claude_terminal(
@@ -10607,9 +10748,17 @@ async def _auto_create_claude_terminal(
     # The launch model without the session's pick: the agent-spec pin, else
     # the provider's own default. Also what a pick the provider cannot serve
     # falls back to.
+    spec_model = _claude_native_model_from_spec(agent_spec)
+    is_default_resume = (
+        session_external_id is not None and not session_model_override and not spec_model
+    )
+    provider_default_model = claude_config.model if claude_config is not None else None
+    discovery_failed = claude_config is not None and claude_config.catalog_stale
+    if is_default_resume and discovery_failed:
+        # A resumed Default must reach the stale-catalog path without a cached pin.
+        provider_default_model = None
     unpinned_launch_model = resolve_claude_native_model_selection(
-        _claude_native_model_from_spec(agent_spec)
-        or (claude_config.model if claude_config is not None else None),
+        spec_model or provider_default_model,
         claude_config,
     )
     launch_model = (
@@ -10617,10 +10766,14 @@ async def _auto_create_claude_terminal(
         if session_model_override
         else unpinned_launch_model
     )
+    reported_resume_model = launch_metadata.reported_model if is_default_resume else None
+    preserve_reported_resume_model = (
+        claude_binding is None and discovery_failed and bool(reported_resume_model)
+    )
+    if preserve_reported_resume_model:
+        launch_model = None
     if claude_binding is not None:
-        unpinned_launch_model = resolve_bound_model(
-            inference_config, "claude-native", _claude_native_model_from_spec(agent_spec)
-        )
+        unpinned_launch_model = resolve_bound_model(inference_config, "claude-native", spec_model)
         launch_model = resolve_bound_model(
             inference_config, "claude-native", session_model_override or unpinned_launch_model
         )
@@ -10649,10 +10802,16 @@ async def _auto_create_claude_terminal(
 
         launch_catalog_was_stale = False
         try:
-            # Read staleness BEFORE the fetch: the fetch itself kicks the
-            # background re-probe, which could land between the two reads and
-            # make a same-launch check call yesterday's rows fresh.
-            launch_catalog_was_stale = claude_launch_catalog_is_stale(claude_config)
+            # Explicit picks retain cached namesake mapping after discovery fails;
+            # the catalog store's own TTL still requires a re-probe.
+            freshness_config = (
+                dataclasses.replace(claude_config, catalog_stale=False)
+                if session_model_override and claude_config is not None and discovery_failed
+                else claude_config
+            )
+            # Read staleness BEFORE the fetch: its background re-probe could land
+            # between the two reads and make yesterday's rows look fresh.
+            launch_catalog_was_stale = claude_launch_catalog_is_stale(freshness_config)
             launch_catalog = await claude_launch_catalog(claude_config)
         except Exception:  # no catalog means no validation/default
             _logger.warning(
@@ -10775,21 +10934,84 @@ async def _auto_create_claude_terminal(
                         extra={"session_id": session_id},
                     )
                     launch_model = unpinned_launch_model
-        if launch_model is None and launch_catalog:
+        if launch_model is None and (
+            launch_catalog or (discovery_failed and reported_resume_model)
+        ):
+            # Failed discovery cannot retire the model a Default session last ran.
+            resumed_model: str | None = None
+            reported_model = reported_resume_model
+            if reported_model:
+                try:
+                    reported_model = validate_model_override(reported_model)
+                except ValueError:
+                    reported_model = None
+            from omnigent.models.claude_model_vocabulary import (
+                LONG_CONTEXT_MARKER,
+                MODEL_VOCABULARY_ENV_VARS,
+                canonical_claude_id,
+                normalized_model_id,
+            )
+
+            if reported_model and (discovery_failed or not launch_catalog_was_stale):
+                resumed_default = default_row(launch_catalog or [])
+                resumed_default_model = (
+                    str(resumed_default.get("model") or resumed_default.get("id") or "") or None
+                    if resumed_default is not None
+                    else None
+                )
+                # Claude Code reports a Claude model without [1m], so a bare Claude
+                # report of the default's model keeps the default row and its 1M
+                # window. Other models keep the marker and match exactly.
+                if (
+                    resumed_default_model
+                    and canonical_claude_id(reported_model) is not None
+                    and not reported_model.lower().endswith(LONG_CONTEXT_MARKER)
+                    and normalized_model_id(reported_model)
+                    == normalized_model_id(resumed_default_model)
+                ):
+                    resumed_model = resumed_default_model
+                else:
+                    resumed_model = claude_catalog_launch_spelling(
+                        launch_catalog or [], reported_model
+                    )
+            if (
+                resumed_model is None
+                and discovery_failed
+                and reported_resume_model
+                and claude_config is not None
+            ):
+                pinned_matches = {
+                    model
+                    for key in MODEL_VOCABULARY_ENV_VARS
+                    if (model := claude_config.env.get(key))
+                    and reported_model
+                    and normalized_model_id(model) == normalized_model_id(reported_model)
+                }
+                resumed_model = (
+                    pinned_matches.pop() if len(pinned_matches) == 1 else claude_config.model
+                )
+            if resumed_model:
+                _logger.info(
+                    "claude session=%s resumes on its reported model %r",
+                    session_id,
+                    resumed_model,
+                    extra={"session_id": session_id},
+                )
+                launch_model = resumed_model
             # A stale entry's default is yesterday's answer: pinning it as
             # ``--model`` turns a provider-side retirement or entitlement
             # change into a hard launch failure. Launch bare instead — the
             # CLI's own default is servable by construction, and the
             # harness's ``reported_model`` records what it actually ran —
             # while the store's background re-probe converges the catalog.
-            if launch_catalog_was_stale:
+            elif launch_catalog_was_stale:
                 _logger.info(
                     "claude catalog for session=%s is stale; deferring the Default "
                     "launch to the CLI's own default model",
                     session_id,
                 )
             else:
-                catalog_default = default_row(launch_catalog)
+                catalog_default = default_row(launch_catalog or [])
                 if catalog_default is not None:
                     launch_model = (
                         str(catalog_default.get("model") or catalog_default.get("id") or "")
@@ -10924,121 +11146,135 @@ async def _auto_create_claude_terminal(
         bundle_dir = bridge_dir / "skill-bundle"
     spec = _unwrap_resolved_spec(agent_spec)
     memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
-    # Every fresh launch, a re-ensure after its pane exited included, links the
-    # framework skills the server enables now and removes the ones it turned off.
-    _ensure_orchestrator_skills_in_bundle(
-        bundle_dir,
-        _memory_skill_spec(agent_spec, memory_opted_out),
-        workflows_enabled=(
-            isinstance(spec, AgentSpec)
-            and spec.tool_groups.journal
-            and await server_workflows_enabled(server_client)
-        ),
-        session_triggers_enabled=(
-            isinstance(spec, AgentSpec)
-            and spec.tool_groups.scheduled_tasks
-            and await server_session_triggers_enabled(server_client)
-        ),
-        session_skills=latest_session_skills(session_id),
+    memory_guidance_task = _start_memory_guidance_prefetch(
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        memory_suppressed=memory_opted_out is not False,
     )
-    claude_auto_memory_env = await _claude_auto_memory_env(
-        agent_spec, server_client, opted_out=memory_opted_out
-    )
-    if ensure_comment_relay is not None and (
-        memory_opted_out is not False or (spec is not None and spec.memory_preference_available)
-    ):
-        await ensure_comment_relay(
-            session_id,
-            explicit_bridge_dir=bridge_dir,
-            memory_suppressed=memory_opted_out is not False,
-        )
-
-    # Apply the per-harness startup command/args override from config
-    # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
-    # downstream integration can wrap this managed-host launch — e.g. a wrapper
-    # sets ``command: my-wrapper`` + ``args: ["--"]`` to run
-    # ``my-wrapper -- <augmented args>`` (the config args prepend, and augmentation
-    # appends below, so the ``--`` stays first). Identity by default. This is
-    # the same resolver the local-CLI native launch uses (see cli_native.py), so
-    # both terminal-creation paths honour one config surface.
-    from omnigent.config import load_effective_config  # noqa: FlagLocalImports
-    from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
-        resolve_harness_args,
-        resolve_harness_command,
-    )
-
-    _harness_cfg = load_effective_config(workspace=workspace)
-    launch_command = resolve_harness_command("claude-native", default="claude", cfg=_harness_cfg)
-    claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
-
-    def claude_terminal_spec(
-        args: Sequence[str], env: dict[str, str], **extra: Any
-    ) -> TerminalEnvSpec:
-        # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
-        # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
-        # and ``parent_os_env`` at launch, launch_terminal falls back to
-        # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-        return TerminalEnvSpec(
-            os_env=OSEnvSpec(
-                type="caller_process",
-                cwd=workspace,
-                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+    try:
+        # Every fresh launch, a re-ensure after its pane exited included, links the
+        # framework skills the server enables now and removes the ones it turned off.
+        _ensure_orchestrator_skills_in_bundle(
+            bundle_dir,
+            _memory_skill_spec(agent_spec, memory_opted_out),
+            workflows_enabled=(
+                isinstance(spec, AgentSpec)
+                and spec.tool_groups.journal
+                and await server_workflows_enabled(server_client)
             ),
-            command=launch_command,
-            args=list(args),
-            env=env,
-            # Names to strip (see ``_claude_terminal_env_unset``). Dropping
-            # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
-            # inherit this env and several build ``WorkspaceClient`` without pinning
-            # ``auth_type``: a set profile makes the SDK prefer that profile's cached
-            # OAuth token over the MCP's explicit token, 400ing against the wrong
-            # workspace. Claude itself ignores the var (routing is
-            # ``ANTHROPIC_BASE_URL`` / ``apiKeyHelper``), so this affects only MCPs;
-            # ones needing a specific profile must set it in their own per-MCP env.
-            env_unset=claude_terminal_env_unset,
-            **extra,
+            session_triggers_enabled=(
+                isinstance(spec, AgentSpec)
+                and spec.tool_groups.scheduled_tasks
+                and await server_session_triggers_enabled(server_client)
+            ),
+            session_skills=latest_session_skills(session_id),
+        )
+        claude_auto_memory_env = await _claude_auto_memory_env(
+            agent_spec, server_client, opted_out=memory_opted_out
+        )
+        if ensure_comment_relay is not None and (
+            memory_opted_out is not False
+            or (spec is not None and spec.memory_preference_available)
+        ):
+            await ensure_comment_relay(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                memory_suppressed=memory_opted_out is not False,
+            )
+
+        # Apply the per-harness startup command/args override from config
+        # (``harness.claude-native.{command,args}`` in ~/.omnigent/config.yaml) so a
+        # downstream integration can wrap this managed-host launch — e.g. a wrapper
+        # sets ``command: my-wrapper`` + ``args: ["--"]`` to run
+        # ``my-wrapper -- <augmented args>`` (the config args prepend, and augmentation
+        # appends below, so the ``--`` stays first). Identity by default. This is
+        # the same resolver the local-CLI native launch uses (see cli_native.py), so
+        # both terminal-creation paths honour one config surface.
+        from omnigent.config import load_effective_config  # noqa: FlagLocalImports
+        from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
+            resolve_harness_args,
+            resolve_harness_command,
         )
 
-    # Resolve the wrapped launch's env and cwd before composing the instructions,
-    # since the offer goes into them. Base args already give the wrapper's shape.
-    # Only a top-level session is offered: a child's reply goes to its parent.
-    claude_memory_import = None
-    offer_claim: tuple[Path, dict[str, str]] | None = None
-    if (
-        memory_opted_out is False
-        and _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env
-        and not launch_metadata.has_parent
-    ):
-        offer_spec = claude_terminal_spec(
-            resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
-            dict(claude_auto_memory_env),
+        _harness_cfg = load_effective_config(workspace=workspace)
+        launch_command = resolve_harness_command(
+            "claude-native", default="claude", cfg=_harness_cfg
         )
-        offer_env = _claude_terminal_launch_env(offer_spec)
-        try:
-            offer_cwd = _claude_terminal_launch_cwd(offer_spec, agent_os_env)
-        except OmnigentError:
-            # The launch itself will refuse below; make no offer.
-            offer_cwd = None
-        # A wrapper can unset or change the variable, leaving auto memory on.
-        if offer_cwd is not None and offer_env.get(_CLAUDE_AUTO_MEMORY_OFF_ENV) == "1":
-            claude_memory_import = await claude_memory_import_note(offer_cwd, offer_env)
-            if claude_memory_import is not None:
-                offer_claim = (offer_cwd, offer_env)
+        claude_terminal_env_unset = _claude_terminal_env_unset(claude_config)
 
-    def release_offer() -> None:
-        # A launch that fails never shows the offer, so a later launch makes it.
-        if offer_claim is not None:
-            release_claude_memory_import_offer(*offer_claim)
+        def claude_terminal_spec(
+            args: Sequence[str], env: dict[str, str], **extra: Any
+        ) -> TerminalEnvSpec:
+            # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
+            # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
+            # and ``parent_os_env`` at launch, launch_terminal falls back to
+            # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
+            return TerminalEnvSpec(
+                os_env=OSEnvSpec(
+                    type="caller_process",
+                    cwd=workspace,
+                    sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+                ),
+                command=launch_command,
+                args=list(args),
+                env=env,
+                # Names to strip (see ``_claude_terminal_env_unset``). Dropping
+                # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
+                # inherit this env and several build ``WorkspaceClient`` without pinning
+                # ``auth_type``: a set profile makes the SDK prefer that profile's cached
+                # OAuth token over the MCP's explicit token, 400ing against the wrong
+                # workspace. Claude itself ignores the var (routing is
+                # ``ANTHROPIC_BASE_URL`` / ``apiKeyHelper``), so this affects only MCPs;
+                # ones needing a specific profile must set it in their own per-MCP env.
+                env_unset=claude_terminal_env_unset,
+                **extra,
+            )
 
-    # The labels come from the init envelope, or from the launch metadata's own read.
-    claude_labels = (
-        session_init.snapshot.labels if session_init is not None else launch_metadata.labels
-    )
-    claude_window = auto_compact_window_for_launch(
-        claude_labels,
-        requested_window=auto_compact_window,
-        requested_off=auto_compact_disabled,
-    )
+        # Resolve the wrapped launch's env and cwd before composing the instructions,
+        # since the offer goes into them. Base args already give the wrapper's shape.
+        # Only a top-level session is offered: a child's reply goes to its parent.
+        claude_memory_import = None
+        offer_claim: tuple[Path, dict[str, str]] | None = None
+        if (
+            memory_opted_out is False
+            and _CLAUDE_AUTO_MEMORY_OFF_ENV in claude_auto_memory_env
+            and not launch_metadata.has_parent
+        ):
+            offer_spec = claude_terminal_spec(
+                resolve_harness_args("claude-native", tuple(base_claude_args), cfg=_harness_cfg),
+                dict(claude_auto_memory_env),
+            )
+            offer_env = _claude_terminal_launch_env(offer_spec)
+            try:
+                offer_cwd = _claude_terminal_launch_cwd(offer_spec, agent_os_env)
+            except OmnigentError:
+                # The launch itself will refuse below; make no offer.
+                offer_cwd = None
+            # A wrapper can unset or change the variable, leaving auto memory on.
+            if offer_cwd is not None and offer_env.get(_CLAUDE_AUTO_MEMORY_OFF_ENV) == "1":
+                claude_memory_import = await claude_memory_import_note(offer_cwd, offer_env)
+                if claude_memory_import is not None:
+                    offer_claim = (offer_cwd, offer_env)
+
+        def release_offer() -> None:
+            # A launch that fails never shows the offer, so a later launch makes it.
+            if offer_claim is not None:
+                release_claude_memory_import_offer(*offer_claim)
+
+        # The labels come from the init envelope, or from the launch metadata's own read.
+        claude_labels = (
+            session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+        )
+        claude_window = auto_compact_window_for_launch(
+            claude_labels,
+            requested_window=auto_compact_window,
+            requested_off=auto_compact_disabled,
+        )
+    except BaseException:
+        await _discard_memory_guidance_prefetch(memory_guidance_task)
+        raise
     startup_instructions = await _native_startup_instructions(
         agent_spec,
         server_client,
@@ -11047,6 +11283,7 @@ async def _auto_create_claude_terminal(
         claude_memory_import,
         workspace=workspace,
         memory_suppressed=memory_opted_out is not False,
+        memory_guidance_task=memory_guidance_task,
     )
     given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(
@@ -11172,6 +11409,18 @@ async def _auto_create_claude_terminal(
         if cancelled is not None:
             raise cancelled from seed_error
         raise
+    try:
+        from omnigent.harnesses.claude_native.mcp_controls import record_mcp_launch_context
+
+        record_mcp_launch_context(bridge_dir, cwd=launch_cwd, env=launch_env)
+    except OSError:
+        # Only the /mcp panel's enable/disable state depends on it.
+        _logger.warning(
+            "Could not record Claude's MCP launch context: session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
     _logger.info(
         "Claude terminal tmux launch requested: session=%s command=%s args_count=%d "
         "env_keys=%s cwd=%s scrollback=%d",
@@ -12745,9 +12994,8 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
     parent_spec = _unwrap_resolved_spec(parent_entry)
     child_spec = _find_spec_by_name(parent_spec, sub_agent_name)
     if child_spec is None:
-        # Callers in runtime/workflow.py keep the parent spec on a lookup
-        # miss, which boots the child as a clone of the parent. Unsafe, but
-        # pre-existing and out of scope here — tracked separately.
+        # Runner callers refuse the miss (SUB_AGENT_UNRESOLVED) unless the
+        # session is a native transcript mirror that keeps its owner's spec.
         _logger.warning(
             "Sub-agent %r not found under spec %r; no workdir resolved",
             sub_agent_name,

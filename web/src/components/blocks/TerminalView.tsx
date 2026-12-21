@@ -372,12 +372,16 @@ export function TerminalView({
     }
     const session = sessionRef.current;
     if (state.kind !== "connected" || !session || pastedCommandRef.current === draftKey) return;
-    return session.pasteCommand(draft, (error) => {
-      pastedCommandRef.current = draftKey;
-      setDraft(draftKey, null);
-      if (error) toast.error(error);
-      else session.focus();
-    });
+    return session.pasteCommand(
+      draft,
+      (error) => {
+        pastedCommandRef.current = draftKey;
+        setDraft(draftKey, null);
+        if (error) toast.error(error);
+        else session.focus();
+      },
+      { submit: true },
+    );
   }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
   useEffect(() => {
     const session = sessionRef.current;
