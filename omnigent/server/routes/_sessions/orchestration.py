@@ -12257,8 +12257,8 @@ async def _relay_runner_stream_once(
                                     )
                                 )
                                 is not None
-                                and receipt_state.enabled()
                                 and native_opener != receipt_state.acknowledged
+                                and receipt_state.enabled()
                             ):
                                 try:
                                     acknowledgement = await runner_client.post(
