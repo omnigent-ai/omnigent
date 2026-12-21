@@ -1012,6 +1012,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
@@ -4649,7 +4651,9 @@ class HostProcess:
                 ),
             )
         result = await (
-            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+            copier.preview()
+            if frame.preview
+            else copier.copy(frame.session_id, frame.domains, all_sites=frame.all_sites)
         )
         return HostChromeCopySignInsResultFrame(
             request_id=frame.request_id,
@@ -4663,6 +4667,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:

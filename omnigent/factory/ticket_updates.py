@@ -35,7 +35,7 @@ from omnigent.factory.access import (
     project_access,
 )
 from omnigent.factory.board_scan import seconds_or_off
-from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint
+from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint, factory_background_context
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
@@ -107,7 +107,9 @@ class SocketTickets:
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._changed, hint)
+                self._loop.call_soon_threadsafe(
+                    self._changed, hint, context=factory_background_context()
+                )
 
     def _changed(self, hint: TicketActivityHint) -> None:
         if self._closed:

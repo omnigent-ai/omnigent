@@ -130,6 +130,24 @@ def test_fork_drops_import_provenance_labels(
     assert IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY not in fork.labels
 
 
+def test_a_label_write_requiring_its_conversation_writes_nothing_once_it_is_gone(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Labels have no foreign key, so the plain write leaves an orphan; the required one
+    refuses."""
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    gone = conversation_store.create_conversation()
+    asyncio.run(conversation_store.delete_conversation(gone.id))
+
+    with pytest.raises(ConversationNotFoundError):
+        conversation_store.set_labels(gone.id, {"k": "v"}, require_conversation=True)
+    assert conversation_store.get_labels(gone.id, ("k",)) == {}
+    live = conversation_store.create_conversation()
+    conversation_store.set_labels(live.id, {"k": "v"}, require_conversation=True)
+    assert conversation_store.get_labels(live.id, ("k",)) == {"k": "v"}
+
+
 @pytest.mark.parametrize("value", ["new", None])
 def test_replace_label_if_changes_only_the_expected_value(
     conversation_store: SqlAlchemyConversationStore, value: str | None
@@ -12272,7 +12290,13 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     query_sizes = []
 
     def capture_size(_conn, _cursor, _statement, parameters, _context, _many):
-        query_sizes.append(len(parameters))
+        # Count caller binds once; fixed receipt bounds do not grow with the family.
+        bound = _context.compiled_parameters
+        query_sizes.append(
+            len(bound[0].keys() - {"receipt_prefix", "receipt_prefix_end"})
+            if bound
+            else len(parameters)
+        )
 
     engines = {store._engine, store._conv_engine}
     for engine in engines:

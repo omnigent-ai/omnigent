@@ -4806,12 +4806,6 @@ function hardenAgentPartition(partition, win, canPrompt, getAnchorBounds) {
 // the registry attribute each request to its view.
 const guardedAgentSessions = new WeakSet();
 
-/** Whether an agent's page in `win` may open localhost: its in-app browser's rule, which Mac Chrome follows too. */
-function windowAllowsLocalhost(win, context) {
-  if (!win || win.isDestroyed()) return false;
-  return windows.get(win)?.browserRegistry?.allowsLocalhost(context) === true;
-}
-
 /** Enforce the agent network policy on documents, subresources, and workers. */
 function guardAgentPartitionRequests(partition, registry) {
   const ses = session.fromPartition(partition);
@@ -6679,8 +6673,7 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
-  // Who an agent's page may reach, and how a refused localhost preview recovers: the in-app
-  // browser's rules, which Mac Chrome follows too.
+  // Who an agent's page may reach, and how a refused localhost preview recovers.
   const browserAgentHooks = {
     getAgentContextForEvent: (event, opts) => {
       const win = BrowserWindow.fromWebContents(event.sender);
@@ -6850,7 +6843,7 @@ function registerIpc() {
     const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
     macChromeHost = createMacChromeHost({
       userDataPath: app.getPath("userData"),
-      showConsentDialog: macChromeConsentDialog(dialog),
+      showConsentDialog: macChromeConsentDialog(dialog, { app }),
       isServerSender: isPinnedOriginSender,
       log: macChromeLog,
     });
@@ -6864,12 +6857,6 @@ function registerIpc() {
         return endpoints.map((endpoint) => endpoint.address);
       },
       resolveProxy: (url) => session.defaultSession.resolveProxy(url),
-      // The in-app browser's localhost rule and recovery, from the sender's window.
-      localhost: {
-        ...browserAgentHooks,
-        allowsLocalhost: (event, context) =>
-          windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
-      },
       log: macChromeLog,
     });
     registerMacChromeViewerIpc(macChromeHost, {
@@ -6878,6 +6865,7 @@ function registerIpc() {
       dialog,
       BrowserWindow,
       log: macChromeLog,
+      openExternal: (url) => shell.openExternal(url),
     });
   }
   registerBrowserIpc({
@@ -6892,7 +6880,6 @@ function registerIpc() {
     routeViewForEvent: browserTabs.route, // a tab's one page, in its window
     whileOpeningView: browserTabs.whileOpening,
     refuseCloseForEvent: browserTabs.refuseClose,
-    // The in-app browser's agent context and localhost recovery, shared with Mac Chrome.
     ...browserAgentHooks,
   });
 }
