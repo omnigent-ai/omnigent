@@ -96,7 +96,7 @@ import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
-import { authenticatedFetch } from "@/lib/identity";
+import { fetchSideChats, sideChatsQueryKey } from "@/lib/sideChatAnchors";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
 import { InlineRenameInput } from "./InlineRenameInput";
 import { WorkspaceRailEdgeHandle } from "./WorkspaceRailResizeHandle";
@@ -1909,16 +1909,8 @@ function WorkspacePanelImpl({
   const canStartSideChat = useCanStartSideChat(conversationId, permissionLevel);
   const discoverSideChats = !pending && supportsSideChat(sideChatHarness, canStartSideChat);
   const { data: savedSideChats } = useQuery({
-    queryKey: ["conversation", conversationId, "side_chats"],
-    queryFn: async ({ signal }): Promise<{ id: string }[]> => {
-      const response = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(conversationId)}/side_chats?limit=20`,
-        { signal },
-      );
-      if (response.status === 404) return [];
-      if (!response.ok) throw new Error("Could not load side chats");
-      return (await response.json()).data;
-    },
+    queryKey: sideChatsQueryKey(conversationId),
+    queryFn: ({ signal }) => fetchSideChats(conversationId, signal),
     enabled: discoverSideChats,
   });
   const restoreSideChats = sideChats.restore;
