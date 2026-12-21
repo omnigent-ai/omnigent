@@ -262,7 +262,12 @@ async def wait_for_runner_online(
         try:
             resp = await client.get(
                 f"/v1/runners/{url_component(runner_id)}/status",
-                params={"wait": min(_RUNNER_STATUS_WAIT_S, timeout_s)},
+                params={
+                    "wait": max(
+                        0.0,
+                        min(_RUNNER_STATUS_WAIT_S, deadline - asyncio.get_event_loop().time()),
+                    )
+                },
             )
         except httpx.TransportError as exc:
             last_error = exc

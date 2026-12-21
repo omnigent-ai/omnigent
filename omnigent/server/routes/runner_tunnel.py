@@ -358,21 +358,29 @@ def create_runner_tunnel_router(
         user_id = _get_user_id_from_request(request)
         session = registry.get(runner_id)
         deadline = time.monotonic() + wait
-        while session is None and (
+
+        def visible(candidate: RunnerSession | None) -> bool:
+            """Whether *candidate* is connected and not hidden from the caller."""
+            if candidate is None:
+                return False
+            # Hide runners owned by other users, or registered in another workspace.
+            owner = registry.visible_owner(candidate, user_id)
+            return user_id is None or owner is None or owner == user_id
+
+        while not visible(session) and (
             runner_exit_reports is None
             or runner_exit_reports.get_visible(runner_id, user_id) is None
         ):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if session is not None:
+                await asyncio.sleep(remaining)
+                break
             session = await registry.wait_for_runner(
                 runner_id, timeout_s=min(remaining, _RUNNER_STATUS_EXIT_CHECK_S)
             )
-        online = session is not None
-        # Hide runners owned by other users, or registered in another workspace.
-        owner = registry.visible_owner(session, user_id) if session is not None else None
-        if session is not None and user_id is not None and owner is not None and owner != user_id:
-            online = False
+        online = visible(session)
         add_audit_attrs(runner_id=runner_id, runner_online=online)
         result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
         if not online and runner_exit_reports is not None:
