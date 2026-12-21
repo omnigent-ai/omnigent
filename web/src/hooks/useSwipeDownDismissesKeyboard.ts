@@ -29,6 +29,8 @@ export const KEYBOARD_DISMISS_DRAG_PX = 28;
 export const KEYBOARD_DISMISS_SLOP_PX = 8;
 // A still hold this long (ms) before moving belongs to text selection and long-press menus.
 const HOLD_MS = DRAG_TOUCH_SENSOR_OPTIONS.activationConstraint.delay;
+// Subpixel layout noise (px) while the keyboard moves.
+const INSET_NOISE_PX = 2;
 
 export interface TouchPoint {
   x: number;
@@ -88,6 +90,10 @@ function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
   let keyboardWasOpen = false;
   // A finger is down: the keyboard may be following it, so don't read it as closed or move the padding.
   let touching = false;
+  // The docked keyboard's inset while fully open, to tell a keyboard the finger moved from one at rest.
+  let openInset = 0;
+  // A touch ended with the keyboard partway down, so UIKit is closing it (or bringing it back).
+  let dragClosing = false;
   let observed: HTMLElement | null = null;
   const observer = new ResizeObserver(() => sync());
   const sync = () => {
@@ -101,9 +107,14 @@ function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
       if (composer) observer.observe(composer);
       observed = composer;
     }
+    const inset = getIOSNativeKeyboardInset();
+    const keyboardOpen = inset > KEYBOARD_INSET_THRESHOLD_PX;
     // UIKit's dismissal leaves the field focused, and a tap on a focused field won't reopen the keyboard.
-    const keyboardOpen = getIOSNativeKeyboardInset() > KEYBOARD_INSET_THRESHOLD_PX;
-    if (keyboardWasOpen && !keyboardOpen) focusedTextEntry()?.blur();
+    // Other closes (a hardware keyboard connecting, rotation) keep focus, so typing can go on.
+    if (keyboardWasOpen && !keyboardOpen && dragClosing) focusedTextEntry()?.blur();
+    // Back at full height, a peek has ended; closed, the drag's close is done.
+    if (!keyboardOpen || inset >= openInset - INSET_NOISE_PX) dragClosing = false;
+    if (keyboardOpen && !dragClosing) openInset = inset;
     keyboardWasOpen = keyboardOpen;
     const keyboardTop = getIOSKeyboardViewportHeight();
     const padding =
@@ -111,7 +122,7 @@ function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
         ? composerDismissPadding(composer.getBoundingClientRect().top, keyboardTop)
         : 0;
     // Subpixel layout noise while the keyboard moves must not resend the padding.
-    if (Math.abs(padding - lastPadding) < 2) return;
+    if (Math.abs(padding - lastPadding) < INSET_NOISE_PX) return;
     lastPadding = padding;
     setNativeInteractiveKeyboardDismiss(padding);
   };
@@ -120,6 +131,9 @@ function trackNativeDismissPadding(scrollEl: HTMLElement): () => void {
   };
   const onTouchEnd = (event: TouchEvent) => {
     touching = event.touches.length > 0;
+    if (!touching && keyboardWasOpen) {
+      dragClosing = getIOSNativeKeyboardInset() < openInset - INSET_NOISE_PX;
+    }
     sync();
   };
   const touchOptions: AddEventListenerOptions = { capture: true, passive: true };

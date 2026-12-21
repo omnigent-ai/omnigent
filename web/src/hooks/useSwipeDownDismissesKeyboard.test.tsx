@@ -319,13 +319,55 @@ describe("useSwipeDownDismissesKeyboard in an iOS app that dismisses natively", 
     expect(prevented(drag(scroller, { dy: 60 }))).toBe(false);
   });
 
-  it("releases focus once UIKit has closed the keyboard, so a tap reopens it", async () => {
+  it("releases focus once a drag has closed the keyboard, so a tap reopens it", async () => {
     renderSwipe();
     await openKeyboard();
 
+    // The finger lifts with the keyboard partway down; UIKit finishes closing it.
+    touch(scroller, "touchstart", 200, 300, 0);
+    setKeyboardHeight(150);
+    touch(scroller, "touchend", 0, 0, 16);
+    expect(document.activeElement).toBe(composer);
     setKeyboardHeight(0);
 
     expect(document.activeElement).not.toBe(composer);
+  });
+
+  it("keeps focus when the keyboard closes with no drag, as when a hardware keyboard connects", async () => {
+    renderSwipe();
+    await openKeyboard();
+
+    // A connected hardware keyboard leaves only the floating bar, under the docked threshold.
+    setKeyboardHeight(40);
+    expect(document.activeElement).toBe(composer);
+    setKeyboardHeight(0);
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("keeps focus when a peek brings the keyboard back, through a later close with no drag", async () => {
+    renderSwipe();
+    await openKeyboard();
+
+    touch(scroller, "touchstart", 200, 300, 0);
+    setKeyboardHeight(150);
+    touch(scroller, "touchend", 0, 0, 16);
+    setKeyboardHeight(300);
+    setKeyboardHeight(40);
+
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("keeps focus while a rotation is pending and the keyboard reads as closed", async () => {
+    renderSwipe();
+    await openKeyboard();
+
+    // Mid-rotation the app's keyboard frame is for the old width, so the page falls back to
+    // visualViewport, which still reports the old height.
+    vi.stubGlobal("innerWidth", 844);
+    vi.stubGlobal("innerHeight", 390);
+    setKeyboardHeight(300);
+
+    expect(document.activeElement).toBe(composer);
   });
 
   it("keeps focus while a finger holds the keyboard low, releasing it once the finger lifts", async () => {
