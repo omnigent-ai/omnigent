@@ -1514,6 +1514,9 @@ async def test_serve_tunnel_once_sends_bearer_header(
     from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     assert CAP_PROJECT_INSTRUCTION_REFRESH in hello.capabilities
+    from omnigent.entities.workflow_questions import CAP_WORKFLOW_ANSWER_RECEIPTS
+
+    assert CAP_WORKFLOW_ANSWER_RECEIPTS in hello.capabilities
     from omnigent.runner.transports.ws_tunnel.frames import CAP_REQUEST_BODY_CHUNKS
 
     assert CAP_REQUEST_BODY_CHUNKS in hello.capabilities

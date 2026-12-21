@@ -56,6 +56,7 @@ from omnigent.entities import (
     SlashCommandData,
     TerminalCommandData,
 )
+from omnigent.entities import workflow_questions as questions
 from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
@@ -136,6 +137,7 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
+from omnigent.runner.transports.ws_tunnel import transport
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import (
     disconnect_outcome,
@@ -3146,6 +3148,44 @@ async def _resolve_native_delivery(
     return True
 
 
+_WORKFLOW_ANSWER_TIMEOUT_S = 10.0
+
+
+async def _deliver_workflow_answer(
+    session_id: str, data: dict[str, Any], runner_router: RunnerRouter | None
+) -> None:
+    """Require the waiting runner to accept the answer before clearing a workflow card."""
+    runner = await _get_runner_client(
+        session_id, runner_router, for_control=data.get("action") in ("decline", "cancel")
+    )
+    if runner is not None:
+        try:
+            # The tunnel waits for a response head outside httpx's read timeout.
+            async with asyncio.timeout(_WORKFLOW_ANSWER_TIMEOUT_S):
+                reply = await runner.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "approval", "data": data},
+                    timeout=_WORKFLOW_ANSWER_TIMEOUT_S,
+                    extensions={
+                        transport.CANCEL_ON_ABANDON: True,
+                        transport.REQUIRED_CAPABILITY: questions.CAP_WORKFLOW_ANSWER_RECEIPTS,
+                    },
+                )
+                if reply.is_success:
+                    return
+        except transport.MissingRunnerCapability as exc:
+            raise OmnigentError(
+                "Your answer wasn't sent. Update the runner before answering workflow questions.",
+                code=ErrorCode.RUNNER_CAPABILITY_MISMATCH,
+            ) from exc
+        except (httpx.HTTPError, ConnectionError, TimeoutError):
+            _logger.exception("Could not confirm workflow answer for %r", session_id)
+    raise OmnigentError(
+        "Couldn't confirm your answer. Check the conversation before you try again.",
+        code=ErrorCode.RUNNER_UNAVAILABLE,
+    )
+
+
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -3164,7 +3204,10 @@ async def _resolve_elicitation(
     badge clear, and runner forward — stay identical regardless of
     how the verdict arrived.
 
-    Three effects, in order:
+    Workflow answers go to their runner first. Only the runner waits for them,
+    so a failed forward must leave the question open for a retry.
+
+    For other elicitations there are three effects, in order:
 
     1. **Server-side harness Future.** Claude-native permission
        hooks (and any other server-parked elicitation) register a
@@ -3243,6 +3286,25 @@ async def _resolve_elicitation(
                     "This command approval changed. Refresh it before remembering a rule.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+    workflow_answer = isinstance(elicitation_id, str) and elicitation_id.startswith(
+        questions.WORKFLOW_ELICITATION_PREFIX
+    )
+    if workflow_answer:
+        pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        if not pending and pending_elicitations.has_workflow_receipt(session_id, elicitation_id):
+            return
+        params = pending[1].get("params") if pending is not None else None
+        if (
+            not isinstance(params, dict)
+            or params.get("phase") != "workflow_request_input"
+            or params.get("target_session_id") not in (None, session_id)
+        ):
+            raise OmnigentError(
+                "Couldn't find this workflow question. Refresh the conversation and try again.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
+        await _deliver_workflow_answer(session_id, data, runner_router)
+        pending_elicitations.record_workflow_receipt(session_id, elicitation_id)
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
@@ -3300,7 +3362,12 @@ async def _resolve_elicitation(
                     )
                 )
                 _prune_pre_resolved_harness_elicitations()
-    elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
+    elif (
+        harness_future is None
+        and isinstance(elicitation_id, str)
+        and elicitation_id
+        and not workflow_answer
+    ):
         # Nothing parked (severed long-poll mid-retry, or a runner-side
         # id that just ages out) — tombstone the verdict so a re-park
         # returns it; consume is session-checked, so no cross-session use.
@@ -3357,7 +3424,8 @@ async def _resolve_elicitation(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router)
+    if not workflow_answer:
+        await _forward_approval_to_runner(session_id, data, runner_router)
 
 
 def _spawn_native_approval_popup_forward(

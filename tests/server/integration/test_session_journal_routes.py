@@ -1100,9 +1100,36 @@ async def test_automation_workflows_cannot_wait_for_user_input(
     ]
 
 
-async def test_a_retried_workflow_question_reuses_its_status_and_question(
-    client: httpx.AsyncClient, db_uri: str
+async def test_workflow_question_before_replay_is_not_an_answered_duplicate(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.entities.workflow_questions import workflow_elicitation_id
+    from tests.server.integration.test_sessions_harness_override import _stub_runner_client
+
+    sid = _session(db_uri)
+    eid = workflow_elicitation_id(sid, "tool:ask")
+    runner = _stub_runner_client(monkeypatch)
+    card = f"/v1/sessions/{sid}/elicitations/{eid}/resolve"
+    answer = {"action": "decline"}
+    event = {"type": "approval", "data": {"elicitation_id": eid, **answer}}
+    via_card = await client.post(card, json=answer, headers=_headers())
+    via_event = await client.post(f"/v1/sessions/{sid}/events", json=event, headers=_headers())
+    assert (via_card.status_code, via_event.status_code) == (503, 503)
+    assert not runner.get("posts")
+
+
+@pytest.mark.parametrize("failure", ["offline", "rejection", "timeout", "older_runner"])
+async def test_a_retried_workflow_question_reuses_its_status_and_question(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.entities.workflow_questions import CAP_WORKFLOW_ANSWER_RECEIPTS
+    from omnigent.runner.transports.ws_tunnel import frames, registry, transport
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
+    from tests.server.integration.test_sessions_harness_override import _stub_runner_client
+
     session_id = _session(db_uri)
     journal = f"/v1/sessions/{session_id}/journal"
     plan = await client.post(
@@ -1119,6 +1146,42 @@ async def test_a_retried_workflow_question_reuses_its_status_and_question(
     # Only the session's own runner asks.
     refused = await client.post(url, json=body, headers=_headers())
     assert refused.status_code == 403, refused.text
+
+    eid = first.json()["elicitation_id"]
+    card = f"/v1/sessions/{session_id}/elicitations/{eid}"
+    answer = {"action": "accept", "content": {"Approve the deploy to prod?": "Hold"}}
+
+    # The tunnel has no reader. A capable runner times out while an older one gets no frame.
+    tunnels = registry.TunnelRegistry()
+    hello = frames.HelloFrame(runner_version="test", frame_protocol_version=1)
+    if failure == "timeout":
+        hello.capabilities.append(CAP_WORKFLOW_ANSWER_RECEIPTS)
+    connection = tunnels.register("runner", AsyncMock(), hello)
+    tunnel = transport.WSTunnelTransport(tunnels, "runner")
+    monkeypatch.setattr(orchestration, "_WORKFLOW_ANSWER_TIMEOUT_S", 0.0)
+    async with httpx.AsyncClient(transport=tunnel, base_url="http://runner") as api:
+        if failure == "rejection":
+            monkeypatch.setattr(api, "post", AsyncMock(return_value=httpx.Response(409)))
+        if failure != "offline":
+            monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=api))
+        reply = await client.post(f"{card}/resolve", json=answer, headers=_headers())
+    assert reply.status_code == 503, reply.text
+    assert (await client.get(card, headers=_headers())).json()["status"] == "pending"
+    assert not connection.in_flight
+    assert connection.outbound_queue.empty() == (failure != "timeout")
+    if failure == "older_runner":
+        assert "runner_capability_mismatch" in reply.text
+
+    # Retry via the other entry point. A late click must not send a second verdict.
+    runner = _stub_runner_client(monkeypatch)
+    event = {"type": "approval", "data": {"elicitation_id": eid, **answer}}
+    events = f"/v1/sessions/{session_id}/events"
+    retry = await client.post(events, json=event, headers=_headers())
+    assert retry.status_code == 202, retry.text
+    assert (await client.get(card, headers=_headers())).json()["status"] == "resolved"
+    late = await client.post(f"{card}/resolve", json={"action": "decline"}, headers=_headers())
+    assert late.status_code == 202, late.text
+    assert runner["posts"] == [(events, event)]
 
 
 async def test_the_workflow_tools_save_and_load_through_the_real_routes(

@@ -686,8 +686,10 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
                     },
                 },
             )
-            assert response.status_code in (200, 204)
+            assert response.status_code == 204
             await poll_until_async(lambda: messages, timeout_s=5)
+            # Replaying the same answer cannot resume the tool or interrupt the harness.
+            assert (await runner_client.send(response.request)).status_code == 409
         finally:
             await journal_tools.cancel_session_questions(SESSION)
     assert messages == [
@@ -702,8 +704,7 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             },
         }
     ]
-    # A late dismissal doesn't interrupt what the agent is doing by then.
-    assert [event["type"] for event in harness.patched_events] == ["approval"]
+    assert not harness.patched_events
     assert published[-1] == {
         "type": "response.elicitation_resolved",
         "elicitation_id": elicitation_id,
