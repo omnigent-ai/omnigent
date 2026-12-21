@@ -219,7 +219,6 @@ from omnigent.server.routes._sessions.common import (
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
-    _session_turn_boundary,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -2840,8 +2839,9 @@ def register_events_routes(
             codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
             response_id = None
             queued_pending_ids: list[str] = []
+            # The turn this Stop targets, named on ``session.interrupted`` so a
+            # client can tell a late ack for it from a newer turn's events.
             stopped_turn_id: str | None = None
-            stopped_turn_boundary = 0
             if codex_child:
                 # Native child boundaries come from the Codex forwarder.
                 child_thread_id = (conv.labels or {}).get(
@@ -2882,16 +2882,13 @@ def register_events_routes(
                 )
             else:
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
-                # ``session.interrupted`` is published only once the forward
-                # below resolves, so the chat never claims a stop the runner
-                # refused.
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
                 queued_pending_ids = pending_inputs.pending_ids(session_id)
-                # The turn this stop targets, to tell a newer one apart after the forward.
+                # Captured before the forward: by the time the runner answers, a
+                # newer turn may own the session's active response id.
                 stopped_turn_id = _session_active_response_cache.get(session_id)
-                stopped_turn_boundary = _session_turn_boundary.get(session_id, 0)
             runner_client = await _get_runner_client(
                 target_session_id,
                 runner_router,
@@ -2931,27 +2928,12 @@ def register_events_routes(
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 # No runner, or one that cannot be reached, may be gone for
-                # good; still publish so a stuck UI can clear.
-                _publish_interrupted(session_id)
+                # good; still publish so a stuck UI can clear. The event names the
+                # stopped turn, so a client that has moved on to a newer turn ignores it.
+                _publish_interrupted(session_id, response_id=stopped_turn_id)
             elif not codex_child:
-                active_turn_id = _session_active_response_cache.get(session_id)
-                # A turn opened during the wait is newer than the one stopped, with or
-                # without response ids (an id may arrive late for the stopped turn
-                # itself). A missed idle edge leaves the counter unchanged, which
-                # publishes as before rather than suppressing a real stop.
-                newer_turn_started = _session_turn_boundary.get(
-                    session_id, 0
-                ) != stopped_turn_boundary or (
-                    stopped_turn_id is not None
-                    and active_turn_id is not None
-                    and active_turn_id != stopped_turn_id
-                )
-                # ``session.interrupted`` is session-wide, so for a newer turn it would
-                # finalize that turn's display. The newer turn's running edge already
-                # lifted this stop's fence; any fence now set belongs to a later Stop.
-                if not newer_turn_started:
-                    _publish_interrupted(session_id)
-                    pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                _publish_interrupted(session_id, response_id=stopped_turn_id)
+                pending_inputs.mark_interrupted(session_id, queued_pending_ids)
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,

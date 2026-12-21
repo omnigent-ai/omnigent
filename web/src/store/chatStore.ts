@@ -11697,12 +11697,31 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       applyToConversation((s) => settleShellInputs(s, [event], true));
       return;
     }
-    case "session_interrupted":
+    case "session_interrupted": {
       // Explicit user-cancel signal. Distinguishes "interrupted by
       // user action" from the generic `response.incomplete` that
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // The session stream is shared by every turn, so a Stop that names
+      // an older turn is a late ack: it marks that turn's bubble and
+      // leaves the active turn (and its saved sends and spinners) alone.
+      const streamState =
+        sourceConversationId === null
+          ? null
+          : (setterForState(sourceConversationId) ??
+            (useChatStore.getState().conversationId === sourceConversationId
+              ? useChatStore.getState()
+              : null));
+      if (isStaleInterrupt(event.responseId, streamState?.activeResponse?.responseId)) {
+        const staleResponseId = event.responseId;
+        applyToConversation((s) => {
+          if (staleResponseId === undefined || s.interruptedResponseIds.includes(staleResponseId))
+            return {};
+          return { interruptedResponseIds: [...s.interruptedResponseIds, staleResponseId] };
+        });
+        return;
+      }
       // Stop deletes the saved sends the agent has not taken, with no
       // receipt, so drop their bubbles here (as the Stop tab does).
       applyToConversation((s) => {
@@ -11731,6 +11750,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return blocks === null ? {} : { blocks };
       });
       return;
+    }
     case "session_created":
       // A side chat the user asked for (via `/side`, the `+` tray, or the rail's
       // "+"): open it as a soft tab in the main chat's Workspace rail — the user
@@ -12117,6 +12137,26 @@ async function* tapSessionEvents(
     pushSseEvent(conversationId, event);
     yield event;
   }
+}
+
+/**
+ * Whether a `session.interrupted` names a turn other than the active one.
+ *
+ * The server names the turn a Stop targeted, so a late ack for an earlier turn
+ * can arrive after the next turn has started. Only a known, different id is
+ * stale: an event without an id (older servers, id-less turns) or a missing
+ * active id keeps the event's original meaning, including the stuck-UI escape.
+ *
+ * :param eventResponseId: the stopped turn's id, e.g. ``"resp_abc"``, or
+ *     ``undefined`` when the server named no turn.
+ * :param activeResponseId: the conversation's active response id, or
+ *     ``undefined`` when there is none.
+ */
+function isStaleInterrupt(
+  eventResponseId: string | undefined,
+  activeResponseId: string | undefined,
+): boolean {
+  return !!eventResponseId && !!activeResponseId && eventResponseId !== activeResponseId;
 }
 
 /**
