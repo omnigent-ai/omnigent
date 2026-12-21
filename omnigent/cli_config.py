@@ -2785,7 +2785,7 @@ def _manage_genie_workspaces(console: Console) -> bool:
             ]
             idx = select(
                 "Genie",
-                [r.label for r in retry_rows],
+                [row.label for row in retry_rows],
                 clear_on_exit=True,
                 status=f"✗ Genie: {error}",
             )
@@ -2804,7 +2804,7 @@ def _manage_genie_workspaces(console: Console) -> bool:
         rows.append(_HarnessMenuRow("← Back", action="back"))
         idx = select(
             "Genie — select or add a workspace",
-            [r.label for r in rows],
+            [row.label for row in rows],
             clear_on_exit=True,
             status=status or (None if in_use else "✗ Not signed in"),
         )
@@ -2898,18 +2898,18 @@ def _sign_in_genie_to_new_workspace(
 
     :returns: ``(profile, "")`` with the profile to use (an existing one when the
         workspace has one), or ``(None, status)`` with ``""`` when the user went
-        back and a ``✗`` status line when the sign-in didn't complete.
+        back and a ``✗`` status line for a URL with no host or a sign-in that
+        didn't complete.
     """
     from omnigent.onboarding import genie_setup
-    from omnigent.onboarding.databricks_config import normalize_workspace_url
     from omnigent.onboarding.interactive import prompt_text
 
     entered = prompt_text("Databricks workspace URL (empty to go back)", default="").strip()
     if not entered:
         return None, ""
-    workspace_url = normalize_workspace_url(
-        entered if entered.startswith(("http://", "https://")) else f"https://{entered}"
-    )
+    workspace_url = genie_setup.workspace_url_from_input(entered)
+    if workspace_url is None:
+        return None, f"✗ Not a workspace URL: {entered}"
     existing = genie_setup.profile_for_workspace(workspace_url, listing.profiles)
     if existing is not None:
         return existing, ""

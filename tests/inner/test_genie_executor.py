@@ -30,7 +30,6 @@ from omnigent.inner.genie_executor import (
     GENIE_HOME_DIR_NAME,
     GENIE_HOME_ENV_VAR,
     GenieExecutor,
-    _find_genie_cli,
 )
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
@@ -71,7 +70,7 @@ def _write_skill(root: Path, name: str) -> None:
 def _genie_executor(**overrides: object) -> GenieExecutor:
     """Build a GenieExecutor with the genie binary resolution stubbed."""
     with patch(
-        "omnigent.inner.genie_executor._find_genie_cli",
+        "omnigent.inner.genie_executor.find_genie_cli",
         return_value="/usr/bin/genie",
     ):
         return GenieExecutor(**overrides)  # type: ignore[arg-type]
@@ -88,22 +87,16 @@ class TestGenieExecutor:
 
     def test_resolves_genie_binary(self) -> None:
         with patch(
-            "omnigent.inner.genie_executor._find_genie_cli",
+            "omnigent.inner.genie_executor.find_genie_cli",
             return_value="/opt/genie",
         ):
             ex = GenieExecutor()
         assert ex._codex_path == "/opt/genie"
 
     def test_missing_binary_raises_with_genie_hint(self) -> None:
-        with patch("omnigent.inner.genie_executor._find_genie_cli", return_value=None):
+        with patch("omnigent.inner.genie_executor.find_genie_cli", return_value=None):
             with pytest.raises(ImportError, match="OMNIGENT_GENIE_PATH"):
                 GenieExecutor()
-
-    def test_find_genie_cli_uses_genie_name_and_env(self) -> None:
-        with patch("omnigent.onboarding.genie_app_server.resolve_cli_binary") as resolve:
-            resolve.return_value = "/usr/bin/genie"
-            assert _find_genie_cli() == "/usr/bin/genie"
-        resolve.assert_called_once_with("genie", env_var="OMNIGENT_GENIE_PATH")
 
     def test_sets_no_model_provider_or_gateway(self) -> None:
         # Genie bills and routes through its own provider and model; a caller

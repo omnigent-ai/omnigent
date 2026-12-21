@@ -6,9 +6,8 @@ Omnigent never writes Genie's config; it asks Genie to, through the methods
 here. Each use spawns a short-lived ``genie app-server`` on the host's real
 ``GENIE_HOME``, like the Codex device sign-in in :mod:`harness_login`.
 
-Spawning costs seconds (Genie mints a token and probes its workspace at
-startup), so readiness ticks keep reading Genie's config file
-(:func:`omnigent.onboarding.harness_install.genie_onboarded`); this module
+Readiness ticks read Genie's config file instead
+(:func:`omnigent.onboarding.harness_install.genie_onboarded`). This module
 is for reads and changes a person asked for.
 
 Genie's methods are its ``account/databricks/*`` requests, plus upstream's
@@ -23,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import shutil
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -30,15 +30,15 @@ from typing import Any, Literal, cast
 from omnigent._platform import resolve_cli_binary
 from omnigent.onboarding.harness_login import AppServerError, AppServerSession
 
-# The same override sessions use, so Settings and sessions run the same Genie.
+# Env override for an explicit genie binary, like codex's ``OMNIGENT_CODEX_PATH``, for a
+# genie on a PATH the host daemon doesn't inherit. Setup and sessions both use it.
 GENIE_PATH_ENV = "OMNIGENT_GENIE_PATH"
 
 # How long a browser sign-in may take; Genie's own sign-in limit is 10 minutes.
 SIGN_IN_TIMEOUT_S = 600.0
-# The first Genie with the workspace methods; ``genie --version`` answers before any app-server
-# starts. A dev build reports 0.0.0, which is not a release, so it is asked rather than refused.
+# The first Genie with the workspace methods. A dev build reports 0.0.0, which is not a
+# release, so it is asked rather than refused.
 GENIE_WORKSPACE_METHODS_VERSION = (0, 6, 0)
-_GENIE_VERSION_TIMEOUT_S = 10.0
 _VERSION_PATTERN = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # Genie refuses a browser sign-in with this text when BROWSER=none (on servers, usually).
 _BROWSER_SIGN_IN_DISABLED = "BROWSER=none"
@@ -137,12 +137,14 @@ class GenieAppServer:
         """Start and initialize ``genie app-server``, and stop it on exit.
 
         :param binary: The Genie executable; tests pass a fake.
-        :raises GenieAppServerError: When Genie exits before answering, with the
-            last line it printed (e.g. its startup check's block).
+        :raises GenieAppServerError: When Genie can't be run or exits before
+            answering, with the last line it printed when it printed one.
         """
         resolved = binary or find_genie_cli()
         if resolved is None:
             raise GenieAppServerError("genie is not installed")
+        if shutil.which(resolved) is None:
+            raise GenieAppServerError(f"{resolved} is not executable")
         session = AppServerSession(resolved)
         try:
             try:
@@ -152,8 +154,9 @@ class GenieAppServer:
                 raise GenieAppServerError(exc.detail or "Genie refused to start.") from exc
             except (ConnectionError, TimeoutError, RuntimeError, OSError) as exc:
                 # Genie exited or hung, or couldn't be run at all (not executable, gone).
+                said = _last_line(await session.stderr_text())
                 raise GenieAppServerError(
-                    _last_line(await session.stderr_text()) or "Genie did not start."
+                    said or (f"Genie did not start: {exc}" if str(exc) else "Genie did not start.")
                 ) from exc
             yield cls(session)
         finally:
@@ -288,32 +291,6 @@ class GenieAppServer:
 def find_genie_cli() -> str | None:
     """Resolve the ``genie`` binary: the override, then PATH, then the install dirs."""
     return resolve_cli_binary("genie", env_var=GENIE_PATH_ENV)
-
-
-async def genie_cli_version(binary: str | None = None) -> str | None:
-    """Return the version Genie reports with ``--version``, or None when it can't say.
-
-    :param binary: The Genie executable; None resolves it as sessions do.
-    """
-    binary = binary or find_genie_cli() or "genie"
-    try:
-        process = await asyncio.create_subprocess_exec(
-            binary,
-            "--version",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-    except OSError:
-        return None
-    try:
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=_GENIE_VERSION_TIMEOUT_S)
-    except TimeoutError:
-        process.kill()
-        await process.wait()
-        return None
-    match = _VERSION_PATTERN.search(stdout.decode(errors="replace"))
-    return match.group(0) if match else None
 
 
 def genie_version_predates_workspace_methods(version: str | None) -> bool:

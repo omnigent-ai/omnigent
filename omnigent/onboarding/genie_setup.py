@@ -28,7 +28,6 @@ from omnigent.onboarding.genie_app_server import (
     GenieProfiles,
     GenieSignIn,
     GenieStartupCheck,
-    genie_cli_version,
     genie_version_predates_workspace_methods,
 )
 
@@ -56,7 +55,9 @@ def installed_genie_predates_setup_requests() -> tuple[bool, str | None]:
         Genie that doesn't say its version is not refused here: it is asked, and
         one without the requests answers that it doesn't know them.
     """
-    version = asyncio.run(genie_cli_version())
+    from omnigent.onboarding.harness_install import GENIE_KEY, harness_cli_version
+
+    version, _supported = harness_cli_version(GENIE_KEY)
     return genie_version_predates_workspace_methods(version), version
 
 
@@ -88,25 +89,26 @@ async def sign_in_until_cancelled(
 ) -> GenieSignIn:
     """Run :meth:`GenieAppServer.sign_in`; cancelling this (Ctrl-C) cancels Genie's sign-in.
 
-    :returns: Genie's result, or ``cancelled`` when this task was cancelled.
+    :returns: Genie's result, or ``cancelled`` when this task was cancelled
+        before the sign-in completed.
     """
     attempt = asyncio.ensure_future(genie.sign_in(profile, host=host))
     try:
         return await asyncio.shield(attempt)
     except asyncio.CancelledError:
-        # asyncio.run cancels its task on Ctrl-C. The terminal's SIGINT may also have
-        # reached Genie and its Databricks CLI, so the cancel is best effort. A cancel
-        # before Genie answered login/start goes out once it does, so let the sign-in
-        # end on its own for a moment rather than dropping it mid-start.
+        # Ctrl-C cancels asyncio.run's task. Genie may not have answered login/start
+        # yet, so give the sign-in a moment to see the cancel and end.
         with contextlib.suppress(Exception):
             await genie.cancel_sign_in()
         try:
-            await asyncio.wait_for(asyncio.shield(attempt), timeout=_CANCEL_GRACE_S)
+            ended = await asyncio.wait_for(asyncio.shield(attempt), timeout=_CANCEL_GRACE_S)
         except (asyncio.CancelledError, Exception):
             attempt.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await attempt
-        return GenieSignIn("cancelled", None, profile)
+            return GenieSignIn("cancelled", None, profile)
+        # A sign-in that finished before Genie saw the cancel did create the profile.
+        return ended if ended.status == "completed" else GenieSignIn("cancelled", None, profile)
 
 
 def use_genie_profile(profile: str) -> tuple[GenieAccessSelection, GenieStartupCheck | None]:
@@ -132,14 +134,32 @@ def use_genie_profile(profile: str) -> tuple[GenieAccessSelection, GenieStartupC
     return _run(_step)
 
 
+def workspace_url_from_input(entered: str) -> str | None:
+    """Return the workspace URL a person typed, as ``scheme://host``, or ``None``.
+
+    :param entered: E.g. ``"my-ws.example.com/browse?o=1"``; a missing scheme
+        means ``https``.
+    :returns: E.g. ``"https://my-ws.example.com"``; ``None`` when it names no host.
+    """
+    with_scheme = entered if entered.startswith(("http://", "https://")) else f"https://{entered}"
+    try:
+        normalized = normalize_workspace_url(with_scheme)
+        hostname = urlparse(normalized).hostname
+    except ValueError:
+        return None
+    if not hostname or any(character.isspace() for character in normalized):
+        return None
+    return normalized.lower()
+
+
 def same_workspace(first: str, second: str) -> bool:
     """Return whether two workspace URLs name the same workspace host."""
     return _host_key(first) == _host_key(second)
 
 
 def _host_key(url: str) -> str:
-    normalized = normalize_workspace_url(url if "://" in url else f"https://{url}")
-    return normalized.lower()
+    # A profile's host comes from ~/.databrickscfg, which may hold one urlparse rejects.
+    return workspace_url_from_input(url) or url.lower()
 
 
 def profile_for_workspace(workspace_url: str, profiles: Iterable[GenieProfile]) -> str | None:
@@ -191,7 +211,10 @@ def profile_label(profile: GenieProfile, users: Mapping[str, list[str]]) -> str:
 
     :param users: Harness names per profile, from :func:`databricks_profile_users`.
     """
-    host = urlparse(profile.host).netloc or profile.host
+    try:
+        host = urlparse(profile.host).netloc or profile.host
+    except ValueError:
+        host = profile.host
     label = f"{host} · profile {profile.name}"
     if harnesses := users.get(profile.name):
         label += f" · used by {', '.join(harnesses)}"
@@ -229,8 +252,8 @@ def databricks_profile_users(config: dict[str, object]) -> dict[str, list[str]]:
 def manual_sign_in_command(login_command: str, profile: str, host: str | None) -> str:
     """Return the terminal command that does what Genie's browser sign-in would.
 
-    :param login_command: Genie's command that adds a profile, e.g.
-        ``"/home/me/.genie/.../databricks auth login"``.
+    :param login_command: Genie's command that adds a profile, already quoted
+        for the shell, e.g. ``"/home/me/.genie/.../databricks auth login"``.
     """
     arguments = ["--profile", profile]
     if host is not None:

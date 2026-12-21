@@ -1,69 +1,133 @@
-"""Setup's Genie sign-in steps: profile naming, ordering, labels, and a cancelled sign-in."""
+"""Setup's Genie steps: the version gate, profile naming and lookup, ordering, and sign-in."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
+import os
+import time
 from pathlib import Path
 
 import pytest
 
-from omnigent.onboarding import genie_setup
+from omnigent.onboarding import databricks_config, genie_setup
 from omnigent.onboarding.genie_app_server import GenieAppServer, GenieProfile, GenieSignIn
-
-_FAKE = Path(__file__).with_name("fake_genie_app_server.py")
-
-
-@pytest.fixture(autouse=True)
-def _no_databrickscfg_sections(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep naming tests off the machine's own ``~/.databrickscfg``."""
-    monkeypatch.setattr("omnigent.onboarding.databricks_config.list_databricks_profiles", list)
-
+from tests.onboarding.fake_genie import ctrl_c_once, install_fake_genie
 
 _WORK = GenieProfile("work", "https://work.example.com")
 _TEAM = GenieProfile("team", "https://team.example.com")
 
 
+@pytest.fixture(autouse=True)
+def databrickscfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the profile reader at an empty ``.databrickscfg`` under *tmp_path*."""
+    path = tmp_path / ".databrickscfg"
+    monkeypatch.setattr(databricks_config, "_DATABRICKSCFG_PATH", path)
+    return path
+
+
 @pytest.mark.parametrize(
-    ("taken", "expected"),
+    ("version", "expected"),
     [
-        ([], "my-ws"),
-        (["my-ws"], "my-ws-2"),
-        (["MY-WS", "my-ws-2"], "my-ws-3"),
+        ("genie 0.5.1", (True, "0.5.1")),
+        ("genie 0.6.0", (False, "0.6.0")),
+        (None, (False, None)),
     ],
-    ids=["free", "taken", "taken-twice-any-case"],
+    ids=["older-release", "first-release-with-requests", "not-installed"],
 )
-def test_a_new_profile_gets_a_free_name_from_the_host(taken: list[str], expected: str) -> None:
-    """Genie creates a profile only under a free name, so a taken one gets a number."""
-    assert genie_setup.new_profile_name("https://my-ws.example.com", taken) == expected
+def test_the_installed_genie_is_checked_with_its_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str | None, expected: tuple
+) -> None:
+    """``genie --version`` decides whether setup can ask Genie, before any app-server starts."""
+    fake = install_fake_genie(tmp_path, monkeypatch, {"version": version or ""})
+    if version is None:
+        monkeypatch.setenv("OMNIGENT_GENIE_PATH", str(tmp_path / "missing" / "genie"))
+
+    assert genie_setup.installed_genie_predates_setup_requests() == expected
+    assert fake.methods() == []
 
 
-def test_a_name_held_by_an_unlisted_section_is_taken(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Genie lists only usable profiles; an account-level ``[my-ws]`` still has the name."""
-    monkeypatch.setattr(
-        "omnigent.onboarding.databricks_config.list_databricks_profiles", lambda: ["my-ws"]
-    )
-    assert genie_setup.new_profile_name("https://my-ws.example.com", []) == "my-ws-2"
+def test_ctrl_c_during_the_version_check_stops_genie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``genie --version`` that hangs is not left running when the person presses Ctrl-C."""
+    pid_file = tmp_path / "genie.pid"
+    binary = tmp_path / "genie"
+    # The pid file appears whole, once Genie runs; then Genie hangs.
+    write_pid = f'echo $$ > "{pid_file}.tmp" && mv "{pid_file}.tmp" "{pid_file}"'
+    binary.write_text(f"#!/bin/sh\n{write_pid}\nexec sleep 30\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_GENIE_PATH", str(binary))
+
+    with ctrl_c_once(pid_file.exists), pytest.raises(KeyboardInterrupt):
+        genie_setup.installed_genie_predates_setup_requests()
+
+    assert _exits(int(pid_file.read_text()))
 
 
-def test_a_host_without_a_dns_label_still_gets_a_valid_name() -> None:
-    """A port can't go in a profile name, so ``localhost:8080`` is named ``localhost-8080``."""
-    assert genie_setup.new_profile_name("http://localhost:8080", []) == "localhost-8080"
+def _exits(pid: int, timeout_s: float = 5.0) -> bool:
+    """Return whether child *pid* exits within *timeout_s*, reaping it if no one has."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            reaped, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True  # already reaped
+        if reaped == pid:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 @pytest.mark.parametrize(
-    "entered",
-    ["https://WORK.example.com/", "https://work.example.com/browse?o=1", "work.example.com"],
+    ("listed", "sections", "url", "expected"),
+    [
+        ([], "", "https://my-ws.example.com", "my-ws"),
+        (["my-ws"], "", "https://my-ws.example.com", "my-ws-2"),
+        (["MY-WS", "my-ws-2"], "", "https://my-ws.example.com", "my-ws-3"),
+        # Genie lists only workspace profiles it can use; an account-level section keeps its name.
+        ([], "[my-ws]\naccount_id = 1234\n", "https://my-ws.example.com", "my-ws-2"),
+        # A port can't go in a profile name.
+        ([], "", "http://localhost:8080", "localhost-8080"),
+    ],
+    ids=["free", "listed", "listed-twice-any-case", "unlisted-section", "host-with-port"],
 )
-def test_a_workspace_with_a_profile_reuses_it(entered: str) -> None:
-    """The host decides, whatever the case, path or scheme the URL was typed with."""
-    assert genie_setup.profile_for_workspace(entered, [_TEAM, _WORK]) == "work"
+def test_a_new_profile_gets_a_free_name_from_the_host(
+    databrickscfg: Path, listed: list[str], sections: str, url: str, expected: str
+) -> None:
+    """Genie creates a profile only under a free, valid name, so a taken one gets a number."""
+    databrickscfg.write_text(sections)
+
+    assert genie_setup.new_profile_name(url, listed) == expected
 
 
-def test_a_new_workspace_has_no_profile() -> None:
-    """A host no profile names has none to reuse."""
-    assert genie_setup.profile_for_workspace("https://new.example.com", [_TEAM, _WORK]) is None
+@pytest.mark.parametrize(
+    ("entered", "url", "profile"),
+    [
+        ("https://WORK.example.com/", "https://work.example.com", "work"),
+        ("https://work.example.com/browse?o=1", "https://work.example.com", "work"),
+        ("work.example.com", "https://work.example.com", "work"),
+        ("https://new.example.com", "https://new.example.com", None),
+        ("https://[bad", None, None),
+        ("https://", None, None),
+        ("my workspace", None, None),
+    ],
+    ids=["case", "path-and-query", "no-scheme", "new", "malformed", "no-host", "spaces"],
+)
+def test_a_typed_workspace_url_finds_its_profile(
+    entered: str, url: str | None, profile: str | None
+) -> None:
+    """The host decides, whatever case, path or scheme the URL was typed with."""
+    assert genie_setup.workspace_url_from_input(entered) == url
+    if url is not None:
+        assert genie_setup.profile_for_workspace(url, [_TEAM, _WORK]) == profile
+
+
+def test_a_profile_with_a_malformed_host_still_lists() -> None:
+    """A ``~/.databrickscfg`` host urlparse rejects shows as written and matches nothing."""
+    broken = GenieProfile("broken", "https://[")
+
+    assert genie_setup.profile_label(broken, {}) == "https://[ · profile broken"
+    assert genie_setup.profile_for_workspace("https://work.example.com", [broken, _WORK]) == "work"
 
 
 def test_profiles_other_harnesses_use_come_first() -> None:
@@ -71,15 +135,6 @@ def test_profiles_other_harnesses_use_come_first() -> None:
     other = GenieProfile("other", "https://other.example.com")
     ordered = genie_setup.order_profiles([_WORK, other, _TEAM], {"team": ["Claude"]})
     assert [profile.name for profile in ordered] == ["team", "work", "other"]
-
-
-def test_a_profile_label_shows_host_profile_and_users() -> None:
-    """A row names the host without its scheme, the profile, and the harnesses using it."""
-    users = {"team": ["Claude", "Codex"]}
-    assert genie_setup.profile_label(_TEAM, users) == (
-        "team.example.com · profile team · used by Claude, Codex"
-    )
-    assert genie_setup.profile_label(_WORK, users) == "work.example.com · profile work"
 
 
 def test_databricks_profile_users_reads_each_harness_default() -> None:
@@ -120,53 +175,55 @@ def test_the_manual_command_adds_host_and_profile(host: str | None, expected: st
     assert command == expected
 
 
-def _fake_genie(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: dict
-) -> tuple[str, Path]:
-    """Script the fake ``genie app-server``; return its binary and request log."""
-    scenario_path = tmp_path / "scenario.json"
-    scenario_path.write_text(json.dumps(scenario))
-    log = tmp_path / "requests.jsonl"
-    binary = tmp_path / "genie"
-    binary.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{_FAKE}" "$@"\n')
-    binary.chmod(0o755)
-    monkeypatch.setenv("FAKE_GENIE_SCENARIO", str(scenario_path))
-    monkeypatch.setenv("FAKE_GENIE_LOG", str(log))
-    return str(binary), log
-
-
-@pytest.mark.parametrize("wait_for_start", [True, False], ids=["started", "before-start"])
+@pytest.mark.parametrize(
+    ("when", "login", "expected"),
+    [
+        ("started", {"hold": True}, GenieSignIn("cancelled", None, "new")),
+        ("before-start", {"hold": True}, GenieSignIn("cancelled", None, "new")),
+        (
+            "started",
+            {"hold": True, "finish_on_cancel": True},
+            GenieSignIn("completed", None, "new"),
+        ),
+    ],
+    ids=["started", "before-start", "finished-first"],
+)
 async def test_cancelling_the_wait_cancels_genies_sign_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_for_start: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    login: dict[str, bool],
+    expected: GenieSignIn,
 ) -> None:
     """Ctrl-C (a cancelled task) sends Genie's cancel and reads as cancelled, not failed.
 
-    A cancel before Genie answered login/start still reaches Genie once it does.
+    A cancel before Genie answered login/start still reaches Genie once it does. A
+    sign-in that finished before Genie saw the cancel did create the profile.
     """
-    binary, log = _fake_genie(tmp_path, monkeypatch, {"login": {"hold": True}})
+    fake = install_fake_genie(tmp_path, monkeypatch, {"login": login})
 
-    async with GenieAppServer.open(binary) as genie:
+    async with GenieAppServer.open(fake.binary) as genie:
         waiting = asyncio.ensure_future(
             genie_setup.sign_in_until_cancelled(genie, "new", "https://new.example.com")
         )
-        if wait_for_start:
-            while "login/start" not in log.read_text():
+        if when == "started":
+            while "account/databricks/login/start" not in fake.methods():
                 await asyncio.sleep(0.01)
         else:
             await asyncio.sleep(0)
         waiting.cancel()
         result = await waiting
 
-    assert result == GenieSignIn("cancelled", None, "new")
-    methods = [json.loads(line)["method"] for line in log.read_text().splitlines()]
-    assert "account/login/cancel" in methods
+    assert result == expected
+    assert "account/login/cancel" in fake.methods()
+    assert fake.profile_names() == (["new"] if expected.status == "completed" else [])
 
 
 def test_a_failed_startup_check_still_keeps_the_chosen_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Genie took the profile; a check that errors afterwards is no reason to report a failure."""
-    binary, _log = _fake_genie(
+    install_fake_genie(
         tmp_path,
         monkeypatch,
         {
@@ -178,7 +235,6 @@ def test_a_failed_startup_check_still_keeps_the_chosen_profile(
             }
         },
     )
-    monkeypatch.setenv("OMNIGENT_GENIE_PATH", binary)
 
     selection, check = genie_setup.use_genie_profile("work")
 
