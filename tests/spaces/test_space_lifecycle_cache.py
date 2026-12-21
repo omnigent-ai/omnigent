@@ -173,7 +173,8 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     assert len(warmed) == 1
     assert not grants.list_for_space(warmed[0])[0]
     with pytest.raises(NotFound):
-        reader.get(warmed[0])
+        # A later request gets its own service, so nothing this one resolved carries over.
+        SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache).get(warmed[0])
 
 
 @ON_PRODUCTION_HANDLES

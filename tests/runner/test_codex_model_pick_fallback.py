@@ -916,6 +916,178 @@ async def test_resumed_fallback_resets_pick_only_if_preload_and_terminal_succeed
     )
 
 
+_RESUMED_THREAD = "019e96aa-0be2-7343-8d3b-6f914d60936d"
+
+
+async def _launch_from_init_envelope(
+    harness: _LaunchHarness,
+    *,
+    pick: str | None,
+    reported_model: str,
+    external_session_id: str | None,
+) -> None:
+    """Launch with the runner init envelope, the snapshot production sends."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    await runner_native._auto_create_codex_terminal(
+        _SESSION_ID,
+        harness.registry,
+        lambda _sid, _event: None,
+        agent_spec=harness.agent_spec,
+        server_client=harness.server_client,
+        session_init=RunnerSessionInitEnvelope(
+            protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+            server_version="test",
+            session_id=_SESSION_ID,
+            agent_id="agent",
+            snapshot=RunnerSessionInitSnapshot(
+                created_at=0,
+                updated_at=0,
+                workspace=None,
+                terminal_launch_args=None,
+                model_override=pick,
+                reported_model=reported_model,
+                external_session_id=external_session_id,
+                reasoning_effort=None,
+                labels={},
+                harness_override=None,
+                cost_control_mode_override=None,
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "reported_model", "expected_model"),
+    [
+        (None, "gpt-6.1-sol", "gpt-6.1-sol"),
+        (None, "system.ai.gpt-6-1-sol", "gpt-6.1-sol"),
+        (None, "gpt-5.4-retired", "gpt-6-astra"),
+        # An unavailable explicit pick keeps falling back to the catalog default.
+        (_RETIRED_PICK, "gpt-6.1-sol", "gpt-6-astra"),
+    ],
+    ids=["listed", "gateway-spelling", "unlisted", "unavailable-pick"],
+)
+async def test_default_resume_keeps_the_reported_model(
+    pick: str | None,
+    reported_model: str,
+    expected_model: str,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Default resume runs on the model the session last reported, not the catalog default."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.snapshot["model_override"] = pick
+    harness.seed_catalog([{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}])
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await _launch_from_init_envelope(
+        harness, pick=pick, reported_model=reported_model, external_session_id=_RESUMED_THREAD
+    )
+
+    assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
+    assert harness.resets == ([{"expected_model_override": pick}] if pick else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_model", "listed_ids", "expected_model"),
+    [
+        # The reported id moves across the system.ai boundary to its unique namesake.
+        (
+            "system.ai.gpt-6-2-sol",
+            ["main.default.gpt-6-2-sol"],
+            "main.default.gpt-6-2-sol",
+        ),
+        ("main.default.gpt-6-2-sol", ["system.ai.gpt-6-2-sol"], "system.ai.gpt-6-2-sol"),
+        # Two custom namespaces make the namesake ambiguous, so the catalog default runs.
+        (
+            "system.ai.gpt-6-2-sol",
+            ["main.default.gpt-6-2-sol", "other.schema.gpt-6-2-sol"],
+            "gpt-6-astra",
+        ),
+        ("system.ai.gpt-6-2-sol", ["system.ai.gpt-6-2-sol"], "system.ai.gpt-6-2-sol"),
+    ],
+    ids=["system-to-custom", "custom-to-system", "conflicting-custom", "same-model"],
+)
+async def test_default_resume_keeps_the_reported_model_across_the_catalog_boundary(
+    reported_model: str,
+    listed_ids: list[str],
+    expected_model: str,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Default resume keeps its reported model under the other catalog namespace."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.seed_catalog(
+        [{"id": "gpt-6-astra", "isDefault": True}] + [{"id": i} for i in listed_ids]
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await _launch_from_init_envelope(
+        harness, pick=None, reported_model=reported_model, external_session_id=_RESUMED_THREAD
+    )
+
+    assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
+    assert harness.resets == []
+
+
+@pytest.mark.asyncio
+async def test_default_resume_on_a_stale_list_launches_bare(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale list cannot vouch for the reported model, so the resume launches bare."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.seed_catalog(
+        [{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}], stale=True
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await _launch_from_init_envelope(
+        harness, pick=None, reported_model="gpt-6.1-sol", external_session_id=_RESUMED_THREAD
+    )
+
+    assert not any(
+        override.startswith("model=") for override in harness.servers[0].config_overrides
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_new_session_ignores_a_reported_model(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a resume relaunches on the reported model; a new thread keeps the catalog default."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.seed_catalog([{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}])
+
+    await _launch_from_init_envelope(
+        harness, pick=None, reported_model="gpt-6.1-sol", external_session_id=None
+    )
+
+    assert 'model="gpt-6-astra"' in harness.servers[0].config_overrides
+
+
 _FORK_PICK = "system.ai.gpt-6-1-sol"
 
 

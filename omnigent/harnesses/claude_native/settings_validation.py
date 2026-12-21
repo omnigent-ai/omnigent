@@ -429,6 +429,8 @@ async def validate_caller_settings(
                                 git_ssh_socket_path=None,
                                 tcp_egress=None,
                                 tcp_egress_socket_path=None,
+                                tcp_egress_hosts_path=None,
+                                tcp_egress_loopback_bindings=None,
                                 credential_proxy=None,
                                 mask_paths=masks,
                                 deny_unix_socket_paths=sockets,

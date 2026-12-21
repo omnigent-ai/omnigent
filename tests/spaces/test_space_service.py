@@ -11,12 +11,18 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
-from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
+from omnigent.spaces.service import (
+    FrontendRevisionChanged,
+    SpaceError,
+    SpaceService,
+    SpaceViewer,
+)
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -33,7 +39,9 @@ from tests.spaces.conftest import (
     READ,
     Fixture,
     HookedFiles,
+    delivered,
     person,
+    watch,
 )
 
 CARDS = {
@@ -456,6 +464,43 @@ def test_new_server_capabilities_do_not_automatically_expand_an_existing_publica
     assert "sessions.read" in service.content(app["id"])["capabilities"]
 
 
+@ON_PRODUCTION_HANDLES
+def test_a_data_read_check_needs_a_revision_id_its_publication_and_its_read_approval(
+    spaces: Fixture,
+) -> None:
+    # What a push socket's subscribe is checked against before anything is read: the answers a
+    # data.v1 read call gives, for each way the check can fail. Access is the real owner check,
+    # with no grants: an outsider cannot read a private space.
+    from omnigent.spaces.access import PermissionStoreSpaceAccess
+
+    access = PermissionStoreSpaceAccess(spaces.store, None)
+    service = SpaceService(spaces.store, access, SpaceViewer(person(1)), None)
+    app = publish_board(service)
+    service.require_data_read(app["id"], app["published_revision"])
+    with pytest.raises(InvalidInput):
+        service.require_data_read(app["id"], "not a revision")
+    write_only = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>Synthetic write-only revision</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.write"],
+            "collections": CARDS,
+        },
+    )
+    with pytest.raises(FrontendRevisionChanged):
+        service.require_data_read(app["id"], write_only["id"])  # not the published one
+    republished = service.publish(
+        app["id"], {"revision_id": write_only["id"], "if_version": app["version"]}
+    )
+    with pytest.raises(SpaceError) as denied:
+        service.require_data_read(app["id"], republished["published_revision"])
+    assert (denied.value.code, denied.value.status) == ("PERMISSION_DENIED", 403)
+    outsider = SpaceService(spaces.store, access, SpaceViewer(person(2)), None)
+    with pytest.raises(NotFound):
+        outsider.require_data_read(app["id"], app["published_revision"])
+
+
 def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) -> None:
     service = spaces.service()
     app = publish_board(service)
@@ -469,7 +514,7 @@ def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) 
 
 def _forget_verified_revisions() -> None:
     service_module._verified_revisions.clear()
-    service_module._verified_revision_bytes = 0
+    service_module._described_revisions.clear()
 
 
 def test_a_verified_revision_is_read_again_only_when_its_publication_changes(
@@ -556,7 +601,7 @@ def test_the_verified_revision_memo_stays_within_its_byte_budget(
         service_module._remember_verified_revision(
             "space", f"rev{index}", "digest", json.dumps({"id": index, "pad": "x" * 40}).encode()
         )
-    assert service_module._verified_revision_bytes <= 2 * len(content)
+    assert service_module._verified_revisions.held_bytes <= 2 * len(content)
     assert service_module._verified_revision("space", "rev0", "digest") is None
     assert service_module._verified_revision("space", "rev2", "digest") == {
         "id": 2,
@@ -1499,6 +1544,55 @@ def _put(service: SpaceService, app: dict, collection: str, record_id: str, valu
     return rpc(
         service, app, "create", collection=collection, id=record_id, value=value, operation_id=op
     )
+
+
+@ON_PRODUCTION_HANDLES
+async def test_a_cascaded_delete_reaches_a_watching_socket_and_removes_both_records(
+    spaces: Fixture,
+) -> None:
+    # A delete that cascades pushes both its own committed change and the dependent's, in
+    # commit order, to a socket watching the space; both records are then gone from storage.
+    hub = SpaceUpdateHub()
+    viewer = SpaceViewer(person(1))
+    service = SpaceService(spaces.store, spaces.access, viewer, None, publish=hub.publish)
+    rule = {
+        "name": "item_parent",
+        "kind": "reference",
+        "collection": "items",
+        "field": "parent",
+        "target": "parents",
+        "on_delete": "cascade",
+    }
+    app = _publish_any_board(service, [rule], _ITEMS_WITH_PARENT)
+    parent = _put(service, app, "parents", "p", {"name": "P"}, "p")
+    _put(service, app, "items", "i", {"parent": "p", "n": 1}, "i")
+    cursor = watch(hub, app["id"], viewer)
+
+    deleted = rpc(
+        service,
+        app,
+        "delete",
+        collection="parents",
+        id="p",
+        if_version=parent["version"],
+        operation_id="p-del",
+    )
+
+    events = await delivered(cursor)
+    assert [(scope, name, record, gone) for scope, name, record, _, gone in events] == [
+        ("shared", "parents", "p", True),
+        ("shared", "items", "i", True),
+    ]
+    # Each names the tombstone it committed: the parent's is the delete's answer, and the
+    # cascaded item's is the version its stored history holds for the delete.
+    assert events[0][3] == deleted["version"]
+    history = documents_module.ImmutableDocumentStore(
+        spaces.store.space_files(app["id"]), "data", limits=StoreLimits()
+    )
+    assert history.get_version("items", "i", events[1][3]) is None  # a tombstone
+    later = SpaceService(spaces.store, spaces.access, viewer)  # a later request reads storage
+    assert rpc(later, app, "get", collection="parents", id="p") is None
+    assert rpc(later, app, "get", collection="items", id="i") is None
 
 
 @pytest.mark.parametrize("on_delete", ["restrict", "cascade", "unset"])
