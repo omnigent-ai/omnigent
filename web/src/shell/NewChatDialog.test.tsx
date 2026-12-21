@@ -13708,6 +13708,157 @@ describe("NewChatLandingScreen Smart Routing flavors are scoped separately", () 
   });
 });
 
+// ---------------------------------------------------------------------------
+// Nexus Auto: an unpinned new session on a Nexus-qualified host starts on
+// automatic harness selection (harness AND model) without the user picking
+// Smart Routing. Explicit and remembered picks stay authoritative.
+// ---------------------------------------------------------------------------
+describe("NewChatLandingScreen Nexus Auto default harness routing", () => {
+  const PI_AGENT = testAgent("a_pi", "pi-native-ui", {
+    display_name: "Pi",
+    harness: "pi-native",
+  });
+
+  function mockNexusHost(
+    nexusAuto: Record<string, boolean>,
+    configured: Record<string, boolean>,
+  ): void {
+    mockHosts([
+      {
+        ...host("online"),
+        nexus_auto: nexusAuto,
+        configured_harnesses: configured,
+      } as Host,
+    ]);
+  }
+
+  beforeEach(() => {
+    setupLandingMocks();
+    mockAgents([...DEFAULT_LANDING_AGENTS, PI_AGENT]);
+  });
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  it("defaults to Nexus automatic routing without selecting Smart Routing", async () => {
+    mockNexusHost(
+      { "codex-native": true, "pi-native": true },
+      { "codex-native": true, "pi-native": true },
+    );
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select").textContent).toContain(
+        "Smart Routing",
+      ),
+    );
+    const { raw, body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a2");
+    expect(body.harness_override).toBe("auto");
+    expect(body.cost_control_mode_override).toBe("on");
+    expect(body.smart_routing_message).toBe("ship it");
+    expect(body.model_override).toBeUndefined();
+    expect(body.reasoning_effort).toBeUndefined();
+    expect(body.terminal_launch_args).toBeUndefined();
+    expect(raw).not.toContain("model_override");
+  });
+
+  it("binds the Pi wrapper when Pi is the only Nexus candidate", async () => {
+    mockNexusHost({ "codex-native": false, "pi-native": true }, { "pi-native": true });
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select").textContent).toContain(
+        "Smart Routing",
+      ),
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a_pi");
+    expect(body.harness_override).toBe("auto");
+  });
+
+  it("keeps an explicit harness pick made after the default", async () => {
+    mockNexusHost(
+      { "codex-native": true, "pi-native": true },
+      { "codex-native": true, "pi-native": true },
+    );
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select").textContent).toContain(
+        "Smart Routing",
+      ),
+    );
+    selectAgent("a1");
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Claude Code/);
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.harness_override).toBeUndefined();
+    expect(body.cost_control_mode_override).toBeUndefined();
+  });
+
+  it("keeps a configured default agent instead of defaulting", async () => {
+    mockNexusHost(
+      { "codex-native": true, "pi-native": true },
+      { "codex-native": true, "pi-native": true },
+    );
+    renderLanding({
+      picker: {
+        restrictToAgentNames: new Set(["codex-native-ui"]),
+        defaultAgentName: "codex-native-ui",
+      },
+    });
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a2");
+    expect(body.harness_override).toBeUndefined();
+    expect(body.cost_control_mode_override).toBeUndefined();
+  });
+
+  it("preserves a remembered harness pin instead of defaulting", async () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a1");
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ a1: "claude-native" }));
+    mockNexusHost(
+      { "codex-native": true, "pi-native": true },
+      { "codex-native": true, "pi-native": true },
+    );
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    const chip = screen.getByTestId("new-chat-landing-agent-select");
+    expect(chip).toHaveAccessibleName(/Claude Code/);
+    expect(chip.textContent).not.toContain("Smart Routing");
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.harness_override).toBe("claude-native");
+    expect(body.cost_control_mode_override).toBeUndefined();
+  });
+
+  it("preserves a remembered model pin on a Nexus candidate harness", async () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ a2: "codex-native" }));
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "codex-native": { model: "databricks-gpt-5-6", routing: "off" } }),
+    );
+    mockNexusHost(
+      { "codex-native": true, "pi-native": true },
+      { "codex-native": true, "pi-native": true },
+    );
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        "Codex, Model GPT-5.6",
+      ),
+    );
+    expect(screen.getByTestId("new-chat-landing-agent-select").textContent).not.toContain(
+      "Smart Routing",
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a2");
+    expect(body.model_override).toBe("databricks-gpt-5-6");
+    expect(body.harness_override).toBe("codex-native");
+  });
+});
+
 describe("managed sandbox inference models", () => {
   beforeEach(setupLandingMocks);
 

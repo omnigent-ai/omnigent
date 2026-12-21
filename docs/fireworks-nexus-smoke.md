@@ -80,6 +80,16 @@ eligible ready harness; it never invents a model id or credential. Keep a pinned
 harness or model by selecting Codex, Pi, `glm-latest`, or `kimi-latest` instead
 of automatic.
 
+An unpinned web session on a Nexus-qualified host starts with automatic harness
+and model routing by default. No separate Databricks or external routing
+backend is required. Selecting Codex or Pi pins the harness; selecting a model
+pins inference. Remembered and project-configured agent, harness, and model
+choices remain authoritative.
+
+`/v1/info` reports `routing_sources.nexus_auto` only when this server process
+has its own Nexus Auto routing client installed. Execution-host qualification is
+separate and is exposed per host through `Host.nexus_auto` and
+`Host.configured_harnesses`.
 
 ## Eligibility and execution location
 

@@ -122,7 +122,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   or effort. States: no default, a Codex
   effort the pinned model lacks (or, with no project model, the remembered
   model lacks), an explicit composer pick, remembered Smart Routing, another
-  agent chosen, and a configured agent that picker curation
+  agent chosen, a Nexus-qualified unpinned host that applies automatic routing
+  by default, and a configured agent that picker curation
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
@@ -622,7 +623,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
-  N quotes` badge on the Open session button (in the space's header on a
+N quotes` badge on the Open session button (in the space's header on a
   phone) reopens it, its exit button leaves full screen with the same draft,
   and sending closes it. A parked attachment failure shows "Couldn't send a
   message · Leave full screen to retry" in it, and a "Couldn't send" badge while
@@ -949,6 +950,7 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+
 - In a space filling the screen beside a session, select text and choose
   **Reply**: the session's composer opens next to the selection. On a phone it is
   a sheet along the bottom.
