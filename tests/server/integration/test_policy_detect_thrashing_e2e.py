@@ -181,7 +181,8 @@ async def test_thrashing_fires_on_claude_native_failed_tool_hooks(
         "hookSpecificOutput": {
             "hookEventName": "PostToolUseFailure",
             "additionalContext": (
-                "[Policy violation] The agent has hit 2 consecutive tool errors. "
+                "[Policy violation] Denied by policy 'thrashing_guard': "
+                "The agent has hit 2 consecutive tool errors. "
                 "It may be stuck — review and redirect, or start a fresh session."
             ),
         }

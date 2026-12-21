@@ -149,6 +149,11 @@ def test_failure_diagnostics_preserves_logs_without_gateway_secrets(
     script = step["run"].replace("/tmp/polly_output.txt", str(output))
     script = script.replace("/tmp/polly_review.txt", str(tmp_path / "polly_review.txt"))
     script = script.replace("/tmp/polly-diagnostics", str(destination))
+    script = script.replace("/tmp/polly-process-logs", str(logs))
+    script = script.replace(
+        ".github/scripts/polly-review-summary.py",
+        str(_WORKFLOW.parent.parent / "scripts/polly-review-summary.py"),
+    )
     script = script.replace(
         "pathlib.Path.home() / '.omnigent' / 'logs'", f"pathlib.Path({str(logs)!r})"
     )
@@ -217,6 +222,8 @@ def test_review_diagnostics_retain_raw_stdout(
     commands = {
         "uv": (
             'printf "%s" "$OMNIGENT_HEADLESS_TIMEOUT_S" > headless-timeout.txt\n'
+            'mkdir -p "$POLLY_TEST_PROCESS_LOGS/runner"\n'
+            'echo "process: test-api-secret" > "$POLLY_TEST_PROCESS_LOGS/runner/run.log"\n'
             'cat "$POLLY_TEST_STDOUT"\necho "stderr: test-api-secret" >&2\n'
         ),
         "gh": 'echo "Forced posting failure" >&2\nexit 42\n' if failure_step else "exit 0\n",
@@ -232,6 +239,7 @@ def test_review_diagnostics_retain_raw_stdout(
     env = {
         "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
         "POLLY_TEST_STDOUT": str(tmp_path / "stdout.txt"),
+        "POLLY_TEST_PROCESS_LOGS": str(tmp_path / "polly-process-logs"),
         "GITHUB_ENV": str(tmp_path / "github_env"),
         "GITHUB_OUTPUT": str(tmp_path / "github_output"),
         "OMNIGENT_POLLY_HARNESS": "unused",
@@ -300,6 +308,7 @@ def test_review_diagnostics_retain_raw_stdout(
         diagnostics = tmp_path / "polly-diagnostics"
         assert _REVIEW in (diagnostics / "polly-output.txt").read_text()
         assert "timed out or was killed" in (diagnostics / "polly-stderr.log").read_text()
+        assert (diagnostics / "process-logs/runner/run.log").read_text() == "process: [REDACTED]\n"
         return
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "github_output").read_text() == "review_ready=true\n"
@@ -332,3 +341,4 @@ def test_review_diagnostics_retain_raw_stdout(
         "test-api-secret", "[REDACTED]"
     )
     assert (diagnostic_dir / "polly-stderr.log").read_text() == "stderr: [REDACTED]\n"
+    assert (diagnostic_dir / "process-logs/runner/run.log").read_text() == "process: [REDACTED]\n"

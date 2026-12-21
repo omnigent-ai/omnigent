@@ -1,5 +1,5 @@
-// Where the floating panel may start an agent: this Mac, once the desktop shell has said which
-// host it is, or a new sandbox. Pure, so the dialog and its tests share one answer.
+// Which host is this Mac for the floating panel, once the desktop shell has said so, and which
+// hosts the panel offers. Pure, so the dialog and its tests share one answer.
 
 /** A host as the policy needs it. */
 export interface PanelHostFacts {
@@ -21,7 +21,6 @@ export interface PanelDestinations {
   pending: boolean;
   /** This Mac's host, when the shell named it and the server lists it. */
   thisMac: { hostId: string; online: boolean } | null;
-  sandboxes: boolean;
 }
 
 export function panelDestinations(facts: PanelDestinationFacts): PanelDestinations {
@@ -34,11 +33,10 @@ export function panelDestinations(facts: PanelDestinationFacts): PanelDestinatio
   return {
     pending,
     thisMac: listed ? { hostId: listed.host_id, online: listed.status === "online" } : null,
-    sandboxes: facts.sandboxesOffered === true,
   };
 }
 
-/** Whether the panel may target `hostId`: only this Mac's own host, and nothing while pending. */
-export function panelAllowsHost(destinations: PanelDestinations, hostId: string | null): boolean {
-  return !destinations.pending && hostId !== null && destinations.thisMac?.hostId === hostId;
+/** Whether the panel offers `host`: any online host, and this Mac's even while it's offline. */
+export function panelAllowsHost(thisMacHostId: string | null, host: PanelHostFacts): boolean {
+  return host.status === "online" || host.host_id === thisMacHostId;
 }

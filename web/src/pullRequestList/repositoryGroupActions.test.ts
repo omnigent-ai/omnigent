@@ -46,15 +46,15 @@ describe("a repository header's links", () => {
       { provider: undefined, host: "github.com", repository: "acme/app" },
     ]);
     expect(actions.map((candidate) => [candidate.label, candidate.paletteLabel])).toEqual([
-      ["Open Repository on GitHub", "Open acme/app on GitHub"],
-      ["Copy Repository Name", "Copy Repository Name of acme/app"],
-      ["Copy Repository Link", "Copy Link to acme/app on GitHub"],
+      ["Open repository on GitHub", "Open acme/app on GitHub"],
+      ["Copy repository name", "Copy repository name of acme/app"],
+      ["Copy repository link", "Copy link to acme/app on GitHub"],
     ]);
-    action("Open Repository on GitHub").run();
+    action("Open repository on GitHub").run();
     expect(open).toHaveBeenCalledWith("https://github.com/acme/app");
-    action("Copy Repository Name").run();
+    action("Copy repository name").run();
     expect(copy).toHaveBeenLastCalledWith(expect.objectContaining({ text: "acme/app" }));
-    action("Copy Repository Link").run();
+    action("Copy repository link").run();
     expect(copy).toHaveBeenLastCalledWith({
       text: "https://github.com/acme/app",
       copied: "Repository link copied",
@@ -66,7 +66,7 @@ describe("a repository header's links", () => {
     const { action, open } = actionsOf([
       { provider: "github", host: "github.example.com", repository: "acme/app" },
     ]);
-    action("Open Repository on GitHub").run();
+    action("Open repository on GitHub").run();
     expect(open).toHaveBeenCalledWith("https://github.example.com/acme/app");
   });
 
@@ -78,9 +78,9 @@ describe("a repository header's links", () => {
     expect(actions.map((candidate) => candidate.label)).toEqual([
       "Open acme/app on github.com",
       "Open acme/app on github.example.com",
-      "Copy Repository Name",
-      "Copy Link to acme/app on github.com",
-      "Copy Link to acme/app on github.example.com",
+      "Copy repository name",
+      "Copy link to acme/app on github.com",
+      "Copy link to acme/app on github.example.com",
     ]);
     action("Open acme/app on github.example.com").run();
     expect(open).toHaveBeenCalledWith("https://github.example.com/acme/app");
@@ -94,7 +94,7 @@ describe("a repository header's links", () => {
     const { actions } = actionsOf([
       { provider: "named-host", host: "3.example-host.example.com", repository: "acme/app" },
     ]);
-    expect(actions.map((candidate) => candidate.label)).toEqual(["Copy Repository Name"]);
+    expect(actions.map((candidate) => candidate.label)).toEqual(["Copy repository name"]);
   });
 
   it("escapes each part of a repository's path", () => {

@@ -521,6 +521,9 @@ class TurnContext:
         # never extends the absolute ceiling; used by heartbeats while a
         # human wait is pending so the hard cap still bounds the turn.
         self._hold_idle_watchdog: Callable[[], None] | None = None
+        # Set when the executor held its input before delivery since the last
+        # heartbeat, which then reports it so the server's receipt deadline waits.
+        self._input_held = False
         self._has_progress = False
 
     def emit(self, event: HarnessStreamEvent) -> None:
@@ -2034,7 +2037,8 @@ class HarnessApp:
         """
         while True:
             await asyncio.sleep(_HEARTBEAT_INTERVAL_S)
-            ctx.emit(HeartbeatEvent(type="response.heartbeat"))
+            input_held, ctx._input_held = ctx._input_held, False
+            ctx.emit(HeartbeatEvent(type="response.heartbeat", input_held=input_held or None))
 
     async def _build_terminal_event(
         self,

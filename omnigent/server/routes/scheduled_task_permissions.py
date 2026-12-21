@@ -16,11 +16,13 @@ import contextlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
+from starlette.requests import HTTPConnection
 
 from omnigent.db.account_authority import (
     account_generation,
@@ -28,8 +30,9 @@ from omnigent.db.account_authority import (
     target_account_scope,
 )
 from omnigent.debug_logging import add_audit_attrs
-from omnigent.entities import ScheduledTask
+from omnigent.entities import Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import (
@@ -95,7 +98,7 @@ class ScheduledTaskPermissionList(BaseModel):
     next_cursor: str | None
 
 
-def request_from_agent(request: Request) -> bool:
+def request_from_agent(request: HTTPConnection) -> bool:
     """Whether a runner sent this request for an agent tool, not a person."""
     return any(
         header in request.headers
@@ -103,13 +106,21 @@ def request_from_agent(request: Request) -> bool:
     )
 
 
-def owns_scheduled_task(task: ScheduledTask, owner_id: str | None) -> bool:
+def scheduled_task_owner_id(user_id: str | None) -> str | None:
+    """Use the scheduled-task routes' NULL owner for the local single-user identity."""
+    return None if user_id == RESERVED_USER_LOCAL else user_id
+
+
+def owns_scheduled_task(
+    task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
+) -> bool:
     """Whether *owner_id* (``None`` for the local user) owns the live *task*.
 
     In accounts mode, a re-registered name does not own the old account's tasks.
+    Include deleted rows only when checking who may replace or retire them.
     """
     return (
-        task.state != "deleted"
+        (include_deleted or task.state != "deleted")
         and task.user_id == owner_id
         and (
             current_account_user() is None
@@ -121,11 +132,66 @@ def owns_scheduled_task(task: ScheduledTask, owner_id: str | None) -> bool:
 ScheduledTaskViewerRole = Literal["owner", "viewer"]
 
 
+def automation_workspace(task: ScheduledTask, conversation_store: ConversationStore) -> str | None:
+    """Where the automation works: its continued session's directory, if any."""
+    if task.continues_session:
+        assert task.session_id is not None
+        session = conversation_store.get_conversation(task.session_id, label_keys=())
+        if session is not None:
+            return session.workspace
+    return task.workspace
+
+
+def project_automation_read_allowed(request: Request, task: ScheduledTask) -> bool:
+    """Keep private watchers and restricted workspaces out of inherited project reads."""
+    from omnigent.factory.sharing_policy import factory_sharing_mode
+
+    if manager_marker_policy(task.prompt, "private"):
+        return False
+    state = request.app.state
+    conversations = state.factory.conversation_store
+    if conversations is None:
+        return False
+    try:
+        require_sharing_mode_allows_grant(
+            SimpleNamespace(sharing_mode=lambda: factory_sharing_mode(state)),
+            level=LEVEL_READ,
+            load_workspace=lambda: automation_workspace(task, conversations),
+            allow_unknown_workspace=is_managed_run_session(
+                task, task.host_id, getattr(state, "host_registry", None)
+            ),
+        )
+    except OmnigentError as error:
+        if error.code != ErrorCode.FORBIDDEN:
+            raise
+        return False
+    return True
+
+
+def readable_automation_project(
+    request: Request, project_id: str, caller_id: str | None
+) -> Project | None:
+    """Resolve live project read access for the automation's human viewer."""
+    from omnigent.factory.access import project_access
+
+    factory = getattr(request.app.state, "factory", None)
+    if caller_id is None or request_from_agent(request) or factory is None:
+        return None
+    try:
+        return project_access(factory, project_id, caller_id).project
+    except OmnigentError as error:
+        if error.code not in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
+            raise
+        return None
+
+
 def scheduled_task_viewer_role(
     request: Request,
     task: ScheduledTask,
     caller_id: str | None,
     permission_store: PermissionStore | None,
+    *,
+    include_project: bool = False,
 ) -> ScheduledTaskViewerRole | None:
     """The caller's role on *task*: its owner, a recipient (``"viewer"``), or neither.
 
@@ -148,9 +214,17 @@ def scheduled_task_viewer_role(
         return None
     assert permission_store is not None
     principals = permission_store.caller_principals(caller_id)
-    if permission_store.resolve_scheduled_task_access(principals, task.id) is None:
-        return None
-    return "viewer"
+    if permission_store.resolve_scheduled_task_access(principals, task.id) is not None:
+        return "viewer"
+    if include_project and task.project_id is not None:
+        project = readable_automation_project(request, task.project_id, caller_id)
+        if project is not None:
+            with request.app.state.factory_owner_scope(project.user_id):
+                if owns_scheduled_task(task, project.user_id) and project_automation_read_allowed(
+                    request, task
+                ):
+                    return "viewer"
+    return None
 
 
 def stores_scheduled_task_grants(permission_store: PermissionStore | None) -> bool:
@@ -410,15 +484,6 @@ def register_scheduled_task_permissions_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
         )
 
-    def automation_workspace(task: ScheduledTask) -> str | None:
-        """Where the automation's runs work: its continued session's directory, if any."""
-        if task.continues_session:
-            assert task.session_id is not None
-            session = conversation_store.get_conversation(task.session_id)
-            if session is not None:
-                return session.workspace
-        return task.workspace
-
     @router.get(
         "/scheduled-tasks/{scheduled_task_id}/permissions",
         response_model=ScheduledTaskPermissionList,
@@ -484,6 +549,7 @@ def register_scheduled_task_permissions_routes(
         """
         store = require_sharing(request, granting=True)
         task = await owned_task(request, scheduled_task_id)
+        manager_marker_policy(task.prompt, "share")
         if not body.user_id.strip():
             raise OmnigentError(
                 "Name a user or group to share the automation with",
@@ -502,7 +568,7 @@ def register_scheduled_task_permissions_routes(
             require_sharing_mode_allows_grant,
             request.app.state,
             level=body.level,
-            load_workspace=lambda: automation_workspace(task),
+            load_workspace=lambda: automation_workspace(task, conversation_store),
             # A sandbox's directory is the server's choice, in a disposable container.
             allow_unknown_workspace=is_managed_run_session(
                 task, task.host_id, getattr(request.app.state, "host_registry", None)

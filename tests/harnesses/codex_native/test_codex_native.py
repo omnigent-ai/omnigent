@@ -857,6 +857,18 @@ _PROVIDER_MISMATCH = {
 }
 
 
+_PROVIDER_POLICY_CONFLICT = {
+    "code": -32600,
+    "message": "This chat uses model provider 'omnigent_databricks', but your organization "
+    "requires 'Databricks'.",
+    "data": {
+        "type": "modelProviderPolicyConflict",
+        "modelProvider": "omnigent_databricks",
+        "requiredModelProvider": "Databricks",
+    },
+}
+
+
 @pytest.mark.parametrize(
     ("error", "has_rollout"),
     [
@@ -864,8 +876,24 @@ _PROVIDER_MISMATCH = {
         ({**_PROVIDER_MISMATCH, "data": {"type": "modelProviderMismatch"}}, True),
         ({**_PROVIDER_MISMATCH, "code": -32603}, True),
         ({"code": -32600, "message": "no rollout found for thread id thread_test"}, True),
+        (
+            {
+                **_PROVIDER_POLICY_CONFLICT,
+                "data": {
+                    "type": "modelProviderPolicyConflict",
+                    "modelProvider": "omnigent_databricks",
+                },
+            },
+            True,
+        ),
     ],
-    ids=["no_rollout_path", "no_current_provider", "internal_error", "missing_rollout"],
+    ids=[
+        "no_rollout_path",
+        "no_current_provider",
+        "internal_error",
+        "missing_rollout",
+        "no_required_provider",
+    ],
 )
 def test_preload_codex_thread_surfaces_refusals_it_cannot_restamp(
     monkeypatch: pytest.MonkeyPatch,
@@ -961,23 +989,29 @@ class _ScriptedResumeClient(_FakeCodexAppServerClient):
 
 
 @pytest.mark.parametrize(
+    "refusal",
+    [_PROVIDER_MISMATCH, _PROVIDER_POLICY_CONFLICT],
+    ids=["mismatch", "policy_conflict"],
+)
+@pytest.mark.parametrize(
     ("retain_client", "retry_refused"),
     [(False, False), (True, False), (True, True)],
     ids=["closes_client", "retains_client", "second_refusal_surfaces"],
 )
-def test_preload_codex_thread_retries_provider_mismatch_once(
+def test_preload_codex_thread_retries_provider_refusal_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     retain_client: bool,
     retry_refused: bool,
+    refusal: dict[str, Any],
 ) -> None:
-    """A restamped resume retries once under Codex's provider and keeps client ownership."""
+    """A restamped resume retries once under Codex's required provider and keeps the client."""
     rollout = tmp_path / "rollout-thread_test.jsonl"
     rollout.write_bytes(
         b'{"type":"session_meta","payload":{"model_provider":"omnigent_databricks"}}\n'
     )
     refusals = [
-        codex_native_app_server.CodexAppServerResponseError(_PROVIDER_MISMATCH)
+        codex_native_app_server.CodexAppServerResponseError(refusal)
         for _ in range(2 if retry_refused else 1)
     ]
     fake_client = _ScriptedResumeClient(list(refusals))
@@ -8295,6 +8329,8 @@ def test_forwarder_retries_transient_external_item_rejection(
     """
     posted: list[dict[str, Any]] = []
     sleep_delays: list[float] = []
+    # The top of the retry jitter is the unjittered first delay.
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
 
     async def fake_sleep(seconds: float) -> None:
         """
@@ -8825,6 +8861,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
         model: str | None,
         prompt: str | None,
         auto_open_conversation: bool,
+        project_id: str | None,
     ) -> None:
         """
         Record that the remote daemon path was selected.
@@ -8841,6 +8878,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
             model,
             prompt,
             auto_open_conversation,
+            project_id,
         )
         remote_called = True
 
@@ -9704,9 +9742,10 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Record the create window, yielding so a concurrent wait can start."""
-        del client, bundle, bridge_id, terminal_launch_args
+        del client, bundle, bridge_id, terminal_launch_args, project_id
         order.append("create:start")
         await asyncio.sleep(0)
         order.append("create:end")
@@ -12538,6 +12577,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "response_item",
+        "event_msg",
         "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id

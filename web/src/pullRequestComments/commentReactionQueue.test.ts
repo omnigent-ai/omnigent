@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Reaction queues over a stand-in environment: one PR's clicks go one at a time as captured,
 // every view of a scope shares one queue, a refused or unconfirmed click rereads its comment and
 // shows what GitHub has, a failed reread says so inline, and once a scope is gone its queue is
