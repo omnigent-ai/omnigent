@@ -841,7 +841,7 @@ class ProjectChangeScanner:
         while self._members:
             seconds = await _rescan_seconds(self._state)
             # A deployment with its rescan off still gets the slower sweep cadence here.
-            await asyncio.sleep(RESCAN_INTERVAL_S if seconds is None else seconds)
+            await asyncio.sleep(SWEEP_INTERVAL_S if seconds is None else seconds)
             if not self._members:
                 break
             try:
