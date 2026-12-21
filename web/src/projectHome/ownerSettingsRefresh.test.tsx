@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as capabilities from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, getFactorySettings } from "@/lib/factoryApi";
 import { factorySettingsSocket } from "@/lib/sessionUpdatesSocket";
 import { showFactoryProject } from "@/lib/ticketActivityUpdates";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
@@ -62,15 +62,11 @@ const SERVER_INFO = {
   factory_project_settings_changes: true,
 };
 
-// The board's settings query, read over HTTP as the board reads it.
+// The board's settings query, through the production reader.
 function Settings() {
   const settings = useQuery({
     queryKey: factoryKeys.settings(PROJECT),
-    queryFn: async () => {
-      const response = await fetch(SETTINGS_PATH);
-      if (!response.ok) throw new Error(`settings ${response.status}`);
-      return (await response.json()) as { mandate: string };
-    },
+    queryFn: () => getFactorySettings(PROJECT),
     retry: false,
   });
   return <p data-testid="mandate">{settings.data?.mandate ?? "loading"}</p>;
@@ -150,17 +146,13 @@ describe("owner board settings refresh", () => {
   });
 
   it("keeps the timed re-read running while the connection is open", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"], shouldAdvanceTime: true });
     const client = new QueryClient();
-    const refetch = vi.spyOn(client, "refetchQueries");
     renderBoard(client, info);
     await until(() => screen.getByTestId("mandate").textContent === "first");
     act(() => latestWs().open());
-    refetch.mockClear();
+    mandate = "re-read on the clock";
     act(() => vi.advanceTimersByTime(31_000));
-    expect(refetch).toHaveBeenCalledWith(
-      expect.objectContaining({ queryKey: factoryKeys.settings(PROJECT) }),
-      expect.anything(),
-    );
+    await until(() => screen.getByTestId("mandate").textContent === "re-read on the clock");
   });
 });

@@ -1,7 +1,12 @@
 // The settings connection opts in on the project route, retries it, and stays stopped without one.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as capabilities from "./capabilities";
-import { factorySettingsSocket, setFactoryUpdatesProject } from "./sessionUpdatesSocket";
+import {
+  factorySettingsSocket,
+  SETTINGS_ENDED_CLOSE_CODE,
+  setFactoryUpdatesProject,
+} from "./sessionUpdatesSocket";
+import { showFactoryProject, watchProjectSettings } from "./ticketActivityUpdates";
 
 // A stand-in for the browser WebSocket: the test opens, closes and delivers frames by hand.
 class FakeWebSocket {
@@ -55,6 +60,7 @@ beforeEach(async () => {
           features: { factory: true },
           ticket_activity_push: true,
           factory_project_updates: true,
+          factory_project_settings_changes: true,
         }),
       ),
   );
@@ -101,4 +107,21 @@ it("stays stopped without a project route", () => {
   expect(FakeWebSocket.instances).toHaveLength(0);
   expect(factorySettingsSocket.isConnected()).toBe(false);
   expect(factorySettingsSocket.routesToProject()).toBe(false);
+});
+
+it("stays stopped after the terminal close, and restarts when the project changes", () => {
+  vi.useFakeTimers();
+  const stopRoute = showFactoryProject("project-one");
+  const unwatch = watchProjectSettings(() => {});
+  const refused = latestWs();
+  refused.open();
+  refused.onclose?.({ code: SETTINGS_ENDED_CLOSE_CODE, reason: "" } as CloseEvent);
+  vi.advanceTimersByTime(10 * 60_000);
+  expect(FakeWebSocket.instances).toHaveLength(1);
+  expect(factorySettingsSocket.isConnected()).toBe(false);
+  const stopOther = showFactoryProject("project-two");
+  expect(new URL(latestWs().url).pathname).toBe("/v1/projects/project-two/factory/updates");
+  unwatch();
+  stopOther();
+  stopRoute();
 });

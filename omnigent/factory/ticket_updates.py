@@ -62,6 +62,9 @@ PROJECT_CHANGE_GAP_S = 1.0
 CHANGE_SETTINGS = "settings"
 CHANGE_KINDS = frozenset((CHANGE_SETTINGS,))
 CHANGE_FRAME_TYPES = {CHANGE_SETTINGS: "settings_changed"}
+# An application close: the project's settings subscription ended, and the client must not
+# reconnect for it. Operational failures close with 1011 and reconnect instead.
+SETTINGS_ENDED_CLOSE_CODE = 4020
 _logger = logging.getLogger(__name__)
 
 
@@ -124,7 +127,8 @@ class SocketTickets:
         # The watch generation whose unknown owners this socket last asked a read for.
         self._owner_read_generation = -1
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
-        self._unsubscribe_settings = runtime.on_settings_changed(self._settings_hinted)
+        # Registered with the runtime only while this socket is a settings subscription.
+        self._settings_unsubscribe: Callable[[], None] | None = None
         # Opted-in project changes, and those pending or last sent per kind.
         self._changes: frozenset[str] = frozenset()
         self._pending_changes: set[str] = set()
@@ -175,6 +179,7 @@ class SocketTickets:
         else:
             self._changes = frozenset(kind for kind in kinds if kind in CHANGE_KINDS)
         self._pending_changes &= self._changes
+        self.sync_settings_registration()
 
     def settings_subscribed(self) -> bool:
         """Whether this socket is a live per-project settings subscription."""
@@ -430,7 +435,21 @@ class SocketTickets:
     def close(self) -> None:
         self._closed = True
         self._unsubscribe()
-        self._unsubscribe_settings()
+        self.unregister_settings()
+
+    def sync_settings_registration(self) -> None:
+        """Register for this project's settings writes while this is a subscription, else not."""
+        if not self.settings_subscribed():
+            self.unregister_settings()
+        elif self._settings_unsubscribe is None and self._project_id is not None:
+            self._settings_unsubscribe = self._runtime.on_settings_changed(
+                self._settings_hinted, self._workspace, self._project_id
+            )
+
+    def unregister_settings(self) -> None:
+        if self._settings_unsubscribe is not None:
+            self._settings_unsubscribe()
+            self._settings_unsubscribe = None
 
     def attach(self, sweep: TicketSweep | None) -> None:
         self._sweep = sweep
@@ -838,9 +857,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     continue
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
-                accepted = (
-                    await admitted_changes(message["changes"]) if "changes" in message else None
-                )
+                accepted = await admitted_changes(message) if "changes" in message else None
                 async with emit_lock:
                     if accepted is not None:
                         tickets.set_changes(accepted)
@@ -852,11 +869,15 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
 
         sweep = _sweep_for(websocket.app.state)
 
-        async def admitted_changes(requested: Any) -> list[str]:
-            """The change kinds this watch may subscribe to; settings only for its owner."""
+        async def admitted_changes(message: dict[str, Any]) -> list[str]:
+            """The change kinds this watch may subscribe to: settings, on a settings-only watch
+            from the project's owner. A watch with ticket interests runs its own access check,
+            so it ignores ``changes``.
+            """
+            requested = message.get("changes")
             if project_id is None or not isinstance(requested, list):
                 return []
-            if CHANGE_SETTINGS not in requested:
+            if CHANGE_SETTINGS not in requested or message.get("tickets"):
                 return []
             try:
                 owner = await asyncio.to_thread(
@@ -865,7 +886,9 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             except Exception as error:
                 # Not an answer: close, so the client's reconnect asks again.
                 raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
-            return [CHANGE_SETTINGS] if owner else []
+            if not owner:
+                raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
+            return [CHANGE_SETTINGS]
 
         async def send_project_changes() -> None:
             kinds, _wait = tickets.take_project_changes(time.monotonic())
@@ -881,8 +904,8 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     # Close rather than drop it silently; the timed re-read reconciles.
                     raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
                 if not owner:
-                    # The viewer no longer owns the project; the client's reconnect sees no opt-in.
-                    raise ProjectSubscriptionEnded(status.WS_1000_NORMAL_CLOSURE)
+                    # The viewer no longer owns the project: the subscription ends for good.
+                    raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
                 await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id_})
 
         async def rejoin() -> None:
@@ -938,7 +961,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL_S:
                         # Factory off for a settings subscription ends it; the check reads no data.
                         if tickets.settings_subscribed() and not _factory_on_for(runtime, user_id):
-                            raise ProjectSubscriptionEnded(status.WS_1000_NORMAL_CLOSURE)
+                            raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
                         await send({"type": "heartbeat"})
 
         async def wakes() -> None:

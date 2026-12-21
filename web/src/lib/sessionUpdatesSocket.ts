@@ -81,6 +81,12 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
+/**
+ * The server's application close for a project's settings subscription that has ended for
+ * good (refused, or the project or Factory is off). A settings socket stops on it and waits
+ * for its watchers or project to change, instead of reconnecting.
+ */
+export const SETTINGS_ENDED_CLOSE_CODE = 4020;
 const MAX_FAILED_PROJECT_OPENS = 3;
 const FACTORY_UPDATES_PATH = "/v1/factory/updates";
 let factoryProjectId: string | null = null;
@@ -374,6 +380,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       // A rate-limit close's reason may name how long to wait.
       if (event.code === RATE_LIMITED_CLOSE_CODE) {
         noteRateLimited(closeReasonRetryAfterMs(event.reason));
+      }
+      if (event.code === SETTINGS_ENDED_CLOSE_CODE && this.changes.length > 0) {
+        this.stop();
+        return;
       }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;
