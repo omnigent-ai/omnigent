@@ -171,6 +171,7 @@ import {
   type SaveStatus,
   detectLang,
   hasNoTextDiff,
+  hasPreviewSourceToggle,
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
@@ -179,7 +180,6 @@ import {
   type PreviewableViewMode,
   resolveFileViewMode,
   isModelFile,
-  isNotebookPath,
   isPdfFile,
   openHtmlArtifactInNewTab,
 } from "./codeViewerHelpers";
@@ -1567,13 +1567,10 @@ function FileViewerBody({
     }
   }
   // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
-  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
-  const isPreviewable =
-    (lang === "markdown" && !markdownPreviewFallback) ||
-    lang === "html" ||
-    isNotebookPath(path) ||
-    isDataTablePath(path) ||
-    isChartFile;
+  const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
+  const isChartFile = chartsEnabled && isVegaLitePath(path);
+  const togglesPreviewSource = hasPreviewSourceToggle(path, { chartsEnabled });
+  const isPreviewable = (lang === "markdown" && !markdownPreviewFallback) || togglesPreviewSource;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
@@ -1593,9 +1590,10 @@ function FileViewerBody({
   const isChangedFile = comparisonListing
     ? comparisonListing.changed
     : (changedFiles.data?.data.some((f) => f.path === path) ?? false);
+  // Types the viewer never shows as a text diff; they get no Δ button and fetch no diff.
+  const hasNoDiffView = isImage || isPdf || isVideo || isModel || isSpreadsheet;
   // Show Δ button only for a changed file that has a text diff to show.
-  const isDiffAvailable =
-    !isImage && !isPdf && !isVideo && !isModel && !isSpreadsheet && isChangedFile;
+  const isDiffAvailable = !hasNoDiffView && isChangedFile;
   // A page with a Changes review shows a changed file's changes there, media included. A
   // deleted file already opens in its diff.
   const showsChangesAction =
@@ -1642,7 +1640,10 @@ function FileViewerBody({
     requestedDiff &&
     linkedFileRef.current?.conversationId === conversationId &&
     linkedFileRef.current?.path === path;
-  const lastCommitDiff = useFileDiff(conversationId, isVideo || comparisonListing ? null : path, {
+  // Fetch only a diff the viewer can show, once the file's type is known: until its content
+  // loads, the type checks see only the extension.
+  const skipsLastCommitDiff = !!comparisonListing || hasNoDiffView || fileQuery.isLoading;
+  const lastCommitDiff = useFileDiff(conversationId, skipsLastCommitDiff ? null : path, {
     requested: linkedDiff,
   });
   const diffQuery = comparisonListing ? comparisonListing.query : lastCommitDiff;
@@ -2164,11 +2165,7 @@ function FileViewerBody({
       icon: activeMode.icon,
       options: offeredModes,
     });
-  } else if (
-    !projectFallback &&
-    (lang === "html" || isNotebookPath(path) || isDataTablePath(path) || isChartFile) &&
-    viewMode !== "diff"
-  ) {
+  } else if (!projectFallback && togglesPreviewSource && viewMode !== "diff") {
     // HTML, notebooks, data tables and charts have no rich-text editor — a single
     // toggle flips preview ↔ source.
     toolbarActions.push({

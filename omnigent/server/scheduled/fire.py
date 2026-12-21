@@ -91,10 +91,9 @@ from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     START_RETRY_ADVICE,
     clear_manager_checkpoint_after_send,
-    clear_manager_initializing,
     initializing_first_start_retry,
     manager_factory,
-    manager_fire_problem,
+    manager_fire_preflight,
     manager_poll_held,
     record_first_start_failure,
     skip_disabled_manager_fire,
@@ -144,13 +143,14 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLease,
 )
 from omnigent.server.scheduled.harness_settings import (
+    _scheduled_agent_executor,
+    factory_scheduled_launch_args,
     forget_unrecorded_legacy_run_session,
     inherited_approval_skipping_problem,
     launch_args_contain,
     note_unrecorded_legacy_run_session,
     permission_mode_launch_options,
     role_source_launch_options,
-    scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
@@ -185,6 +185,14 @@ from omnigent.server.scheduled.source_session import (
     run_copy_dropped_label_keys,
     run_prompt_text,
 )
+from omnigent.server.scheduled.task_policies import (
+    COST_BUDGET_POLICY_NAME,
+    AutomationPoliciesDisabled,
+    TaskPoliciesNotSet,
+    TaskPolicyConflict,
+    keep_task_policies_on_session,
+    sync_task_policies,
+)
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
     fire_stage,
@@ -216,9 +224,12 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
+    failed_unbound_startup,
     muted_labels,
     runner_seen_is_fresh,
 )
@@ -226,6 +237,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
+    from omnigent.spec import ExecutorSpec
     from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
@@ -1060,7 +1072,7 @@ async def _run_fire_for_task(
             error_code="automations_disabled",
         )
         return
-    manager_problem = await manager_fire_problem(
+    manager_project, manager_problem = await manager_fire_preflight(
         deps.app_state, deps.scheduled_task_store, task, recorder.check
     )
     if manager_problem is not None:
@@ -1179,11 +1191,11 @@ async def _run_fire_for_task(
     # against the agent's cwd boundary. A new sandbox has no workspace yet.
     validate_workspace = preflight is not None and effective.workspace is not None
     start_fire_stage("input_validation")
-    validation_error = await _validate_fire_session_inputs(
+    validation = await _validate_fire_session_inputs(
         deps, effective, validate_workspace=validate_workspace
     )
-    if validation_error is not None:
-        error, error_code = validation_error
+    if isinstance(validation, tuple):
+        error, error_code = validation
         _logger.warning("scheduled fire: task %s failed validation: %s", task.id, error)
         await recorder.finish("failed", error=error, error_code=error_code)
         return
@@ -1199,22 +1211,30 @@ async def _run_fire_for_task(
             dispatch = fire_dispatch.reuse or _make_reuse_dispatch(deps)
             hand_off = False
 
+    if task.policies and not _automation_policies_enabled(deps):
+        await recorder.finish(
+            "failed", error=_POLICIES_DISABLED_ERROR, error_code="automation_policies_disabled"
+        )
+        return
     await recorder.check()
     # Before this run provisions its sandbox, so the new sandbox gets quota an earlier one freed.
     await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
     try:
         start_fire_stage("session_create")
-        effective = await _own_task_agent(deps, effective)
+        effective, agent = await _own_task_agent(deps, effective)
         mcp_selection = await _run_mcp_selection(
             deps, task, effective.host_id or recorder.managed_host_id
         )
         conv = await _create_session(
             deps,
             effective,
+            agent=agent,
+            manager_project=manager_project,
             labels={
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
+                **({SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id} if task.policies else {}),
             },
             workflow=workflow,
         )
@@ -1245,6 +1265,22 @@ async def _run_fire_for_task(
             "failed",
             error="owner grant failed",
             error_code="owner_grant_failed",
+        )
+        return
+    try:
+        if task.policies:
+            start_fire_stage("session_policies", session_id=conv.id)
+            await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
+    except (TaskPoliciesNotSet, TaskPolicyConflict):
+        _logger.exception(
+            "scheduled fire: could not set task %s's policies on session %s", task.id, conv.id
+        )
+        # A session without the automation's policies must not run or be continued.
+        await _discard_session(deps, conv)
+        await recorder.finish(
+            "failed",
+            error="could not set the automation's policies on the session",
+            error_code="session_policies_failed",
         )
         return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
@@ -1545,7 +1581,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
 
 def _first_prompt_failed(deps: FireDeps, conversation_id: str) -> bool:
     """Whether the session's first saved prompt was failed, so nothing in it ever ran."""
-    inputs = deps.conversation_store.list_pending_inputs(conversation_id)
+    inputs, _ = deps.conversation_store.list_pending_inputs_page(conversation_id, limit=1)
     return bool(inputs) and inputs[0].status == "failed"
 
 
@@ -1558,12 +1594,7 @@ def _active_attach_run(deps: FireDeps, conversation_id: str) -> Any | None:
 
 async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool:
     """Whether *conv* is the task's sandbox session left hostless by a failed first launch."""
-    from omnigent.server.startup_inputs import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
-
-    if task.execution_target != "managed_sandbox" or conv.host_id is not None:
-        return False
-    # Only a create's launch fails without a move claim; a failed move ran elsewhere first.
-    if conv.labels.get(STARTUP_LABEL) != "failed" or STARTUP_SETTLED_BY_LABEL in conv.labels:
+    if task.execution_target != "managed_sandbox" or not failed_unbound_startup(conv):
         return False
     # A run abandoning its unregistered sandbox fails the prompt before tearing the
     # sandbox down; until that run finishes, no replica may start a replacement.
@@ -1660,6 +1691,42 @@ async def _continue_session(
             error_code="continued_session_budget_conflict",
         )
         return
+    try:
+        await _sync_continued_session_policies(deps, task, conv)
+    except AutomationPoliciesDisabled:
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=_POLICIES_DISABLED_ERROR,
+            error_code="automation_policies_disabled",
+        )
+        return
+    except TaskPolicyConflict as exc:
+        _logger.warning(
+            "scheduled fire: task %s session %s already has a policy named %r it did not set",
+            task.id,
+            session_id,
+            exc.name,
+        )
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=f"the session already has a policy named {exc.name!r} this automation did "
+            f"not set; remove it from the session's policies, or {_recovery_hint(task)}",
+            error_code="continued_session_policy_conflict",
+        )
+        return
+    except TaskPoliciesNotSet:
+        _logger.exception(
+            "scheduled fire: could not set task %s's policies on session %s", task.id, session_id
+        )
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error="could not set the automation's policies on the session",
+            error_code="session_policies_failed",
+        )
+        return
     start_fire_stage("session_sharing", session_id=session_id)
     await sync_continued_session(
         task,
@@ -1716,6 +1783,63 @@ async def _continue_session(
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
+
+
+_POLICIES_DISABLED_ERROR = (
+    "this automation has policies, and automation policies are turned off on this server; "
+    "it runs again once they are back on, or once its policies are removed"
+)
+
+
+def _automation_policies_enabled(deps: FireDeps) -> bool:
+    """Whether runs may read and write automation policies, read live from the flags."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_POLICIES)
+
+
+async def _sync_continued_session_policies(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation
+) -> None:
+    """Bring the session's task policies up to date before this run's prompt.
+
+    Setting them fails closed. Removing them is retried by the next run while the
+    session's label still names the task, since a policy too many only restricts;
+    once another task holds the label they stay until removed by hand. Does
+    nothing for a session no task keeps policies on, or while the feature is off.
+
+    :raises AutomationPoliciesDisabled: The task has policies and the feature is off.
+    :raises TaskPolicyConflict: See :func:`sync_task_policies`.
+    :raises TaskPoliciesNotSet: The task's policies could not be set.
+    """
+    marked = conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) == task.id
+    if not task.policies and not marked:
+        return
+    if not _automation_policies_enabled(deps):
+        if task.policies:
+            raise AutomationPoliciesDisabled
+        return
+    start_fire_stage("session_policies", session_id=conv.id)
+    try:
+        await keep_task_policies_on_session(
+            deps.conversation_store,
+            deps.policy_store,
+            task.id,
+            task.policies,
+            conv.id,
+            held_by=conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY),
+        )
+    except TaskPolicyConflict:
+        raise
+    except Exception as exc:
+        if task.policies:
+            raise TaskPoliciesNotSet from exc
+        _logger.warning(
+            "scheduled fire: could not remove task %s's dropped policies from session %s; "
+            "the next run retries",
+            task.id,
+            conv.id,
+            exc_info=True,
+        )
 
 
 async def _settle_run_label(
@@ -1933,8 +2057,12 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-    if session_mode is not None and _asks_for_approval(task):
+    session_mode = (
+        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
+        if _asks_for_approval(task)
+        else None
+    )
+    if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
             f"automation selects {task.permission_mode!r}, which asks for it; switch the session "
@@ -2453,7 +2581,9 @@ async def _permission_mode_launch_options(
     *,
     agent: Agent | None,
     harness: str | None,
+    executor: ExecutorSpec | None,
     source: Conversation | None = None,
+    factory_active: bool = False,
 ) -> tuple[list[str] | None, dict[str, str]]:
     """Translate a saved mode, failing if its harness or launch options cannot be resolved."""
     if source is not None:
@@ -2464,6 +2594,7 @@ async def _permission_mode_launch_options(
                 task.permission_mode,
                 deps.agent_cache,
                 harness_override=harness,
+                factory_active=factory_active,
             )
         except OmnigentError as exc:
             raise _CannotLaunchScheduledFire(
@@ -2471,8 +2602,10 @@ async def _permission_mode_launch_options(
             ) from exc
         if role_options is not None:
             return role_options
-    if task.permission_mode is None:
+    if task.permission_mode is None and not factory_active:
         return None, {}
+    if task.permission_mode is None:
+        return factory_scheduled_launch_args(harness, executor, source), {}
     if harness is None:
         raise _CannotLaunchScheduledFire(
             "Cannot resolve the agent's harness to apply the saved permission setting. "
@@ -2575,26 +2708,29 @@ async def _presentation_labels(
         return {}
 
 
-async def _own_task_agent(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
+async def _own_task_agent(
+    deps: FireDeps, task: ScheduledTask
+) -> tuple[ScheduledTask, Agent | None]:
     """Move a task saved on another user's agent onto its owner's own copy, once.
 
     Tasks get the copy when created; this covers ones saved before that.
     """
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     if agent is None:
-        return task
+        return task, None
     bound = await asyncio.to_thread(
         agent_for_user, deps.agent_store, deps.artifact_store, agent, task.user_id
     )
     if bound.id == agent.id:
-        return task
+        return task, bound
     stored = await asyncio.to_thread(deps.scheduled_task_store.update, task.id, agent_id=bound.id)
     # The write moved updated_at; later checks of the snapshot compare against it.
-    return replace(
+    moved = replace(
         task,
         agent_id=bound.id,
         updated_at=stored.updated_at if stored is not None else task.updated_at,
     )
+    return moved, bound
 
 
 async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
@@ -2697,10 +2833,21 @@ async def _create_session(
     *,
     labels: dict[str, str],
     workflow: Workflow | None,
+    manager_project: Project | None = None,
+    manager_project_active: bool = False,
+    agent: Agent | None = None,
 ) -> Conversation:
     # Host operations and database threads can commit after caller cancellation.
     creation = asyncio.create_task(
-        _create_session_resources(deps, task, labels=labels, workflow=workflow)
+        _create_session_resources(
+            deps,
+            task,
+            labels=labels,
+            workflow=workflow,
+            manager_project=manager_project,
+            manager_project_active=manager_project_active,
+            agent=agent,
+        )
     )
     try:
         return await asyncio.shield(creation)
@@ -2728,6 +2875,9 @@ async def _create_session_resources(
     *,
     labels: dict[str, str],
     workflow: Workflow | None,
+    manager_project: Project | None = None,
+    manager_project_active: bool = False,
+    agent: Agent | None = None,
 ) -> Conversation:
     """Create a conversation bound to the task's agent, carrying the stored spec.
 
@@ -2746,16 +2896,42 @@ async def _create_session_resources(
         worktree_root_fingerprint,
     )
 
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    if agent is None:
+        agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     project = await _fire_project(deps, task)
     source = (
         await asyncio.to_thread(deps.conversation_store.get_conversation, task.source_session_id)
         if task.source_session_id is not None
         else None
     )
-    harness = await scheduled_agent_harness(agent, deps.agent_cache)
+    harness, executor = await _scheduled_agent_executor(agent, deps.agent_cache)
+    factory = getattr(deps.app_state, "factory", None)
+    owner = task.user_id if task.user_id is not None else deps.single_user_owner
+    check_factory = (
+        task.permission_mode is None
+        and (task.project_id is not None or manager_project is not None)
+        and factory is not None
+        and factory.may_be_enabled()
+        and factory.enabled_for(owner)
+    )
+    # Link and Repair already checked the unfiled manager's target in the route.
+    target = project if task.project_id is not None else manager_project
+    factory_active = (
+        check_factory
+        and target is not None
+        and (
+            (manager_project_active and task.project_id is None)
+            or await asyncio.to_thread(factory.project_active, target)
+        )
+    )
     launch_args, permission_labels = await _permission_mode_launch_options(
-        deps, task, agent=agent, harness=harness, source=source
+        deps,
+        task,
+        agent=agent,
+        harness=harness,
+        executor=executor,
+        source=source,
+        factory_active=factory_active,
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
@@ -2981,7 +3157,7 @@ async def _copy_source_session_for_run(
 
 
 _COST_BUDGET_HANDLER = "omnigent.policies.builtins.cost.cost_budget"
-_COST_BUDGET_POLICY_NAME = "__scheduled_task_cost_budget"
+_COST_BUDGET_POLICY_NAME = COST_BUDGET_POLICY_NAME
 
 
 def _cost_budget_policy_id(task_id: str, conversation_id: str) -> str:
@@ -3186,8 +3362,8 @@ async def _validate_fire_session_inputs(
     task: ScheduledTask,
     *,
     validate_workspace: bool,
-) -> tuple[str, str] | None:
-    """Validate stored task fields before creating a conversation."""
+) -> Agent | tuple[str, str]:
+    """Return the validated agent or a failure reason and code."""
     try:
         owner = task.user_id
         agent = await validate_session_agent(
@@ -3227,7 +3403,7 @@ async def _validate_fire_session_inputs(
     except Exception:
         _logger.exception("scheduled fire: unexpected validation failure for task %s", task.id)
         return "scheduled task validation failed", ErrorCode.INTERNAL_ERROR
-    return None
+    return agent
 
 
 def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | None:
@@ -3546,7 +3722,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
             if launch is not None:
                 # The first run's sandbox is still provisioning. Wait for it the way a
                 # user's message does, then read the host and workspace it bound.
-                await _await_settled_managed_launch(launch)
+                await _await_settled_managed_launch(launch, conv, deps.conversation_store)
                 conv = (
                     await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
                     or conv
@@ -3788,9 +3964,6 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                 await _fail_running_run(deps, conv.id, reason, "manager_unlinked")
                 # A failed launch also fails the saved prompt and a claimed run past its bind.
                 raise RuntimeError(reason)
-            else:
-                # Bound and running: the marked first start is usable, so it ends here.
-                await clear_manager_initializing(deps.app_state, task)
 
         return _start_managed_launch_task(
             conv.id,
@@ -3861,6 +4034,15 @@ async def _give_up_first_start(
     return True
 
 
+def cleanup_deleted_watcher(deps: FireDeps, task: ScheduledTask) -> None:
+    """Stop an orphaned sandbox during the existing deleted-task purge."""
+    if task.execution_target != "managed_sandbox":
+        return
+    factory = manager_factory(deps.app_state, task)
+    if factory is not None and factory.slack_manager_teardown is not None:
+        factory.slack_manager_teardown(task)
+
+
 async def terminate_watcher_sandbox(deps: FireDeps, task: ScheduledTask) -> bool:
     """Terminate the sandbox under a watcher's derived host id, if the owner's automation host."""
     if deps.host_store is None:
@@ -3870,7 +4052,7 @@ async def terminate_watcher_sandbox(deps: FireDeps, task: ScheduledTask) -> bool
     owner = task.user_id or RESERVED_USER_LOCAL
     if host is None or host.sandbox_provider is None or host.user_id != owner:
         return False
-    await _terminate_run_sandbox(deps, host_id, task.session_id)
+    await _terminate_run_sandbox(deps, host_id, task.session_id, host=host)
     return True
 
 
@@ -4588,7 +4770,7 @@ class ClaimedRunExecutor:
     async def _inspect_managed_startup(
         self, run: ScheduledTaskRun, conv: Conversation
     ) -> RecoveryResult | None:
-        from omnigent.server.startup_inputs import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
+        from omnigent.server.startup_inputs import STARTUP_LABEL
 
         tracker = self._deps.managed_launches
         current = tracker.get(conv.id) if tracker is not None else None

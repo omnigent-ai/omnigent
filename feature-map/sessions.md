@@ -173,17 +173,7 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. With beta availability, **Summary → KPIs** lets
-  Viewers read project values, server target results and daily values for the
-  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
-  from zero; collection limits are shown and permission refusals hide cached
-  values. A lifetime-history limit has its own visible refusal and hides cached
-  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
-  With beta availability, **Summary → Pull requests** lets
-  Viewers read recorded merged PRs and separate commit line counts; Editors can
-  rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
-  and permission refusals hide cached content
-  (`web/src/projectHome/FactoryProjectPrMetrics.test.tsx`).
+  place of session Kanban.
   Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
@@ -263,17 +253,18 @@ the header menu), and each place is a separate entry point.
   member can start from a role template (**Blank**, **Reviewer**, **Designer**,
   **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**. Human
-  Managers can also use that section for owner-authorized placement and
+  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  This section shows the effective harness and permission mode when available.
+  The owner can use **Permission mode** to replace an unsupported choice or
+  **Remove permission_mode** to inherit the default.
+  Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
-  With beta available, a selected role other than the Lead also shows its own KPI
-  values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
-  Any selected reviewer can approve changes; tickets entering review go to the
-  first listed role. Additional reviewers must be roles created by a person.
+  Any selected reviewer can approve changes; tickets entering review go to every
+  listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
@@ -283,12 +274,6 @@ the header menu), and each place is a separate entry point.
   explicit role; a project without that stage shows **Project owner only**.
   Shared callers can read the selection but cannot change it. Older servers
   show the same empty states beside their single-reviewer selector.
-  A beta-enabled project also offers **Summary → Insights**: a read-only view of
-  recorded ticket, session, message, role and board activity over seven UTC days.
-  It identifies incomplete collections and read limits. Opening it loads the
-  counts; switching sections or returning to Board stops automatic refreshes.
-  Files covering Summary on phones also pauses reads. Shared Viewers can read it.
-  See [Factory Summary](factory-summary.md) for section navigation and retained state.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
@@ -336,8 +321,11 @@ the header menu), and each place is a separate entry point.
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
-  It's hidden without an active Lead session.
-  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
+  in the board header opens the same panel for Editors and above; clicking it again
+  focuses the open chat. **New ticket** stays beside it as a secondary action.
+  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and
+  `web/src/projectHome/ProjectHomeHeader.test.tsx` cover these actions.
   With project pages on, a Lead start that fails or is still pending after one
   retry falls back to the board with `?lead=open`. The Lead panel opens once the
   roster shows a session, unless the viewer opens another panel first. A failed
@@ -421,7 +409,11 @@ the header menu), and each place is a separate entry point.
   decides so), archiving also stops the managed sandbox when no other session
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
-  unless the managed sandbox reaper has terminated it by then.
+  unless the managed sandbox reaper has terminated it by then. Each archive
+  shows an "Archived N sessions" pill with Undo and View archived; archives in
+  quick succession merge into it. It closes within 5 seconds of the first
+  archive, even while the pointer rests on it, and its × closes it at once
+  without undoing.
 - `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
   320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
   panel beside it. The same panel expands to session details after the usual
@@ -499,6 +491,8 @@ the header menu), and each place is a separate entry point.
   the normal actions. This is a UI convenience: an ordinary nest representative
   can still file its whole family, including a hidden role member; API and CLI
   filing rules are unchanged.
+  `omnigent claude|codex --project NAME` files a new native session at creation,
+  creating the project if missing and keeping the launch directory as workspace.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
   sandbox provider (behind the `project_repository_creation` release feature, on by
   default; append `-project_repository_creation` to keep the folder-only dialog).
@@ -551,7 +545,9 @@ the header menu), and each place is a separate entry point.
 - `fork`: fork the whole session or from a message; the fork keeps images and
   their files, elapsed "worked for" time, and can switch agent or host.
   For a native target, the fork dialog also offers model, reasoning effort,
-  and permission mode pickers. Forking onto a new sandbox lists the sandbox's
+  and permission mode pickers; with a model picker (including Cursor) the
+  Model row lists the chosen host's models, and an untouched Model row sends
+  no override, so a failed or missing catalog cannot pin a model. Forking onto a new sandbox lists the sandbox's
   models as New Chat does. A long model list from several creators (Pi)
   shows creator headings; it has no search or collapsible groups.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
@@ -585,6 +581,11 @@ the header menu), and each place is a separate entry point.
   machine is offline can recover onto a new sandbox too. Only providers whose
   `/v1/info` capabilities report `accepts_session_move` are offered (not those
   that manage sandbox profiles), and none once the session has no host.
+- `failed-sandbox-placement`: the **Sandbox launch failed** banner offers
+  **Choose a sandbox** only to the session owner. It opens the existing Switch
+  host dialog for that session, where the owner chooses placement and repositories.
+  Opening or cancelling the dialog provisions nothing; recovery starts only after
+  explicit submission. A refused request stays in the dialog with its error.
 
 - `clone`: copy a session into a new workspace, including a typed `~` path.
   Participating sandbox providers require a [profile selection](sandbox-profiles.md)
@@ -631,8 +632,9 @@ the header menu), and each place is a separate entry point.
   SDK sub-agents reuse their loaded session state.
 - `import-progress`: import recent sessions or one session by ID from an online
   machine. Settings shows a spinner and count; the sidebar heading retains
-  progress after leaving Settings. Results stay compact, with expandable failure
-  details and retry of the original selection.
+  progress after leaving Settings. Results list every session saved in the run as
+  it is saved, failures stay visible with their reasons, and sessions with no
+  history sit in a collapsed skipped notice. Retry re-runs the original selection.
 - `resume-imported`: an imported session can be resumed onto a chosen local host.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
@@ -731,7 +733,11 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. A session whose panel shows the space
+  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  the page stays while the space's session is looked up (the row shows a
+  spinner), then the session opens with the space loading in its own place: the
+  side panel, or the full-screen space area. On a phone, where a space fills the
+  screen, the space's own page opens at once and shows the wait. A session whose panel shows the space
   uses the mode last chosen for that space in that session, and opens it docked
   if none was. Toggling full screen in a session's panel records the choice for
   that space and that session; the Full screen button of a space beside New
@@ -836,6 +842,33 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
+With the server's `space_owner_cache` feature on as well, a published space's
+live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+subscribes with its revision and the collections it shows, gets a snapshot of
+each collection's first records, and then receives a coalesced `changed` frame
+for each burst of writes, scoped shared or viewer, with a snapshot frame again
+for a collection with too many changes for one frame. Writes the panel sends
+itself push back without a re-read. Sockets reconnect (4409, with the space's
+routing key) when the serving process changes or at a lifetime bound, close
+with 4404 while the feature is off or the space is gone, and close with
+`revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+the viewer's or the space's cap, where the panel falls back to re-reading on
+its own. A subscribe naming a revision a republish replaced closes with 4412,
+naming that revision; the panel subscribes again once it shows the published
+one. With the feature off, sockets are refused at connect and the panel
+polls its collections as before.
+To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+`space_owner_cache`. For one server with exclusive storage access set
+`owner_cache_single_process=True`. Custom providers can return true from
+`writers_publish()` once legacy writes drain and all commits reach the owner.
+Without that guarantee the server closes with 4404 and clients keep polling.
+Show a published space beside a session and watch its `updates`
+socket in the browser's network panel while records change; publish another
+revision to see the panel reconnect and resubscribe with it. The socket cases
+in `tests/server/routes/test_spaces_owner_cache.py` and
+`web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+browser.
+
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Shared sidebar links include
@@ -854,31 +887,6 @@ the header menu), and each place is a separate entry point.
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
-  Choose **Summary → Insights** when available to view recorded activity and its UTC
-  date range. Choose **Board** to return to tickets. Service errors offer
-  **Retry insights**; denied reads hide cached data and explain how to reload.
-  Choose **Summary → KPIs** when available, then use **Window** to select the
-  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
-  A history-too-large notice means the project's lifetime history exceeds the
-  calculation limit; selecting a shorter window cannot resolve it.
-  Choose **Summary → Pull requests** when available to read recorded merged PRs and
-  separate commit reports. Use **Load more PRs** or **Load more commit reports**
-  for later pages; retry the affected list after a service error. Editors can
-  choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
-  to restart; denied reads hide cached data and explain how to reload.
-  In **Summary → KPIs**, choose **KPI definitions** to read the project's targets. The owner
-  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
-  a KPI that is not measured yet needs a reason and may omit its target. Shared
-  Viewers and Managers can read definitions without edit controls. Refused saves
-  show the server's explanation and keep the draft. After a competing edit,
-  **Discard draft and reload** starts from the current definitions; a failed
-  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
-  definitions are preserved. An unreadable-save refusal keeps the draft and asks
-  you to copy changes before discarding and reloading the saved definitions.
-  Closing and reopening the dialog in the same project
-  keeps the draft; **Cancel** discards it. To clear all definitions, use
-  **Remove KPI** for every row, then **Save KPIs**; the editor warns that saving
-  will clear the current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
@@ -955,7 +963,7 @@ the header menu), and each place is a separate entry point.
   a team card: a row per role with its current name, avatar, harness badge and the
   block's one-line summary, which wraps in full. A row opens the role's chat in the
   project's side panel, and the owner and Managers also get **Edit**, which opens the
-  role in Rules → Agent teams. A retired role or one without a session says so on its
+  role in Config → Agent teams. A retired role or one without a session says so on its
   name's line. An invalid block, a role not on the session's project's team, an
   unreadable team or a project without beta stays a code block
   (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
@@ -966,14 +974,16 @@ the header menu), and each place is a separate entry point.
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** in the project's ⋯ menu, or
-  **Edit access** in Rules, to see who has access and grant, change or remove
-  it. Losing Manager closes the dialog for good
+  **Share** in Config → Ownership & access, to grant, change or remove access.
+  That Config section lists people and permission levels in a bounded, scrolling
+  box; **Load more access** loads another page. Losing Manager closes the dialog for good
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
-  move it by folder path, or confirm permanent deletion. Select text or PDF
+  move it by folder path, or confirm permanent deletion. Folders, files and links
+  share compact rows with single-line names and full-name tooltips. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Toggle Comments,
   reopen the file or refresh to check unsent new comments and edits. Removing a
-  folder placeholder keeps its files and returns to its parent. Tickets and
+  folder keeps its files and subfolders and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
   preview and retain an unavailable history row after their file is deleted.
@@ -1114,10 +1124,30 @@ Quoted replies recover as serialized text.
 sessions** on the empty landing. The X beside the landing button dismisses the
 suggestion and keeps it hidden after reload in this browser; Settings → Import
 sessions remains available. Choose a machine, harness, and recent count
-or session ID. After starting, go Back to the session list; its heading shows
-progress and links back to Settings. Imported sessions appear in the normal list,
-except Codex threads archived in Codex, which land in Archived, so the list can
-show fewer sessions than the import count.
+or session ID. If no machine is online, the pickers are replaced by the command
+to run on the machine you want to import from, `omnigent host --server <url>`
+with this server's address; a deployment can replace it with its own connect
+command. The pickers return once a machine is online. After starting, go Back to
+the session list; its heading shows progress and links back to Settings.
+Imported sessions appear in the normal list, except Codex threads archived in
+Codex, which land in Archived, so the list can show fewer sessions than the
+import count.
+While the run is going, the panel shows a count such as "Importing 7 of 20…", and
+each session is added under "Newly imported sessions" as it is saved. The summary
+then reads, for example, "Imported 12 · 2 failed", "Nothing new to import", or
+"Imported 3 · stopped early" when the run stopped early; sessions saved before the
+stop are kept. Each session that could not be imported has its own row under
+"N couldn't be imported", with its reason, harness and session ID and, when the
+server gives them, a Details disclosure showing the code and error id. Sessions
+with no history are not failures: they sit under a collapsed "N sessions skipped:
+no history to import" notice, one line each, and are not retried.
+"Retry failed (N)" counts only failures a re-run can fix without any change on
+your side. If none qualify but the whole import stopped on a retryable error, such
+as a dropped connection or the time limit, the button reads "Import again".
+Otherwise there is no button: the reasons on the failed rows and any fix commands
+on the error banner say what to change first. Retry needs an online machine,
+re-runs the import, and skips sessions already imported. A whole-import error
+shows its message, any copyable fix commands, and Details when known.
 On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
@@ -1344,7 +1374,11 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. For Factory projects recognized from loaded sessions, owned folders show the Lead and roles that need a response as flat session rows, using cached roster summaries for sessions outside the loaded pages. They update when another client requests or resolves input. Owned folders keep their own management actions; shared projects keep a read-only link and a separate expand control. Expansion is remembered
+per shared project. Its expand control toggles the session list without opening the
+project. Expanding a shared folder loads only the role roster, showing the Lead and
+roles that need a response without fetching session pages. Expand all opens owned
+folders only; Collapse all closes both owned and shared folders. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
@@ -1440,7 +1474,12 @@ Reconnect host does (a pick made while session liveness is still loading wakes
 once eligibility resolves for that session). Typing a new prompt past five
 characters presses Reconnect host the same way, once per draft, so the sandbox
 warms while the prompt is written; a restored draft, a prompt recalled with ↑,
-or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
+or a command the browser answers by itself leaves it asleep until it is edited
+or sent. Those are `/help`, `/context` and `/new`, plus `/mcp`, `/rewind` and
+`/permissions` when the session offers them, and a bare `/goal`, `/model` or
+`/effort`. Any other slash command (a skill, `/compact`, `/clear`, `/btw`,
+`/side`, `/loop`, `/model <name>`) warms it like a prompt, as does any command
+typed beside a quote, file or mention. Reconnect host, a Files, Changes,
 or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
 Resume session join one wake per session, including after switching to another
 session and back. The Resume sandbox notices (the Changes view, the tabs
@@ -1806,7 +1845,8 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unarchive`, Undo toast:**
   `tests/e2e_ui/sessions/test_sidebar_lifecycle.py::test_sidebar_session_organization_round_trip`
   archives two sessions and restores both to Mine through Undo, including after
-  a reload.
+  a reload. The pill's × and its 5-second close while hovered have web unit
+  coverage in `web/src/shell/archiveUndoToast.test.tsx`.
 - **`delete`:**
   `tests/e2e_ui/sessions/test_sidebar_delete.py::test_delete_session_removes_row_and_from_store`,
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_delete_removes_sessions`
@@ -1937,6 +1977,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/server/integration/test_sessions_permissions.py::test_fork_switch_denies_session_scoped_target_without_access`.
   These exercise authenticated routes and stores; the single-user browser
   recipe cannot prove cross-user access rules.
+- **`fork`, model row for a native target:**
+  `web/src/shell/ForkSessionDialog.test.tsx` ("Cursor target") covers the
+  host-resolved Cursor model row next to the mode: an explicit pick is sent as
+  the fork's model override; a failed lookup with only the mode touched sends
+  no model.
 - **`clone`:**
   `tests/e2e_ui/sessions/test_clone_session.py::test_clone_session_copies_transcript_and_navigates`,
   `tests/e2e_ui/fork_session/test_typed_workspace_enables_clone.py::test_typed_tilde_workspace_enables_clone`
@@ -2159,7 +2204,7 @@ feature overrides cannot enable unavailable ticket routes.
   wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
   it asleep and typing a prompt past five characters wakes it, in
   `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
-  threshold, once-per-draft and slash-command rules are in
+  threshold, once-per-draft and browser-only command rules are in
   `web/src/hooks/useSandboxAutoWake.test.ts` and
   `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
   Requests picks (including loading-time deferred picks and mobile menu
@@ -2227,8 +2272,9 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_import_oversized_session.py` verifies recent and
   exact-ID imports through a real host when a transcript exceeds the tunnel's
   message cap; the batch summary links to all three sessions in the sidebar.
-  Component coverage checks compact large batches, failure expansion, retry
-  after navigation, and collapsed headings. `web/src/shell/NewChatDialog.test.tsx`
+  Component coverage checks the full saved-session list for large batches, the
+  visible failure list, the collapsed skipped notice, retry after navigation,
+  and the "Import again" retry of a whole-import error. `web/src/shell/NewChatDialog.test.tsx`
   covers the landing import link and dismissal, including persistence after
   remount and unavailable storage.
 

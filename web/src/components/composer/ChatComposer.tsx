@@ -469,7 +469,16 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     insertComposerText(event.currentTarget, "\n");
     return;
   }
-  if (keyboard.preventsKeyboardSubmit && event.key === "Enter") return;
+  // On a touch or narrow layout plain Enter stays a newline; an attached
+  // keyboard's Cmd/Ctrl+Enter chords still reach the send logic below.
+  if (
+    keyboard.preventsKeyboardSubmit &&
+    event.key === "Enter" &&
+    !event.metaKey &&
+    !event.ctrlKey
+  ) {
+    return;
+  }
   const insertNewline =
     event.key === "Enter" &&
     (event.shiftKey || keyboard.submitWithModEnter) &&
@@ -493,12 +502,10 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
   );
   onKeyDown?.(event, {
     shouldSubmitFromKeyboard,
-    shouldPreferSendOverCompletion: keyboard.submitWithModEnter && shouldSubmitFromKeyboard,
+    shouldPreferSendOverCompletion:
+      (keyboard.submitWithModEnter || keyboard.preventsKeyboardSubmit) && shouldSubmitFromKeyboard,
     shouldSteerAllFromKeyboard,
-    shouldInterruptAndSendFromKeyboard: isComposerInterruptSendKey(
-      keyEvent,
-      keyboard.preventsKeyboardSubmit,
-    ),
+    shouldInterruptAndSendFromKeyboard: isComposerInterruptSendKey(keyEvent),
   });
   if (event.defaultPrevented) return;
   const edit = listStartEdit ?? listEdit;

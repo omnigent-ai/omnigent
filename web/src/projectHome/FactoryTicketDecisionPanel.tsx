@@ -109,6 +109,36 @@ function SeeFullAsk({
   );
 }
 
+/** The highlighted card for something the ticket needs from a person, titled by its need. */
+export function TicketAttentionCard({
+  title,
+  testId,
+  className,
+  children,
+}: {
+  title: string;
+  testId?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      aria-label={title}
+      data-testid={testId}
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10",
+        className,
+      )}
+    >
+      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
+        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
+        {title}
+      </p>
+      {children}
+    </section>
+  );
+}
+
 function askerName(
   ask: TicketAsk,
   identities: IdentityPage | undefined,
@@ -166,7 +196,7 @@ export function FactoryTicketDecision({
       <section
         aria-label={title}
         data-testid="factory-ticket-waiting"
-        className="flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3"
+        className="flex flex-col gap-3 rounded-lg border border-brand-accent/25 bg-brand-accent/[0.03] p-3 dark:bg-brand-accent/5"
       >
         <p className="flex items-start gap-2 text-sm font-semibold">
           <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -214,15 +244,7 @@ export function FactoryTicketDecision({
           options.length > 0 ? choiceLines(question) : [],
         );
   return (
-    <section
-      aria-label={title}
-      data-testid="factory-ticket-decision"
-      className="flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10"
-    >
-      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
-        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-        {title}
-      </p>
+    <TicketAttentionCard title={title} testId="factory-ticket-decision">
       <p className="text-xs text-muted-foreground">
         {asker && `From ${asker}`}
         {forWhom && `${asker ? ", for" : "For"} ${forWhom}`}
@@ -329,6 +351,6 @@ export function FactoryTicketDecision({
           {writeErrorMessage(answer.error)}
         </p>
       )}
-    </section>
+    </TicketAttentionCard>
   );
 }

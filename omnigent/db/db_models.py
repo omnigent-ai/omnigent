@@ -57,7 +57,7 @@ _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 _MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
 
 
-def _id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
+def id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
     """Convert a stored 16-byte id to bare hex; see :class:`Uuid16`."""
     if type(value) is bytes:  # what drivers normally return, so no copy is needed
         return value.hex()
@@ -101,13 +101,13 @@ class Uuid16(TypeDecorator[str]):
         self, value: bytes | memoryview | str | None, dialect: object
     ) -> str | None:
         del dialect
-        return _id_bytes_to_hex(value)
+        return id_bytes_to_hex(value)
 
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every id column, so hand SQLAlchemy the converter
         # itself instead of its per-value wrapper around process_result_value.
         del dialect, coltype
-        return _id_bytes_to_hex
+        return id_bytes_to_hex
 
 
 class OmnigentBase(DeclarativeBase):
@@ -1049,6 +1049,9 @@ PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
 PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
 SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
+# Largest serialized ``scheduled_tasks.policies`` value before compression, which
+# also bounds what reading the column expands.
+SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES = 32_768
 
 
 class SqlProjectTicket(OmnigentBase):
@@ -1682,8 +1685,8 @@ class SqlConversationLabel(ConversationBase):
     earlier turns have been folded into a summary.
 
     :param conversation_id: The conversation this label belongs
-        to. Composite PK member. Deleted with the conversation
-        via ``ON DELETE CASCADE``.
+        to. Composite PK member. The conversation store deletes
+        these labels when deleting the conversation.
     :param key: The label key, e.g. ``"integrity"``,
         ``"sensitivity"``. Composite PK member.
     :param value: The label value as a string, e.g. ``"0"``,
@@ -2237,7 +2240,9 @@ class SqlScheduledTask(OmnigentBase):
     # SQL-filtered. NULL = none.
     policies: Mapped[str | None] = mapped_column(
         CompressedText(
-            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES, bounded_binary=True
+            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+            bounded_binary=True,
+            max_decoded_bytes=SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
         ),
         nullable=True,
     )
