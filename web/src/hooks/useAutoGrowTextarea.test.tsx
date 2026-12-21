@@ -243,6 +243,13 @@ describe("useAutoGrowTextarea", () => {
     rerender(<Harness value={"x\n\n\n"} onGrowth={onGrowth} />);
     expect(growth.at(-1)).toBe(60);
 
+    // That measure's own height write comes back: it is the box the draft change sized,
+    // so it is skipped even though a measure would now find more content.
+    stubScrollHeight(ta, 100);
+    roCallback?.([], {} as ResizeObserver);
+    expect(ta.style.height).toBe("80px");
+    expect(growth.at(-1)).toBe(60);
+
     // Past the 10-row cap the box scrolls instead of growing, so the reported
     // growth caps with it rather than tracking the content.
     stubScrollHeight(ta, 800);
