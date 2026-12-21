@@ -243,6 +243,21 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   expect(topVisibleRow(scrollEl)).toEqual(beforePrepend);
 });
 
+it("opens a session with only two rows mounted past the viewport", async () => {
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const items = bubbles("open");
+  useChatStore.setState({ conversationId: "open" });
+  const mounts = recordMounts(scrollEl);
+  render(transcript(scrollEl, "open", items), { container: scrollEl });
+  await act(async () => {});
+  const visible = Math.ceil(viewport / (rowHeight + gap));
+  const keys = mounts();
+  expect(new Set(keys).size).toBeLessThanOrEqual(visible + 2);
+  expect(keys).toContain("user:open-99");
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+});
+
 it("mounts the bottom when a scroll element attaches after an empty initial render", () => {
   stubRowRects();
   const scrollEl = makeScroller();

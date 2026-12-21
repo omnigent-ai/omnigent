@@ -1279,7 +1279,9 @@ export function VirtualBubbleList({
     estimateSize: () => 280,
     getItemKey,
     gap: ROW_GAP_PX,
-    overscan: 6,
+    // Each row mounted beyond the viewport is a full markdown render on every session open,
+    // and assistant rows often outgrow the viewport, so two rows each side cover a scroll.
+    overscan: 2,
     scrollMargin,
     scrollToFn: (offset, options, instance) => {
       if (scrollEl && options.adjustments !== undefined && instance.scrollElement === scrollEl) {
