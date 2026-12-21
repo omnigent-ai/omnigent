@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 
 import { type SplitPaneCommands, sessionPaneStrip } from "./paneMenu";
@@ -31,8 +32,8 @@ describe("sessionPaneStrip", () => {
     expect(agent.commands?.close).toBeUndefined();
   });
 
-  it("passes the split's swaps and Move Pane spots to the row's menu", () => {
-    const swaps = [{ id: "terminal.swapLeft", label: "Swap with Pane Left", run: vi.fn() }];
+  it("passes the split's swaps and Move pane spots to the row's menu", () => {
+    const swaps = [{ id: "terminal.swapLeft", label: "Swap with pane left", run: vi.fn() }];
     const moveOptions = () => [];
     const { commands } = sessionPaneStrip(
       "bash",

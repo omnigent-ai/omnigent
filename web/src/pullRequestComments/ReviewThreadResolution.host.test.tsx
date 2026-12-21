@@ -134,7 +134,7 @@ describe("resolving through the session's host", () => {
         }),
     );
     showThread();
-    fireEvent.click(within(diffThread()).getByRole("button", { name: "Resolve Conversation" }));
+    fireEvent.click(within(diffThread()).getByRole("button", { name: "Resolve conversation" }));
     await waitFor(() => expect(host.write).toHaveBeenCalledTimes(1));
     expect(host.write.mock.calls[0]?.[0]).toBe("conv_1");
     expect(host.write.mock.calls[0]?.[1]).toMatchObject({ method: "setReviewThreadResolved" });
@@ -145,7 +145,7 @@ describe("resolving through the session's host", () => {
     await act(async () => answer(hostAnswer(true)));
     await waitFor(() =>
       expect(
-        within(diffThread()).getByRole("button", { name: "Resolve Conversation" }),
+        within(diffThread()).getByRole("button", { name: "Resolve conversation" }),
       ).toBeEnabled(),
     );
     expect(host.write).toHaveBeenCalledTimes(1);
@@ -157,7 +157,7 @@ describe("resolving through the session's host", () => {
     showThread({ ...THREAD, resolved: true });
     const menu = within(diffThread()).getByRole("button", { name: "Conversation actions" });
     fireEvent.pointerDown(menu, { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Unresolve Conversation" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Unresolve conversation" }));
     await waitFor(() => expect(host.write).toHaveBeenCalledTimes(1));
     await expect(sentRequests()).resolves.toEqual([
       { prUrl: PR, threadId: THREAD.id, resolved: false },
@@ -167,14 +167,14 @@ describe("resolving through the session's host", () => {
   it("tells the host's refusal", async () => {
     host.write.mockRejectedValue(new PullRequestApiError("You can't resolve this.", 403));
     showThread();
-    fireEvent.click(within(diffThread()).getByRole("button", { name: "Resolve Conversation" }));
+    fireEvent.click(within(diffThread()).getByRole("button", { name: "Resolve conversation" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("You can't resolve this."));
   });
 
   it("says GitHub may have made it when the host's answer can't be read", async () => {
     host.write.mockResolvedValue({ object: "something.else" });
     showThread();
-    fireEvent.click(within(diffThread()).getByRole("button", { name: "Resolve Conversation" }));
+    fireEvent.click(within(diffThread()).getByRole("button", { name: "Resolve conversation" }));
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/may have made this change/)),
     );
@@ -183,7 +183,7 @@ describe("resolving through the session's host", () => {
   it("offers nothing where the host doesn't serve the method", () => {
     host.serves = false;
     showThread();
-    expect(screen.queryByRole("button", { name: "Resolve Conversation" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resolve conversation" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Conversation actions" })).toBeNull();
   });
 });

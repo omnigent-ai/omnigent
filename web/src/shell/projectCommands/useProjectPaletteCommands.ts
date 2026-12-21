@@ -12,7 +12,7 @@ import { useMemo } from "react";
 
 import { type Conversation, type ProjectSummary, useProjects } from "@/hooks/useConversations";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
-import { useViewerId } from "@/hooks/useViewerId";
+import { useSidebarViewerId } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useSearchParams } from "@/lib/routing";
@@ -142,7 +142,7 @@ export function useProjectPaletteCommands(): void {
   const sessionRow = useOpenSessionRow(view === "session" ? (session?.id ?? null) : null);
   const [searchParams] = useSearchParams();
   const { data: projects } = useProjects();
-  const viewerId = useViewerId();
+  const viewerId = useSidebarViewerId();
   const serverInfo = useServerInfo();
   const project = projectInView({
     view,

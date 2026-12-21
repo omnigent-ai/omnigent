@@ -103,7 +103,7 @@ export function stackLanding(
         ? {
             id: "pull-request-stack-land.retry",
             label: "Check the stack's parent again",
-            buttonLabel: "Try Again",
+            buttonLabel: "Try again",
             description: `Check again whether this PR still includes ${notice.parent.label}'s commits`,
             icon: RotateCcwIcon,
             keywords: ["stack", "retry", "again", "parent", "sync"],

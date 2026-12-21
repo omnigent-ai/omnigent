@@ -133,15 +133,35 @@ export async function openInDesktopApp(
     const response = await fetch(`http://127.0.0.1:${port}/open-conversation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ conversationId }),
+      body: JSON.stringify({ conversationId, ...workspaceSelector() }),
       credentials: "omit",
       signal: AbortSignal.timeout(OPEN_TIMEOUT_MS),
     });
+    // The app reaches this server under another host, so a link naming this page's host would
+    // ask it to connect somewhere new.
+    deepLinkUsable = response.headers.get(LISTENER_HEADER) !== "other-host";
     // The app answers 204 only once one of its windows shows the conversation.
     return response.headers.has(LISTENER_HEADER) && response.status === 204;
   } catch {
     return false;
   }
+}
+
+/** False once the app has said this page's host isn't the one it knows the server by. */
+let deepLinkUsable = true;
+
+/** A workspace id is short; anything longer isn't one, and must not grow the request. */
+const MAX_WORKSPACE_ID_LENGTH = 64;
+
+/**
+ * The part of this page's address that tells apart several servers reached
+ * through one host: its origin and workspace (`?o=`). Empty when the address
+ * names no workspace, so an ordinary server's request stays as it was.
+ */
+function workspaceSelector(): { pageUrl?: string } {
+  const workspace = new URLSearchParams(window.location.search).get("o");
+  if (!workspace || workspace.length > MAX_WORKSPACE_ID_LENGTH) return {};
+  return { pageUrl: `${window.location.origin}/?${new URLSearchParams({ o: workspace })}` };
 }
 
 function isMobileBrowser(): boolean {
@@ -207,6 +227,7 @@ export function continueInBrowser(): void {
 export function desktopAppDeepLink(conversationId: string): string | null {
   const { protocol, hostname, host } = window.location;
   const expected = LOCAL_HOSTNAMES.includes(hostname) ? "http:" : "https:";
+  if (!deepLinkUsable) return null;
   return protocol === expected ? `omnigent://${host}/c/${conversationId}` : null;
 }
 

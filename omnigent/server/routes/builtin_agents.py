@@ -34,6 +34,7 @@ from starlette.types import Message
 from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -51,6 +52,7 @@ from omnigent.server.schemas import (
     ErrorResponse,
     MCPServerSummary,
     SkillSummary,
+    mcp_server_summary,
 )
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
@@ -68,7 +70,28 @@ _USER_AGENTS_PAGE_LIMIT = 50
 _IN_USE_COUNT_CAP = 100
 
 
-def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
+def _owns_user_agent(agent: Agent, user_id: str | None) -> bool:
+    """
+    Whether *agent* is the caller's own user agent.
+
+    :param agent: Agent row.
+    :param user_id: Authenticated caller id.
+    :returns: ``True`` for a user agent the caller created.
+    """
+    return (
+        agent.kind == "user"
+        and not agent.operator_authored
+        and user_id is not None
+        and agent.created_by == user_id
+    )
+
+
+def _to_agent_object(
+    agent: Agent,
+    agent_cache: AgentCache,
+    *,
+    reveal_endpoints: bool = False,
+) -> AgentObject:
     """
     Convert a runtime Agent entity to an API-layer AgentObject.
 
@@ -110,15 +133,12 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
             for s in loaded.spec.skills
             if s.user_invocable
         ]
+        # Server agents carry ${VAR} values expanded from the server env and
+        # are listed to every account, so only a user's own agent shows its
+        # full endpoints.
         mcp_servers = [
-            MCPServerSummary(
-                name=srv.name,
-                transport=srv.transport,
-                description=srv.description,
-                url=srv.url,
-                headers=dict.fromkeys(srv.headers, "[REDACTED]") if srv.headers else {},
-                command=srv.command,
-                args=srv.args,
+            mcp_server_summary(
+                srv, reveal_endpoint=reveal_endpoints and not agent.operator_authored
             )
             for srv in loaded.spec.mcp_servers
         ]
@@ -188,7 +208,8 @@ class _AgentRoute(APIRoute):
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
-        patch = "PATCH" in self.methods
+        # APIRoute.methods is Optional on fastapi 0.162.
+        patch = "PATCH" in (self.methods or ())
         if not patch and not self.path.endswith("/{agent_id}/config"):
             return handler
 
@@ -437,7 +458,9 @@ def create_builtin_agents_router(
         if updated is None:
             # A concurrent identical edit may reference this same content-addressed artifact.
             return _config_error(412, "precondition_failed", "Agent changed; reload before saving")
-        agent_cache.evict(agent.id)
+        # Evicting deletes the extracted bundle from disk; keep it off the event loop,
+        # and finish it even if the request is cancelled, so the cache can't go stale.
+        await to_thread_joined(agent_cache.evict, agent.id)
         _config_headers(response, updated)
         return agent_config_object(updated, spec)
 
@@ -478,18 +501,23 @@ def create_builtin_agents_router(
         """
         user_id = _require_user(request, auth_provider)
         if scope != "user":
-            page = agent_store.list(limit=limit, after=after, before=before, order=order)
+            page = await asyncio.to_thread(
+                agent_store.list, limit=limit, after=after, before=before, order=order
+            )
             # Written at lifespan startup; absent when the app never seeded.
             suppressed: frozenset[str] = getattr(
                 request.app.state, "suppressed_agent_names", frozenset()
             )
             return AgentList(
-                data=[
-                    _to_agent_object(a, agent_cache)
-                    for a in page.data
-                    # The proactive agent runs only from its hidden tasks.
-                    if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
-                ],
+                # On a cache miss each spec load reads the bundle from the artifact store.
+                data=await asyncio.to_thread(
+                    lambda: [
+                        _to_agent_object(a, agent_cache)
+                        for a in page.data
+                        # The proactive agent runs only from its hidden tasks.
+                        if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
+                    ]
+                ),
                 first_id=page.first_id,
                 last_id=page.last_id,
                 has_more=page.has_more,
@@ -507,8 +535,12 @@ def create_builtin_agents_router(
             limit=min(limit, _USER_AGENTS_PAGE_LIMIT),
             after=after,
         )
+        # ``list_user_agents`` returns only the caller's own agents.
         data = await asyncio.to_thread(
-            lambda: [_to_agent_object(a, agent_cache) for a in page.data]
+            lambda: [
+                _to_agent_object(a, agent_cache, reveal_endpoints=_owns_user_agent(a, user_id))
+                for a in page.data
+            ]
         )
         return AgentList(
             data=data, first_id=page.first_id, last_id=page.last_id, has_more=page.has_more
@@ -536,7 +568,12 @@ def create_builtin_agents_router(
             )
         ):
             raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
-        summary = await asyncio.to_thread(_to_agent_object, agent, agent_cache)
+        summary = await asyncio.to_thread(
+            _to_agent_object,
+            agent,
+            agent_cache,
+            reveal_endpoints=_owns_user_agent(agent, user_id),
+        )
         return AgentDetailObject(**summary.model_dump(), user_owned=agent.kind == "user")
 
     # Multipart is CORS-safelisted, so a cross-site form post needs the Origin check.
@@ -568,6 +605,7 @@ def create_builtin_agents_router(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)
@@ -581,7 +619,12 @@ def create_builtin_agents_router(
             bundle_bytes=bundle_bytes,
         )
         # Loads (extracts) the just-written bundle; keep it off the event loop.
-        return await asyncio.to_thread(_to_agent_object, agent, agent_cache)
+        return await asyncio.to_thread(
+            _to_agent_object,
+            agent,
+            agent_cache,
+            reveal_endpoints=_owns_user_agent(agent, user_id),
+        )
 
     @router.delete("/agents/{agent_id}")
     async def remove_agent(
@@ -625,7 +668,7 @@ def create_builtin_agents_router(
                 )
         # Blobs stay: copies of this agent may share its bundle_location.
         await asyncio.to_thread(agent_store.delete, agent.id)
-        agent_cache.evict(agent.id)
+        await to_thread_joined(agent_cache.evict, agent.id)
         return {"id": agent.id, "deleted": True}
 
     return router

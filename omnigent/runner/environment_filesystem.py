@@ -12,6 +12,7 @@ filesystem service.
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import stat
@@ -196,6 +197,8 @@ def split_glob_list(raw: str | None) -> list[str]:
     return [p.strip() for p in patterns if p.strip()]
 
 
+_logger = logging.getLogger(__name__)
+
 _BENEATH_SUPPORTED = (
     os.open in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
@@ -204,7 +207,7 @@ _BENEATH_SUPPORTED = (
 )
 
 
-def _lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
+def lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
     """``lstat`` *root*/*rel* without letting any component be a symlink.
 
     Every parent is opened with ``O_NOFOLLOW`` relative to the previous one,
@@ -262,7 +265,7 @@ def _open_directory_beneath(root: Path, parts: Sequence[str], *, follow_root: bo
 def read_regular_file_beneath(root: Path, rel: str, max_bytes: int) -> bytes | None:
     """Read at most ``max_bytes + 1`` bytes of the regular file *root*/*rel*.
 
-    Like :func:`_lstat_beneath`, no component may be a symlink, even if one
+    Like :func:`lstat_beneath`, no component may be a symlink, even if one
     is swapped in mid-read, and a FIFO cannot block the open. Unlike it,
     *root* itself may not be a symlink and *rel* may not step outside it.
 
@@ -419,7 +422,7 @@ def describe_indexed_path(
         paths are left out.
     :returns: The entry, or ``None`` when the path is gone or is a link left out.
     """
-    st = _lstat_beneath(root, rel)
+    st = lstat_beneath(root, rel)
     if st is None:
         return None
     if stat.S_ISLNK(st.st_mode):
@@ -1486,9 +1489,8 @@ print(json.dumps({'r': results, 't': truncated}))
         resolved = self._resolve(path)
         if resolved.is_dir():
             raise InvalidPath(f"Path {path!r} is a directory")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = self._open_download_fd(resolved)
         except OSError as exc:
             raise FilesystemPathNotFound(f"Path {path!r} not found") from exc
         try:
@@ -1513,6 +1515,37 @@ print(json.dumps({'r': results, 't': truncated}))
             os.close(fd)
             raise
         return os.fdopen(fd, "rb"), resolved, st.st_size
+
+    def _open_download_fd(self, resolved: Path) -> int:
+        """Open a download without following components beneath the workspace root.
+
+        Paths outside the workspace and unsupported platforms use a path-based open.
+        Set ``OMNIGENT_DOWNLOAD_PATH_OPEN=1`` to use path-based opens throughout.
+        """
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parts = resolved.relative_to(self._root).parts
+        except ValueError:
+            parts = ()
+        if (
+            not parts
+            or not _BENEATH_SUPPORTED
+            or os.environ.get("OMNIGENT_DOWNLOAD_PATH_OPEN") == "1"
+        ):
+            return os.open(resolved, flags)
+        try:
+            parent = _open_directory_beneath(self._root, parts[:-1], follow_root=False)
+            try:
+                return os.open(parts[-1], flags, dir_fd=parent)
+            finally:
+                os.close(parent)
+        except OSError:
+            _logger.warning(
+                "Refused download of %s: a component under the workspace root is a "
+                "symlink or could not be opened",
+                resolved,
+            )
+            raise
 
     async def edit_text(
         self,

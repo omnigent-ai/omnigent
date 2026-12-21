@@ -106,15 +106,37 @@ async def test_startup_instructions_join_stable_text_notes_and_memory_in_order(
     assert memory_guidance == [(client, "sess", spec, "/work/omnigent")]
 
 
+@pytest.mark.asyncio
+async def test_startup_instructions_end_with_the_session_instructions(
+    memory_guidance: list[tuple[object, ...]], latest_instructions: dict[str, str]
+) -> None:
+    from omnigent.runner.native.orchestration import _native_startup_instructions
+
+    spec = _spec("Be a concise assistant.")
+    without = await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE")
+    assert without == (
+        f"Be a concise assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        "\n\nROUTING NOTE\n\nMEMORY GUIDANCE"
+    )
+
+    latest_instructions["other-session"] = "Not this session's."
+    assert await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE") == without
+    latest_instructions["sess"] = "Project guidance."
+    assert await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE") == (
+        f"{without}\n\nProject guidance."
+    )
+
+
 @pytest.mark.parametrize(
-    ("external_id", "write_failure"),
+    ("external_id", "write_failure", "session_instructions"),
     [
-        (None, None),
-        ("existing-cascade", None),
-        (None, "permission"),
-        (None, "containment"),
+        (None, None, None),
+        ("existing-cascade", None, None),
+        (None, "permission", None),
+        (None, "containment", None),
+        (None, None, "Project guidance."),
     ],
-    ids=["fresh", "resume", "rule-permission", "rule-containment"],
+    ids=["fresh", "resume", "rule-permission", "rule-containment", "session-instructions"],
 )
 async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     tmp_path: Path,
@@ -122,6 +144,8 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     memory_guidance: list[tuple[object, ...]],
     external_id: str | None,
     write_failure: str | None,
+    session_instructions: str | None,
+    latest_instructions: dict[str, str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The real launch composer delivers authored text, image help and memory."""
@@ -200,6 +224,8 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
             raise LaunchObserved
 
     spec = _spec("Keep the session's authored instructions.")
+    if session_instructions:
+        latest_instructions["sess"] = session_instructions
     async with httpx.AsyncClient(
         base_url="http://server.invalid", transport=httpx.MockTransport(handler)
     ) as client:
@@ -222,7 +248,9 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
         assert captured == [
             "---\ntrigger: always_on\n---\n\n"
             f"Keep the session's authored instructions.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-            "\n\nMEMORY GUIDANCE\n"
+            "\n\nMEMORY GUIDANCE"
+            + (f"\n\n{session_instructions}" if session_instructions else "")
+            + "\n"
         ]
     assert memory_guidance == [(client, "sess", spec, workspace)]
     assert relays[0]["session_labels"] == labels
@@ -290,3 +318,87 @@ async def test_startup_instructions_without_memory_are_unchanged(
     assert await _native_startup_instructions(
         spec, None, "sess"
     ) == _native_startup_instructions_from_spec(spec)
+
+
+def _memory_spec() -> AgentSpec:
+    from omnigent.spec.types import ToolGroupsConfig
+
+    return AgentSpec(
+        spec_version=1,
+        name="claude_code",
+        executor=ExecutorSpec(),
+        tool_groups=ToolGroupsConfig(memory=True),
+    )
+
+
+async def test_prefetched_memory_guidance_is_awaited_instead_of_read_again() -> None:
+    """Composition started while the prefetch is pending waits for it, with no second read."""
+    import asyncio
+
+    from omnigent.runner import tool_dispatch
+    from omnigent.runner.native import orchestration
+
+    spec = _memory_spec()
+    requests: list[httpx.Request] = []
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        await release.wait()
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(
+            200, json={"entries": [{"path": "/user/role", "description": "x", "updated_at": 1}]}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        task = orchestration._start_memory_guidance_prefetch(
+            spec, client, "s1", workspace=None, memory_suppressed=False
+        )
+        assert task is not None
+        # The launch's own capability check runs while the prefetch is still pending.
+        has_memory = asyncio.create_task(tool_dispatch._server_has_memory(client))
+        compose = asyncio.create_task(
+            orchestration._native_startup_instructions(
+                spec, client, "s1", "launch note", memory_guidance_task=task
+            )
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not compose.done()
+        assert [r.url.path for r in requests] == ["/v1/info"]
+        release.set()
+        text = await compose
+        assert await has_memory is True
+        guidance = await task
+        assert guidance is not None
+        assert text.index("launch note") < text.index(guidance)
+        assert text.endswith(guidance)
+        assert [r.url.path for r in requests].count("/v1/info") == 1
+        assert [r.url.path for r in requests].count("/v1/memory/entries") == 3
+
+
+async def test_discarding_a_memory_prefetch_cancels_and_drains_it() -> None:
+    import asyncio
+
+    from omnigent.runner.native import orchestration
+
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return httpx.Response(200, json={"memory": True, "entries": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        task = orchestration._start_memory_guidance_prefetch(
+            _memory_spec(), client, "s1", workspace=None, memory_suppressed=False
+        )
+        assert task is not None
+        await asyncio.sleep(0)
+        await orchestration._discard_memory_guidance_prefetch(task)
+        assert task.cancelled()
+        await orchestration._discard_memory_guidance_prefetch(None)

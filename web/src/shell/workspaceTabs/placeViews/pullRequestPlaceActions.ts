@@ -79,39 +79,36 @@ export function pullRequestViewChanged(
   return { type: "navigate", place: next, replace };
 }
 
-/** `place`, keeping the list beside it when `current` shows one. */
+/** `place`, keeping the list beside it when `current` shows one, and the app's tab as the app. */
 function withListOf(current: PullRequestPlace, place: PullRequestPlace): PullRequestPlace {
-  return current.kind === "pull" && current.list && place.kind === "pull"
-    ? { ...place, list: true }
-    : place;
+  if (current.kind !== "pull" || place.kind !== "pull") return place;
+  return {
+    ...place,
+    ...(current.list ? { list: true as const } : {}),
+    ...(current.app ? { app: true as const } : {}),
+  };
 }
 
 /**
- * The section a pull request chosen from a list opens on: the one the tab shows, or the one it
- * showed last (`lastShown`) while only the list shows.
+ * The section a pull request chosen from a list opens on: from the list beside a pull request,
+ * the one it shows, so a review moves PR to PR; from the list alone, its overview.
  */
-export function chosenPullRequestSection(
-  current: PullRequestPlace,
-  lastShown: PullRequestSubtab = "summary",
-): PullRequestSubtab {
-  return current.kind === "pull" ? current.view : lastShown;
+export function chosenPullRequestSection(current: PullRequestPlace): PullRequestSubtab {
+  return current.kind === "pull" ? current.view : "summary";
 }
 
 /**
  * A pull request chosen in a list that shows pull requests in this tab: the tab steps to it,
  * beside the list, on the same sub-view as the one it leaves so a review moves file to file.
  */
-export function listedPullRequestChosen(
-  current: PullRequestPlace,
-  url: string,
-  lastShown?: PullRequestSubtab,
-): PlaceViewAction {
+export function listedPullRequestChosen(current: PullRequestPlace, url: string): PlaceViewAction {
   if (current.kind === "pull" && current.url === url) return NONE;
   const chosen = pullRequestPlaceFor(
-    viewForChosenPullRequest(url, chosenPullRequestSection(current, lastShown)),
+    viewForChosenPullRequest(url, chosenPullRequestSection(current)),
   );
   if (chosen.kind !== "pull") return NONE;
-  return { type: "navigate", place: { ...chosen, list: true }, replace: false };
+  const app = current.kind === "pull" && current.app ? { app: true as const } : {};
+  return { type: "navigate", place: { ...chosen, list: true, ...app }, replace: false };
 }
 
 /** A pull request's tab opened on its own gains the list beside it, in place. */
@@ -120,9 +117,9 @@ export function pullRequestListAdded(current: PullRequestPlace): PlaceViewAction
   return { type: "navigate", place: { ...current, list: true }, replace: true };
 }
 
-/** The list a pull request's tab returns to: all of them, in this tab. */
+/** The list a pull request's tab returns to: all of them, in this tab, asked for. */
 export function pullRequestListShown(): PlaceViewAction {
-  return { type: "navigate", place: { kind: "pulls" }, replace: false };
+  return { type: "navigate", place: { kind: "pulls", chosen: true }, replace: false };
 }
 
 const SUBVIEW_NAMES = {
@@ -169,6 +166,7 @@ export function shownPullRequestPlace(place: PullRequestPlace): PullRequestPlace
   if (place.kind !== "pull") return place;
   const shown: PullRequestPlace = { kind: "pull", url: place.url, view: place.view };
   if (place.list) shown.list = true;
+  if (place.app) shown.app = true;
   if (place.commit !== undefined && place.view === "commits") shown.commit = place.commit;
   if (showsFileCursor(place)) shown.path = place.path;
   return shown;
