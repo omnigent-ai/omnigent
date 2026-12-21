@@ -1353,10 +1353,12 @@ function SupportedForkSessionForm({
   const sameFamilyAsSource = !switching || (sourceFamily !== null && sourceFamily === targetFamily);
   const sameAgentAsSource = !switching;
   // A same-agent fork keeps the source's harness override, so its effective harness decides.
+  // A named sub-agent's fork binds the agent's root spec, so the agent's harness decides there.
   // An older server rejects the fork's mode, so the row shows only where it is accepted.
-  const acpHarnessCandidate = switching
-    ? targetAgent?.harness
-    : (sourceSession?.harness ?? targetAgent?.harness);
+  const acpHarnessCandidate =
+    switching || sourceSession?.subAgentName
+      ? targetAgent?.harness
+      : (sourceSession?.harness ?? targetAgent?.harness);
   const acpPermissionHarness =
     info !== "loading" &&
     info.session_fork_permission_mode === true &&
