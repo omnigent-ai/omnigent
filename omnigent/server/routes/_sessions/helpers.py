@@ -310,6 +310,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
+    _session_turn_boundary,
     _session_turn_end_notifications,
     _shutdown_cancelled_managed_launch_tasks,
     _unbound_managed_launch_tasks,
@@ -5905,6 +5906,8 @@ def _publish_status(
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
     if status in ("running", "waiting"):
+        if previous_status not in ("running", "waiting"):
+            _session_turn_boundary[session_id] = _session_turn_boundary.get(session_id, 0) + 1
         from omnigent.server.startup_inputs import forget_factory_idle
 
         forget_factory_idle(session_id)

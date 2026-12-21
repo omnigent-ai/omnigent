@@ -737,6 +737,9 @@ _runner_status_probe_inflight: WorkspaceScopedCache[str, asyncio.Task[str | None
 
 
 _session_active_response_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Count of turns opened (a running/waiting edge arriving from a non-running state). A
+# caller that captures it can tell a newer turn began, even for turns with no response id.
+_session_turn_boundary: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 # Pending forwards survive response end for queued turns; idle/failure and handoff drop them.
 # Bound both the pending IDs per session and the number of retained sessions.
 _session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache(
@@ -1433,6 +1436,7 @@ __all__ = [
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
+    "_session_turn_boundary",
     "_session_turn_end_notifications",
     "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",

@@ -12225,6 +12225,9 @@ async def test_interrupt_confirmed_by_runner_publishes_interrupted(
 
     def _handler(request: httpx.Request) -> httpx.Response:
         forwarded.append(json.loads(request.content))
+        if request.content and json.loads(request.content).get("type") == "interrupt":
+            # Nothing is announced until the runner has accepted the interrupt.
+            assert interrupted == []
         return httpx.Response(204)
 
     session_id, resp = await _post_interrupt_with_runner(client, monkeypatch, _handler)
@@ -12268,55 +12271,146 @@ async def test_interrupt_refused_by_runner_reports_error_without_interrupted(
         _interrupt_fenced_sessions.discard(session_id)
 
 
-async def test_late_interrupt_ack_does_not_interrupt_a_newer_turn(
+async def _interrupt_with_turn_events(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    stopped_turn_id: str | None,
+    during_forward: Callable[[str], None],
+) -> tuple[str, httpx.Response, list[str], str]:
     """
-    A runner ack for turn A's stop must not finalize turn B, which began meanwhile.
+    POST an interrupt while the runner's 204 is held and session edges arrive.
 
-    ``session.interrupted`` is session-wide, so publishing it after B's start
-    reached subscribers would cancel B's display. B's running edge also lifts
-    the stop fence, so B's output keeps flowing.
+    :param stopped_turn_id: Response id turn A is running under when Stop is
+        pressed, or ``None`` for a turn that has not been named yet.
+    :param during_forward: Called with the session id while the runner holds the
+        reply, to apply status edges or a later Stop.
+    :returns: The session id, the response, the ``session.interrupted`` targets,
+        and the one pending input queued at Stop.
     """
     from omnigent.runtime import pending_inputs
-    from omnigent.server.routes.sessions import (
-        _interrupt_fenced_sessions,
-        _session_active_response_cache,
-    )
+    from omnigent.server.routes._sessions.helpers import _publish_status
 
     interrupted = _record_interrupted_events(monkeypatch)
     pending_inputs.reset_for_tests()
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
     session_id = session["id"]
-    _session_active_response_cache[session_id] = "resp_turn_a"
+    _publish_status(session_id, "idle")
+    _publish_status(session_id, "running", response_id=stopped_turn_id)
     queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "queued"}])
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        """Turn B starts before the runner acks A's stop, and the runner leaves B running."""
         del request
-        _session_active_response_cache[session_id] = "resp_turn_b"
-        _interrupt_fenced_sessions.discard(session_id)
+        during_forward(session_id)
         return httpx.Response(204)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler), base_url="http://runner"
     ) as fake_runner:
         _route_to_runner(monkeypatch, fake_runner)
-        try:
-            resp = await client.post(
-                f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
-            )
-            assert resp.status_code == 202, resp.text
-            assert interrupted == []
-            assert session_id not in _interrupt_fenced_sessions
-            # The stale stop settles nothing: the newer turn may take that input.
-            assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
-        finally:
-            pending_inputs.reset_for_tests()
-            _session_active_response_cache.pop(session_id, None)
-            _interrupt_fenced_sessions.discard(session_id)
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
+        )
+    return session_id, resp, interrupted, queued
+
+
+def _forget_turn_state(session_id: str) -> None:
+    """Clear the per-session state the interrupt turn tests leave behind."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import (
+        _interrupt_fenced_sessions,
+        _session_active_response_cache,
+    )
+
+    pending_inputs.reset_for_tests()
+    _session_active_response_cache.pop(session_id, None)
+    _interrupt_fenced_sessions.discard(session_id)
+
+
+@pytest.mark.parametrize("stopped_turn_id", ["resp_turn_a", None])
+async def test_late_interrupt_ack_does_not_interrupt_a_newer_turn(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    stopped_turn_id: str | None,
+) -> None:
+    """
+    A runner ack for turn A's stop must not finalize turn B, which began meanwhile.
+
+    ``session.interrupted`` is session-wide, so publishing it after B started
+    would cancel B's display. Turn A may not have had a response id yet, so the
+    turn boundary, not the ids, has to tell the turns apart.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    def _turn_b_starts(session_id: str) -> None:
+        _publish_status(session_id, "idle")
+        _publish_status(session_id, "running", response_id="resp_turn_b")
+
+    session_id, resp, interrupted, queued = await _interrupt_with_turn_events(
+        client, monkeypatch, stopped_turn_id=stopped_turn_id, during_forward=_turn_b_starts
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == []
+        # The stale stop settles nothing: the newer turn may take that input.
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_interrupt_ack_still_publishes_when_the_stopped_turn_is_named_late(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stopped turn that receives its own response id during the wait is still interrupted."""
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    def _turn_a_gets_its_id(session_id: str) -> None:
+        _publish_status(session_id, "running", response_id="resp_turn_a")
+
+    session_id, resp, interrupted, _ = await _interrupt_with_turn_events(
+        client, monkeypatch, stopped_turn_id=None, during_forward=_turn_a_gets_its_id
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == [session_id]
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_late_interrupt_ack_keeps_a_later_stops_fence(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stop A's late ack must not lift the fence Stop B installed for turn B.
+
+    Interrupts are not serialized: B's running edge clears A's fence, Stop B
+    installs its own, then A's ack arrives. Lifting it would let B's trailing
+    output through.
+    """
+    from omnigent.server.routes._sessions.helpers import _publish_status
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    def _turn_b_starts_and_is_stopped(session_id: str) -> None:
+        _publish_status(session_id, "idle")
+        _publish_status(session_id, "running", response_id="resp_turn_b")
+        _interrupt_fenced_sessions.add(session_id)
+
+    session_id, resp, interrupted, _ = await _interrupt_with_turn_events(
+        client,
+        monkeypatch,
+        stopped_turn_id="resp_turn_a",
+        during_forward=_turn_b_starts_and_is_stopped,
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == []
+        assert session_id in _interrupt_fenced_sessions
+    finally:
+        _forget_turn_state(session_id)
 
 
 @pytest.mark.parametrize(
