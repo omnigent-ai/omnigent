@@ -1254,7 +1254,7 @@ describe("WorkspacePanel open-file tabs", () => {
 
     // No open files → no per-tab close buttons. A failure means the strip
     // rendered for an empty list.
-    expect(screen.queryByRole("button", { name: /^Close / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Close (?!right panel$)/ })).toBeNull();
   });
 
   it("marks the active file tab and leaves the Files tab inactive", () => {
@@ -2271,6 +2271,26 @@ describe("WorkspacePanel maximize", () => {
     fireEvent.click(toggle);
 
     expect(onToggleMaximized).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the header with a Close right panel X after Full screen", () => {
+    const { onHide } = renderWorkspace();
+
+    const fullScreen = screen.getByRole("button", { name: "Full screen" });
+    const close = screen.getByRole("button", { name: "Close right panel" });
+    expect(close.querySelector(".lucide-x")).not.toBeNull();
+    expect(
+      fullScreen.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.click(close);
+
+    expect(onHide).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows no Close right panel X without a way to hide the panel", () => {
+    renderWorkspace({ withHide: false });
+
+    expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
   });
 
   it("swaps to the exit-full-screen affordance and covers the content region when maximized", () => {
