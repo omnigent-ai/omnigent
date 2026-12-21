@@ -1863,12 +1863,6 @@ function WorkspacePanelImpl({
   useEffect(() => {
     scrollTabIntoView(activeSideChatRef.current);
   }, [sideChats.selected, rightRailTab]);
-  // Pending tabs awaiting a real child id, in submit order. Only Codex uses this
-  // queue — its child arrives asynchronously via session_created with no id to
-  // pair on, so a signal rekeys the OLDEST awaiting tab (FIFO). A single ref
-  // would cross-assign when two launches overlap; the generic path skips the
-  // queue entirely and rekeys its own tab directly (see startPendingSideChat).
-  const awaitingPendingIdsRef = useRef<string[]>([]);
   // A side chat the server just created (Codex's native fork, or the generic
   // fork) announces itself via `sideChatToOpen`. If a pending tab is awaiting,
   // rekey it in place; otherwise open a fresh tab. AppShell reveals the rail.
@@ -1889,7 +1883,9 @@ function WorkspacePanelImpl({
       // existing session) must not take a slot in the Codex awaiting queue.
       sideChats.open(childId);
     } else {
-      const awaiting = awaitingPendingIdsRef.current.shift();
+      // Codex's fork fills the oldest pending tab waiting on this parent; the
+      // generic path rekeys its own tab directly (see startPendingSideChat).
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       if (awaiting !== undefined) {
         sideChats.rekey(awaiting, childId);
         useChatStore.getState().clearSideChatComposer(awaiting);
@@ -1935,7 +1931,6 @@ function WorkspacePanelImpl({
       parentAgentId,
       draftKey: pendingId,
       text,
-      awaitingDrafts: awaitingPendingIdsRef,
       onCreated: (childId) => sideChats.rekey(pendingId, childId),
     });
   // The selected side chat's pane, shown in the rail or the mobile drawer. A
