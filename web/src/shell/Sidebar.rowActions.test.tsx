@@ -74,6 +74,7 @@ const mocks = vi.hoisted(() => {
     projects: [] as string[],
     projectIcons: {} as Record<string, string | null | undefined>,
     moveToProject: { mutate: vi.fn() },
+    createProject: vi.fn(),
     moveToNest: { mutate: vi.fn(), isPending: false },
     searchRows: [] as Conversation[],
     leave: { mutate: vi.fn(), isPending: false },
@@ -132,6 +133,7 @@ vi.mock("@/hooks/useConversations", async () => {
     }),
     useRenameConversation: () => mocks.rename,
     useLeaveSession: () => mocks.leave,
+    useCreateProject: () => ({ mutateAsync: mocks.createProject, isPending: false }),
     useProjects: () => ({
       data: mocks.projects.map((name: string) => ({
         id: `p_${name}`,
@@ -355,6 +357,7 @@ beforeEach(() => {
   mocks.rename.isSuccess = false;
   mocks.rename.isError = false;
   mocks.moveToProject.mutate.mockReset();
+  mocks.createProject.mockReset();
   mocks.moveToNest.mutate.mockReset();
   mocks.searchRows = [];
   mocks.leave.mutate.mockReset();
@@ -691,7 +694,7 @@ describe("rename shortcut", () => {
 
   it("falls back to the header title while the session's project folder is collapsed", () => {
     mocks.projects = ["Moonshot"];
-    mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+    mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
     renderSidebar(undefined, undefined, { header });
     expect(screen.getByRole("button", { name: /^Moonshot/ })).toHaveAttribute(
       "aria-expanded",
@@ -1177,8 +1180,9 @@ describe("session row hover flyout", () => {
     (surface) => {
       const pinned = surface === "pinned";
       if (pinned) {
+        mocks.projects = ["Moonshot"];
         mocks.pinnedStore.set(["conv_1"]);
-        mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+        mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
       }
       renderSidebar();
       vi.useFakeTimers();
@@ -1404,8 +1408,9 @@ describe("session row hover flyout", () => {
     (surface) => {
       const pinned = surface === "pinned";
       if (pinned) {
+        mocks.projects = ["Moonshot"];
         mocks.pinnedStore.set(["conv_1"]);
-        mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+        mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
       }
       renderSidebar();
       const link = screen.getByRole("link", { name: "My Session" });
@@ -1490,7 +1495,8 @@ describe("narrow session action panel", () => {
     (_name, pinned, grouping, delay, detailsId) => {
       if (pinned) {
         mocks.pinnedStore.set([CONV.id]);
-        mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+        mocks.projects = ["Moonshot"];
+        mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
       }
       renderSidebar(undefined, serverInfo({ features: { sidebar_grouping_ui: grouping } }));
       const link = screen.getByRole("link", { name: "My Session" });
@@ -1916,11 +1922,13 @@ describe("pinned row project flyout", () => {
   it("shows the project name in the flyout for a pinned, project-owned row", async () => {
     // Seed the pin so the row lifts into the always-expanded Pinned section
     // (a project-owned row otherwise sits inside a collapsed project folder).
+    mocks.projects = ["Moonshot"];
     mocks.pinnedStore.set(["conv_1"]);
     mockConversations([
       {
         ...CONV,
-        labels: { omni_project: "Moonshot" },
+        project_id: "p_Moonshot",
+        labels: {},
         git_branch: "fix/sidebar-row-height",
       },
     ]);
@@ -1967,10 +1975,10 @@ describe("pinned row project flyout", () => {
   });
 
   it("falls back to the folder icon in the flyout for a project with no emoji", async () => {
-    // A label-only project (no first-class id/icon) has no glyph to surface, so
     // the flyout keeps the folder icon — proving the emoji path is opt-in.
+    mocks.projects = ["Moonshot"];
     mocks.pinnedStore.set(["conv_1"]);
-    mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+    mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
     renderSidebar();
     expect(screen.getByText("Pinned")).toBeInTheDocument();
 
@@ -1985,6 +1993,7 @@ describe("pinned row project flyout", () => {
 
   it("renders no project flyout for a pinned row with no project", () => {
     // Without a project, the pinned row uses the ordinary session details card.
+    mocks.projects = ["Moonshot"];
     mocks.pinnedStore.set(["conv_1"]);
     mockConversations([{ ...CONV, labels: {} }]);
     renderSidebar();
@@ -2007,8 +2016,9 @@ describe("pinned row project flyout", () => {
         matches:
           client === "touch" ? query === "(pointer: coarse)" : query === "(max-width: 1180.98px)",
       }));
+      mocks.projects = ["Moonshot"];
       mocks.pinnedStore.set(["conv_1"]);
-      mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+      mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
       renderSidebar();
       expect(screen.getByText("Pinned")).toBeInTheDocument();
 
@@ -2212,7 +2222,7 @@ describe("mobile in-place project picker", () => {
     });
   });
 
-  it("creates a project from a typed name that matches nothing", () => {
+  it("creates a project from a typed name that matches nothing", async () => {
     mocks.isMobile = true;
     mocks.projects = ["Sprint 42"];
     renderSidebar();
@@ -2223,10 +2233,17 @@ describe("mobile in-place project picker", () => {
     fireEvent.change(screen.getByPlaceholderText("Search or create project"), {
       target: { value: "Roadmap" },
     });
+    let finish!: (project: { id: string; name: string }) => void;
+    mocks.createProject.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     fireEvent.click(screen.getByRole("menuitem", { name: /Create Roadmap/ }));
 
-    // The move resolves-or-creates the project id server-side, so filing into a
-    // brand-new name uses the same mutation contract as picking an existing one.
+    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Roadmap" });
+    expect(mocks.moveToProject.mutate).not.toHaveBeenCalled();
+    await act(async () => finish({ id: "p_Roadmap", name: "Roadmap" }));
     expect(mocks.moveToProject.mutate).toHaveBeenCalledWith({
       id: "conv_1",
       project: "Roadmap",
@@ -2251,7 +2268,7 @@ describe("mobile in-place project picker", () => {
     mocks.isMobile = true;
     mocks.projects = ["Sprint 42", "Legacy project"];
     mocks.projectIcons = { "Sprint 42": "🚀" };
-    mockConversations([{ ...CONV, labels: { omni_project: "Sprint 42" } }]);
+    mockConversations([{ ...CONV, project_id: "p_Sprint 42", labels: {} }]);
     mocks.pinnedStore.set([CONV.id]);
     renderSidebar();
 
@@ -2278,7 +2295,7 @@ describe("mobile in-place project picker", () => {
   it("uses project names and the Remove label for desktop picker typeahead", async () => {
     mocks.projects = ["Alpha", "Sprint 42"];
     mocks.projectIcons = { "Sprint 42": "🚀" };
-    mockConversations([{ ...CONV, labels: { omni_project: "Sprint 42" } }]);
+    mockConversations([{ ...CONV, project_id: "p_Sprint 42", labels: {} }]);
     mocks.pinnedStore.set([CONV.id]);
     const view = renderSidebar();
 

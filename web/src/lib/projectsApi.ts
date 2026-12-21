@@ -11,6 +11,7 @@
 // (`id`, `name`), so no boundary conversion is needed.
 
 import { authenticatedFetch } from "./identity";
+import { ApiError } from "./apiError";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -154,7 +155,7 @@ export async function createProject(
       ...(factoryEnabled ? { factory_enabled: true } : {}),
     }),
   });
-  if (!res.ok) throw new Error(await readError(res));
+  if (!res.ok) throw new ApiError(await readError(res), res.status, null);
   return (await res.json()) as Project;
 }
 
@@ -285,12 +286,4 @@ export async function saveProjectOrder(ids: string[] | null): Promise<ProjectOrd
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as ProjectOrder;
-}
-
-/** The project was renamed, but some of its sessions weren't moved to the new name. */
-export class ProjectMembersNotMovedError extends Error {
-  constructor(reason: string) {
-    super(`Renamed the project, but some of its sessions weren't moved: ${reason}`);
-    this.name = "ProjectMembersNotMovedError";
-  }
 }

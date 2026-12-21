@@ -62,7 +62,6 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -183,7 +182,7 @@ function applyItemsToCache(
     queryKey: ["conversations"],
   });
   for (const [key, data] of entries) {
-    const filters = filtersFromConversationQueryKey(key);
+    const filters = filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"]));
     const snapshot =
       queryClient.getQueryCache().find({ queryKey: key, exact: true })?.meta?.snapshot === true;
     const {
@@ -220,7 +219,7 @@ function applyItemsToCache(
       viewerId,
     );
     for (const row of inserted) {
-      if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
+      if (row.project_id == null) foundAnywhere.add(row.id);
       // Keep the new row in the list-fetch until the search index catches up,
       // so the create-path refetch (or any reconcile) can't drop it before it's
       // queryable — otherwise it flashes in and out. Mirrors the delete tombstone.

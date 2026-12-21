@@ -82,7 +82,6 @@ import { setOmnigentHostConfig } from "@/lib/host";
 // creates the session WITH `project_id`: the server files it atomically and
 // default-fills config-seeded fields the composer omits. These tests pin the
 // new request shape, the field-omission semantics, the skipped follow-up
-// move, the legacy paths (label-only, plain visits), and the saved start.
 const navigateMock = vi.fn();
 
 const RECENT_KEY = "omnigent:recent-workspaces";
@@ -387,6 +386,53 @@ afterEach(() => {
 });
 
 describe("NewChatLandingScreen project-aware create (first-class project_id)", () => {
+  it("creates a new project once and reuses its id when session creation is retried", async () => {
+    setProjects([]);
+    setProjectConfig(undefined);
+    const requests: { path: string; body: Record<string, unknown> }[] = [];
+    let sessionAttempts = 0;
+    vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
+      const path = String(url);
+      if (options?.method !== "POST") throw new Error(`Unexpected request: ${path}`);
+      const body = JSON.parse(String(options.body)) as Record<string, unknown>;
+      requests.push({ path, body });
+      if (path === "/v1/projects") return Response.json({ id: "proj_new", name: "Roadmap" });
+      if (path === "/v1/sessions") {
+        sessionAttempts += 1;
+        return sessionAttempts === 1
+          ? Response.json({ error: { message: "Session unavailable" } }, { status: 500 })
+          : Response.json({ id: "conv_new" });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    const { unmount } = renderLanding({ features: { factory: false } }, { projectName: "Roadmap" });
+    fireEvent.change(await screen.findByTestId("new-chat-landing-input"), {
+      target: { value: "Plan the release" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(requests.map(({ path }) => path)).toEqual(["/v1/projects", "/v1/sessions"]),
+    );
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    unmount();
+    renderLanding({ features: { factory: false } }, { projectName: "Roadmap" });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(sessionAttempts).toBe(2));
+    await waitFor(() => expect(navigateMock).toHaveBeenCalled());
+    expect(requests.map(({ path }) => path)).toEqual([
+      "/v1/projects",
+      "/v1/sessions",
+      "/v1/sessions",
+    ]);
+    expect(requests[0].body).toEqual({ name: "Roadmap" });
+    for (const { body } of requests.slice(1)) {
+      expect(body.project_id).toBe("proj_new");
+      expect(body.labels ?? {}).not.toHaveProperty("omni_project");
+    }
+  });
+
   it("sends project_id and omits config-seeded agent_id + workspace when nothing was overridden", async () => {
     setProjectConfig({ host_id: "host_1", workspace: REPO, agent_id: "ag_other" });
     renderLanding();
@@ -402,7 +448,6 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
     expect("workspace" in body).toBe(false);
     // The host is not part of the omission contract — still sent explicitly.
     expect(body.host_id).toBe("host_1");
-    // Born filed via first-class project_id — no legacy omni_project label.
     expect((body.labels as Record<string, string> | undefined)?.omni_project).toBeUndefined();
   });
 
@@ -476,31 +521,6 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
     const body = await submitAndReadBody();
     expect(body.project_id).toBe("proj_alpha");
     expect(vi.mocked(moveConversationToProject)).not.toHaveBeenCalled();
-  });
-
-  it("keeps the label + follow-up move for a label-only folder (no first-class id)", async () => {
-    // The folder exists only as a legacy label: no project row to address by
-    // id, so the create cannot send project_id — it stamps the born-filed
-    // label and the follow-up move creates the row on demand.
-    setProjects([{ id: null, name: "Alpha" }]);
-    setProjectConfig(undefined);
-    vi.mocked(moveConversationToProject).mockResolvedValue({ project_id: "proj_new" } as never);
-    renderLanding();
-    await waitFor(() =>
-      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("foo"),
-    );
-
-    const body = await submitAndReadBody();
-    expect("project_id" in body).toBe(false);
-    expect((body.labels as Record<string, string>).omni_project).toBe("Alpha");
-    expect(vi.mocked(moveConversationToProject)).toHaveBeenCalledWith("conv_new", "Alpha");
-    // The start is remembered under the project row the move created.
-    expect(readProjectLaunchDefaults("proj_new", {})).toEqual({
-      agentId: "ag_hello",
-      pickedHarness: null,
-      hostId: "host_1",
-      workspace: RECENT_WORKSPACE,
-    });
   });
 
   it("sends agent_id when the user explicitly re-picks the config agent", async () => {

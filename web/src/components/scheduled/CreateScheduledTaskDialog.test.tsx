@@ -1,3 +1,7 @@
+import { ApiError } from "@/lib/apiError";
+import type * as ConversationsModule from "@/hooks/useConversations";
+import type * as ReactQueryModule from "@tanstack/react-query";
+import type * as ProjectsApi from "@/lib/projectsApi";
 import { testAgent } from "@/test/agentFixtures";
 // Tests for the manual create dialog: submit stays disabled until the required
 // fields are filled, the workspace-without-host pairing rule surfaces inline,
@@ -141,11 +145,20 @@ const PROJECTS = [
 const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
-const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+vi.mock("@tanstack/react-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof ReactQueryModule>()),
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+}));
+vi.mock("@/lib/projectsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof ProjectsApi>()),
+  createProject: (...args: unknown[]) => createProject(...args),
+}));
+const createProject = vi.hoisted(() => vi.fn());
 const setConversationMuted = vi.hoisted(() => vi.fn());
-vi.mock("@/hooks/useConversations", () => ({
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof ConversationsModule>()),
   useProjects: () => projectsQuery.current,
-  useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
+  useCreateProject: () => ({ isPending: false }),
   useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
 }));
 vi.mock("@/shell/WorkspacePicker", () => ({
@@ -376,7 +389,9 @@ beforeEach(() => {
   projectsQuery.current = { data: PROJECTS, isPending: false, isSuccess: true, isError: false };
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
-  resolveOrCreateProjectId.mockReset();
+  createProject
+    .mockReset()
+    .mockResolvedValue({ id: "proj_automation", name: "Omnigent Automation" });
   setConversationMuted.mockReset().mockResolvedValue(undefined);
   vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
     data: AGENTS,
@@ -3515,13 +3530,27 @@ describe("CreateScheduledTaskDialog project", () => {
   }
 
   it("files new automations in the default project at save time", async () => {
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    createProject.mockResolvedValueOnce({ id: "proj_automation" });
     renderWithProjects();
     fillRequired();
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
     expect(await submitCreate()).toMatchObject({ projectId: "proj_automation" });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+    expect(createProject).toHaveBeenCalledWith("Omnigent Automation");
+  });
+
+  it("reuses the default project after a create conflict on a stale list", async () => {
+    createProject.mockRejectedValueOnce(new ApiError("Project already exists", 409, null));
+    const refresh = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(
+        Response.json({ data: [{ id: "proj_existing", name: "Omnigent Automation" }] }),
+      );
+    renderWithProjects();
+    fillRequired();
+    expect(await submitCreate()).toMatchObject({ projectId: "proj_existing" });
+    expect(createProject).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith("/v1/projects");
   });
 
   it("allows opting out of the default project", async () => {
@@ -3531,7 +3560,7 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: /Remove from/ }));
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("No project");
     expect(await submitCreate()).not.toHaveProperty("projectId");
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("files runs into an existing project picked from the menu", async () => {
@@ -3551,9 +3580,9 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    let finishCreate: (id: string) => void = () => undefined;
-    resolveOrCreateProjectId.mockReturnValueOnce(
-      new Promise<string>((resolve) => {
+    let finishCreate: (project: { id: string }) => void = () => undefined;
+    createProject.mockReturnValueOnce(
+      new Promise<{ id: string }>((resolve) => {
         finishCreate = resolve;
       }),
     );
@@ -3561,9 +3590,9 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(submit);
     await waitFor(() => expect(submit).toBeDisabled());
     fireEvent.click(submit);
-    finishCreate("proj_new");
+    finishCreate({ id: "proj_new" });
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(resolveOrCreateProjectId).toHaveBeenCalledTimes(1);
+    expect(createProject).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the picked project when it is renamed before saving", async () => {
@@ -3588,7 +3617,7 @@ describe("CreateScheduledTaskDialog project", () => {
     // The trigger follows the picked project's new name.
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Bugs");
     expect(await submitCreate()).toMatchObject({ projectId: "proj_1" });
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("keeps the dialog open and retryable when creating its project fails", async () => {
@@ -3599,14 +3628,14 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    resolveOrCreateProjectId.mockRejectedValueOnce(new Error("500 Internal Server Error"));
+    createProject.mockRejectedValueOnce(new Error("500 Internal Server Error"));
     const submit = screen.getByTestId("create-scheduled-task-submit");
     fireEvent.click(submit);
     expect(await screen.findByTestId("create-error")).toHaveTextContent(
       "500 Internal Server Error",
     );
     expect(mutateAsync).not.toHaveBeenCalled();
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_new");
+    createProject.mockResolvedValueOnce({ id: "proj_new" });
     await waitFor(() => expect(submit).toBeEnabled());
     fireEvent.click(submit);
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
@@ -3621,9 +3650,9 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_new");
+    createProject.mockResolvedValueOnce({ id: "proj_new" });
     expect(await submitCreate()).toMatchObject({ projectId: "proj_new" });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Nightly reports");
+    expect(createProject).toHaveBeenCalledWith("Nightly reports");
   });
 
   function renderEditingFiledTask() {
@@ -7924,7 +7953,7 @@ describe("creating an automation from a session", () => {
   });
 
   it("files the session's automation in the default project unless another is picked", async () => {
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    createProject.mockResolvedValueOnce({ id: "proj_automation" });
     renderFromSession({ info: { scheduled_task_projects: true } });
 
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
@@ -7932,7 +7961,7 @@ describe("creating an automation from a session", () => {
       sourceSessionId: "conv_src",
       projectId: "proj_automation",
     });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+    expect(createProject).toHaveBeenCalledWith("Omnigent Automation");
   });
 
   it.each<[string, Record<string, string>]>([

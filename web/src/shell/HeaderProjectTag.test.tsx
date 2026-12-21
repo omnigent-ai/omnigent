@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -8,12 +8,14 @@ import { HeaderProjectTag } from "./HeaderProjectTag";
 const mocks = vi.hoisted(() => ({
   projects: [{ id: "project-1", name: "Sprint 42" }],
   moveToProject: vi.fn(),
+  createProject: vi.fn(),
 }));
 
 vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const actual = await importOriginal<typeof ConversationsModule>();
   return {
     ...actual,
+    useCreateProject: () => ({ mutateAsync: mocks.createProject, isPending: false }),
     useProjects: () => ({ data: mocks.projects }),
     useMoveToProject: () => ({ mutate: mocks.moveToProject }),
   };
@@ -83,14 +85,24 @@ describe("HeaderProjectTag", () => {
     expect(mocks.moveToProject).toHaveBeenCalledWith({ id: "conv-1", project: "Sprint 42" });
   });
 
-  it("creates and files into a new project from the typed name", () => {
+  it("creates and files into a new project from the typed name", async () => {
     renderTag(<HeaderProjectTag conversationId="conv-1" projectName={null} />);
     openTag();
 
     fireEvent.change(screen.getByRole("textbox", { name: "Search or create project" }), {
       target: { value: "Roadmap" },
     });
+    let finish!: (project: { id: string; name: string }) => void;
+    mocks.createProject.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     fireEvent.click(screen.getByRole("menuitem", { name: /Create Roadmap/ }));
+    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Roadmap" });
+    expect(mocks.moveToProject).not.toHaveBeenCalled();
+    await act(async () => finish({ id: "p_roadmap", name: "Roadmap" }));
+
     expect(mocks.moveToProject).toHaveBeenCalledWith({ id: "conv-1", project: "Roadmap" });
   });
 

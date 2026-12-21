@@ -5,7 +5,9 @@ import { FolderMinusIcon, PlusIcon } from "lucide-react";
 import { useState } from "react";
 
 import { QuickPickDialog, type QuickPickItem } from "@/components/ui/quick-pick";
-import { useProjects } from "@/hooks/useConversations";
+import { useCreateProject, useProjects } from "@/hooks/useConversations";
+
+import { showToast } from "@/components/ui/toast";
 
 import { canCreateProject } from "../projectChoices";
 import { ProjectRowIcon } from "../ProjectPicker";
@@ -13,6 +15,7 @@ import { ProjectRowIcon } from "../ProjectPicker";
 /** Accepting files the session under `project`; an empty name unfiles it. */
 interface ProjectChoice {
   project: string;
+  create?: boolean;
 }
 
 export function MoveToProjectPicker({
@@ -21,11 +24,12 @@ export function MoveToProjectPicker({
   onClose,
 }: {
   currentProject: string | null;
-  /** Called with the chosen project, or `""` to unfile; moving creates a new one on demand. */
-  onPick: (project: string) => void;
+  /** A new project is created before picking it, with its id included. */
+  onPick: (project: string, projectId?: string) => void;
   onClose: () => void;
 }) {
   const { data: projects = [] } = useProjects();
+  const createProject = useCreateProject({ retryRateLimited: false });
   const [query, setQuery] = useState("");
   const items: QuickPickItem<ProjectChoice>[] = [
     ...(currentProject
@@ -65,8 +69,19 @@ export function MoveToProjectPicker({
       segments={[{ sourceId: "projects", ranking: "client", items }]}
       createItem={(typed) => createProjectItem(typed, projects)}
       onAccept={({ value }) => {
-        onPick(value.project);
-        return undefined;
+        if (!value.create) {
+          onPick(value.project);
+          return undefined;
+        }
+        return createProject.mutateAsync({ name: value.project }).then(
+          (project) => ({ afterClose: () => onPick(project.name, project.id) }),
+          (error: unknown) => {
+            showToast(
+              `Couldn't create the project: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return "keepOpen" as const;
+          },
+        );
       }}
     />
   );
@@ -84,6 +99,6 @@ function createProjectItem(
     label: `Create ${name}`,
     icon: <PlusIcon aria-hidden className="size-4 text-muted-foreground" />,
     rememberInHistory: false,
-    value: { project: name },
+    value: { project: name, create: true },
   };
 }

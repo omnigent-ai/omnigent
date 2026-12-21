@@ -66,7 +66,10 @@ describe("createProject", () => {
         },
       ),
     );
-    await expect(createProject("New")).rejects.toThrow("already exists");
+    await expect(createProject("New")).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("already exists"),
+    });
   });
 
   it("surfaces FastAPI detail when runtime validation rejects the project", async () => {

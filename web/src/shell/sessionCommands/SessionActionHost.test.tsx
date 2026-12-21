@@ -296,6 +296,47 @@ describe("SessionActionHost", () => {
     expect(writes.move).toHaveBeenCalledWith({ id: "c1", project: "Payments" });
   });
 
+  it("creates a project from the move picker, then files by the returned id", async () => {
+    const errorToast = vi.spyOn(toast, "error");
+    onTestFinished(() => errorToast.mockRestore());
+    writes.realMoves = true;
+    const requests: { method: string; path: string; body: unknown }[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const path = new URL(
+        input instanceof Request ? input.url : String(input),
+        window.location.origin,
+      ).pathname;
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      requests.push({ method, path, body });
+      if (path === "/v1/projects" && method === "POST")
+        return Promise.resolve(Response.json({ id: "p_new", name: "Roadmap" }));
+      if (path === "/v1/sessions/c1" && method === "PATCH")
+        return Promise.resolve(Response.json({ ...SESSION, project_id: "p_new" }));
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    });
+    onTestFinished(() => fetchSpy.mockRestore());
+    renderHost(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+    act(() => requestSessionAction(SESSION, "move-to-project"));
+    const input = await screen.findByRole("combobox", { name: "Add session to a project" });
+    fireEvent.change(input, { target: { value: "Roadmap" } });
+    await screen.findByRole("option", { name: /Create Roadmap/ });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(requests).toEqual([
+        { method: "POST", path: "/v1/projects", body: { name: "Roadmap" } },
+        {
+          method: "PATCH",
+          path: "/v1/sessions/c1",
+          body: { project_id: "p_new", labels: { omni_project: "" } },
+        },
+      ]),
+    );
+    await waitFor(() => expect(screen.queryByRole("combobox")).toBeNull());
+    expect(ui.toast).not.toHaveBeenCalled();
+    expect(errorToast).not.toHaveBeenCalled();
+  });
+
   it.each(
     (["project", "join", "remove"] as const).flatMap((action) =>
       [false, true].map((activateFactory) => ({ action, activateFactory })),

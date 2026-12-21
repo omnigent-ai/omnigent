@@ -183,11 +183,13 @@ the header menu), and each place is a separate entry point.
   New session. Each opens the folder menu's own dialog. A rename keeps the
   folder expanded, and the new-session view follows a rename or leaves once the
   project is deleted. A session filed in a project the viewer doesn't have,
-  such as a shared one, offers none, and a session's project label counts only
-  on the viewer's own session. Owned project homes offer these actions; shared
+  such as a shared one, offers none. Membership uses the session's project id.
+  Owned project homes offer these actions; shared
   Factory homes and homes with unresolved access offer no project commands.
-  A confirmed new personal project name can offer New session. Cached ownership
-  keeps owner commands available during a refresh.
+  A confirmed new personal project name can offer New session; submitting the
+  composer creates its project first and files the new session by id. A failed
+  session create reuses that project on retry. Cached ownership keeps owner
+  commands available during a refresh.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
