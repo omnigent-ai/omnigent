@@ -2,7 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
+import { ApiError, apiErrorFromResponse } from "@/lib/apiError";
 import { authenticatedFetch } from "@/lib/identity";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { useViewerId } from "./useViewerId";
 
 /** ``GET /v1/main-session``: the caller's Main session. */
@@ -11,29 +13,13 @@ export interface MainSessionState {
   session_id: string | null;
 }
 
-/** A request the server refused, with its HTTP status. */
-export class MainSessionError extends Error {
-  readonly status: number;
-
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
-}
-
 /** Whether *error* says the server that answered doesn't offer Main, such as an older replica. */
 export function isMainSessionUnsupported(error: unknown): boolean {
-  return error instanceof MainSessionError && error.status === 404;
+  return error instanceof ApiError && error.status === 404;
 }
 
 async function readJson(res: Response): Promise<MainSessionState> {
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new MainSessionError(
-      body?.error?.message ?? `${res.status} ${res.statusText}`,
-      res.status,
-    );
-  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as MainSessionState;
 }
 
@@ -61,10 +47,6 @@ function useMainSessionKey() {
   ];
 }
 
-// A 404 is an answer: this server doesn't offer Main.
-const retryUnlessUnsupported = (failures: number, error: Error) =>
-  !isMainSessionUnsupported(error) && failures < 3;
-
 /**
  * The caller's Main session where the server offers it; ``state`` is undefined while loading,
  * where it is not offered, or where the server that answered doesn't know it (404), so callers
@@ -78,7 +60,8 @@ export function useMainSession() {
     queryKey,
     enabled: advertised,
     staleTime: 60_000,
-    retry: retryUnlessUnsupported,
+    // A 4xx such as 404 (this server doesn't offer Main) is an answer, not a failure to retry.
+    retry: (failures, error) => isRetryableRequestError(error) && failures < 3,
     queryFn: async () => readJson(await authenticatedFetch("/v1/main-session")),
   });
   return mainSessionResult(advertised, query);
@@ -99,7 +82,8 @@ export function useMainSessionVisit(visit: string) {
     enabled: advertised,
     staleTime: 0,
     gcTime: 0,
-    retry: retryUnlessUnsupported,
+    // A 4xx such as 404 (this server doesn't offer Main) is an answer, not a failure to retry.
+    retry: (failures, error) => isRetryableRequestError(error) && failures < 3,
     queryFn: async ({ signal }) => {
       // A shared read already on its way began before this visit; it mustn't land after it.
       await queryClient.cancelQueries({ queryKey: sharedKey, exact: true });
@@ -144,6 +128,8 @@ export function useChooseMainSession() {
       readJson(
         await authenticatedFetch("/v1/main-session", {
           method: "PUT",
+          retryRateLimited: true,
+          replaces: "settings:main-session",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ session_id: sessionId }),
         }),
