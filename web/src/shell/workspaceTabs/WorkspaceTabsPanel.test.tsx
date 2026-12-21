@@ -3528,42 +3528,56 @@ describe("a tab shown as a pane", () => {
 });
 
 describe("a draft side chat on a native fork", () => {
-  it("still takes its fork when the sidebar remounts during the fork", async () => {
-    const before = useChatStore.getState();
-    const send = vi.fn(() => Promise.resolve());
+  let restore: Pick<
+    ReturnType<typeof useChatStore.getState>,
+    "sessionHarness" | "boundAgentId" | "send"
+  >;
+  beforeEach(() => {
+    const { sessionHarness, boundAgentId, send } = useChatStore.getState();
+    restore = { sessionHarness, boundAgentId, send };
     useChatStore.setState({
       sessionHarness: "codex-native",
       boundAgentId: "agent_x",
-      send,
+      send: vi.fn(() => Promise.resolve()),
       awaitingSideChatDrafts: [],
     });
-    try {
-      renderPanels([{ conversationId: "s-side-chat" }]);
-      act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", "s-side-chat"));
-      fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
-      await waitFor(() => expect(send).toHaveBeenCalled());
-      cleanup();
-      renderPanels([{ conversationId: "s-side-chat" }]);
+  });
+  afterEach(() => {
+    useChatStore.setState({ ...restore, sideChatToOpen: null, awaitingSideChatDrafts: [] });
+  });
 
-      act(() => {
-        useChatStore.setState({
-          sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
-        });
-      });
+  /** Open a draft side chat and send its first message, which then waits for Codex's fork. */
+  async function sendFromDraft(sessionId: string) {
+    renderPanels([{ conversationId: sessionId }]);
+    act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", sessionId));
+    fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
+    await waitFor(() => expect(useChatStore.getState().send).toHaveBeenCalled());
+  }
 
-      const chats = workspaceTabsSession("s-side-chat")
-        .store.tabs()
-        .filter((tab) => "place" in tab && tab.place.kind === "chat");
-      expect(chats).toHaveLength(1);
-      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
-    } finally {
+  it("still takes its fork when the sidebar remounts during the fork", async () => {
+    await sendFromDraft("s-side-chat");
+    cleanup();
+    renderPanels([{ conversationId: "s-side-chat" }]);
+
+    act(() => {
       useChatStore.setState({
-        sessionHarness: before.sessionHarness,
-        boundAgentId: before.boundAgentId,
-        send: before.send,
-        sideChatToOpen: null,
-        awaitingSideChatDrafts: [],
+        sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
       });
-    }
+    });
+
+    const chats = workspaceTabsSession("s-side-chat")
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chat");
+    expect(chats).toHaveLength(1);
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+  });
+
+  it("stops waiting for its fork once its tab closes", async () => {
+    await sendFromDraft("s-side-chat-closed");
+    expect(useChatStore.getState().awaitingSideChatDrafts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close .*side chat$/i }));
+
+    await waitFor(() => expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]));
   });
 });

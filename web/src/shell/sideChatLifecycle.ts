@@ -95,9 +95,11 @@ export async function stopSideChat(childId: string, onStopped: () => void): Prom
     }
   }
   // The tab is gone, so its unsent text, follow-ups queued during the stop, and any
-  // seeded question that never got to send have nowhere to return to.
+  // seeded question that never got to send have nowhere to return to. A draft stops
+  // waiting for its native fork, so a fork that never comes can't take a later one's.
   useChatStore.getState().clearQueuedMessages(childId);
   useChatStore.getState().clearSideChatComposer(childId);
   useChatStore.getState().clearSideChatDraft(childId);
+  useChatStore.getState().dropAwaitingSideChatDraft(childId);
   onStopped();
 }

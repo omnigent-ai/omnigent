@@ -192,6 +192,17 @@ describe("stopSideChat", () => {
     expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
   });
 
+  it("takes a closed draft off the native fork waiting list", () => {
+    const store = useChatStore.getState();
+    store.queueAwaitingSideChatDraft("conv_parent", "pending:one");
+    store.queueAwaitingSideChatDraft("conv_parent", "pending:two");
+
+    void stopSideChat("pending:one", vi.fn());
+
+    // The next fork goes to the draft that's still open.
+    expect(store.takeAwaitingSideChatDraft("conv_parent")).toBe("pending:two");
+  });
+
   it("only hides a sub-agent tab, in the same tick, leaving the sub-agent running", () => {
     const stop = vi.spyOn(sessionsApi, "stopSession");
     const tab = subagentTabId("conv_child");

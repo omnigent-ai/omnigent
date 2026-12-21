@@ -1487,7 +1487,7 @@ export interface ChatActions {
   queueAwaitingSideChatDraft: (parentId: string, draftKey: string) => void;
   /** Remove and return the oldest draft waiting on `parentId`'s native fork. */
   takeAwaitingSideChatDraft: (parentId: string) => string | undefined;
-  /** Stop a draft waiting for a native fork that isn't coming. */
+  /** Stop a draft waiting for its native fork: its send failed, or its tab closed. */
   dropAwaitingSideChatDraft: (draftKey: string) => void;
   /**
    * Queue a message client-side instead of POSTing it now, for a send made
@@ -3360,11 +3360,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     return waiting[index].draftKey;
   },
   dropAwaitingSideChatDraft: (draftKey) => {
-    useChatStore.setState((s) => ({
-      awaitingSideChatDrafts: s.awaitingSideChatDrafts.filter(
-        (entry) => entry.draftKey !== draftKey,
-      ),
-    }));
+    useChatStore.setState((s) => {
+      if (!s.awaitingSideChatDrafts.some((entry) => entry.draftKey === draftKey)) return {};
+      return {
+        awaitingSideChatDrafts: s.awaitingSideChatDrafts.filter(
+          (entry) => entry.draftKey !== draftKey,
+        ),
+      };
+    });
   },
   clearSideChatDraft: (childSessionId) => {
     useChatStore.setState((s) => {
