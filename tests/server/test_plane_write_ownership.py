@@ -1,4 +1,4 @@
-"""Inventory session callers of project writes without executing requests or workers."""
+"""Guard project writes; unresolved-call checks only cover store/*_store receivers."""
 
 import ast
 import json
@@ -9,6 +9,7 @@ from functools import cache
 from itertools import product
 from pathlib import Path
 
+from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.planes.routes import PROJECT_SERVED_NOW, record_route_planes, route_identity
 from tests.server.test_route_planes import _build_route_app
 
@@ -16,8 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY_PATH = Path(__file__).with_name("plane_write_policy.json")
 ALLOWLIST_PATH = Path(__file__).with_name("plane_write_allowlist.txt")
 DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-SQL_WRITES = {"insert", "update", "delete", "add", "add_all", "bulk_save_objects"}
-SQL_TABLE = r"(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+[\"`\[]?(\w+)"
+SQL_WRITES = {"insert", "update", "delete", "add", "add_all", "merge", "bulk_save_objects"}
+SQL_SESSIONS = {"sqlalchemy.orm.Session", "sqlalchemy.orm.session.Session"}
+SQL_TABLE = r"(?i)\b(?:(?:INSERT|MERGE)\s+INTO|UPDATE|DELETE\s+FROM)\s+[\"`\[]?(\w+)"
+CALL_LIMIT = "Unresolved-call checks only cover receivers named store or ending in _store."
 
 
 def _words(value):
@@ -52,9 +55,21 @@ class WriteInventory:
             for names, targets in policy["receivers"].items()
             for name in names.split()
         }
-        policy["owners"] = {
-            table: owner for owner, tables in policy["owners"].items() for table in tables.split()
+        self.owners = {
+            table.name: "project"
+            if any(column.name == "project_id" for column in table.columns)
+            else "session"
+            for base in (OmnigentBase, ConversationBase)
+            for table in base.metadata.tables.values()
         }
+        self.owners.update(dict.fromkeys(policy["project_scopes"], "scoped"))
+        self.owners.update(
+            {
+                table: owner
+                for owner, tables in policy["ownership_exceptions"].items()
+                for table in tables.split()
+            }
+        )
         policy["type_preserving_calls"] = _words(policy["type_preserving_calls"])
         self.nodes, self.parents, self.files = {}, {}, {}
         self.bindings = defaultdict(lambda: defaultdict(list))
@@ -238,7 +253,7 @@ class WriteInventory:
                 receivers = self.resolve(expression.args[0], scope)
                 return {site for site in self.nodes if site.rsplit(".", 1)[0] in receivers}
             targets = self.resolve(expression.func, scope)
-            result = targets & self.classes
+            result = targets & (self.classes | SQL_SESSIONS)
             for target in targets - self.classes:
                 result |= self.resolve(getattr(self.nodes.get(target), "returns", None), target)
                 result |= set(_words(self.policy["returns"].get(target, [])))
@@ -341,9 +356,7 @@ class WriteInventory:
                 tables.update(_words(self.policy["scope_functions"].get(target, [])))
                 if project_argument:
                     effects = self.writers.get(target) or [self.tables.get(target)]
-                    tables.update(
-                        table for table in effects if self.policy["owners"].get(table) == "scoped"
-                    )
+                    tables.update(table for table in effects if self.owners.get(table) == "scoped")
         return tables
 
     def store_tables(self, store):
@@ -359,7 +372,7 @@ class WriteInventory:
 
     def owner(self, table, chain, project_scope=()):
         """Prefer fixed session namespaces; otherwise classify project scope."""
-        owner = self.policy["owners"].get(table, "session")
+        owner = self.owners.get(table, "unresolved")
         if owner != "scoped":
             return owner
         session = tuple(self.policy["session_scopes"][table])
@@ -418,6 +431,7 @@ class WriteInventory:
                     if owner == "unresolved":
                         unresolved.add(self.describe(entry, chain, table, owner=owner))
                     if owner == "project":
+                        # Each caller must justify its own exception for a shared writer.
                         triple = (entry, scope, table)
                         found.add(triple)
                         diagnostics[triple] = self.describe(entry, chain, table)
@@ -430,6 +444,15 @@ class WriteInventory:
                 for target in sorted(edges):
                     queue.append((target, (*chain, target)))
         return found, diagnostics, unresolved
+
+
+def test_model_ownership_rejects_unknown_tables():
+    inventory = WriteInventory(json.loads(POLICY_PATH.read_text()))
+    chain = ("ownership_check",)
+    assert inventory.owner("project_tickets", chain) == "project"
+    assert inventory.owner("projects", chain) == "project"
+    assert inventory.owner("omnigent_conversation_metadata", chain) == "session"
+    assert inventory.owner("unregistered_records", chain) == "unresolved"
 
 
 def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
@@ -467,9 +490,12 @@ def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
             for line in ALLOWLIST_PATH.read_text().splitlines()
             if line and not line.startswith("#")
         }
-        assert not unresolved, "Unresolved writes/calls:\n" + "\n".join(sorted(unresolved))
+        assert not unresolved, (
+            CALL_LIMIT + "\nUnresolved writes/calls:\n" + "\n".join(sorted(unresolved))
+        )
         assert actual == allowed, "\n".join(
             [
+                CALL_LIMIT,
                 "New session-plane project writes:",
                 *(diagnostics[item] for item in sorted(actual - allowed)),
                 "Stale allowlist entries (remove them):",

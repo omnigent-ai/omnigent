@@ -42,15 +42,6 @@
       "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.reset_dispatch_cursors",
       "omnigent.server.accounts_store:",
       "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.clear_project_id"
-    ],
-    "beta_factory_docs": [
-      "omnigent.factory."
-    ],
-    "beta_factory_events": [
-      "omnigent.factory."
-    ],
-    "beta_factory_queue": [
-      "omnigent.factory."
     ]
   },
   "session_scopes": {
@@ -85,10 +76,7 @@
     ],
     "scheduled_tasks": [
       "omnigent.server.proactive_agent:"
-    ],
-    "beta_factory_docs": [],
-    "beta_factory_events": [],
-    "beta_factory_queue": []
+    ]
   },
   "implementations": {
     "omnigent.stores.host_store:HostStore": "omnigent.stores.host_store:HostStore",
@@ -196,10 +184,6 @@
     "omnigent.factory.seen:seen_key": "preferences"
   },
   "type_preserving_calls": "partial get values list tuple cast select query scalar scalars execute where limit one first one_or_none scalar_one_or_none get_envelope_row select_envelope_rows open_envelope_rows",
-  "owners": {
-    "project": "projects project_tickets project_ticket_counters project_ticket_events project_ticket_sessions project_identities project_shares omnigent_conversation_metadata[project_id]",
-    "scoped": "agents files preferences comments scheduled_tasks beta_factory_docs beta_factory_events beta_factory_queue"
-  },
   "stores": {
     "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore": {
       "tables": "omnigent_conversation_metadata",
@@ -379,5 +363,9 @@
   "scope_notes": [
     "Method groups: * uses store tables, empty has no project effect, ? walks cleanup callbacks.",
     "Fixed session namespaces win; task completion/account cleanup may include project rows."
-  ]
+  ],
+  "ownership_exceptions": {
+    "session": "omnigent_conversation_metadata",
+    "project": "projects omnigent_conversation_metadata[project_id]"
+  }
 }
