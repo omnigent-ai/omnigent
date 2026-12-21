@@ -36,9 +36,11 @@ interface SetupRun {
   target: string | null;
   /** The command went out, so the prompt has done its job for this page session. */
   sent: boolean;
+  /** The owner's brief, the text sent after the command, "" for none; a send clears it. */
+  brief: string;
 }
 
-const IDLE_RUN: SetupRun = { target: null, sent: false };
+const IDLE_RUN: SetupRun = { target: null, sent: false, brief: "" };
 
 /**
  * One run per project, shared by the prompt above the board and the one in the Lead's chat, so
@@ -62,6 +64,22 @@ export function resetSetupRunsForTesting(): void {
 
 function useSetupRun(projectId: string): SetupRun {
   return useSetupRuns((state) => state.runs[projectId] ?? IDLE_RUN);
+}
+
+/**
+ * Queues `/setup-project <brief>` for *projectId*, as if its owner had clicked "Set up my
+ * project" and typed *brief* after the command. The project page's sender sends it to
+ * *leadSessionId* once the page mounts for a viewer who can run setup. With no session, the
+ * brief waits for the owner's next setup click. A blank brief sends the bare command.
+ */
+export function queueProjectSetup(
+  projectId: string,
+  { leadSessionId, brief }: { leadSessionId: string | null; brief: string },
+): void {
+  useSetupRuns.getState().update(projectId, {
+    brief: brief.trim(),
+    ...(leadSessionId === null ? {} : { target: leadSessionId }),
+  });
 }
 
 /**
@@ -163,7 +181,8 @@ export function FactoryLeadGreeting({
       {pending === "setup" && betaAvailable && (
         <SetupCommand
           sessionId={sessionId}
-          onSent={() => update(projectId, { sent: true })}
+          brief={run.brief}
+          onSent={() => update(projectId, { sent: true, brief: "" })}
           onFailed={failed}
         />
       )}
@@ -229,32 +248,36 @@ export function FactorySetupProject({
 
 /** Sends a setup run's command once a click names its Lead session; mounted once per board. */
 export function FactorySetupProjectSender({ projectId }: { projectId: string }) {
-  const target = useSetupRun(projectId).target;
+  const { target, brief } = useSetupRun(projectId);
   const update = useSetupRuns((state) => state.update);
   const sent = useCallback(
-    () => update(projectId, { target: null, sent: true }),
+    () => update(projectId, { target: null, sent: true, brief: "" }),
     [projectId, update],
   );
+  // The brief stays, so the owner's retry sends it again.
   const failed = useCallback(() => {
     update(projectId, { target: null });
     showSetupError();
   }, [projectId, update]);
   return target === null ? null : (
-    <SetupCommand key={target} sessionId={target} onSent={sent} onFailed={failed} />
+    <SetupCommand key={target} sessionId={target} brief={brief} onSent={sent} onFailed={failed} />
   );
 }
 
 /**
- * Sends `/setup-project` to *sessionId* the way its chat's composer sends typed text: a
- * skill invocation when the session offers the skill, otherwise the text itself, which a
- * native terminal reads as its own command. A session or catalog that can't be read fails.
+ * Sends `/setup-project`, followed by *brief* when there is one, to *sessionId* the way its
+ * chat's composer sends typed text: a skill invocation when the session offers the skill,
+ * otherwise the text itself, which a native terminal reads as its own command. A session or
+ * catalog that can't be read fails.
  */
 function SetupCommand({
   sessionId,
+  brief,
   onSent,
   onFailed,
 }: {
   sessionId: string;
+  brief: string;
   onSent: () => void;
   onFailed: () => void;
 }) {
@@ -303,11 +326,12 @@ function SetupCommand({
     dispatched.current = true;
     const chat = useChatStore.getState();
     const options = { pinnedConversationId: sessionId };
+    const command = brief ? `/${SETUP_PROJECT_SKILL} ${brief}` : `/${SETUP_PROJECT_SKILL}`;
     void (offered
-      ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, "", agentId, options)
+      ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agentId, options)
       : // Not the composer's own message, so its retry state and restored draft stay as they are.
-        chat.send(`/${SETUP_PROJECT_SKILL}`, agentId, undefined, { ...options, external: true }));
+        chat.send(command, agentId, undefined, { ...options, external: true }));
     onSent();
-  }, [agentId, offered, onFailed, onSent, sessionId, skillsStatus, unreadable]);
+  }, [agentId, brief, offered, onFailed, onSent, sessionId, skillsStatus, unreadable]);
   return null;
 }
