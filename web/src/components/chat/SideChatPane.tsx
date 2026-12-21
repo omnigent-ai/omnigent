@@ -14,7 +14,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
+import { Loader2Icon, MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
@@ -338,6 +338,7 @@ export function SideChatPane({
   transcriptTopInset,
   gridComposer,
   composerOnly = false,
+  emptyStatus,
   onSent,
   onSubmission,
 }: {
@@ -361,6 +362,8 @@ export function SideChatPane({
   gridComposer?: GridComposerSlots;
   /** Only the composer, for a popover that replies to the session without its transcript. */
   composerOnly?: boolean;
+  /** Shown with a spinner in place of the empty transcript's title, for a send on its way. */
+  emptyStatus?: string;
   /** Called after the composer sends or queues a message. */
   onSent?: () => void;
   /** Told the stable id of each message the composer sends now. */
@@ -757,12 +760,19 @@ export function SideChatPane({
           ) : isEmpty && launch !== null ? (
             <RunnerStartingIndicator variant="hero" status={launch} />
           ) : isEmpty ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-              <MessagesSquareIcon className="size-6 text-muted-foreground" />
+            <div
+              role={emptyStatus ? "status" : undefined}
+              className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
+            >
+              {emptyStatus ? (
+                <Loader2Icon className="size-6 animate-spin text-muted-foreground" aria-hidden />
+              ) : (
+                <MessagesSquareIcon className="size-6 text-muted-foreground" />
+              )}
               <p className="text-ui font-medium text-foreground">
-                {fullSession ? "No messages yet" : "Side chat"}
+                {emptyStatus || (fullSession ? "No messages yet" : "Side chat")}
               </p>
-              {!fullSession && (
+              {!fullSession && !emptyStatus && (
                 <p className="max-w-[36ch] text-sm text-muted-foreground">{EMPTY_STATE_BODY}</p>
               )}
             </div>
