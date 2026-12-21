@@ -15,8 +15,12 @@ import httpx
 import uvicorn
 from uvicorn.main import STARTUP_FAILURE
 
-from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
-from omnigent.planes.http_client import HttpTurnDelivery
+from omnigent.planes.handlers import (
+    SharedTokenAuth,
+    create_session_plane_app,
+    create_ticket_write_plane_app,
+)
+from omnigent.planes.http_client import HttpTicketWrites, HttpTurnDelivery
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 
@@ -49,6 +53,7 @@ def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
             routes=tuple(app.routes),
             auth=SharedTokenAuth(transport.token),
             base_path=base_path,
+            internal_app=create_ticket_write_plane_app(app, auth=SharedTokenAuth(transport.token)),
         )
     else:
         app.add_middleware(
@@ -69,6 +74,7 @@ async def serve(
 ) -> None:
     install_forwarding(app, plane, transport)
     delivery = None
+    writer = None
     servers: list[tuple[_Server, list[socket.socket] | None]] = []
     with contextlib.ExitStack() as stack:
         if plane == "project":
@@ -80,6 +86,12 @@ async def serve(
             public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:
+            if app.state.factory is not None and app.state.factory.ticket_writes is None:
+                writer = HttpTicketWrites(
+                    token=transport.token,
+                    transport=lambda: httpx.AsyncHTTPTransport(uds=transport.project_socket),
+                )
+                app.state.factory.ticket_writes = writer
             internal = create_session_plane_app(app, auth=SharedTokenAuth(transport.token))
             internal_socket = stack.enter_context(unix_listener(transport.internal_socket))
             private_config = uvicorn.Config(internal, lifespan="off", log_config=None)
@@ -112,5 +124,8 @@ async def serve(
                 loop.remove_signal_handler(signum)
             if delivery is not None:
                 await delivery.aclose()
+            if writer is not None:
+                app.state.factory.ticket_writes = None
+                await writer.aclose()
         if not stopping and not all(server.started for server, _ in servers):
             raise SystemExit(STARTUP_FAILURE)

@@ -86,6 +86,7 @@ def require_owned_session(
     owner_private: bool = False,
     grant_page_limit: int | None = None,
     grant_cache: dict[str, SessionPermission | None] | None = None,
+    checked_project_id: str | None = None,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -98,6 +99,9 @@ def require_owned_session(
     check uses the same label projection. With *owner_private*, *grant_page_limit*
     bounds the read of each session's grants, counting a session with more as shared.
     A *grant_cache* holds *user_id*'s owner-check grants by session within one request.
+    *checked_project_id* names a project verified in this request not to share input with
+    others. It applies only to the requested session; parents and side-chat sources are checked
+    separately.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -149,9 +153,15 @@ def require_owned_session(
             break
         if private:
             # Owner-private data stays closed to editors of a shared session.
+            # Only the requested session can reuse the caller's project check.
+            project_input_checked = (
+                checked_project_id is not None
+                and current.id == session_id
+                and current.project_id == checked_project_id
+            )
             if owner_private and (
                 _shared_with_editors(current.id, user_id, permissions, page_limit=grant_page_limit)
-                or project_shares_input(user_id, current)
+                or (not project_input_checked and project_shares_input(user_id, current))
             ):
                 raise OmnigentError(
                     "Sessions shared with edit access cannot send messages, launch "

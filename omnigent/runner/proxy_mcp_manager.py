@@ -37,6 +37,12 @@ from omnigent.debug_logging import debug_event
 from omnigent.mcp_selection import mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner import pending_approvals
+from omnigent.runner.identity import (
+    GUARDED_TASK_CHANGE_HEADER,
+    GUARDED_TASK_CHANGE_SDK_V1,
+    GUARDED_TASK_CHANGE_V1,
+    ORCHESTRATION_SOURCE_HEADER,
+)
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -197,6 +203,7 @@ class ProxyMcpManager:
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         compaction_admission_guard: Callable[[], bool] | None = None,
         turn_context: McpTurnContext | None = None,
+        claude_sdk_preapproved: Callable[[], bool] | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -215,6 +222,8 @@ class ProxyMcpManager:
         :param compaction_admission_guard: Check the originating request after policy
             evaluation, before a deferred self-compaction request is admitted.
         :param turn_context: Immutable opening input identity, retained across retries.
+        :param claude_sdk_preapproved: Check that this call's original worker still
+            runs with Omnigent tools preapproved, including on an approval retry.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
@@ -223,6 +232,7 @@ class ProxyMcpManager:
         self._reattach_client_factory = reattach_client_factory
         self._compaction_admission_guard = compaction_admission_guard
         self._turn_context = turn_context
+        self._claude_sdk_preapproved = claude_sdk_preapproved
         self._registry_services: set[str] = set()
 
     @property
@@ -435,6 +445,22 @@ class ProxyMcpManager:
         if managed:
             headers["X-Omnigent-Session-Id"] = self._session_id
 
+        def request_headers() -> dict[str, str]:
+            if not managed and tool_name in (
+                "sys_scheduled_task_create",
+                "sys_scheduled_task_update",
+            ):
+                sdk = self._claude_sdk_preapproved
+                return {
+                    **headers,
+                    # Send the same bound origin as the scheduled-task write for Manager checks.
+                    ORCHESTRATION_SOURCE_HEADER: self._session_id,
+                    GUARDED_TASK_CHANGE_HEADER: GUARDED_TASK_CHANGE_SDK_V1
+                    if sdk and sdk()
+                    else GUARDED_TASK_CHANGE_V1,
+                }
+            return headers
+
         def _record_failure(
             exc: BaseException | None,
             *,
@@ -560,7 +586,7 @@ class ProxyMcpManager:
                         lambda client=request_client, body=payload: client.post(
                             url,
                             json=body,
-                            headers=headers,
+                            headers=request_headers(),
                             # Short connect timeout still fails fast on an unreachable
                             # server; the read timeout covers ordinary proxy request
                             # hangs. Sub-agent dispatch returns an async handle

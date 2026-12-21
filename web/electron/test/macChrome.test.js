@@ -18,6 +18,7 @@ const {
   launchPipeChrome,
   macChromePaths,
   profilePathPart,
+  readLogTail,
   signedInProfileDirectory,
 } = require("../src/macChrome");
 
@@ -107,6 +108,21 @@ async function untilGone(pid, ms = 3000) {
   while (isAlive(pid) && Date.now() < deadline) await sleep(20);
   return !isAlive(pid);
 }
+
+describe("macChrome — Chrome's log", () => {
+  it("reads only the end of a large log", (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-log-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const log = path.join(dir, "chrome.log");
+    fs.writeFileSync(log, `${"x".repeat(8 * 1024 * 1024)}\n[last] Chrome said why it stopped ✓\n`);
+    const whole = t.mock.method(fs, "readFileSync");
+    const tail = readLogTail(log);
+    assert.equal(whole.mock.callCount(), 0, "the whole log isn't read");
+    assert.ok(tail.endsWith("[last] Chrome said why it stopped ✓"), tail.slice(-60));
+    assert.ok(tail.length <= 600);
+    assert.equal(readLogTail(path.join(dir, "missing.log")), "");
+  });
+});
 
 describe("macChrome — launch", () => {
   it("starts Chrome headless on a pipe at 2x, on the shared profile, with a minimal environment", async () => {
@@ -945,14 +961,9 @@ describe("macChrome — sign-in window", () => {
     assert.equal(owner.signingIn, false);
   });
 
-  it("opens only https sign-in pages", async () => {
+  it("opens only http(s) sign-in pages", async () => {
     const owner = makeOwner(fakeChrome());
-    for (const url of [
-      "http://example.com/",
-      "file:///etc/passwd",
-      "javascript:alert(1)",
-      "nope",
-    ]) {
+    for (const url of ["file:///etc/passwd", "javascript:alert(1)", "nope"]) {
       // oxlint-disable-next-line no-await-in-loop -- one refusal per case
       await assert.rejects(owner.signInHeaded(url), { reason: "invalid_url" }, url);
     }
