@@ -222,6 +222,12 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+# The parent response a side chat was forked from: the fork's ``up_to_response_id``
+# when it has one, else the last response in the parent's transcript at fork time.
+# Lets the parent's transcript show a link under that response. Absent on side chats
+# created before it existed and on parents without a response yet.
+SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
@@ -337,6 +343,15 @@ STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
 def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
     """Only a stored running, unarchived session can have an active stuck-call label."""
     return conversation.live_status == "running" and not conversation.archived
+
+
+def failed_unbound_startup(conversation: Conversation) -> bool:
+    """A failed initial launch that never attached a host, excluding failed moves."""
+    return (
+        conversation.host_id is None
+        and conversation.labels.get(STARTUP_LABEL) == "failed"
+        and STARTUP_SETTLED_BY_LABEL not in conversation.labels
+    )
 
 
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
@@ -488,6 +503,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # The human who started the source's current turn; a fork's own turns stamp their actor.
@@ -1421,6 +1437,13 @@ class ConversationStore(ABC):
         """
         ...
 
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        """Server-only receipt evidence for a Factory input that no longer has an item."""
+        del conversation_id, item_id, candidate
+        return False
+
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         """The exclusive transcript position after an observed item, or None if absent."""
         del conversation_id, item_id
@@ -1934,6 +1957,8 @@ class ConversationStore(ABC):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -1975,6 +2000,9 @@ class ConversationStore(ABC):
             audit trails aligned with the enforcement site
             rather than wall-clock drift between evaluate()
             and the actual DB write.
+        :param require_conversation: Raise :class:`ConversationNotFoundError`, writing
+            nothing, when the conversation is gone, as of the write itself, so a write
+            racing a delete leaves no label behind.
         """
         ...
 

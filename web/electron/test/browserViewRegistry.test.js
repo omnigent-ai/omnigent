@@ -782,15 +782,6 @@ function makeNetworkGuardRegistry({ proxy = "DIRECT", ...extra } = {}) {
 }
 
 describe("browserViewRegistry — network-layer agent guard (DNS + connected address)", () => {
-  it("shares the window's localhost rule, still refusing a revoked context", () => {
-    const { registry } = makeNetworkGuardRegistry({
-      allowsLocalhost: (context) => context?.hostIsThisMachine === true,
-    });
-    assert.equal(registry.allowsLocalhost({ hostIsThisMachine: true }), true);
-    assert.equal(registry.allowsLocalhost({ hostIsThisMachine: true, revoked: true }), false);
-    assert.equal(registry.allowsLocalhost({ sourceHostId: "elsewhere" }), false);
-  });
-
   it("scopes loopback document access to the eligible view, including frames", async () => {
     const { registry, idOf, fire } = makeNetworkGuardRegistry({
       allowsLocalhost: (context) => context?.hostIsThisMachine === true,

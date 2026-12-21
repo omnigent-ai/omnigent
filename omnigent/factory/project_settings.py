@@ -95,6 +95,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
+    KindEdit,
     store_work_rules,
     validate_work_rules,
     work_rules_fingerprint,
@@ -127,6 +128,7 @@ LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {
         STAGES_SETTING: LEVEL_EDIT,
+        WORK_RULES_SETTING: LEVEL_MANAGE,
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
@@ -332,6 +334,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
+        if isinstance(value, KindEdit):
+            return value
         return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
@@ -649,14 +653,13 @@ class SqlAlchemyFactorySettingsStore:
             for key, value in checked.items():
                 if key == WORK_RULES_SETTING:
                     if (
-                        isinstance(value, dict)
-                        and value["format"] == 2
-                        and expected_config is None
-                    ):
+                        isinstance(value, KindEdit)
+                        or (isinstance(value, dict) and value["format"] == 2)
+                    ) and not isinstance(expected_config, str):
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
                         )
-                    store_work_rules(settings, value)
+                    store_work_rules(settings, value, owner=row.user_id == actor_user_id)
                     continue
                 if value is None:
                     settings.pop(key, None)

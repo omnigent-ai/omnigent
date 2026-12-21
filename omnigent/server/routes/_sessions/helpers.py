@@ -44,6 +44,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id, now_epoch_us
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -1462,21 +1463,46 @@ class _SharedSseEncodings:
         self._max_entries = max_entries
         self._max_chars = max_chars
         self._chars = 0
-        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+        self._entries: OrderedDict[tuple[int, bool], tuple[dict[str, Any], str]] = OrderedDict()
 
-    def encode(self, event: dict[str, Any], event_type: str) -> str:
+    def encode(
+        self, event: dict[str, Any], event_type: str, *, without_bound_device: bool = False
+    ) -> str:
         """Validate and format *event* once; return the cached string after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
+        :param without_bound_device: Encode the view of a browser action for viewers who
+            don't own the session, without its bound desktop. A browser action naming a
+            device is encoded once, without it; the owner's view swaps in just the device.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
-        key = id(event)
+        device = event.get("bound_device") if event_type == "browser.action_request" else None
+        if device is None:
+            return self._cached(event, False, lambda: self._format(event, event_type))
+        redacted = self._cached(
+            event, True, lambda: self._format(event, event_type, bound_device=None)
+        )
+        if without_bound_device:
+            return redacted
+        return self._cached(
+            event,
+            False,
+            lambda: _with_bound_device(redacted, device) or self._format(event, event_type),
+        )
+
+    @staticmethod
+    def _format(event: dict[str, Any], event_type: str, **overrides: Any) -> str:
+        payload = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
+        payload.update(overrides)
+        return _format_sse(event_type, payload)
+
+    def _cached(self, event: dict[str, Any], variant: bool, build: Callable[[], str]) -> str:
+        key = (id(event), variant)
         entry = self._entries.get(key)
         if entry is not None and entry[0] is event:
             return entry[1]
-        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        wire = _format_sse(event_type, validated.model_dump())
+        wire = build()
         if len(wire) <= self._max_chars:
             if entry is not None:
                 self._chars -= len(self._entries.pop(key)[1])
@@ -1485,6 +1511,19 @@ class _SharedSseEncodings:
             while len(self._entries) > self._max_entries or self._chars > self._max_chars:
                 self._chars -= len(self._entries.popitem(last=False)[1][1])
         return wire
+
+
+# ``bound_device`` is the browser action's last field, so its device-free encoding ends
+# with this, and the owner's view replaces only it.
+_UNBOUND_DEVICE_SUFFIX: Final[str] = '"bound_device": null}\n\n'
+
+
+def _with_bound_device(redacted: str, device: str) -> str | None:
+    """The owner's encoding of a browser action, from the one without its device;
+    ``None`` if that encoding doesn't end with the field."""
+    if not redacted.endswith(_UNBOUND_DEVICE_SUFFIX):
+        return None
+    return redacted[: -len(_UNBOUND_DEVICE_SUFFIX)] + f'"bound_device": {json.dumps(device)}}}\n\n'
 
 
 _shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
@@ -9515,7 +9554,7 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id"}
+            if key not in {"factory_level_cap", "factory_source_session_id", "factory_delivery"}
         }
 
     if body.type == "terminal_command":
@@ -11661,6 +11700,7 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11729,6 +11769,9 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
+    :param viewer_owns_session: Whether this viewer owns the session, asked at most
+        once, when a browser action names its bound desktop. Only the owner sees that
+        device; ``None`` shows it to no one.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11745,6 +11788,7 @@ async def _stream_live_events(
         presence_token = presence.connect(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
+    owns_session: bool | None = None
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11771,6 +11815,16 @@ async def _stream_live_events(
                 # Validated and encoded once per published event, then shared
                 # by every viewer of the session.
                 wire = _shared_sse_encodings.encode(event, event_type)
+                if event_type == "browser.action_request" and event.get("bound_device"):
+                    if owns_session is None:
+                        owns_session = viewer_owns_session is not None and (
+                            await viewer_owns_session()
+                        )
+                    if not owns_session:
+                        # A read-only viewer or an editor doesn't learn the owner's device.
+                        wire = _shared_sse_encodings.encode(
+                            event, event_type, without_bound_device=True
+                        )
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(
@@ -12475,7 +12529,9 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
     from omnigent.stores.conversation_store import (
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
         STUCK_LABEL_KEY,
         STUCK_NOTIFIED_LABEL_KEY,
     )
@@ -12486,6 +12542,18 @@ def _reject_server_reserved_label_seed(
             if not at_creation:
                 raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
             # Native /clear copies its predecessor's snapshot labels.
+            del labels[key]
+        elif normalized_key.startswith(SERVER_OWNED_LABEL_PREFIX):
+            # The Chrome browser's labels (binding, provenance marks and stamps) are all
+            # server-owned.
+            if not at_creation:
+                raise OmnigentError(
+                    "The Chrome browser's desktop binding is set through its own route"
+                    if key == CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+                    else f"label {key!r} is server-internal and cannot be set by clients",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # A /clear copies the source's labels; the server sets these on a new session.
             del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
@@ -12533,6 +12601,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12571,38 +12640,6 @@ def _reject_server_reserved_label_seed(
             )
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
-    from omnigent.chrome_browser_desktop_binding import (
-        FOREIGN_INPUT_LABEL_KEY,
-        PROVENANCE_TRACKED_LABEL_KEY,
-    )
-    from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
-
-    if CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY in labels:
-        if not at_creation:
-            raise OmnigentError(
-                "The Chrome browser's desktop binding is set through its own route",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        # A /clear copies the source's labels; the new session is bound on its own.
-        del labels[CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY]
-    if FOREIGN_INPUT_LABEL_KEY in labels:
-        if not at_creation:
-            raise OmnigentError(
-                f"label {FOREIGN_INPUT_LABEL_KEY!r} is server-internal"
-                " and cannot be set by clients",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        # A /clear copies the source's labels; its new context starts without that input.
-        del labels[FOREIGN_INPUT_LABEL_KEY]
-    if PROVENANCE_TRACKED_LABEL_KEY in labels:
-        if not at_creation:
-            raise OmnigentError(
-                f"label {PROVENANCE_TRACKED_LABEL_KEY!r} is server-internal"
-                " and cannot be set by clients",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        # A /clear copies the source's labels; the server stamps a new session itself.
-        del labels[PROVENANCE_TRACKED_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
@@ -12638,6 +12675,13 @@ def _reject_server_reserved_label_seed(
     if SIDE_CHAT_SOURCE_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {SIDE_CHAT_SOURCE_LABEL_KEY!r} is server-internal"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    if SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY!r} is server-internal"
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
@@ -13332,7 +13376,10 @@ def _child_session_summary_from_conversation(
     raw_labels = {
         k: v
         for k, v in conv.labels.items()
-        if not k.startswith((f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}."))
+        # Nor the Chrome browser's server-owned labels, the owner's desktop among them.
+        if not k.startswith(
+            (f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}.", SERVER_OWNED_LABEL_PREFIX)
+        )
     }
     labels = labels_with_closed_status(raw_labels, conv.title)
     tool: str | None
