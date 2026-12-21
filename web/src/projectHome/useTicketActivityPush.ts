@@ -92,7 +92,9 @@ export function useOwnerSettingsPush(projectId: string, enabled: boolean): boole
   const live = useSyncExternalStore(
     subscribeSettingsStatus,
     () =>
-      watching && factorySettingsSocket.isConnected() && factorySettingsSocket.routesToProject(),
+      watching &&
+      factorySettingsSocket.routesToProject() &&
+      factorySettingsSocket.acceptsChanges("settings"),
     () => false,
   );
   useEffect(() => {

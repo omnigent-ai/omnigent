@@ -135,13 +135,15 @@ with another of the owner's Spaces only when the owner asks or it rebuilds the p
 Space; it never deletes it. An open board without a Home space re-reads the project's settings on
 its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
 seconds without a reload. An owner's displayed board instead keeps a settings connection to its
-project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible. It
-needs the `factory_project_settings_changes` capability; without it the 30 s clock runs. The
-connection re-reads settings on `settings_changed`, which the server sends for a settings write on
-this server or another one (within the rescan interval), and once on each reconnect. While the
-connection is not live (including while it retries the project route), the 30 s clock runs as
-before. Other viewers never opt in. Ticket writes don't push a project-level frame yet. A shared
-project gets no Home space guidance from the Lead.
+project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible. The
+board counts it live only after that connection's watch acknowledgment lists `settings` in
+`changes`; the server sends the list on the project route, and a server that predates it sends
+none, so the 30 s clock keeps running. It needs the `factory_project_settings_changes` capability
+too. The connection re-reads settings on `settings_changed`, which the server sends for a settings
+write on this server or another one (within the rescan interval), and once on each reconnect's
+acknowledgment. The server's scanner reads a project only while its last-read owner has Factory
+on, so a turned-off owner costs no reads. Other viewers never opt in. Ticket writes don't push a
+project-level frame yet. A shared project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

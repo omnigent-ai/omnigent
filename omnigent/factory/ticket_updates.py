@@ -170,6 +170,10 @@ class SocketTickets:
             self._changes = frozenset(kind for kind in kinds if kind in CHANGE_KINDS)
         self._pending_changes &= self._changes
 
+    def accepted_changes(self) -> list[str]:
+        """The change kinds this socket accepted, for its watch's acknowledgment."""
+        return sorted(self._changes)
+
     def scan_key(self) -> tuple[int, str] | None:
         """The (workspace, project) whose settings the process scanner reads for this socket."""
         if self._project_id is None or CHANGE_SETTINGS not in self._changes or self._closed:
@@ -783,20 +787,32 @@ def _owner_may_receive(runtime: FactoryRuntime, project_id: str, user_id: str | 
     return True
 
 
+def _owner_live(runtime: FactoryRuntime, owner_id: str | None) -> bool:
+    """Whether Factory and its background work are on for *owner_id*. Runs no query."""
+    return runtime.enabled_for(owner_id) and _owner_background_enabled(runtime, owner_id)
+
+
 class ProjectChangeScanner:
     """One process's reader of settings for the project sockets that opted in to them.
 
-    A settings write on another server changes the stored settings digest, which this
-    scanner compares once per project per tick, shared by all the project's sockets.
-    The first read of a project only sets its baseline. It runs only while such a socket
-    is open, and stops with the last one.
+    A settings write on another server changes the stored settings digest. Each tick
+    reads a project only while its last-read owner is live in memory, and each read
+    compares the digest once for all of the project's sockets. A change, or a project's
+    first read, marks the owner's sockets, a budgeted number per pass, rotating through
+    the project's members. It runs only while an opted-in socket is open.
     """
 
     def __init__(self, state: Any) -> None:
         self._state = state
-        self._members: dict[tuple[int, str], dict[SocketTickets, None]] = {}
+        self._members: dict[tuple[int, str], OrderedDict[SocketTickets, None]] = {}
         self._key_of: dict[SocketTickets, tuple[int, str]] = {}
+        # Each project's owner and digest from its last read.
+        self._owner: dict[tuple[int, str], str | None] = {}
         self._digests: dict[tuple[int, str], str] = {}
+        # Member visits still owed after a change, per project, in turn.
+        self._owed: OrderedDict[tuple[int, str], int] = OrderedDict()
+        # Projects whose last read found no Factory row, until a socket joins them again.
+        self._dormant: set[tuple[int, str]] = set()
         # Projects in turn: each pass takes from the front and moves them to the back.
         self._turns: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._task: asyncio.Task[None] | None = None
@@ -808,21 +824,38 @@ class ProjectChangeScanner:
     def update(self, tickets: SocketTickets) -> None:
         """Join, move or leave *tickets* after its opt-in changed; on the loop only."""
         wanted = tickets.scan_key()
-        current = self._key_of.get(tickets)
-        if wanted == current:
+        if wanted != self._key_of.get(tickets):
+            self._detach(tickets)
+            if wanted is not None:
+                self._attach(tickets, wanted)
+        self._reconcile()
+
+    def leave(self, tickets: SocketTickets) -> None:
+        """Remove *tickets* whether or not its key is still current; on the loop only."""
+        self._detach(tickets)
+        self._reconcile()
+
+    def _attach(self, tickets: SocketTickets, key: tuple[int, str]) -> None:
+        self._key_of[tickets] = key
+        self._members.setdefault(key, OrderedDict())[tickets] = None
+        self._turns.setdefault(key, None)
+        self._dormant.discard(key)
+
+    def _detach(self, tickets: SocketTickets) -> None:
+        key = self._key_of.pop(tickets, None)
+        if key is None:
             return
-        if current is not None:
-            del self._key_of[tickets]
-            members = self._members[current]
-            members.pop(tickets, None)
-            if not members:
-                del self._members[current]
-                self._digests.pop(current, None)
-                self._turns.pop(current, None)
-        if wanted is not None:
-            self._key_of[tickets] = wanted
-            self._members.setdefault(wanted, {})[tickets] = None
-            self._turns.setdefault(wanted, None)
+        members = self._members[key]
+        members.pop(tickets, None)
+        if not members:
+            del self._members[key]
+            self._owner.pop(key, None)
+            self._digests.pop(key, None)
+            self._owed.pop(key, None)
+            self._dormant.discard(key)
+            self._turns.pop(key, None)
+
+    def _reconcile(self) -> None:
         if not self._members:
             if self._task is not None:
                 self._task.cancel()
@@ -831,10 +864,6 @@ class ProjectChangeScanner:
             self._task = asyncio.create_task(
                 self._run(), name="factory-project-change-scanner", context=contextvars.Context()
             )
-
-    def leave(self, tickets: SocketTickets) -> None:
-        if tickets in self._key_of:
-            self.update(tickets)
 
     async def _run(self) -> None:
         while self._members:
@@ -852,35 +881,67 @@ class ProjectChangeScanner:
         runtime = getattr(self._state, "factory", None)
         if runtime is None or not await asyncio.to_thread(runtime.may_be_enabled):
             return
-        # Each pass takes the next projects in turn, so every project is read in turn.
         taken: list[tuple[int, str]] = []
         for _ in range(min(len(self._turns), SWEEP_PROJECTS_PER_PASS)):
             key = next(iter(self._turns))
             self._turns.move_to_end(key)
             taken.append(key)
         for key in taken:
-            members = list(self._members.get(key, ()))
-            if not members:
+            if key in self._dormant or not self._members.get(key):
                 continue
-            _workspace, project_id = key
+            owner = self._owner.get(key, UNKNOWN_OWNER)
+            # With the owner known, a read needs its live gate, checked in memory first.
+            if not isinstance(owner, _Unknown) and not await asyncio.to_thread(
+                _owner_live, runtime, owner
+            ):
+                continue
+            reader = next(iter(self._members[key]))
             try:
-                state = await asyncio.to_thread(
-                    _read_settings_state, runtime, project_id, members[0]
-                )
+                state = await asyncio.to_thread(_read_settings_state, runtime, key[1], reader)
             except Exception:
                 _logger.warning("Project settings scan read failed", exc_info=True)
                 continue
             if state is None:
-                # Factory is off for the project: its next readable state is a new baseline.
+                self._owner.pop(key, None)
                 self._digests.pop(key, None)
+                self._owed.pop(key, None)
+                self._dormant.add(key)
                 continue
             owner, digest = state
+            self._owner[key] = owner
             previous, self._digests[key] = self._digests.get(key), digest
-            if previous is None or previous == digest:
+            # A project's first read marks its owner too, so no write before the baseline is lost.
+            if previous is None or previous != digest:
+                self._owed[key] = len(self._members[key])
+        await self._fan_out(runtime)
+
+    async def _fan_out(self, runtime: FactoryRuntime) -> None:
+        """Mark owed owner sockets, at most ``SWEEP_SOCKETS_PER_PASS`` visits per pass."""
+        budget = SWEEP_SOCKETS_PER_PASS
+        for key in list(self._owed):
+            if budget <= 0:
+                break
+            members = self._members.get(key)
+            owner = self._owner.get(key, UNKNOWN_OWNER)
+            if members is None or isinstance(owner, _Unknown):
+                self._owed.pop(key, None)
                 continue
-            for member in members:
+            if not await asyncio.to_thread(_owner_live, runtime, owner):
+                self._owed.pop(key, None)
+                continue
+            owed = self._owed[key]
+            while owed > 0 and budget > 0 and members:
+                member = next(iter(members))
+                members.move_to_end(member)
+                owed -= 1
+                budget -= 1
                 if member.user_id == owner:
                     member.mark_change(CHANGE_SETTINGS)
+            if owed > 0:
+                self._owed[key] = owed
+                self._owed.move_to_end(key)
+            else:
+                self._owed.pop(key, None)
 
 
 def _project_change_scanner_for(state: Any) -> ProjectChangeScanner:
@@ -957,11 +1018,16 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
                 async with emit_lock:
+                    ack: dict[str, Any] = {"type": "snapshot", "items": []}
                     if "changes" in message:
                         tickets.set_changes(message["changes"])
                         scanner.update(tickets)
+                        if project_id is not None:
+                            # Tells the client which kinds this connection accepted, so a
+                            # replica that predates them can't look subscribed.
+                            ack["changes"] = tickets.accepted_changes()
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
-                    await send({"type": "snapshot", "items": []})
+                    await send(ack)
                     if tickets.watch(message):
                         await emit(snapshot=True)
                 await rejoin()

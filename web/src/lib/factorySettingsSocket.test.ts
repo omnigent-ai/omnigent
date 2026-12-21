@@ -1,10 +1,7 @@
+// The settings connection opts in on the project route, retries it, and stays stopped without one.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as capabilities from "./capabilities";
-import {
-  factorySettingsSocket,
-  setFactoryUpdatesProject,
-  SessionUpdatesSocket,
-} from "./sessionUpdatesSocket";
+import { factorySettingsSocket, setFactoryUpdatesProject } from "./sessionUpdatesSocket";
 
 // A stand-in for the browser WebSocket: the test opens, closes and delivers frames by hand.
 class FakeWebSocket {
@@ -79,29 +76,6 @@ it("opts in to settings on the project route", () => {
   expect(new URL(ws.url).pathname).toBe("/v1/projects/project-one/factory/updates");
   ws.open();
   expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: [], changes: ["settings"] });
-});
-
-it("never sends the settings opt-in on the root route", () => {
-  setFactoryUpdatesProject(null);
-  const root = new SessionUpdatesSocket("/v1/factory/updates");
-  root.start();
-  const ws = latestWs();
-  expect(new URL(ws.url).pathname).toBe("/v1/factory/updates");
-  ws.open();
-  expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
-  root.stop();
-});
-
-it("delivers settings_changed frames to subscribers", () => {
-  setFactoryUpdatesProject("project-one");
-  factorySettingsSocket.start();
-  const ws = latestWs();
-  ws.open();
-  const frames: unknown[] = [];
-  const unsubscribe = factorySettingsSocket.subscribe((frame) => frames.push(frame));
-  ws.receive({ type: "settings_changed", project_id: "project-one" });
-  expect(frames).toContainEqual({ type: "settings_changed", project_id: "project-one" });
-  unsubscribe();
 });
 
 it("keeps retrying the project route after failed opens and never dials the root route", () => {

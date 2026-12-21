@@ -49,7 +49,8 @@ import {
 
 /** A frame pushed by the server over the updates stream. */
 export type SessionUpdatesFrame =
-  | { type: "snapshot"; items: SessionListWireItem[] }
+  // `changes` lists the change kinds this connection accepted for its watch, on the project route.
+  | { type: "snapshot"; items: SessionListWireItem[]; changes?: string[] }
   | { type: "changed"; items: SessionListWireItem[] }
   | { type: "removed"; ids: string[] }
   // A watched session was newly shared with the viewer; its row may be unchanged.
@@ -141,6 +142,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private ticketsEnabled = false;
   private readonly listeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<() => void>();
+  // The change kinds the current connection's latest snapshot acknowledged.
+  private acceptedChanges: readonly string[] = [];
   private connected = false;
   private failedAttempts = 0;
   private failedProjectOpens = 0;
@@ -259,7 +262,18 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private setConnected(value: boolean): void {
     if (this.connected === value) return;
     this.connected = value;
+    // An acknowledgment belongs to one connection; the next one must send its own.
+    if (!value) this.acceptedChanges = [];
+    this.notifyStatus();
+  }
+
+  private notifyStatus(): void {
     for (const listener of this.statusListeners) listener();
+  }
+
+  /** Whether the current connection acknowledged `kind` for its watch. */
+  acceptsChanges(kind: string): boolean {
+    return this.connected && this.acceptedChanges.includes(kind);
   }
 
   /**
@@ -547,6 +561,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (frame.type === "snapshot") {
       const answered = this.unansweredWatches.shift();
       if (answered !== undefined) this.serverWatched = new Set(answered);
+      const accepted = Array.isArray(frame.changes) ? frame.changes : [];
+      if (accepted.join() !== this.acceptedChanges.join()) {
+        this.acceptedChanges = accepted;
+        this.notifyStatus();
+      }
     }
     for (const listener of this.listeners) listener(frame);
   }
