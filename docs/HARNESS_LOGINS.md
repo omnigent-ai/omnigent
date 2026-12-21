@@ -28,6 +28,11 @@ providers:
     cli: claude
     default: anthropic
     allowed_organization_ids: ["<claude-org-uuid>"]
+  antigravity-enterprise:
+    kind: subscription
+    cli: antigravity
+    default: gemini
+    allowed_domains: ["example.com"]
 ```
 
 The credential store needs an encryption key
@@ -65,6 +70,7 @@ OMNIGENT_HARNESS_LOGIN_BROKER=1
 OMNIGENT_HARNESS_LOGIN_BROKER_CLIS='{
   "claude":      {"path": "/opt/clis/claude", "sha256": "<hex>"},
   "codex":       {"path": "/opt/clis/codex",  "sha256": "<hex>"},
+  "antigravity": {"path": "/opt/clis/agy",    "sha512": "<hex>"}
 }'
 # Optional: bwrap (default on Linux) or none (dev / non-Linux).
 OMNIGENT_HARNESS_LOGIN_BROKER_ISOLATION=bwrap

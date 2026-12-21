@@ -39,6 +39,7 @@ from omnigent.server.harness_login_broker import (
 from omnigent.server.harness_login_verifiers import (
     HarnessTenantVerifier,
     parse_claude_auth_status,
+    parse_google_tokeninfo,
 )
 
 
@@ -305,6 +306,54 @@ def test_worker_env_scrub_drops_secrets() -> None:
     assert not any("secret" in value or "kms" in value for value in scrubbed.values())
 
 
+@pytest.mark.asyncio
+async def test_antigravity_flow_attests_domain(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runner.initial_lines = ["https://accounts.google.com/o/oauth2/auth?state=xyz"]
+
+    def on_code(process: FakeProcess, code: str) -> None:
+        path = process.home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "auth_method": "oauth",
+                    "token": {
+                        "access_token": "agy-access",
+                        "refresh_token": "agy-refresh",
+                        "expiry": "2999-01-01T00:00:00Z",
+                    },
+                }
+            )
+        )
+        process.finish(0)
+
+    runner.on_code = on_code
+
+    def vendor(request: httpx.Request) -> httpx.Response:
+        if "tokeninfo" in str(request.url):
+            return httpx.Response(200, json={"email": "alice@example.com", "hd": "example.com"})
+        return httpx.Response(
+            200, json={"cloudaicompanionProject": "example-project", "currentTier": {"id": "x"}}
+        )
+
+    config = BrokerConfig(
+        pins={"antigravity": _pin(tmp_path, "agy")}, isolation="none", home_base=str(tmp_path)
+    )
+    broker = LoginBroker(config, runner=runner, transport=httpx.MockTransport(vendor))
+    attempt = await broker.start(
+        user_id="alice@example.com", cli="antigravity", expected_email="alice@example.com"
+    )
+    assert runner.spawned[0][1]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    await broker.submit_code(
+        user_id="alice@example.com", attempt_id=attempt["attempt_id"], code="code"
+    )
+    result = await _poll_until_terminal(broker, "alice@example.com", attempt["attempt_id"])
+    assert result["state"] == "completed"
+    assert result["result"]["tenant"]["domain"] == "example.com"
+    assert result["result"]["tenant"]["gcp_project"] == "example-project"
+
+
 def _jwt(claims: dict) -> str:
     def encode(obj: dict) -> str:
         return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
@@ -406,6 +455,9 @@ def test_verifier_parsers() -> None:
     assert tenant is not None
     assert tenant["organization_name"] == "Example Inc"
     assert "organization_id" not in tenant  # a name never attests an id
+    consumer = parse_google_tokeninfo({"email": "a@gmail.com"})
+    assert consumer is not None and "domain" not in consumer
+    assert consumer["auth_method"] == "consumer"
 
 
 @pytest.mark.asyncio
@@ -415,6 +467,7 @@ async def test_verifier_fails_closed_on_vendor_error() -> None:
 
     verifier = HarnessTenantVerifier(transport=httpx.MockTransport(vendor))
     assert await verifier("claude", {"access_token": "x"}) is None
+    assert await verifier("antigravity", {"access_token": "x"}) is None
 
 
 # -- egress proxy --------------------------------------------------------------

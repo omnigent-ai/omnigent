@@ -295,11 +295,42 @@ def _parse_claude(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str,
     return secret, metadata
 
 
+def _parse_antigravity(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    # Preferred: flat fields from the Settings form (access_token,
+    # refresh_token, expires_at, auth_method). The harvested token-file
+    # shape (token object) stays accepted for the login broker and API
+    # compatibility. Domain/project tenant identity is never taken from
+    # user-typed fields; allowlists need vendor attestation.
+    token = payload.get("token")
+    if isinstance(token, dict):
+        access_token = _require_string(token, "access_token", label="Antigravity access token")
+        refresh_token = token.get("refresh_token")
+        expires_at = _parse_expiry_field(token.get("expiry"))
+    else:
+        access_token = _require_string(payload, "access_token", label="Antigravity access token")
+        refresh_token = payload.get("refresh_token")
+        expires_at = _parse_expiry_field(payload.get("expires_at", payload.get("expiry")))
+    auth_method = payload.get("auth_method")
+    tenant: dict[str, Any] = {}
+    if isinstance(auth_method, str) and auth_method:
+        tenant["auth_method"] = auth_method
+    secret = {"access_token": access_token}
+    if isinstance(refresh_token, str) and refresh_token:
+        secret["refresh_token"] = refresh_token
+    metadata = {
+        "expires_at": expires_at,
+        "status": "connected",
+        _TENANT_METADATA_KEY: tenant,
+    }
+    return secret, metadata
+
+
 #: Per-harness connect parsers, registered by the harness layers that
 #: land after this core. Empty here: every connect fails closed.
 _PARSERS = {
     "codex": _parse_codex,
     "claude": _parse_claude,
+    "antigravity": _parse_antigravity,
 }
 
 #: Which tenant-metadata key each allowlist field is checked against.
@@ -354,6 +385,10 @@ def _reject_personal_plan(config: HarnessLoginConfig, tenant: Mapping[str, Any])
     if config.cli == "claude" and tenant.get("subscription_type") in _CLAUDE_PERSONAL_PLANS:
         raise HarnessLoginError(
             "Claude login is a personal plan; enterprise-only allowlist is configured"
+        )
+    if config.cli == "antigravity" and tenant.get("auth_method") == "consumer":
+        raise HarnessLoginError(
+            "Antigravity login is a consumer account; enterprise-only allowlist is configured"
         )
     if config.cli == "codex" and tenant.get("plan_type") in {"free", "plus", "pro"}:
         raise HarnessLoginError(

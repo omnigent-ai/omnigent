@@ -59,6 +59,16 @@ afterEach(() => {
 });
 
 describe("HarnessLoginsSettingsGroup", () => {
+  it("shows all four cards, hides unconfigured providers", async () => {
+    api.statuses = { codex: status(), claude: status(), antigravity: status() };
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByTestId("harness-login-codex")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-claude")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-antigravity")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("harness-login-copilot")).toBeNull());
+    expect(screen.getAllByText("Not connected")).toHaveLength(3);
+  });
+
   it("connects codex with a pasted token and flips to connected", async () => {
     api.statuses = { codex: status() };
     api.connect.mockImplementation(async () => {
@@ -121,6 +131,24 @@ describe("HarnessLoginsSettingsGroup", () => {
     expect(parsePastedExpiry("2026-12-18T09:00:00Z")).toBe(1797584400);
     expect(parsePastedExpiry("2026-12-18 09:00:00")).not.toBeNull();
     expect(parsePastedExpiry("next Tuesday-ish")).toBeNull();
+  });
+
+  it("shows needs-relogin for an expired connection and disconnects", async () => {
+    api.statuses = {
+      antigravity: status({
+        connected: true,
+        connection_status: "needs_relogin",
+        expires_at: Date.now() / 1000 - 60,
+      }),
+    };
+    api.disconnect.mockImplementation(async () => {
+      api.statuses.antigravity = status();
+    });
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByText("Needs relogin")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("harness-login-antigravity-disconnect"));
+    await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("antigravity"));
+    expect(await screen.findByText("Not connected")).toBeTruthy();
   });
 
   it("drives the broker paste-code flow and flips to connected", async () => {

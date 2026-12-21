@@ -87,23 +87,33 @@ _RATE_LIMIT_WINDOW_S = 600.0
 #: Flow kind per CLI: paste an authorization code back, or enter a device
 #: code at the vendor (nothing pasted into Omnigent).
 FLOW_KINDS: dict[str, str] = {
+    "antigravity": "paste_code",
     "claude": "paste_code",
     "codex": "device",
 }
 
 #: The only hosts a login CLI may reach (port 443, CONNECT only).
 EGRESS_HOSTS: dict[str, tuple[str, ...]] = {
+    "antigravity": (
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+    ),
     "claude": ("claude.ai", "platform.claude.com", "api.anthropic.com"),
     "codex": ("auth.openai.com", "chatgpt.com", "api.openai.com"),
 }
 
 _CLI_ARGV: dict[str, tuple[str, ...]] = {
+    "antigravity": ("login", "--no-browser"),
     "claude": ("auth", "login", "--sso"),
     "codex": ("app-server",),
 }
 
 #: Credential file each CLI writes under the isolated HOME, relative to it.
 _CREDENTIAL_FILES: dict[str, str] = {
+    "antigravity": ".gemini/antigravity-cli/antigravity-oauth-token",
     "claude": ".claude/.credentials.json",
     "codex": ".codex/auth.json",
 }
@@ -762,6 +772,10 @@ def _cli_env(cli: str, home: Path, pin: CliPin | None) -> dict[str, str]:
     if cli == "claude":
         env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
         env["DISABLE_AUTOUPDATER"] = "1"
+    elif cli == "antigravity":
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        # Harvest must be the known file, never an OS keyring.
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     elif cli == "codex":
         env["CODEX_HOME"] = str(home / ".codex")
     return env
@@ -927,7 +941,7 @@ class LoginBroker:
             if cli == "codex":
                 await self._codex_refresh_rpc(pin, env, home)
             else:
-                trigger = ("auth", "status", "--json")
+                trigger = ("models",) if cli == "antigravity" else ("auth", "status", "--json")
                 return_code, _output = await self._runner.run_once(
                     [pin.path, *trigger],
                     env=env,
@@ -1104,6 +1118,14 @@ class LoginBroker:
                     if attested:
                         tenant = {**attested, **tenant}
                         tenant.setdefault("organization_id", attested.get("organization_id"))
+        elif cli == "antigravity":
+            credential = payload
+            token = payload.get("token")
+            access_token = token.get("access_token") if isinstance(token, dict) else None
+            if isinstance(access_token, str):
+                tenant = await self._verifier(cli, {"access_token": access_token}) or {}
+            if isinstance(payload.get("auth_method"), str):
+                tenant.setdefault("auth_method", payload["auth_method"])
         elif cli == "codex":
             tokens = payload.get("tokens")
             if not isinstance(tokens, dict) or not isinstance(tokens.get("access_token"), str):
@@ -1153,6 +1175,14 @@ class LoginBroker:
                     "accessToken": credential.get("access_token"),
                     "refreshToken": credential.get("refresh_token"),
                 }
+            }
+        elif cli == "antigravity" and "token" not in credential:
+            payload = {
+                "auth_method": "oauth",
+                "token": {
+                    "access_token": credential.get("access_token"),
+                    "refresh_token": credential.get("refresh_token"),
+                },
             }
         else:
             payload = dict(credential)

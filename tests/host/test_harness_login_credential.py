@@ -13,6 +13,7 @@ import stat
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -65,17 +66,26 @@ def test_materializes_every_harness_on_generic_managed_host(
         {
             "codex": {"token": "codex-tok", "expires_at": expiry},
             "claude": {"token": "claude-tok", "expires_at": expiry},
+            "antigravity": {"token": "agy-tok", "expires_at": expiry},
         },
     )
     result = hl.configure_host_harness_logins(
         "https://omni.example/", "host-1", home=home, environ=env
     )
-    assert result.materialized == ("codex", "claude")
+    assert result.materialized == ("codex", "claude", "antigravity")
     assert {url.rsplit("/", 1)[-1] for url in seen} == set(hl.HARNESS_LOGIN_CLIS)
     assert all("/v1/hosts/host-1/credentials/" in url for url in seen)
 
     # Codex: runner env only.
     assert env["CODEX_ACCESS_TOKEN"] == "codex-tok"
+
+    # Antigravity: access-only token file, 0600, no refresh token anywhere.
+    agy_path = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    assert stat.S_IMODE(agy_path.stat().st_mode) == 0o600
+    agy = json.loads(agy_path.read_text())
+    assert agy["auth_method"] == "oauth"
+    assert agy["token"]["access_token"] == "agy-tok"
+    assert "refresh_token" not in agy_path.read_text()
 
     # Claude: apiKeyHelper installed, token itself nowhere on disk.
     settings = json.loads((home / ".claude" / "settings.json").read_text())
@@ -113,6 +123,43 @@ def test_not_connected_leaves_ambient_config_alone(
     assert env["CODEX_ACCESS_TOKEN"] == "deployment-shared-tok"
     assert not (home / ".claude" / "settings.json").exists()
     assert not (home / ".gemini").exists()
+
+
+def test_disconnect_removes_only_our_material(
+    monkeypatch: pytest.MonkeyPatch, host_env: tuple[Path, dict[str, str]]
+) -> None:
+    home, env = host_env
+    _broker(
+        monkeypatch,
+        {"claude": {"token": "claude-tok"}, "antigravity": {"token": "agy-tok"}},
+    )
+    hl.configure_host_harness_logins("https://omni.example", "h", home=home, environ=env)
+    agy_path = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    assert agy_path.exists()
+
+    _broker(monkeypatch, {})  # owner disconnected both
+    hl.configure_host_harness_logins("https://omni.example", "h", home=home, environ=env)
+    settings = json.loads((home / ".claude" / "settings.json").read_text())
+    assert "apiKeyHelper" not in settings
+    assert not agy_path.exists()
+
+
+def test_transient_broker_fault_keeps_existing_material(
+    monkeypatch: pytest.MonkeyPatch, host_env: tuple[Path, dict[str, str]]
+) -> None:
+    home, env = host_env
+    _broker(monkeypatch, {"antigravity": {"token": "agy-tok"}})
+    hl.configure_host_harness_logins("https://omni.example", "h", home=home, environ=env)
+    agy_path = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+    def failing_get(url: str, headers: dict, timeout: float) -> _Resp:
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(hl.httpx, "get", failing_get)
+    monkeypatch.setattr(hl, "_RETRY_BACKOFF_S", ())
+    result = hl.configure_host_harness_logins("https://omni.example", "h", home=home, environ=env)
+    assert result.materialized == ()
+    assert agy_path.exists()  # ambiguous probe never strips a live login
 
 
 def test_existing_user_api_key_helper_is_never_clobbered(

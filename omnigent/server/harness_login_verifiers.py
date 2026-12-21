@@ -30,6 +30,8 @@ _logger = logging.getLogger(__name__)
 _HTTP_TIMEOUT_S = 15.0
 
 _CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+_GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+_LOAD_CODE_ASSIST_URL = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 
 #: Claude plans that are personal, mirroring the payload-level check.
 _CLAUDE_PERSONAL_PLANS = frozenset({"free", "pro", "max"})
@@ -111,6 +113,42 @@ def parse_claude_profile(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     return tenant or None
 
 
+def parse_google_tokeninfo(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Attest identity from Google ``tokeninfo`` (``hd`` = Workspace domain)."""
+    email = _first_string(payload, ("email",))
+    if not email and not _string(payload.get("hd")):
+        return None
+    tenant: dict[str, Any] = {}
+    if email:
+        tenant["email"] = email
+    domain = _first_string(payload, ("hd",))
+    if domain:
+        tenant["domain"] = domain.lower()
+    elif email and "@" in email:
+        # No hosted domain: a consumer account. Record the mail domain for
+        # display but mark the method so allowlists still fail closed via
+        # the missing ``domain`` check in ``check_tenant_allowlist`` — the
+        # domain key is deliberately left unset here.
+        tenant["auth_method"] = "consumer"
+    return tenant
+
+
+def parse_load_code_assist(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract project/tier from a ``loadCodeAssist`` response (tolerant)."""
+    tenant: dict[str, Any] = {}
+    project = payload.get("cloudaicompanionProject")
+    if isinstance(project, dict):
+        project = _first_string(project, ("id", "projectId", "name"))
+    if _string(project):
+        tenant["gcp_project"] = _string(project)
+    tier = payload.get("currentTier")
+    if isinstance(tier, dict):
+        tier_id = _first_string(tier, ("id",))
+        if tier_id:
+            tenant["tier"] = tier_id
+    return tenant
+
+
 def parse_codex_claims(access_token: str) -> dict[str, Any] | None:
     """Attest Codex workspace/plan/email from access-token JWT claims."""
     claims = _jwt_claims(access_token)
@@ -166,6 +204,8 @@ class HarnessTenantVerifier:
                 return parse_codex_claims(access_token)
             if cli == "claude":
                 return await self._verify_claude(access_token)
+            if cli == "antigravity":
+                return await self._verify_antigravity(access_token)
         except Exception:  # noqa: BLE001 — verification failure must fail closed, not 500
             _logger.warning("harness login tenant verification failed: provider=%s", cli)
             return None
@@ -184,6 +224,31 @@ class HarnessTenantVerifier:
             return None
         payload = response.json()
         return parse_claude_profile(payload) if isinstance(payload, dict) else None
+
+    async def _verify_antigravity(self, access_token: str) -> dict[str, Any] | None:
+        async with self._client() as client:
+            tokeninfo = await client.get(
+                _GOOGLE_TOKENINFO_URL, params={"access_token": access_token}
+            )
+            if tokeninfo.status_code != 200:
+                return None
+            payload = tokeninfo.json()
+            tenant = parse_google_tokeninfo(payload) if isinstance(payload, dict) else None
+            if tenant is None:
+                return None
+            # Project/tier are best-effort: a domain allowlist can pass on
+            # tokeninfo alone, a project allowlist fails closed without it.
+            try:
+                assist = await client.post(
+                    _LOAD_CODE_ASSIST_URL,
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    json={"metadata": {"ideType": "ANTIGRAVITY"}},
+                )
+                if assist.status_code == 200 and isinstance(assist.json(), dict):
+                    tenant.update(parse_load_code_assist(assist.json()))
+            except Exception:  # noqa: BLE001 — best-effort enrichment only
+                _logger.warning("loadCodeAssist lookup failed during agy verification")
+            return tenant
 
 
 def make_tenant_verifier(

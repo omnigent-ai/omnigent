@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -54,12 +55,13 @@ from omnigent.telemetry.request_headers import client_identity_headers
 _logger = logging.getLogger(__name__)
 
 #: Harness CLIs with per-user logins, in materialization order.
-HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex", "claude")
+HARNESS_LOGIN_CLIS: tuple[str, ...] = ("codex", "claude", "antigravity")
 
 #: Model family each CLI serves; Copilot serves none (never a default).
 _CLI_FAMILY: dict[str, str | None] = {
     "codex": "openai",
     "claude": "anthropic",
+    "antigravity": "gemini",
 }
 
 _TIMEOUT_S = 15.0
@@ -295,6 +297,35 @@ def _remove_claude_helper(home: Path, environ: Mapping[str, str], sidecar: Path)
     _atomic_write(path, json.dumps(settings, indent=2) + "\n")
 
 
+def _agy_token_path(home: Path) -> Path:
+    return home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def _install_agy_token(home: Path, token: str, expires_at: float | None) -> str | None:
+    """Write the access-only agy token file (0600); return its fingerprint."""
+    payload: dict[str, Any] = {"access_token": token, "token_type": "Bearer"}
+    if expires_at is not None:
+        payload["expiry"] = datetime.fromtimestamp(expires_at).astimezone().isoformat()
+    content = json.dumps({"auth_method": "oauth", "token": payload}) + "\n"
+    if not _atomic_write(_agy_token_path(home), content):
+        return None
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def _remove_agy_token(home: Path, fingerprint: Any) -> None:
+    """Remove the agy token file only if it is still the one we wrote."""
+    if not isinstance(fingerprint, str) or not fingerprint:
+        return
+    path = _agy_token_path(home)
+    try:
+        content = path.read_bytes()
+    except OSError:
+        return
+    if hashlib.sha256(content).hexdigest() == fingerprint:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
 def configure_host_harness_logins(
     server_url: str,
     host_id: str,
@@ -341,6 +372,9 @@ def configure_host_harness_logins(
                 # installed, so vending truly stops on this host.
                 if cli == "claude":
                     _remove_claude_helper(resolved_home, env, sidecar)
+                elif cli == "antigravity":
+                    _remove_agy_token(resolved_home, state.get("antigravity_fingerprint"))
+                    state.pop("antigravity_fingerprint", None)
             continue
         assert isinstance(token, str)
         expires_at = _expiry_epoch(payload.get("expires_at")) if payload else None
@@ -348,6 +382,11 @@ def configure_host_harness_logins(
         if cli == "codex":
             env["CODEX_ACCESS_TOKEN"] = token
             installed = True
+        elif cli == "antigravity":
+            fingerprint = _install_agy_token(resolved_home, token, expires_at)
+            if fingerprint is not None:
+                state["antigravity_fingerprint"] = fingerprint
+                installed = True
         elif cli == "claude":
             # Confirm-and-discard: the token proves the connection; the
             # helper re-fetches on demand, so nothing is stored at rest.
@@ -358,7 +397,7 @@ def configure_host_harness_logins(
                 expiries[cli] = expires_at
             _logger.info("Harness logins: materialized owner's %s login", cli)
 
-    if materialized:
+    if materialized or state.get("antigravity_fingerprint"):
         state.update({"server": server_url, "host_id": host_id, "host_token": host_token})
         if not _write_sidecar(sidecar, state):
             _logger.info("Harness logins: could not write broker sidecar")

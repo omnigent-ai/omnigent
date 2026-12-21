@@ -11,6 +11,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -212,6 +213,25 @@ async def test_claude_allowlist_with_verifier_attestation(db_uri: str) -> None:
     assert response.json()["tenant"]["organization_id"] == "org-example"
 
 
+def test_antigravity_and_copilot_shapes(db_uri: str) -> None:
+    agy_config = HarnessLoginConfig(cli="antigravity")
+    client, _store = _app(db_uri, agy_config)
+    response = client.post(
+        "/v1/connections/antigravity/connect",
+        json={
+            "credential": {
+                "token": {"access_token": "agy-access", "refresh_token": "agy-refresh"},
+                "auth_method": "gcp",
+            }
+        },
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    vend = client.get("/v1/hosts/host1/credentials/antigravity", headers=_HOST)
+    assert vend.json()["token"] == "agy-access"
+    assert "agy-refresh" not in vend.text
+
+
 def test_flat_field_connect_claude_and_antigravity(db_uri: str) -> None:
     """Settings form shape: only necessary fields, no JSON blob."""
     expires_at = time.time() + 3600
@@ -252,6 +272,31 @@ def test_flat_field_connect_claude_and_antigravity(db_uri: str) -> None:
         )
         assert rejected.status_code == 422
     assert store.get("bob@example.com") is None
+
+    agy_client, _ = _app(db_uri, HarnessLoginConfig(cli="antigravity"))
+    response = agy_client.post(
+        "/v1/connections/antigravity/connect",
+        json={
+            "credential": {
+                "access_token": "agy-access",
+                "refresh_token": "agy-refresh-secret",
+                "expires_at": expires_at,
+                "auth_method": "oauth",
+            }
+        },
+        headers=_ALICE,
+    )
+    assert response.status_code == 200
+    vend = agy_client.get("/v1/hosts/host1/credentials/antigravity", headers=_HOST)
+    assert vend.json()["token"] == "agy-access"
+    assert "agy-refresh-secret" not in vend.text
+    # Access token alone is enough; everything else is optional.
+    minimal = agy_client.post(
+        "/v1/connections/antigravity/connect",
+        json={"credential": {"access_token": "agy-access-2"}},
+        headers={"x-test-user": "carol@example.com"},
+    )
+    assert minimal.status_code == 200
 
 
 def test_flag_off_gates_routes_and_vending(db_uri: str) -> None:
@@ -295,6 +340,10 @@ class _HarnessCase:
     expired_credential: dict | None  # None: harness carries no expiry (copilot)
 
 
+def _iso(offset_seconds: float) -> str:
+    return (datetime.now(UTC) + timedelta(seconds=offset_seconds)).isoformat()
+
+
 def _harness_cases() -> list[_HarnessCase]:
     codex_token = _codex_token("ws-example")
     expired_codex = _jwt(
@@ -311,6 +360,11 @@ def _harness_cases() -> list[_HarnessCase]:
         "refreshToken": "claude-refresh-secret",
         "expiresAt": (time.time() + 3600) * 1000,
         "subscriptionType": "enterprise",
+    }
+    agy_token = {
+        "access_token": "agy-access",
+        "refresh_token": "agy-refresh-secret",
+        "expiry": _iso(3600),
     }
     return [
         _HarnessCase(
@@ -333,6 +387,19 @@ def _harness_cases() -> list[_HarnessCase]:
             personal_credential={"claudeAiOauth": {**claude_oauth, "subscriptionType": "max"}},
             expired_credential={
                 "claudeAiOauth": {**claude_oauth, "expiresAt": (time.time() - 3600) * 1000}
+            },
+        ),
+        _HarnessCase(
+            cli="antigravity",
+            allowlists={"allowed_domains": ("example.com",)},
+            attested_tenant={"domain": "example.com"},
+            access_token="agy-access",
+            secret_material="agy-refresh-secret",
+            good_credential={"token": agy_token, "auth_method": "gcp"},
+            personal_credential={"token": agy_token, "auth_method": "consumer"},
+            expired_credential={
+                "token": {**agy_token, "expiry": _iso(-3600)},
+                "auth_method": "gcp",
             },
         ),
     ]
@@ -507,6 +574,17 @@ def test_connect_accepts_pasted_expiry_formats(db_uri: str, pasted: object) -> N
     assert response.status_code == 200
     # Every format above is 2026-12-18T09:00:00Z.
     assert abs(response.json()["expires_at"] - 1797584400) < 1
+
+
+def test_connect_rejects_unparseable_expiry(db_uri: str) -> None:
+    client, store = _app(db_uri, HarnessLoginConfig(cli="antigravity"))
+    response = client.post(
+        "/v1/connections/antigravity/connect",
+        json={"credential": {"access_token": "agy-access", "expires_at": "next Tuesday-ish"}},
+        headers=_ALICE,
+    )
+    assert response.status_code == 422
+    assert store.get("alice@example.com") is None
 
 
 class _KmsWithoutEnvelopeWrites(SecretBox):

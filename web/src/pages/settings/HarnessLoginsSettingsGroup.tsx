@@ -119,6 +119,25 @@ const CLI_COPY: Record<HarnessLoginCli, CliCopy> = {
       },
     ],
   },
+  antigravity: {
+    name: "Antigravity",
+    hint: "From a machine signed in with your enterprise account (antigravity-oauth-token). Refresh tokens stay on the server; sessions receive access tokens only.",
+    fields: [
+      ACCESS_TOKEN,
+      REFRESH_TOKEN,
+      EXPIRY,
+      {
+        key: "auth_method",
+        label: "Auth method (optional)",
+        type: "select",
+        options: [
+          { value: "", label: "Not sure" },
+          { value: "oauth", label: "Workspace / enterprise OAuth" },
+          { value: "consumer", label: "Consumer account (personal)" },
+        ],
+      },
+    ],
+  },
 };
 
 type CardState = HarnessLoginStatus | null | "loading" | "unavailable";
@@ -129,6 +148,7 @@ type ConnectionState = "connected" | "expiring" | "needs_relogin" | "revoked" | 
 const FLOW_KIND: Record<HarnessLoginCli, "paste_code" | "device"> = {
   codex: "device",
   claude: "paste_code",
+  antigravity: "paste_code",
 };
 
 function connectionState(status: HarnessLoginStatus): ConnectionState {
