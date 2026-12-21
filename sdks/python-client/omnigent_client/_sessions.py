@@ -502,6 +502,45 @@ class SessionsNamespace:
         :raises OmnigentError: If the server returns a non-2xx
             status.
         """
+        session_id = await self.create_id(
+            bundle,
+            filename=filename,
+            title=title,
+            labels=labels,
+            reasoning_effort=reasoning_effort,
+            workspace=workspace,
+            host_type=host_type,
+            sandbox_provider=sandbox_provider,
+        )
+        return await self.get(session_id)
+
+    async def create_id(
+        self,
+        bundle: bytes,
+        *,
+        filename: str = "agent.tar.gz",
+        title: str | None = None,
+        labels: dict[str, str] | None = None,
+        reasoning_effort: str | None = None,
+        workspace: str | None = None,
+        host_type: str = "external",
+        sandbox_provider: str | None = None,
+    ) -> str:
+        """
+        Create a new session from an uploaded agent bundle and return its id.
+
+        Same request as :meth:`create`, without the follow-up snapshot read.
+
+        :param bundle: Gzipped agent tarball bytes.
+        :param filename: See :meth:`create`.
+        :param title: See :meth:`create`.
+        :param labels: See :meth:`create`.
+        :param reasoning_effort: See :meth:`create`.
+        :param workspace: See :meth:`create`.
+        :param host_type: See :meth:`create`.
+        :param sandbox_provider: See :meth:`create`.
+        :returns: The new session id, e.g. ``"conv_abc123"``.
+        """
         metadata: dict[str, Any] = {}
         if title is not None:
             metadata["title"] = title
@@ -531,7 +570,7 @@ class SessionsNamespace:
         session_id = str(created["session_id"])
         if requested_host_id is not None:
             set_session_host(session_id, requested_host_id)
-        return await self.get(session_id)
+        return session_id
 
     async def _new_managed_host_id(self) -> str | None:
         """

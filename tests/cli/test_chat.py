@@ -1502,10 +1502,10 @@ class _FakeSessionsApi:
     def __init__(self, captured: dict[str, object]) -> None:
         self._captured = captured
 
-    async def create(self, bundle: bytes, *, filename: str, workspace: str) -> SimpleNamespace:
-        """Record a session create and return a stub with a new id."""
+    async def create_id(self, bundle: bytes, *, filename: str, workspace: str) -> str:
+        """Record a session create and return its new id."""
         self._captured["create"] = {"workspace": workspace, "filename": filename}
-        return SimpleNamespace(id="conv_created")
+        return "conv_created"
 
     async def fork(self, session_id: str) -> dict[str, str]:
         """Record a fork and return the new (fork) session id."""
@@ -1708,7 +1708,7 @@ def test_prepare_chat_session_via_daemon_reports_create_failure_as_click_error(
     async def _boom(_self: object, _bundle: bytes, *, filename: str, workspace: str) -> object:
         raise ClientOmnigentError({"detail": "Method Not Allowed"}, 405, "")
 
-    monkeypatch.setattr(_FakeSessionsApi, "create", _boom)
+    monkeypatch.setattr(_FakeSessionsApi, "create_id", _boom)
 
     with pytest.raises(click.ClickException) as excinfo:
         asyncio.run(
@@ -1768,7 +1768,7 @@ def test_prepare_chat_session_via_daemon_reports_unreachable_server_as_click_err
     async def _refused(_self: object, _bundle: bytes, *, filename: str, workspace: str) -> object:
         raise transport_error
 
-    monkeypatch.setattr(_FakeSessionsApi, "create", _refused)
+    monkeypatch.setattr(_FakeSessionsApi, "create_id", _refused)
 
     with pytest.raises(click.ClickException) as excinfo:
         asyncio.run(
@@ -4553,7 +4553,7 @@ def test_prepare_chat_session_via_daemon_reports_unparseable_proxy_env(
     ) -> object:
         raise httpx.InvalidURL("Invalid port: ':'")
 
-    monkeypatch.setattr(_FakeSessionsApi, "create", _invalid_proxy_env)
+    monkeypatch.setattr(_FakeSessionsApi, "create_id", _invalid_proxy_env)
 
     with pytest.raises(click.ClickException) as excinfo:
         asyncio.run(

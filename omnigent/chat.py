@@ -1981,10 +1981,10 @@ async def _prepare_chat_session_via_daemon(
                     return fork_result["id"], False
                 if resume_conversation_id is not None:
                     return resume_conversation_id, False
-                created = await sdk.sessions.create(
+                created_id = await sdk.sessions.create_id(
                     bundle, filename="agent.tar.gz", workspace=workspace
                 )
-                return created.id, True
+                return created_id, True
             except ClientOmnigentError as exc:
                 # Any create/fork/resume rejection here is a server-side answer, not
                 # a client bug worth a traceback: a wrong base URL that answers
