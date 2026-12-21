@@ -3732,6 +3732,14 @@ async def test_fork_running_child_check_reads_one_newest_page(
         return real_page(parent_conversation_id, **kwargs)
 
     monkeypatch.setattr(conv_store, "list_child_conversation_ids_page", counting_page)
+    hydrations: list[tuple[str, ...] | None] = []
+    real_get = conv_store.get_conversations
+
+    def recording_get(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        hydrations.append(label_keys)
+        return real_get(ids, label_keys=label_keys)
+
+    monkeypatch.setattr(conv_store, "get_conversations", recording_get)
     monkeypatch.setattr(orchestration, "_FORK_RUNNING_CHILD_SCAN_LIMIT", 3)
     for child in children:
         sessions_module._session_status_cache[child.id] = "running"
@@ -3742,4 +3750,8 @@ async def test_fork_running_child_check_reads_one_newest_page(
             sessions_module._session_status_cache.pop(child.id, None)
 
     assert calls == [{"limit": 3}]
+    # Only the labels the visibility check reads, so ids x keys stays under 500.
+    from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
+
+    assert hydrations == [SESSION_SCOPE_LABEL_KEYS]
     assert [child.id for child in running] == [children[1].id, children[2].id]

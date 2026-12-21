@@ -167,7 +167,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS, require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -3078,8 +3078,9 @@ async def _persist_model_change_note(
 
 #: Newest sub-agent children a fork checks for an in-flight turn: one page,
 #: so a parent with thousands of children costs one bounded read per check.
-#: Kept under the 500-key ``IN`` cap of the page's bulk label read.
-_FORK_RUNNING_CHILD_SCAN_LIMIT = 200
+#: With the three session-scope label keys hydrated per child, 100 keeps the
+#: bulk label read under the 500-key ``IN`` cap.
+_FORK_RUNNING_CHILD_SCAN_LIMIT = 100
 
 
 def _running_child_conversations(
@@ -3105,7 +3106,11 @@ def _running_child_conversations(
     newest = conversation_store.list_child_conversation_ids_page(
         session_id, limit=_FORK_RUNNING_CHILD_SCAN_LIMIT
     )
-    by_id = conversation_store.get_conversations([child_id for child_id, _ in newest])
+    # Only the labels the session-scope visibility check reads are hydrated;
+    # nothing after it reads a child label.
+    by_id = conversation_store.get_conversations(
+        [child_id for child_id, _ in newest], label_keys=SESSION_SCOPE_LABEL_KEYS
+    )
     children = [by_id[child_id] for child_id, _ in newest if child_id in by_id]
     return [
         child

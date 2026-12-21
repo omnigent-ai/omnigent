@@ -1430,7 +1430,7 @@ and opencode-native carry history only by cloning the source's native
 session, so they keep the directive and their agent never sees the note;
 only the user sees the notice. At most 10 children are named,
 each title folded to one printable line and capped at 80 characters.
-Only the source's newest 200 children are checked, once before and once
+Only the source's newest 100 children are checked, once before and once
 after the copy, archived ones included in that count, so a running child
 older than those isn't named. The
 notice is the last item so the fork does

@@ -289,6 +289,12 @@ interface UseChildSessionsResult {
    * Optional so existing hook mocks stay valid; absent reads as false.
    */
   isFetching?: boolean;
+  /**
+   * The list has been loaded at least once (it may be empty). False while it
+   * is held without a request (``fetchWhenEmpty: false`` and nothing cached).
+   * Optional so existing hook mocks stay valid; absent reads as true.
+   */
+  hasData?: boolean;
   error: Error | null;
 }
 
@@ -355,6 +361,7 @@ export function useChildSessions(
     children: data ?? NO_CHILD_SESSIONS,
     isLoading,
     isFetching,
+    hasData: data !== undefined,
     error: (error as Error | null) ?? null,
   };
 }

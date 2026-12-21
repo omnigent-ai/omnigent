@@ -1459,9 +1459,11 @@ describe("ForkSessionDialog", () => {
     );
     const { invalidateSpy } = renderDialog({ sourceTitle: "My session" });
 
-    expect(useChildSessionsMock).toHaveBeenCalledWith("conv_src");
-    // The shared query is read as it is; opening the dialog forces no refetch
-    // of every child page.
+    // The shared query is read only if cached; opening the dialog forces no
+    // fetch or refetch of every child page.
+    expect(useChildSessionsMock).toHaveBeenCalledWith("conv_src", undefined, {
+      fetchWhenEmpty: false,
+    });
     expect(invalidateSpy).not.toHaveBeenCalledWith({
       queryKey: childSessionsQueryKey("conv_src"),
     });
@@ -1534,6 +1536,19 @@ describe("ForkSessionDialog", () => {
     expect(screen.getByTestId("fork-session-subagent-check-failed")).toHaveTextContent(
       "Couldn't check whether sub-agents are still running",
     );
+    expect(screen.queryByTestId("fork-session-subagent-hint")).not.toBeInTheDocument();
+  });
+
+  it("treats an uncached child list as unknown, never as nothing running", () => {
+    // The dialog never requests the list, so with nothing cached it can't
+    // know; it gives the guidance line instead of silence or a stuck spinner.
+    useChildSessionsMock.mockReturnValue(childSessionsResult({ hasData: false }));
+    renderDialog({ sourceTitle: "My session" });
+
+    expect(screen.getByTestId("fork-session-subagent-unknown")).toHaveTextContent(
+      "stay with it, so their results will arrive there, not in the clone",
+    );
+    expect(screen.queryByTestId("fork-session-subagent-check-pending")).not.toBeInTheDocument();
     expect(screen.queryByTestId("fork-session-subagent-hint")).not.toBeInTheDocument();
   });
 

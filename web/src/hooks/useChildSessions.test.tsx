@@ -141,6 +141,8 @@ describe("a child list held for a tree row without sub-agents", () => {
     act(() => refreshChildSessions(client, "conv_elsewhere"));
     await act(async () => {});
     expect(authenticatedFetch).not.toHaveBeenCalled();
+    // An unrequested list is unknown, not empty.
+    expect(result.current.hasData).toBe(false);
     // Tree views compare lists by identity, so a list without rows keeps one.
     const empty = result.current.children;
     rerender();
@@ -149,6 +151,7 @@ describe("a child list held for a tree row without sub-agents", () => {
     act(() => refreshChildSessions(client, "conv_parent"));
     await waitFor(() => expect(result.current.children.map((c) => c.id)).toEqual(["conv_child"]));
     expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(result.current.hasData).toBe(true);
 
     // With a row in it, the list refetches on a later push like any other.
     act(() => refreshChildSessions(client, "conv_parent"));

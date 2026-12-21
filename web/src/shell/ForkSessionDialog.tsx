@@ -1730,17 +1730,22 @@ function SupportedForkSessionForm({
 
   // In-flight sub-agents stay with the source — a clone never adopts them — so
   // warn up front. The shared child-sessions query, kept current by child
-  // status pushes, is read as it is: opening the dialog adds no refetch.
+  // status pushes, is read only if it's already cached: opening the dialog
+  // adds no request, and an uncached list reads as unknown.
   const {
     children: sourceChildren,
     isLoading: sourceChildrenLoading,
     isFetching: sourceChildrenFetching,
+    hasData: sourceChildrenCached,
     error: sourceChildrenError,
-  } = useChildSessions(sourceSessionId);
+  } = useChildSessions(sourceSessionId, undefined, { fetchWhenEmpty: false });
   // A refetch of a cached list is still a check in progress: stale data must
   // not read as "nothing running".
   const checkingSubagents = sourceChildrenLoading || (sourceChildrenFetching ?? false);
   const runningSubagentCount = sourceChildren.filter((child) => child.busy).length;
+  // Nothing cached and nothing fetched: unknown, never "nothing running".
+  const subagentsUnknown =
+    sourceChildrenCached === false && !checkingSubagents && sourceChildrenError === null;
 
   // On a DIFFERENT host than the source nothing prefills the directory, so it
   // must be picked: show it at the top level instead of inside Advanced. On
@@ -2440,6 +2445,19 @@ function SupportedForkSessionForm({
             <span>
               Couldn't check whether sub-agents are still running in the original session. Any that
               are stay with it, so their results will arrive there, not in the clone.
+            </span>
+          </p>
+        )}
+
+        {subagentsUnknown && (
+          <p
+            className="flex items-start gap-1.5 text-sm text-muted-foreground"
+            data-testid="fork-session-subagent-unknown"
+          >
+            <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              Sub-agents still running in the original session stay with it, so their results will
+              arrive there, not in the clone.
             </span>
           </p>
         )}
