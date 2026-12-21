@@ -725,8 +725,23 @@ class ExecutorAdapter(HarnessApp):
         reach a session that is still running; an unconfirmed stop drops the executor at once
         and reaps it in the background, so the response stays within the runner's deadline.
         """
-        response = await super()._handle_interrupt_event()
         executor = self._executor
+        if executor is not None and executor.interrupt_requires_confirmation():
+            try:
+                async with asyncio.timeout(2.8):
+                    confirmed = await executor.interrupt_session(self._session_key)
+            except Exception:
+                _logger.warning(
+                    "inner session %s interrupt failed", self._session_key, exc_info=True
+                )
+                return Response(status_code=503)
+            if not confirmed:
+                return Response(status_code=503)
+            if not self._in_flight:
+                return Response(status_code=204)
+            return await super()._handle_interrupt_event()
+
+        response = await super()._handle_interrupt_event()
         if executor is None:
             return response
         if not executor.resumes_after_interrupt():

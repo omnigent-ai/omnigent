@@ -19,9 +19,10 @@ two parametrized methods driven by :data:`_UNIFORM_INTERRUPT` /
 ``POST /api/session/{id}/interrupt``) keep dedicated methods; claude stop is likewise
 special-cased and codex/pi alias stop to their interrupt handler.
 
-Antigravity presses agy's cancel key for a turn typed straight into agy's terminal,
-then returns ``None`` so the caller also cancels any in-process turn, whose harness
-stops agy itself; its :meth:`stop` still falls through to that cancel alone.
+Antigravity cancels the currently running root cascade over agy's connect-RPC and
+returns success only after agy reports that cascade IDLE. In-process turns use the
+same RPC through their executor; the runner returns an error when that stop cannot
+be confirmed.
 opencode-native interrupts through its server's ``POST /api/session/{id}/interrupt``
 and aliases stop to interrupt.
 """
@@ -35,6 +36,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
 import httpx
@@ -337,12 +339,8 @@ def native_cancel_capability(wrapper_label: str | None) -> str:
 # hanging; a confirmed completion that lands later still corrects the record.
 _NATIVE_INTERRUPT_CANCEL_GRACE_S = 20.0
 _CODEX_INTERRUPT_TIMEOUT_S = 5.0
-# How long agy has to stop after the runner's own cancel key, once the in-process cancel ran.
-_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S = 1.0
-# The server stops waiting for an interrupt after 5s, so the runner answers by this point.
+# The server gives the runner 5s to confirm a native interrupt.
 _ANTIGRAVITY_INTERRUPT_DEADLINE_S = 4.5
-# Kept from that deadline for reading agy's pane and typing the key around the verify wait.
-_ANTIGRAVITY_TMUX_MARGIN_S = 0.3
 _CODEX_INTERRUPT_CLOSE_TIMEOUT_S = 1.0
 
 
@@ -406,6 +404,8 @@ class NativeInterruptRunner:
         if key == "opencode":
             return await self._opencode_interrupt(conv_id)
         if key == "antigravity":
+            if self._has_live_turn is not None and self._has_live_turn(conv_id):
+                return self._declined_for_newer_message(conv_id)
             return await self._antigravity_interrupt(conv_id)
         spec = _UNIFORM_INTERRUPT.get(key)
         if spec is None:
@@ -429,6 +429,12 @@ class NativeInterruptRunner:
             return await self._claude_stop(conv_id)
         if key in ("codex", "pi", "opencode"):
             return await self.interrupt(harness_name, conv_id)
+        if key == "antigravity":
+            if self._has_live_turn is not None and self._has_live_turn(conv_id):
+                return self._declined_for_newer_message(conv_id)
+            return await self._antigravity_stop(
+                conv_id, deadline=time.monotonic() + _ANTIGRAVITY_INTERRUPT_DEADLINE_S
+            )
         spec = _UNIFORM_STOP.get(key)
         if spec is None:
             return None
@@ -926,36 +932,15 @@ class NativeInterruptRunner:
         )
 
     async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
-        """
-        Stop a turn typed straight into agy's terminal, then hand off to the caller.
-
-        An in-process turn's harness presses the key itself, under the lock that
-        types messages into agy, so the key never lands over a steer being pasted.
-
-        :param conv_id: Session whose turn to interrupt.
-        :returns: ``None`` once agy shows no running turn, while an in-process turn
-            runs, or when this session's agy is not attached, so the caller cancels
-            the in-process turn; a 503 when agy's turn did not stop or its terminal
-            could not be read.
-        """
-        if self._has_live_turn is not None and self._has_live_turn(conv_id):
-            return self._declined_for_newer_message(conv_id)
-        return await self._antigravity_stop(conv_id)
+        """Stop a terminal-typed agy turn; an in-process turn uses its executor RPC."""
+        return await self._antigravity_stop(
+            conv_id, deadline=time.monotonic() + _ANTIGRAVITY_INTERRUPT_DEADLINE_S
+        )
 
     def _declined_for_newer_message(self, conv_id: str) -> Response | None:
-        """
-        Leave agy to a newer message's turn instead of pressing its cancel key.
-
-        :param conv_id: Session whose stop was declined.
-        :returns: ``None`` once that turn is live, so the caller cancels it; a 503 while
-            the message is still being taken in, since nothing would stop agy then.
-        """
+        """Leave a newly arriving turn to its in-process harness."""
         if self._turn_is_live is None or self._turn_is_live(conv_id):
             return None
-        self._logger.warning(
-            "antigravity-native interrupt found a message still arriving for session=%s",
-            conv_id,
-        )
         return JSONResponse(
             status_code=503,
             content={
@@ -967,18 +952,29 @@ class NativeInterruptRunner:
     async def _antigravity_stop(
         self, conv_id: str, *, deadline: float | None = None
     ) -> Response | None:
-        """
-        Press agy's cancel key into its running turn, in this session's own bridge.
+        """Bound the entire lookup and RPC stop to the server's interrupt wait."""
+        deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + _ANTIGRAVITY_INTERRUPT_DEADLINE_S
+        )
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await self._antigravity_stop_before_deadline(conv_id, deadline=deadline)
+        except TimeoutError:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_interrupt_failed",
+                    "detail": "agy's turn was not confirmed stopped before the deadline.",
+                },
+            )
 
-        :param conv_id: Session whose agy turn to stop.
-        :param deadline: When the interrupt must be answered, on :func:`time.monotonic`;
-            agy then has :data:`_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S` at most to stop. ``None``
-            gives agy the bridge's default.
-        :returns: ``None`` once agy shows no running turn, while an in-process turn
-            runs, or when this session's agy is not attached; a 503 when agy's turn
-            did not stop, its terminal could not be read, or its bridge could not be
-            looked up.
-        """
+    async def _antigravity_stop_before_deadline(
+        self, conv_id: str, *, deadline: float
+    ) -> Response | None:
+        """Stop this session's root cascade and require an explicit IDLE status."""
+        interrupted_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         from omnigent.harnesses.antigravity_native.bridge import (
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
@@ -1021,60 +1017,60 @@ class NativeInterruptRunner:
             )
             state = await asyncio.to_thread(read_bridge_state, bridge_dir)
         if bridge_dir is None or state is None or state.session_id != conv_id:
-            # A bridge another session owns (or none yet) is not this session's to type into.
-            return None
+            self._logger.warning(
+                "antigravity-native stop could not find this session's bridge: session=%s",
+                conv_id,
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_interrupt_failed",
+                    "detail": "Omnigent could not look up this session's agy terminal.",
+                },
+            )
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
-            # A message arrived during the lookups; its harness owns typing into agy now.
             return self._declined_for_newer_message(conv_id)
-        verify: dict[str, float] = {}
-        if deadline is not None:
-            left_s = deadline - time.monotonic() - _ANTIGRAVITY_TMUX_MARGIN_S
-            verify["timeout_s"] = max(0.0, min(_ANTIGRAVITY_CONFIRM_STOP_TIMEOUT_S, left_s))
-        has_live_turn = self._has_live_turn
         declined: list[bool] = []
+        expected_conversation_id = state.conversation_id
 
         def _should_send() -> bool:
-            # A message taken in during agy's pane read owns typing into agy instead.
-            if has_live_turn is not None and has_live_turn(conv_id):
+            current = read_bridge_state(bridge_dir)
+            if (
+                current is None
+                or current.session_id != conv_id
+                or current.conversation_id != expected_conversation_id
+            ):
+                return False
+            if self._has_live_turn is not None and self._has_live_turn(conv_id):
                 declined.append(True)
                 return False
             return True
 
         try:
-            stopped = await asyncio.to_thread(
-                interrupt_turn_via_tui, bridge_dir, should_send=_should_send, **verify
-            )
-        except RuntimeError as exc:
-            # The server drops a failed interrupt's body, so this log is its only record.
-            self._logger.warning(
-                "antigravity-native interrupt could not reach agy for session=%s",
-                conv_id,
-                exc_info=True,
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "antigravity_native_interrupt_failed",
-                    "detail": self._client_safe_error_detail(
-                        exc, context="antigravity-native interrupt"
-                    ),
-                },
-            )
-        if stopped is False:
-            self._logger.warning(
-                "antigravity-native interrupt did not stop agy's turn for session=%s", conv_id
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "antigravity_native_interrupt_failed",
-                    "detail": "agy's turn was still running after its cancel key, or a menu "
-                    "covered its input box.",
-                },
-            )
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                stopped = await asyncio.to_thread(
+                    interrupt_turn_via_tui,
+                    bridge_dir,
+                    deadline=deadline,
+                    should_send=_should_send,
+                    interrupted_at=interrupted_at,
+                )
+        except TimeoutError:
+            stopped = False
         if declined:
             return self._declined_for_newer_message(conv_id)
-        return None
+        if not stopped:
+            self._logger.warning(
+                "antigravity-native stop did not confirm IDLE for session=%s", conv_id
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_interrupt_failed",
+                    "detail": "agy's turn was not confirmed stopped before the deadline.",
+                },
+            )
+        return Response(status_code=204)
 
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:
         from omnigent.harnesses.opencode_native.app_server import client_for_state

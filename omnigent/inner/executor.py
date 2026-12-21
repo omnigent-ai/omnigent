@@ -837,6 +837,10 @@ class Executor:
         """Ask the executor to interrupt a currently running turn, if supported."""
         return False
 
+    def interrupt_requires_confirmation(self) -> bool:
+        """Whether an interrupt must fail unless the native harness confirms its stop."""
+        return False
+
     def resumes_after_interrupt(self) -> bool:
         """Whether ``interrupt_session()`` keeps the native session for the next turn.
 

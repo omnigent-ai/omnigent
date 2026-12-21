@@ -3658,6 +3658,73 @@ async def test_interrupt_drops_inner_session_synchronously() -> None:
     )
 
 
+class _ConfirmedStopExecutor(Executor):
+    """Executor stub whose interrupt outcome is required by its adapter."""
+
+    def __init__(self, confirmed: bool) -> None:
+        super().__init__()
+        self.confirmed = confirmed
+
+    def interrupt_requires_confirmation(self) -> bool:
+        return True
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        del session_key
+        return self.confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("confirmed", "expected_status"), [(True, 204), (False, 503)])
+async def test_interrupt_response_requires_confirmed_executor_stop(
+    confirmed: bool, expected_status: int
+) -> None:
+    """A harness that requires stop proof returns an error when it cannot confirm."""
+    import asyncio as _aio
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    executor = _ConfirmedStopExecutor(confirmed)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor  # type: ignore[assignment]
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+
+    response = await adapter._handle_interrupt_event()
+
+    assert response.status_code == expected_status
+    assert ctx.cancelled.is_set() is confirmed
+
+
+@pytest.mark.asyncio
+async def test_confirmation_required_does_not_cancel_context_before_stop() -> None:
+    """An RPC failure must not mark the active response cancelled prematurely."""
+    import asyncio as _aio
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    reached, release = _aio.Event(), _aio.Event()
+
+    class _BlockedStop(_ConfirmedStopExecutor):
+        async def interrupt_session(self, session_key: str) -> bool:
+            reached.set()
+            await release.wait()
+            return False
+
+    executor = _BlockedStop(False)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+    task = _aio.create_task(adapter._handle_interrupt_event())
+    await reached.wait()
+    assert not ctx.cancelled.is_set()
+    release.set()
+    assert (await task).status_code == 503
+    assert not ctx.cancelled.is_set()
+
+
 # Usage that an interrupted native turn reports as it ends, e.g. the Claude CLI's final result.
 _INTERRUPTED_TURN_USAGE = {"input_tokens": 2641, "output_tokens": 512, "total_tokens": 3153}
 
