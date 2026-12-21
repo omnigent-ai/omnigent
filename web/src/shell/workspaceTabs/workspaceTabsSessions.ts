@@ -15,7 +15,7 @@ import { browseLocationChanges } from "@/shell/filesPane/browseLocations";
 import { sessionChoiceCount } from "@/lib/workingCopyComparisons";
 
 import { type OpenOptions, samePlace } from "./planOpen";
-import { pullRequestTabPlace } from "./pullRequestSubpage";
+import { foldPullRequestSubpage, pullRequestTabPlace } from "./pullRequestSubpage";
 import type { LineRange, TabId, WorkspaceLink, WorkspacePlace } from "./workspacePlace";
 import { isUnknownTab } from "./workspaceTab";
 import {
@@ -428,12 +428,13 @@ export async function showWorkspacePullRequests(
     { place },
     { opener: "user", disposition: "focus", keepSelection: background },
   );
-  // Its tab kept the sub-view it was left on; asked for its Overview, it steps back to it.
-  if (target.kind === "pull" && target.overview && result.ok && !result.created) {
-    const shown = store.findTab(result.tabId);
-    if (shown?.place.kind === "pull" && shown.place.view !== "summary") {
-      await store.navigate(result.tabId, place);
-    }
+  if (target.kind !== "pull" || !result.ok || result.created) return result;
+  // Its tab kept the sub-view it was left on. Asked for its Overview, or a link names a section
+  // such as its Files, it moves there; a link to the PR itself leaves it be.
+  const shown = store.findTab(result.tabId);
+  const asked = target.overview ? "summary" : foldPullRequestSubpage(target.url).view;
+  if (shown?.place.kind === "pull" && asked !== undefined && shown.place.view !== asked) {
+    await store.navigate(result.tabId, place);
   }
   return result;
 }

@@ -229,9 +229,15 @@ def test_canvas_page_remembers_a_dragged_card_across_reloads(
     before = card.bounding_box()
     assert before is not None
 
-    page.mouse.move(before["x"] + 20, before["y"] + 20)
+    # The sidebar's collapse can refit the view after measurement. Grab the
+    # center of the card so that a late refit does not move it off the pointer.
+    grab = card.bounding_box()
+    assert grab is not None
+    grab_x = grab["x"] + grab["width"] / 2
+    grab_y = grab["y"] + grab["height"] / 2
+    page.mouse.move(grab_x, grab_y)
     page.mouse.down()
-    page.mouse.move(before["x"] + 140, before["y"] + 300, steps=8)
+    page.mouse.move(grab_x + 120, grab_y + 280, steps=8)
     page.mouse.up()
     expect(page).to_have_url(re.compile(r"/canvas$"))
     page.wait_for_function(

@@ -25,7 +25,11 @@ const toasts = vi.hoisted(() => [] as string[]);
 vi.mock("@/components/ui/toast", () => ({ showToast: (message: string) => toasts.push(message) }));
 
 // The open session's root is the session itself here; sub-agents aren't part of these cases.
-vi.mock("@/hooks/useSession", () => ({ useActiveRootSessionId: (id: string | null) => id }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useActiveRootSessionId: (id: string | null) => id,
+}));
 
 const SHARED: Conversation = {
   id: "conv_a",

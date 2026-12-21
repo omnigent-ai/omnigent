@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, overload
 
 import tomlkit
+from filelock import FileLock
 from tomlkit.exceptions import TOMLKitError
 
 from omnigent.config import global_config_path
@@ -165,17 +166,13 @@ def _read(path: Path, *, for_write: bool = False) -> list[ServerKey]:
 def set_disabled(key: ServerKey, disabled: bool) -> None:
     """Atomically update exactly one key, preserving unknown-to-inventory entries."""
     _validate(key)
-    if os.name != "posix":
-        raise DisabledServerWriteError("io")
-    import fcntl
-
     temporary: str | None = None
     try:
         path = global_config_path().parent / FILENAME
         with _write_lock:
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.with_suffix(".lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            # On POSIX FileLock is fcntl.flock on the same file, so it excludes older writers too.
+            with FileLock(path.with_suffix(".lock")):
                 entries = _read(path, for_write=True)
                 if disabled and key not in entries:
                     entries.append(key)

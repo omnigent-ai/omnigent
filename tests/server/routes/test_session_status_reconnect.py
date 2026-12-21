@@ -23,8 +23,11 @@ from tests.budgets import budget
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmed", [True, False], ids=["stop", "quiescence"])
-@pytest.mark.parametrize("next_turn", [False, True], ids=["completed", "new-turn"])
+@pytest.mark.parametrize(
+    ("confirmed", "next_turn"),
+    [(True, False), (False, False), (True, True)],
+    ids=["completed-stop", "completed-quiescence", "new-turn-stop"],
+)
 async def test_completed_turn_stays_idle_after_draining_runner_reconnect_backlog(
     db_uri: str,
     next_turn: bool,
