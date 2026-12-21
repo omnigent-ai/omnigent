@@ -55,6 +55,7 @@ it.each(["user", "assistant"] as const)(
         conversationId={`spacer-${kind}`}
         committedUserIds={committedUserIds}
         hasCommittedAnchor
+        replyInProgress
         anchorBubbles={anchorBubbles}
         remeasureNonce={nonce}
       />
