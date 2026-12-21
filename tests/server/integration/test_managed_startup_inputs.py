@@ -2032,7 +2032,7 @@ async def _hand_over_first_input(env: _Env) -> tuple[str, str]:
     return session_id, head.id
 
 
-@pytest.mark.parametrize("receipt", ["echo", "expiry"])
+@pytest.mark.parametrize("receipt", ["echo", "failed"])
 async def test_handed_over_launch_lists_running_until_its_input_is_settled(
     startup_env: _Env, receipt: str
 ) -> None:
@@ -2060,8 +2060,8 @@ async def test_handed_over_launch_status_follows_saved_message_delivery_live(
 ) -> None:
     env = startup_env
     session_id, _ = await _hand_over_first_input(env)
-    reads = Mock(wraps=env.conv_store.sessions_with_pending_inputs)
-    monkeypatch.setattr(env.conv_store, "sessions_with_pending_inputs", reads)
+    reads = Mock(wraps=env.conv_store.sessions_with_pending_inputs_bounded)
+    monkeypatch.setattr(env.conv_store, "sessions_with_pending_inputs_bounded", reads)
     assert await _listed_status(env, session_id) == "idle"
     reads.assert_not_called()
 

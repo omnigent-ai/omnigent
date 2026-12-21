@@ -20,7 +20,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -378,7 +378,7 @@ def test_runner_offline_pushes_changed_frame(
 
 
 def test_handed_over_launch_streams_running_until_its_input_settles(
-    app: FastAPI, stores, fast_rescan: None
+    app: FastAPI, stores, fast_rescan: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A launch whose first input awaits its echo stays running on replicas that didn't send it."""
     conversation_store = stores[0]
@@ -400,12 +400,22 @@ def test_handed_over_launch_streams_running_until_its_input_settles(
     assert conversation_store.transition_pending_input(
         session_id, saved.id, expected="in_progress", status="incomplete"
     )
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+    reads = Mock(wraps=conversation_store.sessions_with_pending_inputs_bounded)
+    monkeypatch.setattr(conversation_store, "sessions_with_pending_inputs_bounded", reads)
+    app.state.feature_flags = FeatureFlags()
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
     ) as ws:
         ws.send_json({"type": "watch", "session_ids": [session_id]})
-        assert _recv_until(ws, {"snapshot"})["items"][0]["status"] == "running"
+        assert _recv_until(ws, {"snapshot"})["items"][0]["status"] == "idle"
+        # The rescan sends heartbeats, so these prove rescans ran with the flag off.
+        _recv_until(ws, {"heartbeat"})
+        _recv_until(ws, {"heartbeat"})
+        reads.assert_not_called()
+
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+        assert _recv_until(ws, {"changed"})["items"][0]["status"] == "running"
+        reads.assert_called_with([session_id])
         assert conversation_store.transition_pending_input(
             session_id, saved.id, expected="incomplete", status="failed"
         )

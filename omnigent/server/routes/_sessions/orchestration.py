@@ -10311,15 +10311,21 @@ def _sessions_awaiting_startup_input(
     read the saved row to keep the session running until its echo or expiry.
 
     :param conversation_store: Store holding the sessions' saved inputs.
-    :param conversations: Listed sessions; only those labelled ``ready`` are read.
+    :param conversations: Listed sessions; only idle ones labelled ``ready`` are read.
     :returns: Ids of sessions with an input still queued or awaiting its echo.
     """
-    ready = [conv.id for conv in conversations if conv.labels.get(STARTUP_LABEL) == "ready"]
+    ready = [
+        conv.id
+        for conv in conversations
+        if conv.labels.get(STARTUP_LABEL) == "ready"
+        and _session_status_from_cache(conv.id, conv.live_status) == "idle"
+        and not _session_is_starting(conv.id)
+    ]
     return frozenset(
         session_id
-        for offset in range(0, len(ready), 200)
-        for session_id in conversation_store.sessions_with_pending_inputs(
-            ready[offset : offset + 200]
+        for offset in range(0, len(ready), 100)
+        for session_id in conversation_store.sessions_with_pending_inputs_bounded(
+            ready[offset : offset + 100]
         )
     )
 

@@ -459,8 +459,31 @@ def test_pending_input_probe_matches_its_unbatched_form(db_uri):
     for read in (SqlAlchemyConversationStore, ConversationStore):
         # A failed-only queue has nothing to deliver, so neither form reports it.
         assert read.sessions_with_pending_inputs(store, ids) == [ids[0]]
+        assert read.sessions_with_pending_inputs_bounded(store, ids) == [ids[0]]
     with workspace_scope(17):
         assert store.sessions_with_pending_inputs(ids) == []
+        assert store.sessions_with_pending_inputs_bounded(ids) == []
+
+
+def test_bounded_pending_input_probe_limits_the_rows_it_reads(db_uri, caplog, monkeypatch):
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store = SqlAlchemyConversationStore(db_uri)
+    ids = sorted(store.create_conversation().id for _ in range(2))
+    store.append(ids[0], [_input().model_copy(update={"status": "failed"}) for _ in range(3)])
+    store.append(ids[1], [_input()])
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        assert store.sessions_with_pending_inputs_bounded(ids) == [ids[1]]
+    [read] = [sql for sql in statements if "conversation_items" in sql]
+    assert "LIMIT" in read.upper() and "DISTINCT" not in read.upper()
+    with pytest.raises(ValueError, match="at most 100"):
+        store.sessions_with_pending_inputs_bounded([uuid4().hex for _ in range(101)])
+
+    # Appends cap each queue, so only a broken cap overflows; it must not fail the listing.
+    monkeypatch.setattr(sqlalchemy_store, "MAX_PENDING_INPUTS", 1)
+    with caplog.at_level("WARNING"):
+        assert set(store.sessions_with_pending_inputs_bounded(ids)) <= {ids[1]}
+    assert "more saved inputs than" in caplog.text
 
 
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):

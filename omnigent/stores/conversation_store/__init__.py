@@ -813,6 +813,12 @@ class ConversationStore(ABC):
             )
         ]
 
+    def sessions_with_pending_inputs_bounded(self, session_ids: list[str]) -> list[str]:
+        """Find undelivered saved inputs among at most 100 sessions with bounded reads."""
+        if len(session_ids) > 100:
+            raise ValueError("at most 100 session ids are allowed")
+        return self.sessions_with_pending_inputs(session_ids)
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
