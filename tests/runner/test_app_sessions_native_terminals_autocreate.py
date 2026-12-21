@@ -1100,6 +1100,32 @@ async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
     assert "--no-context-files" in spec.args
 
 
+async def test_auto_create_pi_sets_conversation_id_env_over_host_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Pi terminal gets the server conversation id, never a host-inherited value."""
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+    monkeypatch.setenv("OMNIGENT_SESSION_ID", "host-value-must-not-leak")
+
+    async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=[],
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", launch_config)
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),
+        agent_spec=AgentSpec(spec_version=1, name="pi", executor=ExecutorSpec(config={})),
+    )
+    assert captured["spec"].env["OMNIGENT_SESSION_ID"] == _PI_SESSION_ID
+
+
 async def _launch_pi_terminal_args(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
