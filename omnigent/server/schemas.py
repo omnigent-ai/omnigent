@@ -3169,6 +3169,10 @@ class SessionForkRequest(_SandboxProfileSelection):
         the last item of that response are copied — items after it are
         dropped from the fork. When ``None`` (default), the full history
         is copied.
+    :param before_item_id: Exclusive truncation point, e.g. ``"msg_abc123"``:
+        only the items before this one are copied, so it can drop the whole
+        history. Mutually exclusive with ``up_to_response_id``; not valid with
+        ``side_chat``.
     :param model_override: Per-session LLM model override to apply to the
         fork, e.g. ``"claude-opus-4-7"``. **Omitting** the field inherits
         the source's model (same as today, within the same provider
@@ -3236,6 +3240,7 @@ class SessionForkRequest(_SandboxProfileSelection):
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
     agent_id: str | None = None
     up_to_response_id: str | None = None
+    before_item_id: str | None = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -3272,10 +3277,15 @@ class SessionForkRequest(_SandboxProfileSelection):
             repository URL, a malformed managed ``host_id``, or
             conflicting or oversized workspace selections, ``host_id`` /
             ``sandbox_provider`` / workspace(s) without ``host_type: "managed"``,
-            or ``share_as_source`` on a side chat.
+            ``share_as_source`` or ``before_item_id`` on a side chat, or both
+            history cutoffs.
         """
         if self.share_as_source and self.side_chat:
             raise ValueError("a side chat stays private; it cannot share_as_source")
+        if self.before_item_id is not None and (
+            self.side_chat or self.up_to_response_id is not None
+        ):
+            raise ValueError("before_item_id excludes side_chat and up_to_response_id")
         if self.host_type == "managed":
             if {"workspace", "workspaces"} <= self.model_fields_set:
                 raise ValueError(

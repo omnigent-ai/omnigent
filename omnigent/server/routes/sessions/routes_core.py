@@ -6337,13 +6337,14 @@ def register_core_routes(
             ``body.share_as_source`` unless the caller owns the source's root
             session; 400 if the source
             has no agent binding, ``body.up_to_response_id`` names
-            no response in the source session, or a managed fork asks
+            no response or ``body.before_item_id`` no item in the source
+            session, or a managed fork asks
             for a sandbox this server has not configured; 409 if
             ``body.host_id`` is already in use; 410 if the
             source's agent was removed or a required bundle copy finds
             its source missing.
         """
-        fork = await _fork_session(request, source_id, body)
+        fork = await _fork_session(request, source_id, body, before_item_id=body.before_item_id)
         assert fork is not None
         return fork
 

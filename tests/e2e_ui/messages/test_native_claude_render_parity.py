@@ -330,8 +330,15 @@ def _pane_text(base_url: str, session_id: str) -> str:
         been advertised (or if the capture fails).
     """
     info = _tmux_advert(base_url, session_id)
-    if info is None:
-        return ""
+    return "" if info is None else _capture_pane(info)
+
+
+def _capture_pane(info: dict[str, str]) -> str:
+    """Capture the visible text of the pane a tmux advert names.
+
+    :param info: Advert from :func:`_tmux_advert`.
+    :returns: The pane's visible text, or ``""`` if the capture fails.
+    """
     proc = subprocess.run(
         ["tmux", "-S", info["socket_path"], "capture-pane", "-t", info["tmux_target"], "-p"],
         check=False,
@@ -932,8 +939,11 @@ def _wait_for_pane(
     """
     deadline = time.monotonic() + _TUI_SURFACE_TIMEOUT_S
     pane = ""
+    advert: dict[str, str] | None = None
     while time.monotonic() < deadline:
-        pane = _pane_text(base_url, session_id)
+        # Keep the first advert: a terminal /rewind relabels the session's bridge mid-wait.
+        advert = advert or _tmux_advert(base_url, session_id)
+        pane = "" if advert is None else _capture_pane(advert)
         if ready(pane):
             return
         page.wait_for_timeout(500)

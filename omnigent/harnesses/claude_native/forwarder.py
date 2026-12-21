@@ -1778,11 +1778,8 @@ async def forward_claude_transcript_to_session(
                         session_id = rotation
                         state = None
                         hook_state = None
-                        # After a /clear or /fork the parent now resolves
-                        # to a new ``<session_uuid>/subagents/`` directory
-                        # on disk, so old sub-agent entries are dead. Drop
-                        # them; the watcher will rediscover any new ones
-                        # under the rotated session's dir. A rewind keeps the dir.
+                        # /clear and /fork move Claude to a new subagents/ dir, so
+                        # drop old entries; a rewind keeps the dir.
                         if claude_session_changed:
                             subagent_state = SubagentForwardState(subagents={})
                             await _write_subagent_forward_state_async(bridge_dir, subagent_state)
@@ -4198,7 +4195,6 @@ async def _create_clear_replacement_session(
     client: httpx.AsyncClient,
     old_session_id: str,
     bridge_dir: Path,
-    command: str = "/clear",
 ) -> str:
     """
     Create the fresh Omnigent session for a Claude ``/clear`` event.
@@ -4207,8 +4203,6 @@ async def _create_clear_replacement_session(
     :param old_session_id: Session being rotated away from, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
-    :param command: Claude command that emptied the conversation, e.g.
-        ``"/rewind"``.
     :returns: New Omnigent session id, e.g. ``"conv_new"``.
     :raises httpx.HTTPError: If Omnigent rejects session creation, new-session
         binding, or terminal transfer. Clearing the old runner binding is
@@ -4275,9 +4269,8 @@ async def _create_clear_replacement_session(
     )
     if clear_resp.status_code >= 400:
         _logger.warning(
-            "Failed to clear old claude-native runner binding after %s; "
+            "Failed to clear old claude-native runner binding after /clear; "
             "old_session=%s new_session=%s status=%s body=%s",
-            command,
             old_session_id,
             new_session_id,
             clear_resp.status_code,
@@ -4361,7 +4354,7 @@ async def _create_fork_replacement_session(
     client: httpx.AsyncClient,
     old_session_id: str,
     bridge_dir: Path,
-    up_to_response_id: str | None = None,
+    before_item_id: str | None = None,
     command: str = "/fork",
 ) -> str:
     """
@@ -4371,8 +4364,8 @@ async def _create_fork_replacement_session(
     :param old_session_id: Session being forked away from, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
-    :param up_to_response_id: Last response the fork keeps, e.g.
-        ``"resp_abc"``, or ``None`` to copy the whole history.
+    :param before_item_id: First item the fork drops, e.g. ``"msg_abc"``,
+        or ``None`` to copy the whole history.
     :param command: Claude command being followed, e.g. ``"/rewind"``. A
         rewind shares the fork as the old session and labels it with the live
         bridge id before binding it.
@@ -4386,8 +4379,8 @@ async def _create_fork_replacement_session(
     runner_id = old.get("runner_id")
 
     fork_body: dict[str, object] = {}
-    if up_to_response_id is not None:
-        fork_body["up_to_response_id"] = up_to_response_id
+    if before_item_id is not None:
+        fork_body["before_item_id"] = before_item_id
     if command == "/rewind":
         fork_body["share_as_source"] = True
     fork_resp = await client.post(
@@ -4474,14 +4467,6 @@ class _TerminalRewindWatch:
     draft_wait_until: float | None = None
 
 
-@dataclass(frozen=True)
-class _TerminalRewindCut:
-    """Where the chat is cut to match a conversation rewound in the terminal."""
-
-    #: Last response the rewound chat keeps, or ``None`` when it keeps none.
-    up_to_response_id: str | None
-
-
 async def _maybe_rotate_session_on_terminal_rewind(
     *,
     client: httpx.AsyncClient,
@@ -4508,7 +4493,7 @@ async def _maybe_rotate_session_on_terminal_rewind(
         waits for a draft; updated in place.
     :param agent_name: Agent name stamped on the old session's notice.
     :returns: The rewound session id, or ``None`` when nothing was rewound
-        or the rotation failed (it is not retried for the same prompt id).
+        or the rotation failed. Only a failed chat read is retried.
     """
     prompt_id = await asyncio.to_thread(read_claude_status_prompt_id, bridge_dir)
     now = time.monotonic()
@@ -4527,26 +4512,30 @@ async def _maybe_rotate_session_on_terminal_rewind(
     draft = await asyncio.to_thread(read_composer_draft, bridge_dir)
     if not draft:
         return None
-    watch.draft_wait_until = None
     try:
-        cut = await _terminal_rewind_cut(client, session_id=session_id, draft=draft)
-        if cut is None:
-            return None
-        if cut.up_to_response_id is None:
-            new_session_id = await _create_clear_replacement_session(
-                client=client,
-                old_session_id=session_id,
-                bridge_dir=bridge_dir,
-                command="/rewind",
-            )
-        else:
-            new_session_id = await _create_fork_replacement_session(
-                client=client,
-                old_session_id=session_id,
-                bridge_dir=bridge_dir,
-                up_to_response_id=cut.up_to_response_id,
-                command="/rewind",
-            )
+        prompt_item_id = await _terminal_rewind_prompt_id(
+            client, session_id=session_id, draft=draft
+        )
+    except (httpx.HTTPError, RuntimeError):
+        # Reading the chat changes nothing, so a later poll in the wait retries it.
+        _logger.warning(
+            "Could not read the chat after a Claude terminal /rewind. session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return None
+    watch.draft_wait_until = None
+    if prompt_item_id is None:
+        return None
+    try:
+        new_session_id = await _create_fork_replacement_session(
+            client=client,
+            old_session_id=session_id,
+            bridge_dir=bridge_dir,
+            before_item_id=prompt_item_id,
+            command="/rewind",
+        )
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -4587,23 +4576,24 @@ def _recent_hooks_mention(bridge_dir: Path, text: str) -> bool:
         return False
 
 
-async def _terminal_rewind_cut(
+async def _terminal_rewind_prompt_id(
     client: httpx.AsyncClient,
     *,
     session_id: str,
     draft: str,
-) -> _TerminalRewindCut | None:
+) -> str | None:
     """
-    Find where to cut the chat so it ends before the rewound prompt.
+    Find the chat's copy of the prompt a terminal ``/rewind`` restored.
 
-    The rewound prompt is the newest user message whose text matches the
-    draft, searched over the last ``_REWIND_SEARCH_PAGES`` pages of messages.
+    It is the only user message whose text matches the draft in the last
+    ``_REWIND_SEARCH_PAGES`` pages of messages. The draft cannot tell repeated
+    prompts apart, so a second match finds none.
 
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session id, e.g. ``"conv_old"``.
     :param draft: Input-box text from :func:`read_composer_draft`.
-    :returns: The cut, or ``None`` when no message matches or no earlier
-        response can end the rewound chat.
+    :returns: The prompt's item id, e.g. ``"msg_abc"``, or ``None`` when no
+        message, or more than one, matches.
     :raises httpx.HTTPError: If Omnigent rejects an items read.
     :raises RuntimeError: If an items page is not a JSON object.
     """
@@ -4613,37 +4603,18 @@ async def _terminal_rewind_cut(
         "order": "desc",
         "limit": _REWIND_SEARCH_PAGE_SIZE,
     }
-    prompt: dict[str, object] | None = None
+    matches: list[dict[str, object]] = []
     for _ in range(_REWIND_SEARCH_PAGES):
         resp = await client.get(items_path, params=params)
         resp.raise_for_status()
         page = _parse_json_response(resp, context=f"session {session_id!r} messages")
-        prompt = next(
-            (item for item in _page_items(page) if _message_matches_draft(item, draft)), None
-        )
+        matches += [item for item in _page_items(page) if _message_matches_draft(item, draft)]
         last_id = page.get("last_id")
-        if prompt is not None or not page.get("has_more") or not isinstance(last_id, str):
+        if len(matches) > 1 or not page.get("has_more") or not isinstance(last_id, str):
             break
         params["after"] = last_id
-    if prompt is None or not isinstance(prompt.get("id"), str):
-        return None
-    resp = await client.get(
-        items_path,
-        params={"order": "desc", "limit": _REWIND_SEARCH_PAGE_SIZE, "after": prompt["id"]},
-    )
-    resp.raise_for_status()
-    earlier = _page_items(_parse_json_response(resp, context=f"session {session_id!r} items"))
-    if not earlier:
-        return _TerminalRewindCut(up_to_response_id=None)
-    for item in earlier:
-        response_id = item.get("response_id")
-        if (
-            isinstance(response_id, str)
-            and response_id
-            and response_id != prompt.get("response_id")
-        ):
-            return _TerminalRewindCut(up_to_response_id=response_id)
-    return None
+    prompt_item_id = matches[0].get("id") if len(matches) == 1 else None
+    return prompt_item_id if isinstance(prompt_item_id, str) and prompt_item_id else None
 
 
 def _page_items(page: dict[str, object]) -> list[dict[str, object]]:

@@ -23,6 +23,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_active_session_id,
     record_hook_event,
     write_active_session_id,
+    write_tmux_target,
 )
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
@@ -943,21 +944,22 @@ _TERMINAL_REWIND_HISTORY = [
 ]
 
 
-def _list_terminal_rewind_history(params: httpx.QueryParams) -> dict[str, Any]:
+def _list_terminal_rewind_history(
+    params: httpx.QueryParams, history: Sequence[dict[str, Any]]
+) -> dict[str, Any]:
     """
-    Page ``_TERMINAL_REWIND_HISTORY`` newest first, as the server does.
+    Page *history* newest first, as the server does.
 
     :param params: Items query, e.g. ``order=desc&limit=2&after=msg_5``.
+    :param history: Messages oldest first, e.g. ``_TERMINAL_REWIND_HISTORY``.
     :returns: The list page.
     """
     assert params["order"] == "desc"
-    items = list(reversed(_TERMINAL_REWIND_HISTORY))
+    items = list(reversed(history))
     item_ids = [item["id"] for item in items]
-    # Cursors follow the sort order: ``after`` is older here, ``before`` newer.
+    # The ``after`` cursor follows the sort order, so it pages to older items here.
     if "after" in params:
         items = items[item_ids.index(params["after"]) + 1 :]
-    if "before" in params:
-        items = items[: item_ids.index(params["before"])]
     limit = int(params["limit"])
     page = items[:limit]
     return {
@@ -965,6 +967,20 @@ def _list_terminal_rewind_history(params: httpx.QueryParams) -> dict[str, Any]:
         "has_more": len(items) > limit,
         "last_id": page[-1]["id"] if page else None,
     }
+
+
+def _pane_showing(draft: str | None) -> str:
+    """
+    Render Claude Code's pane with *draft* in its input box.
+
+    :param draft: Input-box text, e.g. ``"Second prompt"``, or ``None`` for
+        a pane showing a dialog instead of the input box.
+    :returns: The captured pane text.
+    """
+    if draft is None:
+        return "  Search prompts: "
+    rule = "─" * 42
+    return "\n".join([rule, f"❯ {draft}", rule, "  ? for shortcuts"])
 
 
 async def _observe_terminal_prompt_change(
@@ -977,24 +993,38 @@ async def _observe_terminal_prompt_change(
     later_drafts: Sequence[str | None] = (),
     submitted_later: bool = False,
     watch: forwarder._TerminalRewindWatch | None = None,
+    history: Sequence[dict[str, Any]] = _TERMINAL_REWIND_HISTORY,
+    failed_history_reads: int = 0,
+    fork_status: int = 201,
 ) -> tuple[str | None, list[tuple[str, str, dict[str, Any] | None]], Path]:
     """
     Let the forwarder see one statusLine prompt id, then *next_prompt_id*.
 
     :param tmp_path: Pytest temporary directory.
     :param monkeypatch: Pytest monkeypatch fixture.
-    :param draft: Input-box text the pane shows after the change.
+    :param draft: Input-box text the pane shows after the change, or ``None``
+        for no input box.
     :param next_prompt_id: Prompt id of the second statusLine render.
     :param submitted: Whether a hook reports that prompt id, as a sent prompt does.
     :param later_drafts: Input-box text of each later poll without a statusLine
         change, made until one rotates.
     :param submitted_later: Whether a hook reports the prompt id before those polls.
     :param watch: Watch to observe with, so the caller can inspect it.
+    :param history: Chat messages oldest first.
+    :param failed_history_reads: How many items reads fail with a 503 first.
+    :param fork_status: Status of the fork request, e.g. ``422`` from an
+        older server.
     :returns: The rotation result, the requests made, and the bridge dir.
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     bridge_dir = prepare_bridge_dir("conv_old", bridge_id="bridge_shared", workspace=tmp_path)
+    write_tmux_target(bridge_dir, socket_path=tmp_path / "tmux.sock", tmux_target="main")
+    pane = {"text": _pane_showing(draft)}
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._capture_pane", lambda *_args: pane["text"]
+    )
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    history_reads = itertools.count()
 
     def handler(request: httpx.Request) -> httpx.Response:
         """
@@ -1007,7 +1037,10 @@ async def _observe_terminal_prompt_change(
         if request.method == "GET":
             calls.append(("GET", path, dict(request.url.params)))
             if path == "/v1/sessions/conv_old/items":
-                return httpx.Response(200, json=_list_terminal_rewind_history(request.url.params))
+                if next(history_reads) < failed_history_reads:
+                    return httpx.Response(503, json={})
+                page = _list_terminal_rewind_history(request.url.params, history)
+                return httpx.Response(200, json=page)
             assert path == "/v1/sessions/conv_old"
             return httpx.Response(
                 200,
@@ -1016,12 +1049,9 @@ async def _observe_terminal_prompt_change(
         body = json.loads(request.content.decode("utf-8")) if request.content else None
         calls.append((request.method, path, body))
         if path == "/v1/sessions/conv_old/fork":
-            return httpx.Response(201, json={"id": "conv_fork"})
-        if path == "/v1/sessions":
-            return httpx.Response(201, json={"id": "conv_new"})
+            return httpx.Response(fork_status, json={"id": "conv_fork"})
         return httpx.Response(200, json={})
 
-    monkeypatch.setattr(forwarder, "read_composer_draft", lambda _bridge_dir: draft)
     if watch is None:
         watch = forwarder._TerminalRewindWatch()
     transport = httpx.MockTransport(handler)
@@ -1056,9 +1086,7 @@ async def _observe_terminal_prompt_change(
         for later_draft in later_drafts:
             if rotated_to is not None:
                 break
-            monkeypatch.setattr(
-                forwarder, "read_composer_draft", lambda _bridge_dir, text=later_draft: text
-            )
+            pane["text"] = _pane_showing(later_draft)
             rotated_to = await forwarder._maybe_rotate_session_on_terminal_rewind(
                 client=client,
                 session_id="conv_old",
@@ -1087,15 +1115,15 @@ async def test_terminal_rewind_moves_the_chat_to_a_fork_before_the_restored_prom
 
     Claude Code reports a new prompt id that no hook mentions and puts the
     restored prompt back in the input box. The forwarder finds that prompt
-    in the chat, paging back through it, and forks the chat up to the
-    response before it. The fork is named after the live bridge before the
+    in the chat, paging back to its start to rule out a repeat, and forks the
+    chat just before it with the chat's sharing. The fork is named after the live bridge before the
     runner binds it, so the runner waits for the terminal transfer. The old
     chat moves to its own bridge dir, as after ``/clear``.
     """
     monkeypatch.setattr(forwarder, "_REWIND_SEARCH_PAGE_SIZE", 2)
 
     rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
-        tmp_path, monkeypatch, draft="Secondprompt"
+        tmp_path, monkeypatch, draft="Second prompt"
     )
 
     assert rotated_to == "conv_fork"
@@ -1104,12 +1132,12 @@ async def test_terminal_rewind_moves_the_chat_to_a_fork_before_the_restored_prom
     assert calls[:9] == [
         ("GET", items_path, {"type": "message", "order": "desc", "limit": "2"}),
         ("GET", items_path, {"type": "message", "order": "desc", "limit": "2", "after": "msg_5"}),
-        ("GET", items_path, {"order": "desc", "limit": "2", "after": "msg_3"}),
+        ("GET", items_path, {"type": "message", "order": "desc", "limit": "2", "after": "msg_3"}),
         ("GET", "/v1/sessions/conv_old", {}),
         (
             "POST",
             "/v1/sessions/conv_old/fork",
-            {"up_to_response_id": "resp_2", "share_as_source": True},
+            {"before_item_id": "msg_3", "share_as_source": True},
         ),
         ("PATCH", "/v1/sessions/conv_fork", {"labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"}}),
         ("PATCH", "/v1/sessions/conv_fork", {"runner_id": "runner_one"}),
@@ -1134,34 +1162,35 @@ async def test_terminal_rewind_moves_the_chat_to_a_fork_before_the_restored_prom
 
 
 @pytest.mark.asyncio
-async def test_terminal_rewind_to_the_first_prompt_moves_the_chat_to_an_empty_session(
+async def test_terminal_rewind_to_the_first_prompt_forks_an_empty_chat_with_its_sharing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Restoring the first prompt leaves nothing to fork, so the chat starts empty."""
+    """Restoring the first prompt forks before it too, so the empty chat keeps the sharing."""
     rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
-        tmp_path, monkeypatch, draft="Firstprompt"
+        tmp_path, monkeypatch, draft="First prompt"
     )
 
-    assert rotated_to == "conv_new"
-    assert read_active_session_id(bridge_dir) == "conv_new"
+    assert rotated_to == "conv_fork"
+    assert read_active_session_id(bridge_dir) == "conv_fork"
     writes = [(method, path, body) for method, path, body in calls if method != "GET"]
-    assert writes[:4] == [
+    assert writes[:5] == [
         (
             "POST",
-            "/v1/sessions",
-            {"agent_id": "ag_claude", "labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"}},
+            "/v1/sessions/conv_old/fork",
+            {"before_item_id": "msg_1", "share_as_source": True},
         ),
-        ("PATCH", "/v1/sessions/conv_new", {"runner_id": "runner_one"}),
+        ("PATCH", "/v1/sessions/conv_fork", {"labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"}}),
+        ("PATCH", "/v1/sessions/conv_fork", {"runner_id": "runner_one"}),
         (
             "POST",
             "/v1/sessions/conv_old/resources/terminals/terminal_claude_main/transfer",
-            {"target_session_id": "conv_new"},
+            {"target_session_id": "conv_fork"},
         ),
         ("PATCH", "/v1/sessions/conv_old", _OLD_SESSION_RELEASE),
     ]
-    assert writes[5][2]["data"]["item_data"]["content"][0]["text"] == (
-        _TERMINAL_REWIND_NOTICE.format(session_id="conv_new")
+    assert writes[6][2]["data"]["item_data"]["content"][0]["text"] == (
+        _TERMINAL_REWIND_NOTICE.format(session_id="conv_fork")
     )
 
 
@@ -1174,7 +1203,7 @@ async def test_terminal_rewind_waits_for_the_input_box_to_refill(
     watch = forwarder._TerminalRewindWatch()
 
     rotated_to, _calls, bridge_dir = await _observe_terminal_prompt_change(
-        tmp_path, monkeypatch, draft="", later_drafts=[None, "Secondprompt"], watch=watch
+        tmp_path, monkeypatch, draft="", later_drafts=[None, "Second prompt"], watch=watch
     )
 
     assert rotated_to == "conv_fork"
@@ -1202,7 +1231,7 @@ async def test_terminal_prompt_change_settles_before_a_later_draft(
         tmp_path,
         monkeypatch,
         draft="",
-        later_drafts=["Secondprompt"],
+        later_drafts=["Second prompt"],
         submitted_later=submitted_later,
         watch=watch,
     )
@@ -1217,13 +1246,12 @@ async def test_terminal_prompt_change_settles_before_a_later_draft(
 @pytest.mark.parametrize(
     ("draft", "next_prompt_id", "submitted"),
     [
-        ("Secondprompt", "prompt-rewound", True),
+        ("Second prompt", "prompt-rewound", True),
         ("", "prompt-rewound", False),
-        (None, "prompt-rewound", False),
-        ("Anewprompt", "prompt-rewound", False),
-        ("Secondprompt", "prompt-before", False),
+        ("A new prompt", "prompt-rewound", False),
+        ("Second prompt", "prompt-before", False),
     ],
-    ids=["sent-prompt", "empty-input", "no-input-box", "unknown-draft", "same-prompt-id"],
+    ids=["sent-prompt", "empty-input", "unknown-draft", "same-prompt-id"],
 )
 async def test_terminal_prompt_change_without_a_restore_keeps_the_chat(
     tmp_path: Path,
@@ -1240,6 +1268,72 @@ async def test_terminal_prompt_change_without_a_restore_keeps_the_chat(
     assert rotated_to is None
     assert read_active_session_id(bridge_dir) == "conv_old"
     assert all(method == "GET" for method, _, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_terminal_rewind_to_a_repeated_prompt_keeps_the_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The input box cannot tell which of two identical prompts was restored, so nothing forks."""
+    history = [
+        *_TERMINAL_REWIND_HISTORY,
+        _history_message(7, "user", "Second prompt"),
+        _history_message(8, "assistant", "Second answer again"),
+    ]
+
+    rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path, monkeypatch, draft="Second prompt", history=history
+    )
+
+    assert rotated_to is None
+    assert read_active_session_id(bridge_dir) == "conv_old"
+    assert all(method == "GET" for method, _, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_terminal_rewind_retries_a_failed_chat_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed history read leaves the restore pending, so the next poll still forks once."""
+    rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path,
+        monkeypatch,
+        draft="Second prompt",
+        later_drafts=["Second prompt"],
+        failed_history_reads=1,
+    )
+
+    assert rotated_to == "conv_fork"
+    assert read_active_session_id(bridge_dir) == "conv_fork"
+    fork_requests = [body for method, path, body in calls if path.endswith("/fork")]
+    assert fork_requests == [{"before_item_id": "msg_3", "share_as_source": True}]
+
+
+@pytest.mark.asyncio
+async def test_terminal_rewind_on_an_older_server_keeps_the_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older server refuses the fork's new fields; the chat keeps its history for good."""
+    watch = forwarder._TerminalRewindWatch()
+
+    rotated_to, calls, bridge_dir = await _observe_terminal_prompt_change(
+        tmp_path,
+        monkeypatch,
+        draft="Second prompt",
+        later_drafts=["Second prompt"],
+        fork_status=422,
+        watch=watch,
+    )
+
+    assert rotated_to is None
+    assert read_active_session_id(bridge_dir) == "conv_old"
+    assert [(method, path) for method, path, _ in calls if method != "GET"] == [
+        ("POST", "/v1/sessions/conv_old/fork")
+    ]
+    assert watch.draft_wait_until is None
 
 
 @pytest.mark.asyncio

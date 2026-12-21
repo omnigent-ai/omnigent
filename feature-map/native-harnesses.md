@@ -239,6 +239,9 @@ implements them separately, so a fix for one harness does not reach the others.
   session's pane is neither rewound nor stopped: it keeps the full
   conversation, a message sent there resumes it, and otherwise it closes on
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
+  Restoring a conversation with `/rewind` in the terminal instead moves that
+  terminal to a fork cut before the restored prompt, shared as the old chat,
+  which then links there. A prompt that appears twice in the chat is not followed.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
