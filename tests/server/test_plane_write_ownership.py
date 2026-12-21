@@ -1,0 +1,481 @@
+"""Inventory session callers of project writes without executing requests or workers."""
+
+import ast
+import json
+import re
+from collections import defaultdict, deque
+from contextlib import ExitStack
+from functools import cache
+from itertools import product
+from pathlib import Path
+
+from omnigent.planes.routes import PROJECT_SERVED_NOW, record_route_planes, route_identity
+from tests.server.test_route_planes import _build_route_app
+
+ROOT = Path(__file__).resolve().parents[2]
+POLICY_PATH = Path(__file__).with_name("plane_write_policy.json")
+ALLOWLIST_PATH = Path(__file__).with_name("plane_write_allowlist.txt")
+DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+SQL_WRITES = {"insert", "update", "delete", "add", "add_all", "bulk_save_objects"}
+SQL_TABLE = r"(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+[\"`\[]?(\w+)"
+
+
+def _words(value):
+    """Read wrapped method-name groups."""
+    return (value if isinstance(value, str) else " ".join(value)).split()
+
+
+def _annotation(node):
+    """Parse quoted type annotations."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return ast.parse(node.value, mode="eval").body
+    return node
+
+
+def _body(node, *, session=False):
+    """Walk a lexical body, selecting session startup branches."""
+    children = ast.iter_child_nodes(node)
+    if session and isinstance(node, ast.If):
+        branches = {"plane == 'project'": node.orelse, "plane != 'project'": node.body}
+        children = iter(branches.get(ast.unparse(node.test), children))
+    for child in children:
+        yield child
+        if not isinstance(child, DEFINITIONS):
+            yield from _body(child, session=session)
+
+
+class WriteInventory:
+    def __init__(self, policy):
+        self.policy = policy
+        policy["receivers"] = {
+            name: _words(targets)
+            for names, targets in policy["receivers"].items()
+            for name in names.split()
+        }
+        policy["owners"] = {
+            table: owner for owner, tables in policy["owners"].items() for table in tables.split()
+        }
+        policy["type_preserving_calls"] = _words(policy["type_preserving_calls"])
+        self.nodes, self.parents, self.files = {}, {}, {}
+        self.bindings = defaultdict(lambda: defaultdict(list))
+        self.classes, self.resolving, self.tables = set(), set(), {}
+        self.synthetic = {}
+        self.writers = dict(policy["functions"])
+        for store, spec in policy["stores"].items():
+            for tables, names in spec["methods"].items():
+                for method in _words(names):
+                    self.writers[store + "." + method] = (
+                        None
+                        if tables == "?"
+                        else (spec["tables"] if tables == "*" else tables).split()
+                    )
+        for name in ("canonical", "resolve", "calls", "direct_writes", "scopes", "store_tables"):
+            setattr(self, name, cache(getattr(self, name)))
+        for store in policy["stores"]:
+            self.load(store.split(":")[0])
+
+    def load(self, module):
+        """Index a local module on demand."""
+        if module in self.nodes or not module.startswith("omnigent"):
+            return
+        path = ROOT.joinpath(*module.split("."))
+        path = (
+            path.with_suffix(".py") if path.with_suffix(".py").is_file() else path / "__init__.py"
+        )
+        if path.is_file():
+            self._index(ast.parse(path.read_text()), module, "", path)
+
+    def _index(self, node, module, qualname, path):
+        """Record definitions, imports, bindings and model tables."""
+        scope = module + (":" + qualname if qualname else "")
+        self.nodes[scope], self.files[scope] = node, path
+        for child in _body(node):
+            if isinstance(child, DEFINITIONS):
+                target = module + ":" + f"{qualname}.{child.name}".strip(".")
+                self.parents[target] = scope
+                self.bindings[scope][child.name].append(target)
+                if isinstance(child, ast.ClassDef):
+                    self.classes.add(target)
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    child.returns = _annotation(child.returns)
+                self._index(child, module, target.split(":")[1], path)
+                for value in self.bindings[target].get("__tablename__", []):
+                    self.tables[target] = ast.literal_eval(value)
+            elif isinstance(child, ast.ImportFrom) and child.module:
+                prefix = module.split(".")[: -child.level] if child.level else []
+                imported = ".".join([*prefix, child.module])
+                for alias in child.names:
+                    self.bindings[scope][alias.asname or alias.name].append(
+                        imported + "." + alias.name
+                    )
+            elif isinstance(child, ast.Import):
+                for alias in child.names:
+                    self.bindings[scope][alias.asname or alias.name.split(".")[0]].append(
+                        alias.name if alias.asname else alias.name.split(".")[0]
+                    )
+            elif isinstance(child, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                for target in child.targets if isinstance(child, ast.Assign) else [child.target]:
+                    pairs = [(target, child.value)]
+                    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                        child.value, (ast.Tuple, ast.List)
+                    ):
+                        pairs = zip(target.elts, child.value.elts, strict=False)
+                    for assigned, value in pairs:
+                        self.bindings[scope][ast.unparse(assigned)].append(value)
+            elif isinstance(child, (ast.For, ast.AsyncFor, ast.comprehension)):
+                self.bindings[scope][ast.unparse(child.target)].append(child.iter)
+            elif isinstance(child, ast.arg) and child.annotation:
+                self.bindings[scope][child.arg].append(_annotation(child.annotation))
+
+    def canonical(self, name):
+        """Follow imports and reexports to a qualified definition."""
+        if name in self.nodes:
+            return name
+        parts = name.split(".")
+        for position in range(len(parts) - 1, 0, -1):
+            module = ".".join(parts[:position])
+            self.load(module)
+            candidate = module + ":" + ".".join(parts[position:])
+            if candidate in self.nodes:
+                return candidate
+            rest = parts[position:]
+            for imported in self.bindings[module].get(rest[0], []):
+                if isinstance(imported, str) and imported != name:
+                    resolved = self.canonical(imported)
+                    return resolved + ("." + ".".join(rest[1:]) if len(rest) > 1 else "")
+        return name
+
+    def ancestors(self, receiver, visited=frozenset()):
+        """Include inherited methods and constructor field bindings."""
+        self.load(receiver.split(":")[0])
+        result = {receiver}
+        if receiver in self.classes and receiver not in visited:
+            for base in self.nodes[receiver].bases:
+                base = base.value if isinstance(base, ast.Subscript) else base
+                if isinstance(base, ast.Name):
+                    for imported in self.bindings[self.parents[receiver]].get(base.id, []):
+                        if isinstance(imported, str):
+                            result |= self.ancestors(
+                                self.canonical(imported), visited | {receiver}
+                            )
+        return result
+
+    def values(self, expressions, scope):
+        """Resolve values within one lexical scope."""
+        return set().union(*(self.resolve(value, scope) for value in expressions))
+
+    def resolve(self, expression, scope):
+        """Cache symbol resolution while bounding recursive aliases."""
+        key = (scope, expression)
+        if key in self.resolving:
+            return frozenset()
+        self.resolving.add(key)
+        result = self._resolve(expression, scope)
+        self.resolving.remove(key)
+        return frozenset(result)
+
+    def _resolve(self, expression, scope):
+        """Infer local callable and receiver types."""
+        if expression is None:
+            return set()
+        if isinstance(expression, str):
+            return {self.canonical(expression)}
+        if isinstance(expression, ast.Name):
+            hint = self.policy["scope_types"].get(scope, {}).get(expression.id)
+            if hint:
+                return set(_words(hint))
+            if expression.id in {"self", "cls"}:
+                parent = scope
+                while parent in self.parents:
+                    parent = self.parents[parent]
+                    if parent in self.classes:
+                        return {parent}
+            current = scope
+            while current:
+                result = self.values(self.bindings[current].get(expression.id, []), current)
+                if result:
+                    result = {self.policy["implementations"].get(item, item) for item in result}
+                    return (
+                        result
+                        if result - {"typing.Any", "typing_extensions.Any"}
+                        else result | set(self.policy["receivers"].get(expression.id, []))
+                    )
+                current = self.parents.get(current)
+            return set(self.policy["receivers"].get(expression.id, []))
+        if isinstance(expression, ast.Attribute):
+            result, fields = set(), set()
+            for receiver in {
+                ancestor
+                for value in self.resolve(expression.value, scope)
+                for ancestor in self.ancestors(value)
+            }:
+                candidate = self.canonical(receiver + "." + expression.attr)
+                result.add(candidate)
+                if receiver in self.classes:
+                    for owner in (receiver, receiver + ".__init__"):
+                        for value in self.bindings[owner].get("self." + expression.attr, []):
+                            fields |= self.resolve(value, owner)
+                if candidate in self.nodes:
+                    definition = self.nodes[candidate]
+                    if any(
+                        ast.unparse(item) == "property"
+                        for item in getattr(definition, "decorator_list", [])
+                    ):
+                        result |= self.resolve(definition.returns, candidate)
+            if not fields - {"typing.Any", "typing_extensions.Any"}:
+                result |= set(self.policy["receivers"].get(expression.attr, []))
+            return result | fields
+        if isinstance(expression, ast.Call):
+            if ast.unparse(expression.func) == "getattr" and len(expression.args) >= 2:
+                if isinstance(expression.args[1], ast.Constant) and isinstance(
+                    expression.args[1].value, str
+                ):
+                    attribute = self.synthetic.setdefault(
+                        id(expression),
+                        ast.Attribute(expression.args[0], expression.args[1].value, ast.Load()),
+                    )
+                    return self.resolve(attribute, scope)
+                receivers = self.resolve(expression.args[0], scope)
+                return {site for site in self.nodes if site.rsplit(".", 1)[0] in receivers}
+            targets = self.resolve(expression.func, scope)
+            result = targets & self.classes
+            for target in targets - self.classes:
+                result |= self.resolve(getattr(self.nodes.get(target), "returns", None), target)
+                result |= set(_words(self.policy["returns"].get(target, [])))
+            if ast.unparse(expression.func).split(".")[-1] in self.policy["type_preserving_calls"]:
+                result |= self.values(expression.args, scope)
+                if isinstance(expression.func, ast.Attribute):
+                    result |= self.resolve(expression.func.value, scope)
+            return result
+        if isinstance(expression, ast.Constant):
+            return set()
+        return self.values(ast.iter_child_nodes(expression), scope)
+
+    def calls(self, scope):
+        """Follow calls, passed callbacks and registered tool dispatchers."""
+        edges, unresolved = set(self.policy["callbacks"].get(scope, [])), set()
+        for node in _body(self.nodes[scope], session=True):
+            if not isinstance(node, ast.Call):
+                continue
+            targets = self.resolve(node.func, scope)
+            edges |= {
+                target + ".__init__"
+                for target in targets & self.classes
+                if target + ".__init__" in self.nodes
+            }
+            for argument in [*node.args, *(item.value for item in node.keywords)]:
+                targets |= self.resolve(argument, scope) - self.classes
+            edges |= targets & self.nodes.keys() - self.classes
+            if isinstance(node.func, ast.Attribute):
+                receiver = ast.unparse(node.func.value)
+                if (
+                    isinstance(node.func.value, (ast.Name, ast.Attribute))
+                    and (receiver.endswith("_store") or receiver == "store")
+                    and not any(target in self.nodes for target in self.resolve(node.func, scope))
+                ):
+                    unresolved.add(
+                        f"{scope} {self.files[scope].relative_to(ROOT)}:{node.lineno}: "
+                        f"{ast.unparse(node.func)}"
+                    )
+        for module, registry in self.policy["dispatchers"].get(scope, []):
+            self.load(module)
+            for binding, values in self.bindings[module].items():
+                if binding == registry or binding.startswith(registry + "["):
+                    for value in values:
+                        for reference in ast.walk(value):
+                            if isinstance(reference, (ast.Name, ast.Attribute)):
+                                edges |= (
+                                    self.resolve(reference, module)
+                                    & self.nodes.keys() - self.classes
+                                )
+        return edges, unresolved
+
+    def direct_writes(self, scope):
+        """Find SQL mutations and ORM row assignments outside mapped boundaries."""
+        tables, unresolved = set(), set()
+        for node in _body(self.nodes[scope], session=True):
+            expressions = []
+            if isinstance(node, ast.Call):
+                sql = {
+                    name
+                    for name in self.resolve(node.func, scope)
+                    if name.startswith("sqlalchemy.")
+                }
+                operation = ast.unparse(node.func).rsplit(".", 1)
+                if operation[-1] in SQL_WRITES and (
+                    sql or operation[0] in {"session", "db_session"}
+                ):
+                    expressions = node.args[:1]
+                if any(name.endswith(".text") for name in sql):
+                    for argument in node.args:
+                        if isinstance(argument, ast.Constant):
+                            tables.update(re.findall(SQL_TABLE, str(argument.value)))
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                expressions = [node.value]
+            if expressions:
+                models = self.values(expressions, scope) & self.tables.keys()
+                tables.update(self.tables[model] for model in models)
+                if not models and isinstance(node, ast.Call):
+                    unresolved.add(
+                        f"{scope}:{node.lineno}: unresolved SQL write {ast.unparse(node)}"
+                    )
+        return tables, unresolved
+
+    def scopes(self, scope):
+        """Carry reserved IDs and project assignments along each call chain."""
+        tables = {
+            table
+            for table, prefixes in self.policy["project_scopes"].items()
+            if scope.startswith(tuple(prefixes))
+        }
+        if scope not in self.nodes or scope in self.writers:
+            return tables
+        for node in _body(self.nodes[scope], session=True):
+            if not isinstance(node, ast.Call):
+                continue
+            project_argument = any(
+                item.arg == "project_id" and ast.unparse(item.value) != "None"
+                for item in node.keywords
+            )
+            for target in self.resolve(node.func, scope):
+                tables.update(_words(self.policy["scope_functions"].get(target, [])))
+                if project_argument:
+                    effects = self.writers.get(target) or [self.tables.get(target)]
+                    tables.update(
+                        table for table in effects if self.policy["owners"].get(table) == "scoped"
+                    )
+        return tables
+
+    def store_tables(self, store):
+        """Derive store risk from its model writes and the ownership list."""
+        if store in self.policy["stores"]:
+            return set(self.policy["stores"][store]["tables"].split())
+        if store not in self.classes or not store.endswith("Store"):
+            return None
+        module = store.split(":")[0] + ":"
+        return set().union(
+            *(self.direct_writes(name)[0] for name in tuple(self.nodes) if name.startswith(module))
+        )
+
+    def owner(self, table, chain, project_scope=()):
+        """Prefer fixed session namespaces; otherwise classify project scope."""
+        owner = self.policy["owners"].get(table, "session")
+        if owner != "scoped":
+            return owner
+        session = tuple(self.policy["session_scopes"][table])
+        if chain[-1].startswith(session):
+            return "session"
+        if table in project_scope or any(
+            name.startswith(tuple(self.policy["project_scopes"][table])) for name in chain
+        ):
+            return "project"
+        return "session" if any(name.startswith(session) for name in chain) else "unresolved"
+
+    def describe(self, entry, chain, table, owner="project"):
+        """Locate a project write for an actionable failure."""
+        site = chain[-1]
+        location = (
+            f"{self.files[site].relative_to(ROOT)}:{self.nodes[site].lineno}"
+            if site in self.nodes
+            else "removed writer"
+        )
+        return f"{entry}\n  {' -> '.join(chain)}\n  {location}: table={table} owner={owner}"
+
+    def inventory(self, entries):
+        """Ratchet qualified writes for each session caller."""
+        found, diagnostics, unresolved = set(), {}, set()
+        for entry, endpoint in sorted(entries):
+            queue, visited = deque([(endpoint, (endpoint,))]), set()
+            while queue:
+                scope, chain = queue.popleft()
+                self.load(scope.split(":")[0])
+                project_scope = frozenset().union(*(self.scopes(name) for name in chain))
+                if (scope, project_scope) in visited or scope.startswith(
+                    "omnigent.planes.http_client:"
+                ):
+                    continue
+                visited.add((scope, project_scope))
+                if scope not in self.nodes:
+                    unresolved.add(f"{entry}: unresolved entry {scope}")
+                    continue
+                mapped = scope in self.writers and self.writers[scope] is not None
+                if mapped:
+                    tables = self.writers[scope]
+                else:
+                    store = self.parents.get(scope, "")
+                    footprint = self.store_tables(store)
+                    if footprint is not None and scope not in self.writers:
+                        if any(self.owner(table, (store,)) != "session" for table in footprint):
+                            unresolved.add(
+                                f"{entry}: unmapped project-capable store method {scope}; "
+                                + f"edit {POLICY_PATH.relative_to(ROOT)}"
+                            )
+                        continue
+                    tables, unknown = self.direct_writes(scope)
+                    unresolved |= {f"{entry}: {item}" for item in unknown}
+                for table in tables:
+                    owner = self.owner(table, chain, project_scope)
+                    if owner == "unresolved":
+                        unresolved.add(self.describe(entry, chain, table, owner=owner))
+                    if owner == "project":
+                        triple = (entry, scope, table)
+                        found.add(triple)
+                        diagnostics[triple] = self.describe(entry, chain, table)
+                if mapped:
+                    for target in self.policy["callbacks"].get(scope, []):
+                        queue.append((target, (*chain, target)))
+                    continue
+                edges, unknown = self.calls(scope)
+                unresolved |= {f"{entry}: {item}" for item in unknown}
+                for target in sorted(edges):
+                    queue.append((target, (*chain, target)))
+        return found, diagnostics, unresolved
+
+
+def test_session_project_write_ownership(db_uri, tmp_path, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_DEVICE_GRANT_ENABLED", "1")
+    monkeypatch.setenv("OMNIGENT_DEVICE_CLIENT_SECRET", "route-inventory")
+    policy = json.loads(POLICY_PATH.read_text())
+    entries = set()
+    with ExitStack() as cleanup:
+        for source, plane in product(("accounts", "oidc"), ("session", "project")):
+            app = _build_route_app(db_uri, tmp_path / source / plane, source, plane=plane)
+            cleanup.callback(app.state.factory.close)
+            for route in record_route_planes(app.routes):
+                identity = route_identity(route.route)
+                if identity.endswith(".project_plane_only") or not identity.startswith(
+                    "omnigent."
+                ):
+                    continue
+                if plane == "project":
+                    assert identity in PROJECT_SERVED_NOW or route.path == "/health"
+                elif identity not in PROJECT_SERVED_NOW:
+                    entries.update(
+                        (f"{method} {route.path} [{identity}]", identity)
+                        for method in route.methods
+                    )
+        entries.update(
+            (f"worker/hook [{identity}]", identity) for identity in policy["session_workers"]
+        )
+        inventory = WriteInventory(policy)
+        inventory.load("omnigent.server.app")
+        startup, _ = inventory.calls("omnigent.server.app:create_app._lifespan")
+        entries.update((f"worker/hook [{identity}]", identity) for identity in startup)
+        actual, diagnostics, unresolved = inventory.inventory(entries)
+        allowed = {
+            tuple(line.split(" | "))
+            for line in ALLOWLIST_PATH.read_text().splitlines()
+            if line and not line.startswith("#")
+        }
+        assert not unresolved, "Unresolved writes/calls:\n" + "\n".join(sorted(unresolved))
+        assert actual == allowed, "\n".join(
+            [
+                "New session-plane project writes:",
+                *(diagnostics[item] for item in sorted(actual - allowed)),
+                "Stale allowlist entries (remove them):",
+                *(
+                    inventory.describe(entry, (site,), table)
+                    for entry, site, table in sorted(allowed - actual)
+                ),
+            ]
+        )
