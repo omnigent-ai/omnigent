@@ -111,7 +111,7 @@ from omnigent.stores.permission_store import PermissionStore
 _logger = logging.getLogger(__name__)
 
 _HARNESS_LOGIN_TERMINAL_GRACE_S = 5 * 60
-_LAUNCH_READY_WAIT_S = 30.0
+_LAUNCH_READY_BUDGET_S = 40.0
 _LAUNCH_READY_EXIT_CHECK_S = 0.5
 _LAUNCH_READY_INIT_TIMEOUT_S = 10.0
 
@@ -1767,18 +1767,23 @@ def create_hosts_router(
         }
         if body.wait_ready:
             launched["ready"] = await _initialize_launched_session(
-                request, body.session_id, runner_id
+                request,
+                body.session_id,
+                runner_id,
+                deadline=launch_sent_at + _LAUNCH_READY_BUDGET_S,
             )
         return launched
 
     async def _initialize_launched_session(
-        request: Request, session_id: str, runner_id: str
+        request: Request, session_id: str, runner_id: str, *, deadline: float
     ) -> bool:
         """Wait for a launched runner to connect, then initialize its session.
 
         :param request: The launch request, for the app's runner state.
         :param session_id: Session the runner was launched for.
         :param runner_id: The launched runner, e.g. ``"runner_token_abc"``.
+        :param deadline: Monotonic time after which the runner is no longer
+            waited for, so the launch answers well within the caller's timeout.
         :returns: ``True`` once the runner holds the session; ``False`` when it
             did not connect in time, exited, or was rebound, so the caller
             falls back to its own wait and bind.
@@ -1790,7 +1795,6 @@ def create_hosts_router(
         initializer = getattr(request.app.state, "runner_session_initializer", None)
         if tunnels is None or initializer is None:
             return False
-        deadline = time.monotonic() + _LAUNCH_READY_WAIT_S
         while tunnels.get(runner_id) is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or (
@@ -1803,20 +1807,25 @@ def create_hosts_router(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None or conv.runner_id != runner_id or conv.agent_id is None:
             return False
-        runner_client = await _get_runner_client(
-            session_id, getattr(request.app.state, "runner_router", None), conversation=conv
-        )
-        if runner_client is None:
-            return False
         try:
-            response = await initializer.initialize(
-                conv,
-                runner_client,
-                timeout=_LAUNCH_READY_INIT_TIMEOUT_S,
-                suppress_recovery_turn=True,
-                trigger="host_launch",
+            runner_client = await _get_runner_client(
+                session_id, getattr(request.app.state, "runner_router", None), conversation=conv
             )
-        except (httpx.HTTPError, ConnectionError, OmnigentError, ValueError):
+            if runner_client is None:
+                return False
+            response = await asyncio.wait_for(
+                asyncio.shield(
+                    initializer.initialize(
+                        conv,
+                        runner_client,
+                        timeout=_LAUNCH_READY_INIT_TIMEOUT_S,
+                        suppress_recovery_turn=True,
+                        trigger="host_launch",
+                    )
+                ),
+                _LAUNCH_READY_INIT_TIMEOUT_S,
+            )
+        except (httpx.HTTPError, ConnectionError, OmnigentError, TimeoutError, ValueError):
             _logger.warning("Launch-time session init failed for %s", session_id, exc_info=True)
             return False
         return 200 <= response.status_code < 300 and runner_inference_verified(conv, response)
