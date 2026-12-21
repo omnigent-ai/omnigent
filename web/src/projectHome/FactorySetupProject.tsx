@@ -70,13 +70,17 @@ function useSetupRun(projectId: string): SetupRun {
  * Queues `/setup-project <brief>` for *projectId*, as if its owner had clicked "Set up my
  * project" and typed *brief* after the command. The project page's sender sends it to
  * *leadSessionId* once the page mounts for a viewer who can run setup. With no session, the
- * brief waits for the owner's next setup click. A blank brief sends the bare command.
+ * brief waits for the owner's next setup click. A blank brief sends the bare command. Once
+ * this page session has sent the project's setup, there's no click left to stand in for, so
+ * this does nothing.
  */
 export function queueProjectSetup(
   projectId: string,
   { leadSessionId, brief }: { leadSessionId: string | null; brief: string },
 ): void {
-  useSetupRuns.getState().update(projectId, {
+  const store = useSetupRuns.getState();
+  if (store.runs[projectId]?.sent) return;
+  store.update(projectId, {
     brief: brief.trim(),
     ...(leadSessionId === null ? {} : { target: leadSessionId }),
   });

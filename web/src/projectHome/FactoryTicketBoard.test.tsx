@@ -4984,11 +4984,17 @@ describe("Set up my project", () => {
         },
       ),
     );
-    // Opening the project again sends nothing more and offers no second run.
+    // Opening the project again sends nothing more and offers no second run, even with a
+    // second brief queued.
     cleanup();
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "Another brief." });
     renderHome(true);
     await screen.findByRole("button", { name: "Lead chat" });
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    // A second send would go out once the Lead's session and skills load, as the first did.
+    await expect(
+      waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(2)),
+    ).rejects.toThrow();
     expect(sendSlashCommand).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
   });
