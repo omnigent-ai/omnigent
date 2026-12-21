@@ -795,6 +795,34 @@ async def test_sdk_notification_keeps_the_opening_sender(turn_session, kind: str
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn_session", ["claude-native"], indirect=True)
+async def test_legacy_native_status_keeps_the_snapshot_response(turn_session) -> None:
+    case = turn_session
+    session_id = case.conversation.id
+    await _deliver_runner_events(
+        case.store,
+        session_id,
+        [
+            {"type": "response.in_progress", "response": {"id": "previous_delivery"}},
+            {"type": "session.status", "status": "running"},
+        ],
+    )
+    await case.forward(SessionEventInput(**_message("Continue the native turn")), BOB)
+    await _deliver_runner_events(
+        case.store,
+        session_id,
+        [
+            {"type": "response.created", "response": {"id": "legacy_delivery"}},
+            {"type": "response.in_progress", "response": {"id": "legacy_delivery"}},
+            {"type": "session.status", "status": "running"},
+        ],
+    )
+    snapshot = await case.client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["active_response_id"] == "legacy_delivery"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("turn_session", ["claude-native", "codex-native"], indirect=True)
 async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_path: Path) -> None:
     case = turn_session
@@ -812,8 +840,23 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
 
         def stream(self, *args, **kwargs):
             if self.reject:
-                raise httpx.ConnectError("Harness delivery unavailable")
-            if not self.posted_bodies:
+                self._sse_frames[:] = [
+                    self._sse_frames[0],
+                    _sse(
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "id": "delivery_rejected",
+                                "status": "failed",
+                                "error": {
+                                    "message": "Terminal dialog blocks input",
+                                    "undelivered": True,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            elif len(self.posted_bodies) == 1:
                 runner_app.state.session_resource_registry._session_status_publisher(
                     session_id, "running"
                 )
@@ -979,7 +1022,7 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                 await send("Open the native turn", BOB, "first")
                 await status("running", "first")
                 await mirror("Open the native turn", "first")
-                await send("Mid-turn editor input", BOB, "first")
+                await send("Mid-turn editor input", ALICE, "first")
                 saved_ids = list(_session_forwarded_input_ids.get(session_id, ()))
                 await mirror("Mid-turn editor input", "first")
                 # A mirror without an opener header must not evict saved-input proof.
@@ -1003,7 +1046,7 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                 failed, events = await _call(
                     client, agent, "ticket_events", ticket_id=ticket["id"]
                 )
-                assert not failed and events["data"][-1]["user_id"] == BOB, events
+                assert not failed and events["data"][-1]["user_id"] == ALICE, events
                 assert _session_active_response_cache[session_id] != previous_response
                 await status("idle", "unsubmitted", pane=True)
                 await send("Peer agent message", ALICE, "second", person=False)

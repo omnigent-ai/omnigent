@@ -8712,6 +8712,10 @@ def create_runner_app(
                                         if isinstance(_err, dict)
                                         else {"message": "harness turn failed"}
                                     )
+                                    if _stream_failed_error.get("undelivered") is True:
+                                        native_turn_openers.discard_submission(
+                                            conv_id, _native_submission
+                                        )
                                     if (
                                         _terminal_response_type == "response.failed"
                                         and _owns_live_turn()

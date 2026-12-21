@@ -10818,10 +10818,8 @@ async def _dispatch_session_event_to_runner_impl(
                 and factory.may_be_enabled()
                 and await asyncio.to_thread(factory.session_events_open, conv.project_id)
             ):
-                # Only Factory native dispatch opts into status-owned response tracking.
-                _session_native_response_opener_cache.setdefault(
-                    session_id, (_session_active_response_cache.get(session_id, ""), None)
-                )
+                # Pane statuses must establish native identity before replacing lifecycle tracking.
+                _session_native_response_opener_cache.setdefault(session_id, ("", None))
                 await _record_turn_actor(
                     conversation_store,
                     conv,
@@ -12264,7 +12262,8 @@ async def _relay_runner_stream_once(
                                 turn_last_item_id = None
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
-                            if session_id not in _session_native_response_opener_cache:
+                            native_opener = _session_native_response_opener_cache.get(session_id)
+                            if native_opener is None or not native_opener[0]:
                                 _session_active_response_cache[session_id] = _rid
                                 echoed_item = input_attributes(event).get("persisted_item_id")
                                 _record_response_opener(

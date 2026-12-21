@@ -79,7 +79,7 @@ class NativeTurnOpeners:
         return submitted
 
     def discard_submission(self, session_id: str, submitted: _OpeningInput | None) -> None:
-        """Remove only the input whose delivery ended before response.created."""
+        """Retire one undelivered submission without disturbing other inputs."""
         if submitted is None:
             return
         submitted.ended = True

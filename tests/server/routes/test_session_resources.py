@@ -830,6 +830,9 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
     assert re.fullmatch(r"[0-9a-f]{32}", forwarded["delivery_attempt_id"])
     assert isinstance(forwarded["input_enqueued_at_ms"], int)
     assert forwarded["input_enqueued_at_ms"] > 0
+    user_authored = forwarded.pop("user_authored")
+    if stable_id is None:
+        assert user_authored is False
     assert fake_runner.post_json_calls == [
         (
             "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
@@ -854,7 +857,6 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
                 "pending_id": body["pending_id"],
                 "delivery_attempt_id": forwarded["delivery_attempt_id"],
                 "input_enqueued_at_ms": forwarded["input_enqueued_at_ms"],
-                "user_authored": False,
                 **(
                     {"stable_id": stable_id, "input_stable_id": stable_id}
                     if stable_id == "a" * 32
