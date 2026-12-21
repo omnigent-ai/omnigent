@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import operator
 import re
 import secrets
 import time
@@ -61,7 +62,11 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN, MessageData
+from omnigent.entities.conversation import (
+    LIST_OMITTED_FIELDS,
+    RUNTIME_MESSAGE_ORIGIN,
+    MessageData,
+)
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
@@ -120,6 +125,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
+    effective_admin,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -210,6 +216,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _apply_liveness_to_items,
     _authorize_bundled_parent_and_inherit_runner,
+    _blocked_on_for,
     _codex_plan_mode_enabled,
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
@@ -239,6 +246,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_sandbox_status,
     _publish_session_superseded,
     _publish_terminal_pending,
+    _read_state_entry,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -253,6 +261,7 @@ from omnigent.server.routes._sessions.helpers import (
     _scope_muted_label_seed,
     _session_status_cache,
     _session_status_from_cache,
+    _session_status_with_child_rollup,
     _set_read_state,
     _spec_harness,
     _start_managed_launch_task,
@@ -280,6 +289,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _get_session_snapshot,
     _host_row_offline,
     _labels_for_viewer,
+    _list_status_with_starting,
     _mark_session_moving,
     _NativeTerminalCheck,
     _persist_external_conversation_item,
@@ -337,6 +347,7 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import drop_disallowed_continuation_grants
+from omnigent.server.session_updates_hub import HubMember, SessionUpdatesHub, TickDumps, join_hub
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -939,6 +950,67 @@ class _WatchedRowReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    # Read in the same scope only by a tick; a snapshot applies liveness itself.
+    liveness: dict[str, SessionLiveness] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _WatchedRows:
+    """Store reads behind the list items of watched ``WS /sessions/updates`` rows."""
+
+    conversations: list[Conversation]
+    perms_by_conv: dict[str, list[SessionPermission]]
+    user_is_admin: bool
+    project_levels: dict[str, int]
+    family_info: dict[str, SessionFamily]
+    agent_names_by_id: dict[str, str]
+    harnesses_by_id: dict[str, str | None]
+    child_ids_by_parent: dict[str, list[str]]
+    comments_fingerprints: dict[str, CommentsFingerprint]
+    pull_requests: dict[str, tuple[SessionPullRequestSummary | None, bool]]
+    # Read with the rows only by a tick; a snapshot applies liveness itself.
+    liveness: dict[str, SessionLiveness] | None = None
+
+
+# Conversation fields a watched row's list item can depend on (labels apart).
+_LIST_ROW_FIELDS: tuple[str, ...] = tuple(
+    field.name
+    for field in dataclasses.fields(Conversation)
+    if field.name not in LIST_OMITTED_FIELDS and field.name != "labels"
+)
+_list_row_values = operator.attrgetter(*_LIST_ROW_FIELDS)
+
+
+def _list_read_ids(
+    watched: list[str],
+    user_id: str | None,
+    perms_by_conv: Mapping[str, list[SessionPermission]],
+    *,
+    permissions_enabled: bool,
+) -> list[str]:
+    """
+    Watched rows that a tick reads without their per-session blobs.
+
+    For now only rows the user owns; a row the user reaches through someone
+    else's share keeps the full read.
+
+    :param watched: The watched session ids, e.g. ``["conv_abc"]``.
+    :param user_id: The socket's user, e.g. ``"alice@example.com"``.
+    :param perms_by_conv: Each watched session's grants.
+    :param permissions_enabled: Whether a permission store is wired; without
+        one every row is the user's own.
+    :returns: The ids to read with ``get_conversations_for_list``.
+    """
+    if not permissions_enabled:
+        return list(watched)
+    return [
+        cid
+        for cid in watched
+        if any(
+            grant.user_id == user_id and grant.level >= LEVEL_OWNER
+            for grant in perms_by_conv.get(cid, [])
+        )
+    ]
 
 
 # Request work running on after its request was cancelled.
@@ -4207,6 +4279,37 @@ def register_core_routes(
         """
         if not watched:
             return []
+        rows = await _read_watched_rows(watched, user_id, connection)
+        if rows is None:
+            return []
+        items = _build_watched_items(rows, user_id)
+        await _apply_liveness_to_items(items, liveness_lookup)
+        return _watched_item_dumps(items)
+
+    async def _read_watched_rows(
+        watched: list[str],
+        user_id: str | None,
+        connection: HTTPConnection | None = None,
+        *,
+        list_read: bool = False,
+        read_is_admin: Callable[[], bool] | None = None,
+    ) -> _WatchedRows | None:
+        """
+        Read everything the watched sessions' list items are built from.
+
+        :param watched: Conversation ids the client is displaying, already
+            deduplicated and length-capped, e.g. ``["conv_abc"]``.
+        :param user_id: The authenticated requesting user, or ``None`` when
+            permissions are disabled, e.g. ``"alice@example.com"``.
+        :param connection: The stream's connection. It limits an agent's watched
+            sessions the same way as its session list.
+        :param list_read: Read the rows :func:`_list_read_ids` picks with
+            ``get_conversations_for_list``, without their per-session blobs.
+        :param read_is_admin: Returns the user's admin flag. A tick passes a
+            memoized one, so chunks of one tick read the same row once.
+        :returns: The reads, or ``None`` when no watched id is a session the
+            user can read.
+        """
 
         def _read_watched() -> tuple[
             list[Conversation],
@@ -4220,13 +4323,28 @@ def register_core_routes(
             with shared_read_scope():
                 if permission_store is not None:
                     perms_by_conv = permission_store.list_for_sessions(watched)
-                    user_is_admin = (
-                        permission_store.is_admin(user_id) if user_id is not None else False
-                    )
+                    if read_is_admin is not None:
+                        user_is_admin = read_is_admin()
+                    else:
+                        user_is_admin = (
+                            permission_store.is_admin(user_id) if user_id is not None else False
+                        )
                 else:
                     perms_by_conv = {}
                     user_is_admin = False
-                by_id = conversation_store.get_conversations(watched)
+                if list_read:
+                    light_ids = _list_read_ids(
+                        watched,
+                        user_id,
+                        perms_by_conv,
+                        permissions_enabled=permission_store is not None,
+                    )
+                    by_id = conversation_store.get_conversations_for_list(light_ids)
+                    light = set(light_ids)
+                    if full_ids := [cid for cid in watched if cid not in light]:
+                        by_id.update(conversation_store.get_conversations(full_ids))
+                else:
+                    by_id = conversation_store.get_conversations(watched)
                 convs = [
                     conv
                     for cid in watched
@@ -4268,6 +4386,12 @@ def register_core_routes(
                     ),
                     comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                     pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                    # A tick reads liveness in this same scope, as the rest of its batch.
+                    liveness=(
+                        liveness_lookup(conv_ids)
+                        if list_read and liveness_lookup is not None
+                        else None
+                    ),
                 )
                 return convs, perms_by_conv, user_is_admin, project_levels, family_info, rows
 
@@ -4280,15 +4404,34 @@ def register_core_routes(
             rows,
         ) = await asyncio.to_thread(_read_watched)
         if not convs or rows is None:
-            return []
+            return None
         # Harness resolution may load agent bundles, so it runs after the scope closes.
         agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
             _session_agent_metadata, convs, rows.agents_by_id
         )
-        child_ids_by_parent = rows.child_ids_by_parent
-        comments_fingerprints = rows.comments_fingerprints
-        pull_requests = _pull_requests_from_summaries(rows.pull_request_summaries, convs)
+        return _WatchedRows(
+            conversations=convs,
+            perms_by_conv=perms_by_conv,
+            user_is_admin=user_is_admin,
+            project_levels=project_levels,
+            family_info=family_info,
+            agent_names_by_id=agent_names_by_id,
+            harnesses_by_id=harnesses_by_id,
+            child_ids_by_parent=rows.child_ids_by_parent,
+            comments_fingerprints=rows.comments_fingerprints,
+            pull_requests=_pull_requests_from_summaries(rows.pull_request_summaries, convs),
+            liveness=rows.liveness,
+        )
+
+    def _build_watched_items(rows: _WatchedRows, user_id: str | None) -> list[SessionListItem]:
+        """Build *rows*' list items, family and pin decoration included."""
+        convs = rows.conversations
         conv_ids = [c.id for c in convs]
+        agent_names_by_id, harnesses_by_id = rows.agent_names_by_id, rows.harnesses_by_id
+        perms_by_conv, user_is_admin = rows.perms_by_conv, rows.user_is_admin
+        project_levels, family_info = rows.project_levels, rows.family_info
+        child_ids_by_parent = rows.child_ids_by_parent
+        comments_fingerprints, pull_requests = rows.comments_fingerprints, rows.pull_requests
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
@@ -4313,7 +4456,10 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        await _apply_liveness_to_items(items, liveness_lookup)
+        return items
+
+    def _watched_item_dumps(items: list[SessionListItem]) -> list[dict[str, Any]]:
+        """JSON-ready payloads for watched rows' list items."""
         # Full-row dumps (every field, nulls included) — NOT exclude_none. The
         # stream is a diff source: the client overlays these onto its cached
         # rows, so a field that cleared to null must arrive as an explicit null
@@ -4331,6 +4477,141 @@ def register_core_routes(
         # preview flicker away on the next stream tick. Omitting the key leaves
         # the cached snippet untouched.
         return [item.model_dump(exclude={"search_snippet"}) for item in items]
+
+    def _watched_row_inputs(
+        conv: Conversation,
+        rows: _WatchedRows,
+        user_id: str | None,
+        liveness: SessionLiveness | None,
+        pending: tuple[dict[str, int], dict[str, int]],
+    ) -> tuple[Any, ...]:
+        """
+        Everything one watched row's payload is built from, for change detection.
+
+        Covers the conversation's list fields, the batch reads for it, the
+        liveness the payload folds in, and the in-memory state
+        :func:`_build_session_list_item` derives the row from (status with its
+        child roll-up and startup promotion, why it is parked, the viewer's
+        read state, pending prompts). A new input to that builder must be
+        added here, or rows stop rebuilding when it changes.
+
+        :param conv: The row's conversation.
+        :param rows: The tick's reads.
+        :param user_id: The socket's user.
+        :param liveness: The row's liveness from this tick's lookup.
+        :param pending: ``pending_elicitations.counts_and_revisions_for`` output.
+        :returns: A tuple equal to the last one exactly when the payload would be.
+        """
+        child_ids = rows.child_ids_by_parent.get(conv.id, [])
+        pending_counts, pending_revisions = pending
+        return (
+            _list_row_values(conv),
+            # A copy: the builder decorates the item's labels, not these.
+            dict(conv.labels),
+            tuple(rows.perms_by_conv.get(conv.id, [])),
+            rows.user_is_admin,
+            rows.project_levels.get(conv.id),
+            rows.family_info.get(conv.id),
+            rows.agent_names_by_id.get(conv.agent_id) if conv.agent_id is not None else None,
+            rows.harnesses_by_id.get(conv.id),
+            tuple(child_ids),
+            rows.comments_fingerprints.get(conv.id),
+            rows.pull_requests.get(conv.id),
+            pending_counts.get(conv.id, 0),
+            pending_revisions.get(conv.id, 0),
+            _list_status_with_starting(
+                _session_status_with_child_rollup(conv.id, child_ids, conv.live_status),
+                conv.id,
+                conv.labels,
+            ),
+            _blocked_on_for(conv.id, conv.blocked_on),
+            _read_state_entry(user_id, conv.id),
+            liveness,
+        )
+
+    async def _read_watched_tick(
+        hub: SessionUpdatesHub,
+        watched: list[str],
+        user_id: str | None,
+        connection: HTTPConnection,
+    ) -> TickDumps:
+        """
+        Read one tick's payloads for a user's watched rows; rebuild only rows that moved.
+
+        Every input is read on every tick, as :func:`_fetch_watched_items`
+        reads it, except that the user's own rows skip their per-session
+        blobs. A change from any source, including another replica, so shows
+        up within one tick. A row whose inputs equal the ones its last payload
+        was built from keeps that payload instead of being built again.
+
+        :param hub: The user's shared tick state.
+        :param watched: The union of the user's sockets' watch-sets.
+        :param user_id: The sockets' user.
+        :param connection: The connection of the socket running the read.
+        :returns: ``{session_id: payload or None}`` for every watched id;
+            ``None`` marks an id that isn't a session the user can read.
+        """
+        from omnigent.server.routes import sessions as _sf
+
+        dumps: TickDumps = dict.fromkeys(watched)
+        # The user's admin flag is one row, the same for every chunk: read it once per tick.
+        read_is_admin = functools.cache(
+            lambda: (
+                permission_store.is_admin(user_id)
+                if permission_store is not None and user_id is not None
+                else False
+            )
+        )
+        # At most one socket's worth of ids per read, so no statement binds more
+        # ids than a socket's own read does.
+        size = _sf._SESSION_UPDATES_MAX_WATCHED
+        for start in range(0, len(watched), size):
+            rows = await _read_watched_rows(
+                watched[start : start + size],
+                user_id,
+                connection,
+                list_read=True,
+                read_is_admin=read_is_admin,
+            )
+            if rows is None:
+                continue
+            conv_ids = [conv.id for conv in rows.conversations]
+            liveness = rows.liveness or {}
+            pending = pending_elicitations.counts_and_revisions_for(conv_ids)
+            moved: list[tuple[Conversation, tuple[Any, ...]]] = []
+            for conv in rows.conversations:
+                inputs = _watched_row_inputs(conv, rows, user_id, liveness.get(conv.id), pending)
+                last = hub.rows.get(conv.id)
+                if last is not None and last[0] == inputs:
+                    dumps[conv.id] = last[1]
+                else:
+                    moved.append((conv, inputs))
+            if moved:
+                items = _build_watched_items(
+                    dataclasses.replace(rows, conversations=[conv for conv, _ in moved]), user_id
+                )
+                # State another thread moved while the rows were built is caught on
+                # the next tick: those rows keep no inputs, so they are built again.
+                pending_now = pending_elicitations.counts_and_revisions_for(
+                    [c.id for c, _ in moved]
+                )
+                settled = [
+                    inputs
+                    == _watched_row_inputs(conv, rows, user_id, liveness.get(conv.id), pending_now)
+                    for conv, inputs in moved
+                ]
+                await _apply_liveness_to_items(
+                    items,
+                    (lambda _ids, live=liveness: live) if liveness_lookup is not None else None,
+                )
+                for (conv, inputs), is_settled, dump in zip(
+                    moved, settled, _watched_item_dumps(items), strict=True
+                ):
+                    hub.rows[conv.id] = (inputs if is_settled else None, dump)
+                    dumps[conv.id] = dump
+        for cid in [cid for cid in hub.rows if dumps.get(cid) is None]:
+            del hub.rows[cid]
+        return dumps
 
     @router.websocket("/sessions/updates")
     async def session_updates(websocket: WebSocket) -> None:
@@ -4391,7 +4672,13 @@ def register_core_routes(
         # Last SessionListItem dump sent per id, used to diff. Keyed only
         # by currently-watched ids; pruned when the watch-set narrows.
         last_sent: dict[str, dict[str, Any]] = {}
+        # This user's sockets read their watched rows once per tick, together.
+        # An agent's socket sees its own scope, so it reads on its own.
+        hub: SessionUpdatesHub | None = None
         last_send_monotonic = time.monotonic()
+        # When this socket's latest snapshot finished reading; a shared tick read
+        # that began before then is older than the rows the snapshot sent.
+        snapshot_read_at = 0.0
         # Serializes the read-diff-send-update critical section between the
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent``.
@@ -4455,26 +4742,53 @@ def register_core_routes(
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
+            nonlocal snapshot_read_at
             items = await _fetch_watched_items(watched, user_id, websocket)
+            snapshot_read_at = time.monotonic()
             dumps = {item["id"]: item for item in items}
             last_sent.clear()
             last_sent.update(dumps)
             await _send({"type": "snapshot", "items": list(dumps.values())})
 
-        async def _emit_deltas() -> None:
+        async def _read_tick(union: list[str]) -> TickDumps:
+            assert hub is not None
+            return await _read_watched_tick(hub, union, user_id, websocket)
+
+        async def _emit_deltas(tick: float) -> None:
             """Diff the watched ids against the last frame and send only the
             changes; emit a heartbeat when nothing changed but the link has
             been idle."""
             nonlocal last_send_monotonic
             if watched:
-                items = await _fetch_watched_items(watched, user_id, websocket)
-                current = {item["id"]: item for item in items}
+                # Ids watched only since this tick's read began wait for the next.
+                unread: dict[str, dict[str, Any]] = {}
+                if hub is None:
+                    items = await _fetch_watched_items(watched, user_id, websocket)
+                    current = {item["id"]: item for item in items}
+                else:
+                    started, dumps = await hub.tick(tick, _read_tick)
+                    if started < snapshot_read_at:
+                        # Older than this socket's snapshot: diff next tick instead.
+                        dumps = {}
+                    current = {
+                        cid: dump for cid in watched if (dump := dumps.get(cid)) is not None
+                    }
+                    unread = {
+                        cid: last_sent[cid]
+                        for cid in watched
+                        if cid not in dumps and cid in last_sent
+                    }
                 changed = [dump for cid, dump in current.items() if last_sent.get(cid) != dump]
                 # Removed = a still-watched id that no longer resolves (lost
                 # access or deleted). De-watched ids are pruned silently
                 # below, not reported as removed.
-                removed = [cid for cid in watched if cid not in current and cid in last_sent]
+                removed = [
+                    cid
+                    for cid in watched
+                    if cid not in current and cid not in unread and cid in last_sent
+                ]
                 last_sent.clear()
+                last_sent.update(unread)
                 last_sent.update(current)
                 if changed:
                     await _send({"type": "changed", "items": changed})
@@ -4537,6 +4851,8 @@ def register_core_routes(
                 with telemetry.consume_frame_span("session_updates.watch", msg):
                     async with emit_lock:
                         watched = deduped
+                        if hub_member is not None:
+                            hub_member.set_watch(watched)
                         # Drop baselines for ids no longer watched so they
                         # can't surface as spurious "removed" later.
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
@@ -4556,13 +4872,20 @@ def register_core_routes(
 
         async def _ticker() -> None:
             """Emit deltas / heartbeats on a fixed interval."""
+            tick: float | None = None
             while True:
                 from omnigent.server.routes import sessions as _sf
 
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+                interval = _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+                if hub is None:
+                    await asyncio.sleep(interval)
+                    tick = time.monotonic()
+                else:
+                    # One interval after this user's last shared read ended.
+                    tick = await hub.wait_for_tick(interval, tick)
                 async with emit_lock:
                     try:
-                        await _emit_deltas()
+                        await _emit_deltas(tick)
                     except WebSocketDisconnect:
                         # The client went away mid-send — the normal terminal
                         # condition. Propagate so the stream tears down and the
@@ -4651,6 +4974,11 @@ def register_core_routes(
                                 exc_info=True,
                             )
 
+        hub_member: HubMember | None = None
+        # An agent's connection is scoped to its own sessions whenever that scope
+        # is on, which can change while it's open, so it never shares reads.
+        if not is_agent_connection(websocket):
+            hub, hub_member = join_hub((_discovery_key(user_id), effective_admin(True)))
         reader_task = asyncio.create_task(_reader(), name="session-updates-reader")
         ticker_task = asyncio.create_task(_ticker(), name="session-updates-ticker")
         discovery_task = asyncio.create_task(_discovery(), name="session-updates-discovery")
@@ -4679,6 +5007,8 @@ def register_core_routes(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if hub_member is not None:
+                hub_member.leave()
             if extension is not None:
                 extension.close()
             _logger.info(

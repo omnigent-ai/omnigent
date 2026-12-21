@@ -346,6 +346,62 @@ class Conversation:
     search_snippet: str | None = None
 
 
+# Per-session blobs that no session-list row shows, so a list read skips them.
+LIST_OMITTED_FIELDS: frozenset[str] = frozenset(
+    {
+        "session_state",
+        "session_todos",
+        "session_usage",
+        "inference_snapshot",
+        "terminal_launch_args",
+    }
+)
+
+
+class OmittedListFieldError(RuntimeError):
+    """A list-read conversation was asked for a field its read did not load.
+
+    Deliberately not an :class:`AttributeError`, so ``getattr(conv, name, default)``
+    and ``hasattr`` can't quietly turn the missing value into a default.
+    """
+
+
+def _omitted_list_field(name: str) -> Any:
+    """A property that refuses reads of *name* and drops the dataclass default."""
+
+    def read(self: Conversation) -> Any:
+        del self
+        raise OmittedListFieldError(
+            f"Conversation.{name} is not loaded for session lists; "
+            "read the session with get_conversations instead"
+        )
+
+    def assign(self: Conversation, value: Any) -> None:
+        # Conversation.__init__ assigns each field's default here; nothing is stored.
+        del self, value
+
+    return property(read, assign)
+
+
+class ListConversation(Conversation):
+    """A :class:`Conversation` read for a session list, without its per-session blobs.
+
+    Every other field holds what a full read returns. Reading a field in
+    :data:`LIST_OMITTED_FIELDS` raises :class:`OmittedListFieldError`, so list
+    code that starts depending on one fails loudly instead of using a default.
+    """
+
+    session_state = _omitted_list_field("session_state")
+    session_todos = _omitted_list_field("session_todos")
+    session_usage = _omitted_list_field("session_usage")
+    inference_snapshot = _omitted_list_field("inference_snapshot")
+    terminal_launch_args = _omitted_list_field("terminal_launch_args")
+
+    def __repr__(self) -> str:
+        """Name the row without touching the fields this read leaves out."""
+        return f"ListConversation(id={self.id!r}, title={self.title!r})"
+
+
 # ── Conversation item data types ───────────────────────
 
 
