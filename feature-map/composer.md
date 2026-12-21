@@ -197,6 +197,18 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   offered, a bare `/side` opens an empty side-chat tab at once on every harness,
   and its first question creates the side chat; `/side <question>` creates it
   before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
+  With reply quotes attached, the menu still opens in the main composer's last
+  text field (not yet in the CodeMirror editor, whose one document holds the
+  quote cards). Built-ins handled locally leave the quotes in the draft, except
+  `/side`, which creates the side chat with the quotes as its question. A skill
+  or other command sent to the harness leads the message, followed by the quotes
+  and the text around them. A skill that can't be sent yet, such as while the
+  host reconnects, stays in the composer. If a quoted skill fails before it is
+  posted, a policy denies it, or the server refuses it before forwarding it, its
+  draft returns with the quotes; after a lost runner or an unanswered post it may
+  have run, so it doesn't. Unknown slash text, or a command in a draft
+  that also carries attachments, mentions or review comments, keeps its place
+  after the quotes.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
@@ -244,9 +256,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Drafts with attachments are sent as ordinary messages and do not set a goal.
   Leading `/goal` takes precedence over a same-named slash skill; inline goal
   skills and Codex native `$goal` skills remain available. For plain-text drafts
-  without quotes, mentions or review comments, mixed-case and newline-separated
-  goal commands use the same canonical message path. Drafts carrying that
-  context retain their existing handling.
+  without mentions or review comments, including a goal typed after reply quotes,
+  mixed-case and newline-separated goal commands use the same canonical message
+  path. Drafts carrying that context retain their existing handling.
   In Codex native Chat, the goal indicator follows commands and native goal
   changes without reopening the dialog. Sending an objective or resuming native
   activity promptly retries the goal while setup finishes. Automatic refresh
@@ -349,6 +361,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   auto-discovery and list only bundled skills. When Pi discovery is unavailable
   or a Pi settings/skill source cannot be read, the menu reports a warning with
   Retry rather than showing a complete empty catalog.
+  On `pi-native`, a sent message that starts with `/skill:<name>` runs that
+  skill with the rest of the message, every line of it, as its arguments. Other
+  text, slash commands included, reaches Pi as typed.
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
@@ -755,10 +770,28 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 **New-session composer** (landing page, or New session):
 
 - Open the full-page New session with no project: the brand logo sits above a
-  time-of-day greeting. With Factory available and `factory_home_ideas` on
+  time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
-  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  project mode: Send reads **Create project**, and a bar above the prompt names
+  the project and its folder. Click the name to rename it (Enter keeps, Escape
+  discards), or open the folder to choose a new folder, the current one, or
+  another. Modes that skip approval (Don't ask, Bypass) are disabled with their
+  reason. A selected one is swapped, in this composer only, for the harness's
+  automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
+  where Factory offers none, and the note says so. An agent whose Lead can't
+  start (Pi, or Cursor without Ask, Plan or Auto-review) gets a note and a
+  disabled Create. In a sandbox, the profile picker shows and keeps the
+  provider's default profile, which the project's sandboxes use; a provider
+  without a default is refused the same way. File tags work only when the
+  project uses the current folder. Create makes the folder and project, then
+  opens its Lead with the prompt and tags. A failed create keeps the prompt and
+  offers **Try again**; once the project is saved, its settings, card and ✕ stay
+  locked until the retry. If Factory turns off for you mid-create, the saved
+  project's notice and locks stay, and Try again returns once Factory is back
+  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode
+  (`starter card project mode` in `web/src/shell/NewChatDialog.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.

@@ -92,6 +92,34 @@ from omnigent.host.frames import (
 )
 
 
+def test_a_copy_result_names_at_most_a_page_of_sites_whatever_the_host_sends() -> None:
+    """The receiver's own bound: a long list is cut before it's checked or copied."""
+    from omnigent.host.frames import (
+        MAX_REPORTED_COPY_SITES,
+        HostChromeCopySignInsResultFrame,
+    )
+
+    sites = [f"site{index}.example" for index in range(MAX_REPORTED_COPY_SITES * 4)]
+    decoded = decode_host_frame(
+        encode_host_frame(
+            HostChromeCopySignInsResultFrame(
+                request_id="r1",
+                status="ok",
+                copied=len(sites),
+                domains=sites,
+                domains_copied=sites,
+                domains_rejected=sites,
+                sites_total=len(sites),
+                sites_copied_total=len(sites),
+            )
+        )
+    )
+    assert isinstance(decoded, HostChromeCopySignInsResultFrame)
+    assert decoded.domains == decoded.domains_copied == sites[:MAX_REPORTED_COPY_SITES]
+    assert len(decoded.domains_rejected) == MAX_REPORTED_COPY_SITES
+    assert (decoded.sites_total, decoded.sites_copied_total) == (len(sites), len(sites))
+
+
 def test_import_local_frames_round_trip() -> None:
     """Request, per-session, and done frames survive the tunnel (title + source)."""
     request = decode_host_frame(
@@ -3420,6 +3448,9 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeCopySignInsFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeCopySignInsFrame(
             request_id="r1", session_id="conv_1", preview=True, domains=["example.com"]
+        ),
+        lambda frames: frames.HostChromeCopySignInsFrame(
+            request_id="r1", session_id="conv_1", all_sites=True
         ),
         lambda frames: frames.HostChromeCopySignInsResultFrame(
             request_id="r1",

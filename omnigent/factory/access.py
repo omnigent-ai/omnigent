@@ -108,7 +108,7 @@ def agent_caller(
     if conversation is not None and conversation.id != source_session_id:
         raise not_found()
     source = conversation or (
-        store.get_conversation(source_session_id) if store is not None else None
+        factory.session_conversation(source_session_id) if store is not None else None
     )
     if source is None or source.archived:
         raise not_found()
@@ -345,7 +345,12 @@ async def require_project(
 
 
 def gated_project(
-    factory: FactoryRuntime, project_id: str, *, active: bool = True, cleanup: bool = False
+    factory: FactoryRuntime,
+    project_id: str,
+    *,
+    active: bool = True,
+    cleanup: bool = False,
+    project: Project | None = None,
 ) -> tuple[Project, bool]:
     """The project and whether it is active, once its user-independent gates pass.
 
@@ -355,7 +360,10 @@ def gated_project(
     """
     if not cleanup and not factory.may_be_enabled():
         raise not_found()
-    project = factory.project(project_id, refresh_gate=False)
+    if project is None:
+        project = factory.project(project_id, refresh_gate=False)
+    elif project.id != project_id:
+        raise not_found()
     is_active = not cleanup and factory.refresh_project_gate(project_id, project)
     if (
         project is None
@@ -383,9 +391,12 @@ def project_access(
     owner_only: bool = False,
     active: bool = True,
     cleanup: bool = False,
+    project: Project | None = None,
 ) -> FactoryCaller:
     """Resolve project access for HTTP and browser updates, without caching grants."""
-    project, is_active = gated_project(factory, project_id, active=active, cleanup=cleanup)
+    project, is_active = gated_project(
+        factory, project_id, active=active, cleanup=cleanup, project=project
+    )
     if owner_only:
         level = LEVEL_MANAGE if project.user_id == user_id else None
     else:

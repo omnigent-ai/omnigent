@@ -2154,6 +2154,59 @@ describe("useWorkspaceFileExists", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("keeps a verified file through unavailable answers, until a completed listing drops it", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const listing = (paths: string[]) =>
+      jsonResponse({ object: "list", data: paths.map((path) => dirEntry(path)), has_more: false });
+    const relist = () =>
+      act(() => client.refetchQueries({ queryKey: ["workspace-dir-listing", "conv_1"] }));
+    fetchMock.mockResolvedValueOnce(listing(["docs/a.md"]));
+    const { result, rerender } = renderHook(
+      () => ({
+        cited: useWorkspaceFileExists("conv_1", "docs/a.md"),
+        sibling: useWorkspaceFileExists("conv_1", "docs/gone.md"),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.cited).toMatchObject({ exists: true, settled: true }),
+    );
+    expect(result.current.sibling).toMatchObject({ exists: false, settled: true });
+
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await relist();
+    expect(result.current.cited.exists).toBe(true);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
+    await relist();
+    // The kept listing no longer proves a miss absent.
+    expect(result.current.sibling).toMatchObject({ exists: false, settled: false });
+    expect(result.current.cited).toMatchObject({ exists: true, settled: true });
+    // A host known down disables the check, which leaves the answer standing.
+    onlineMock.mockReturnValue(false);
+    hostOnlineMock.mockReturnValue(false);
+    rerender();
+    expect(result.current.cited.exists).toBe(true);
+    // With the runner still away the kept listing stays fresh, so the host's return re-lists nothing.
+    hostOnlineMock.mockReturnValue(true);
+    rerender();
+    await act(async () => {});
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    hostOnlineMock.mockReturnValue(false);
+    rerender();
+
+    // The kept listing isn't fresh once the runner is back, so the check re-lists at once.
+    fetchMock.mockResolvedValueOnce(listing(["docs/b.md"]));
+    onlineMock.mockReturnValue(true);
+    rerender();
+    await waitFor(() =>
+      expect(result.current.cited).toMatchObject({ exists: false, settled: true }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
   it("lists the parent directory and reports an existing file as present", async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({
