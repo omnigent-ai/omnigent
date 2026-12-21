@@ -52,6 +52,12 @@ interface ScopeState {
    */
   resolved: Set<string>;
   /**
+   * Items the viewer resolved here, kept after the PATCH settles, so a bulk
+   * dismissal queued behind it cannot supersede it. A `"none"` resolution
+   * (reopen) clears the entry.
+   */
+  locallyResolved: Set<string>;
+  /**
    * The status the server last agreed to for each pending item, so a list
    * whose loaded pages never reach the item still moves its total the same way.
    */
@@ -85,6 +91,7 @@ function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState 
       inFlight: 0,
       chain: Promise.resolve(),
       resolved: new Set(),
+      locallyResolved: new Set(),
       confirmed: new Map(),
       started: new Map(),
       listeners: new Set(),
@@ -205,21 +212,41 @@ export function useProactiveInbox(
    * it, once its PATCH has settled, so a caller can keep its own view of the
    * item until then. A failed PATCH shows a toast unless *onError* takes it,
    * so a bulk caller can report many failures once.
+   *
+   * With `onlyIfOpen`, a bulk caller's change applies only while the item is
+   * still open from this viewer's point of view: it is skipped, not failed,
+   * when the viewer resolved it here, when one of their changes for it is
+   * pending or already ran, or when the server last reported it done or
+   * dismissed. The check runs at enqueue time and again when the queued PATCH
+   * takes its turn, so an explicit response made meanwhile is never superseded.
    */
   const update = useCallback(
     (
       id: string,
       change: SuggestionUpdate,
-      { onError }: { onError?: () => void } = {},
+      { onError, onlyIfOpen }: { onError?: () => void; onlyIfOpen?: boolean } = {},
     ): Promise<boolean> => {
       const scope = scopeState(queryClient, scopeKeyText);
       const notify = () => scope.listeners.forEach((listener) => listener());
+      const key = JSON.parse(scopeKeyText) as unknown[];
+      /** Whether the viewer's own response or the server's state closes the item. */
+      const closed = () => {
+        if (scope.resolved.has(id) || scope.locallyResolved.has(id)) return true;
+        const known = scope.confirmed.get(id) ?? cachedStatus(queryClient, key, id);
+        return known === "done" || known === "dismissed";
+      };
+      if (onlyIfOpen && closed()) return Promise.resolve(false);
       if ("status" in change && scope.resolved.has(id)) return Promise.resolve(false);
       if ("resolution" in change) {
-        if (change.resolution === "none") scope.resolved.delete(id);
-        else scope.resolved.add(id);
+        if (change.resolution === "none") {
+          scope.resolved.delete(id);
+          scope.locallyResolved.delete(id);
+        } else if (!onlyIfOpen) {
+          // Only an explicit response pins the item against later bulk runs.
+          scope.resolved.add(id);
+          scope.locallyResolved.add(id);
+        }
       }
-      const key = JSON.parse(scopeKeyText) as unknown[];
       // The first unconfirmed change on an item records what the server last
       // agreed to and each list's data version; later changes build on that.
       if (!scope.started.has(id)) {
@@ -233,11 +260,26 @@ export function useProactiveInbox(
       void queryClient.cancelQueries({ queryKey: key });
       const request: Promise<boolean> = scope.chain
         .then(async () => {
+          // An explicit response may have been made after this change was
+          // enqueued; it occupies the item's pending slot and must win.
+          if (onlyIfOpen) {
+            const pending = scope.pending.get(id);
+            const known = scope.confirmed.get(id) ?? cachedStatus(queryClient, key, id);
+            if (
+              scope.resolved.has(id) ||
+              scope.locallyResolved.has(id) ||
+              (pending !== undefined && pending !== change) ||
+              known === "done" ||
+              known === "dismissed"
+            ) {
+              return false;
+            }
+          }
           let saved: SuggestionUpdateResult | null = null;
           try {
             saved = await updateSuggestion(id, change);
           } catch {
-            if ("resolution" in change && change.resolution !== "none") {
+            if ("resolution" in change && change.resolution !== "none" && !onlyIfOpen) {
               scope.resolved.delete(id);
             }
             if (onError) onError();

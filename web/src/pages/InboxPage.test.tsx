@@ -35,7 +35,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
-import { OPEN_SUGGESTION_STATUSES, type Suggestion } from "@/lib/proactiveInbox";
+import type { Suggestion, SuggestionUpdate } from "@/lib/proactiveInbox";
 import * as proactiveInboxApi from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
@@ -121,7 +121,12 @@ vi.mock("./inboxPaletteCommands", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
+vi.mock("@/hooks/useProactiveInbox", async (importActual) => {
+  const actual = await importActual<typeof proactiveInboxHook>();
+  // The real implementation is the default; stubbing tests override it with
+  // mockReturnValue, and real-network tests restore it via useRealProactiveInbox.
+  return { useProactiveInbox: vi.fn(actual.useProactiveInbox) };
+});
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
 const advisor = vi.hoisted(() => ({
@@ -146,6 +151,7 @@ vi.mock("@/hooks/useCommentInbox", () => ({ useCommentInbox: vi.fn() }));
 vi.mock("@/lib/proactiveInbox", async (importActual) => ({
   ...(await importActual<typeof proactiveInboxApi>()),
   listSuggestions: vi.fn(),
+  updateSuggestion: vi.fn(),
 }));
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
@@ -216,6 +222,7 @@ function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   taskDetailsEnabled = false,
   features: Record<string, boolean> = {},
+  infoOverrides: Record<string, unknown> = {},
 ) {
   // Fresh client per render so cached queries never leak between tests. A
   // fresh element per render too: React skips an identical element object.
@@ -225,6 +232,7 @@ function renderPage(
         info={{
           ...FALLBACK_SERVER_INFO,
           features: { automations_v2: taskDetailsEnabled, ...features },
+          ...infoOverrides,
         }}
       >
         <SidebarDataProvider>
@@ -277,6 +285,137 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
     update: vi.fn().mockResolvedValue(true),
     ...overrides,
   } as unknown as ReturnType<typeof proactiveInboxHook.useProactiveInbox>;
+}
+
+/** The real hook behind the module mock; real-network tests run the page on it. */
+const realUseProactiveInbox = vi
+  .mocked(proactiveInboxHook.useProactiveInbox)
+  .getMockImplementation()!;
+
+function useRealProactiveInbox() {
+  vi.mocked(proactiveInboxHook.useProactiveInbox).mockImplementation(realUseProactiveInbox);
+}
+
+type FakeSuggestionRecord = Suggestion & { resolutionAction?: number };
+
+/**
+ * A fake suggestion server behind the lib's network functions, so a test can
+ * run the page on the real hook: `state` holds each item's current record,
+ * `patches` records accepted PATCH bodies in commit order, and the failure
+ * counters reject that many next calls of each kind with a network error.
+ * With `holdPatches`, PATCHes wait for `releaseHeldPatches`, so a test can
+ * resolve responses in its own order.
+ */
+function fakeSuggestionServer(
+  records: Suggestion[],
+  options: { pageSize?: number; more?: boolean } = {},
+) {
+  const state = new Map<string, FakeSuggestionRecord>(
+    records.map((record) => [record.id, { ...record }]),
+  );
+  const patches: { id: string; body: Record<string, unknown> }[] = [];
+  const failures = { list: 0, patch: 0 };
+  let holding = false;
+  let holdsLeft = 0;
+  const held: (() => void)[] = [];
+  const unreadTotal = () =>
+    [...state.values()].filter((record) => record.status === "unread").length;
+
+  const commit = (id: string, update: SuggestionUpdate) => {
+    const record = state.get(id);
+    if (!record) throw new Error(`no such suggestion ${id}`);
+    if ("status" in update) {
+      record.status = update.status;
+    } else {
+      record.status =
+        update.resolution === "none"
+          ? "read"
+          : update.resolution === "action_taken" || update.resolution === "already_done"
+            ? "done"
+            : "dismissed";
+      record.resolution = update.resolution;
+      if (update.resolution === "action_taken") record.resolutionAction = update.resolutionAction;
+    }
+    const body =
+      "status" in update
+        ? { status: update.status }
+        : update.resolution === "action_taken"
+          ? { resolution: update.resolution, resolution_action: update.resolutionAction }
+          : { resolution: update.resolution };
+    patches.push({ id, body });
+    return {
+      item: { ...state.get(id)! } as Suggestion,
+      unreadCount: Math.min(unreadTotal(), 100),
+      unreadCountCapped: false,
+    };
+  };
+
+  vi.mocked(proactiveInboxApi.listSuggestions).mockImplementation(async (after, statuses) => {
+    if (failures.list > 0) {
+      failures.list -= 1;
+      throw new Error("listing failed");
+    }
+    const wanted = statuses ?? ["unread", "read"];
+    const open = [...state.values()]
+      .filter((record) => wanted.includes(record.status))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const start = after === null ? 0 : open.findIndex((record) => record.id === after) + 1;
+    const data = open.slice(start, start + (options.pageSize ?? 50));
+    const pageSize = options.pageSize ?? 50;
+    const nextCursor =
+      options.more === true
+        ? data.length > 0
+          ? data[data.length - 1].id
+          : after
+        : start + pageSize < open.length
+          ? data[data.length - 1].id
+          : null;
+    return {
+      data,
+      nextCursor,
+      unreadCount: Math.min(unreadTotal(), 100),
+      unreadCountCapped: false,
+    };
+  });
+  vi.mocked(proactiveInboxApi.updateSuggestion).mockImplementation(async (id, update) => {
+    if (failures.patch > 0) {
+      failures.patch -= 1;
+      throw new Error("patch failed");
+    }
+    if (!holding) return commit(id, update);
+    holdsLeft -= 1;
+    if (holdsLeft <= 0) holding = false;
+    return new Promise((resolve) => {
+      held.push(() => resolve(commit(id, update)));
+    });
+  });
+
+  return {
+    state,
+    patches,
+    failures,
+    get heldCount() {
+      return held.length;
+    },
+    /** Hold exactly the next PATCH call; later ones commit right away. */
+    holdNextPatch() {
+      holding = true;
+      holdsLeft = 1;
+    },
+    /** Commit every held PATCH. */
+    releaseHeldPatches() {
+      while (held.length > 0) held.shift()!();
+    },
+  };
+}
+
+/** A controllable promise, for holding one page response or PATCH. */
+function deferredPage<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 beforeEach(() => {
@@ -1687,18 +1826,20 @@ describe("agent suggestions", () => {
     expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
   });
 
-  it("dismisses at once from the plain Dismiss half of the split button", () => {
-    const update = vi.fn().mockResolvedValue(true);
-    stub({ items: [suggestion({ status: "read" })], update });
-    renderPage();
-
+  it("dismisses at once from the plain Dismiss half of the split button", async () => {
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer([suggestion({ status: "read" })]);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
     fireEvent.click(
       screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
+
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
 
-    expect(update).toHaveBeenCalledWith("sug_1", { resolution: "not_now" });
-    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(fake.patches).toEqual([{ id: "sug_1", body: { resolution: "not_now" } }]);
+    expect(fake.state.get("sug_1")).toMatchObject({ status: "dismissed" });
   });
 
   it("hides a dismissed suggestion at once", async () => {
@@ -1722,10 +1863,10 @@ describe("agent suggestions", () => {
   });
 
   it("dismisses with a reason from the menu", async () => {
-    const update = vi.fn().mockResolvedValue(true);
-    stub({ items: [suggestion({ status: "read" })], update });
-    renderPage();
-
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer([suggestion({ status: "read" })]);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
     fireEvent.click(
       screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
@@ -1735,7 +1876,9 @@ describe("agent suggestions", () => {
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Useful, no action needed" }));
 
-    expect(update).toHaveBeenCalledWith("sug_1", { resolution: "useful" });
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(fake.patches).toEqual([{ id: "sug_1", body: { resolution: "useful" } }]);
+    expect(fake.state.get("sug_1")).toMatchObject({ status: "dismissed" });
   });
 
   it("offers the next page of suggestions", () => {
@@ -1806,16 +1949,14 @@ describe("InboxPage mark all as read", () => {
         ],
       }),
     );
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [suggestionItem({}), suggestionItem({ id: "sug_read", status: "read" })],
-        unreadCount: 1,
-        update,
-      }),
-    );
-    renderPage();
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer([
+      suggestionItem({ id: "sug_open" }),
+      suggestionItem({ id: "sug_expanded", status: "read" }),
+    ]);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
     await screen.findByTestId("inbox-comment");
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
     expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
@@ -1823,129 +1964,101 @@ describe("InboxPage mark all as read", () => {
     expect(getSeenCommentIds().has("cm_1")).toBe(true);
     expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(true);
     expect(markRead).toHaveBeenCalledWith("run");
-    expect(update).toHaveBeenCalledTimes(2);
-    expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
-    expect(update).toHaveBeenCalledWith("sug_read", { resolution: "not_now" }, expect.anything());
+    await waitFor(() =>
+      expect(fake.patches.map((patch) => patch.id).sort()).toEqual(["sug_expanded", "sug_open"]),
+    );
+    expect(fake.patches.every((patch) => patch.body.resolution === "not_now")).toBe(true);
+    expect(fake.state.get("sug_open")).toMatchObject({ status: "dismissed" });
+    expect(fake.state.get("sug_expanded")).toMatchObject({ status: "dismissed" });
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
   });
 
-  it("on the advisor tab dismisses only that agent's open suggestions", () => {
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [
-          suggestionItem({ id: "sug_advisor", status: "read" }),
-          suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
-        ],
-        unreadCount: 1,
-        update,
-      }),
-    );
-    renderPage();
+  it("on the advisor tab dismisses only that agent's open suggestions", async () => {
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer([
+      suggestionItem({ id: "sug_advisor", status: "read" }),
+      suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
+    ]);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
     selectTab("Omni Advisor");
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    expect(update).toHaveBeenCalledOnce();
-    expect(update).toHaveBeenCalledWith(
-      "sug_advisor",
-      { resolution: "not_now" },
-      expect.anything(),
+    await waitFor(() =>
+      expect(fake.patches).toEqual([{ id: "sug_advisor", body: { resolution: "not_now" } }]),
     );
+    expect(fake.state.get("sug_other")).toMatchObject({ status: "unread" });
+    // Back on All, the other agent's item is still listed.
+    selectTab("All");
+    expect(await screen.findByTestId("inbox-suggestion")).toHaveTextContent("Other agent");
   });
 
   it("dismisses open suggestions past the loaded pages, loaded read ones included", async () => {
     // WHY: no server count covers read-but-open suggestions, so the page walk
     // lists open items on both statuses and closes each one.
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [suggestionItem({ id: "sug_read", status: "read" })],
-        unreadCount: 2,
-        hasNextPage: true,
-        update,
-      }),
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer(
+      [
+        suggestionItem({ id: "sug_read", status: "read", createdAt: 3 }),
+        suggestionItem({ id: "sug_older", createdAt: 2 }),
+        suggestionItem({ id: "sug_oldest", createdAt: 1 }),
+      ],
+      { pageSize: 1 },
     );
-    vi.mocked(proactiveInboxApi.listSuggestions)
-      .mockResolvedValueOnce({
-        data: [suggestionItem({ id: "sug_older" })],
-        nextCursor: "cursor_1",
-        unreadCount: 2,
-        unreadCountCapped: false,
-      })
-      .mockResolvedValueOnce({
-        data: [suggestionItem({ id: "sug_oldest" })],
-        nextCursor: null,
-        unreadCount: 2,
-        unreadCountCapped: false,
-      });
-    renderPage();
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
-    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(
-      1,
-      null,
-      OPEN_SUGGESTION_STATUSES,
-    );
-    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(
-      2,
-      "cursor_1",
-      OPEN_SUGGESTION_STATUSES,
-    );
-    expect(update).toHaveBeenCalledWith("sug_read", { resolution: "not_now" }, expect.anything());
-    expect(update).toHaveBeenCalledWith("sug_older", { resolution: "not_now" }, expect.anything());
-    expect(update).toHaveBeenCalledWith("sug_oldest", { resolution: "not_now" }, expect.anything());
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(fake.patches.map((patch) => patch.id).sort()).toEqual([
+      "sug_older",
+      "sug_oldest",
+      "sug_read",
+    ]);
+    expect(fake.patches.every((patch) => patch.body.resolution === "not_now")).toBe(true);
+    for (const record of fake.state.values()) {
+      expect(record).toMatchObject({ status: "dismissed" });
+    }
   });
 
   it("shows Mark all as read and dismisses while only read open suggestions remain", async () => {
     // WHY: a suggestion the viewer expanded is read but still open; it must
     // keep the button up and leave with the click like an unread one.
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [suggestionItem({ status: "read" })],
-        unreadCount: 0,
-        update,
-      }),
-    );
-    renderPage();
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer([suggestionItem({ id: "sug_read", status: "read" })]);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
 
     expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() =>
-      expect(update).toHaveBeenCalledWith(
-        "sug_unread",
-        { resolution: "not_now" },
-        expect.anything(),
-      ),
-    );
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(fake.patches).toEqual([{ id: "sug_read", body: { resolution: "not_now" } }]);
   });
 
-  it("reports failed suggestions in one toast", async () => {
+  it("reports failed suggestions in one toast and keeps them listed", async () => {
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
     window.addEventListener("omnigent:toast", onToast);
     onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    const update = vi.fn((_id: string, _change: unknown, options?: { onError?: () => void }) => {
-      options?.onError?.();
-      return Promise.resolve(false);
-    });
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: ["sug_a", "sug_b", "sug_c"].map((id) => suggestionItem({ id })),
-        unreadCount: 3,
-        update,
-      }),
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer(
+      ["sug_a", "sug_b", "sug_c"].map((id) => suggestionItem({ id })),
     );
-    renderPage();
+    fake.failures.patch = 3;
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(3));
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
     await waitFor(() => expect(toasts).toEqual(["Couldn’t dismiss 3 suggestions. Try again."]));
-    expect(update).toHaveBeenCalledTimes(3);
+    // The PATCHes failed, so the cards come back for another try.
+    expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(3);
+    expect(fake.patches).toEqual([]);
+    expect([...fake.state.values()].every((record) => record.status === "unread")).toBe(true);
   });
 
   it("still dismisses the loaded suggestions when listing the rest fails", async () => {
@@ -1953,18 +2066,25 @@ describe("InboxPage mark all as read", () => {
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
     window.addEventListener("omnigent:toast", onToast);
     onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [suggestionItem({})],
-        unreadCount: 5,
-        hasNextPage: true,
-        update,
-      }),
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer(
+      [
+        suggestionItem({ id: "sug_loaded", createdAt: 2 }),
+        suggestionItem({ id: "sug_rest", createdAt: 1 }),
+      ],
+      { pageSize: 1 },
     );
-    vi.mocked(proactiveInboxApi.listSuggestions).mockRejectedValueOnce(new Error("offline"));
-    renderPage();
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
 
+    // Fail the walk's own listing, not the hook's first pages: let any pending
+    // recovery fetch settle before arming the failure.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    fake.failures.list = 1;
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
     await waitFor(() =>
@@ -1972,31 +2092,23 @@ describe("InboxPage mark all as read", () => {
         "Couldn’t load every suggestion, so some are still listed. Try again.",
       ]),
     );
-    expect(update).toHaveBeenCalledOnce();
-    expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
+    expect(fake.patches).toEqual([{ id: "sug_loaded", body: { resolution: "not_now" } }]);
+    expect(fake.state.get("sug_loaded")).toMatchObject({ status: "dismissed" });
+    expect(fake.state.get("sug_rest")).toMatchObject({ status: "unread" });
+    // sug_loaded left the list; sug_rest, still open on the server, shows up.
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1));
   });
 
   it("says when listing stops at the page cap", async () => {
-    // WHY: the run leaves the rest unread on purpose, and the user needs to know to click again.
+    // WHY: the run leaves the rest open on purpose, and the user needs to know to click again.
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
     window.addEventListener("omnigent:toast", onToast);
     onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({ items: [], unreadCount: 5_000, hasNextPage: true, update }),
-    );
-    let listed = 0;
-    vi.mocked(proactiveInboxApi.listSuggestions).mockImplementation(async () => {
-      listed += 1;
-      return {
-        data: [suggestionItem({ id: `sug_${listed}` })],
-        nextCursor: `cursor_${listed}`,
-        unreadCount: 5_000,
-        unreadCountCapped: true,
-      };
-    });
-    renderPage();
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer([suggestionItem({})], { pageSize: 1, more: true });
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
@@ -2005,8 +2117,130 @@ describe("InboxPage mark all as read", () => {
         "Stopped partway through your suggestions. Click Mark all as read again to continue.",
       ]),
     );
-    expect(proactiveInboxApi.listSuggestions).toHaveBeenCalledTimes(20);
-    expect(update).toHaveBeenCalledTimes(20);
+    expect(fake.patches).toEqual([{ id: "sug_unread", body: { resolution: "not_now" } }]);
+  });
+
+  it("resumes a capped advisor walk where it stopped, then starts over before it reports done", async () => {
+    // WHY: the walk filters agents locally, so without the resume cursor a
+    // capped run rescans other agents' newer items on every click and older
+    // items of this agent are never reached.
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    useRealProactiveInbox();
+    const records = [
+      ...Array.from({ length: 22 }, (_, index) =>
+        suggestionItem({
+          id: `oth_${index + 1}`,
+          agentId: "agent_other",
+          title: `Other agent ${index + 1}`,
+          createdAt: 1000 + index,
+        }),
+      ),
+      suggestionItem({ id: "adv_1", createdAt: 500 }),
+      suggestionItem({ id: "adv_2", createdAt: 499 }),
+      suggestionItem({ id: "adv_3", createdAt: 498 }),
+    ];
+    const options = { pageSize: 1 };
+    const fake = fakeSuggestionServer(records, options);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
+    selectTab("Omni Advisor");
+
+    // The first click spends its 20 pages on other agents' newer items.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      ]),
+    );
+    expect(fake.patches).toEqual([]);
+
+    // The next click resumes after other_20, reaches this agent's items, and
+    // makes one more pass from the newest before reporting the walk done.
+    options.pageSize = 50;
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(fake.patches).toHaveLength(3));
+    expect(fake.patches.map((patch) => patch.id).sort()).toEqual(["adv_1", "adv_2", "adv_3"]);
+    expect(fake.patches.every((patch) => patch.body.resolution === "not_now")).toBe(true);
+    expect(
+      vi.mocked(proactiveInboxApi.listSuggestions).mock.calls.some((call) => call[0] === "oth_20"),
+    ).toBe(true);
+    for (const id of ["adv_1", "adv_2", "adv_3"]) {
+      expect(fake.state.get(id)).toMatchObject({ status: "dismissed" });
+    }
+    expect(fake.state.get("oth_1")).toMatchObject({ status: "unread" });
+    await waitFor(() => expect(toasts).toHaveLength(1));
+    selectTab("All");
+    expect(await screen.findByText("Other agent 1")).toBeInTheDocument();
+  });
+
+  it("never supersedes an explicit response made while the bulk listing is pending", async () => {
+    // WHY: the listing can still show an item open after the viewer resolved
+    // it; the queued bulk dismissal must skip it, not replace the response.
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer(
+      [
+        suggestionItem({
+          id: "sug_a",
+          createdAt: 2,
+          actions: [
+            { label: "Ramp to 50%", prompt: "Ramp the flag to 50%" },
+            { label: "Check metrics", prompt: "Check the flag's metrics" },
+          ],
+        }),
+        suggestionItem({ id: "sug_b", createdAt: 1 }),
+      ],
+      { pageSize: 1 },
+    );
+    const fakeList = vi.mocked(proactiveInboxApi.listSuggestions).getMockImplementation()!;
+    const deferredListing = deferredPage<Awaited<ReturnType<typeof fakeList>>>();
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
+
+    // Hold the walk's first listing response.
+    vi.mocked(proactiveInboxApi.listSuggestions).mockImplementationOnce(
+      () => deferredListing.promise,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    // The viewer opens item A and takes its second action while the listing is
+    // pending; expanding marks it read, and the action's response is held, so
+    // it is still in flight when the listing lands.
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Ramp up the flag/ }));
+    await waitFor(() =>
+      expect(proactiveInboxApi.updateSuggestion).toHaveBeenCalledWith("sug_a", { status: "read" }),
+    );
+    fake.holdNextPatch();
+    fireEvent.click(screen.getByRole("button", { name: "Check metrics" }));
+    await waitFor(() =>
+      expect(proactiveInboxApi.updateSuggestion).toHaveBeenCalledWith("sug_a", {
+        resolution: "action_taken",
+        resolutionAction: 1,
+      }),
+    );
+
+    // The listing lands with A's stale, still-open server state; the walk
+    // enqueues its dismissals behind the held explicit response.
+    deferredListing.resolve(await fakeList(null, ["unread", "read"]));
+    fake.releaseHeldPatches();
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+
+    // A's explicit response stands: no bulk dismissal followed it, and B,
+    // untouched by the viewer, was dismissed by the walk.
+    expect(
+      vi.mocked(proactiveInboxApi.updateSuggestion).mock.calls.map((call) => call.slice(0, 2)),
+    ).toEqual([
+      ["sug_a", { status: "read" }],
+      ["sug_a", { resolution: "action_taken", resolutionAction: 1 }],
+      ["sug_b", { resolution: "not_now" }],
+    ]);
+    expect(fake.state.get("sug_a")).toMatchObject({
+      status: "done",
+      resolution: "action_taken",
+      resolutionAction: 1,
+    });
+    expect(fake.state.get("sug_b")).toMatchObject({ status: "dismissed" });
   });
 
   it("is offered only while the tab lists something unread", async () => {

@@ -45,7 +45,7 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
@@ -242,6 +242,9 @@ export function InboxPage() {
   const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
+  // Where a capped advisor walk stopped, per agent, so the next click continues
+  // from there instead of rescanning other agents' newer items.
+  const advisorWalkCursors = useRef(new Map<string, string>());
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -359,15 +362,18 @@ export function InboxPage() {
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
   const dismissSuggestions = async () => {
-    // Mark-read's batch endpoint cannot dismiss, so list the open items and
-    // close each one; the page walk is capped like the mark-one-at-a-time path
-    // it replaces. On the advisor tab, only that agent's items.
+    // List open suggestions before dismissing them, with a 20-page cap. On the
+    // advisor tab the walk resumes where a capped run stopped: without the
+    // cursor, other agents' newer items would be rescanned on every click and
+    // older items of this agent never reached.
+    const agentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
+    let cursor = agentId !== null ? (advisorWalkCursors.current.get(agentId) ?? null) : null;
+    let resumed = cursor !== null;
     const targets = new Set(visibleSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
     if (showSuggestions && proactiveInbox.hasNextPage) {
       try {
-        let cursor: string | null = null;
         for (let pages = 0; pages < MARK_ALL_SUGGESTION_PAGES; pages += 1) {
           // oxlint-disable-next-line no-await-in-loop -- Each page's cursor comes from the one before.
           const page = await listSuggestions(cursor, OPEN_SUGGESTION_STATUSES);
@@ -375,7 +381,17 @@ export function InboxPage() {
             if (!advisorOnly || isAdvisorItem(item)) targets.add(item.id);
           }
           cursor = page.nextCursor;
-          if (cursor === null) break;
+          if (cursor === null) {
+            if (resumed) {
+              // Items above where the last run stopped may have changed since;
+              // make one more pass from the newest before calling it done.
+              resumed = false;
+              continue;
+            }
+            if (agentId !== null) advisorWalkCursors.current.delete(agentId);
+            break;
+          }
+          if (agentId !== null) advisorWalkCursors.current.set(agentId, cursor);
         }
         listingCapped = cursor !== null;
       } catch {
@@ -387,7 +403,12 @@ export function InboxPage() {
       failures += 1;
     };
     await Promise.all(
-      [...targets].map((id) => proactiveInbox.update(id, DISMISS_WITHOUT_REASON, { onError })),
+      [...targets].map((id) =>
+        // onlyIfOpen keeps a bulk dismissal from superseding a response the
+        // viewer makes, or made, while the walk runs; skipped items are not
+        // failures.
+        proactiveInbox.update(id, DISMISS_WITHOUT_REASON, { onError, onlyIfOpen: true }),
+      ),
     );
     if (failures > 0) {
       showToast(

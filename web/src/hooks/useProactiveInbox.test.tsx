@@ -297,6 +297,60 @@ it("hands a failed update to the caller's onError instead of the toast", async (
   expect(showToast).not.toHaveBeenCalled();
 });
 
+it("skips a bulk dismissal for an item the viewer already resolved here", async () => {
+  // The explicit resolution settled, so no pending-change trace is left; the
+  // bulk run must still not replace it.
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toEqual([item]));
+  // The recovery fetch after the PATCH sees the item resolved on the server.
+  vi.mocked(listSuggestions).mockResolvedValue(page([], 0));
+  vi.mocked(updateSuggestion).mockResolvedValueOnce(
+    saved({ ...item, status: "dismissed", resolution: "useful" }),
+  );
+  await act(async () => {
+    await result.current.update("sug", { resolution: "useful" });
+  });
+  await waitFor(() => expect(result.current.items).toEqual([]));
+
+  let accepted: boolean | undefined;
+  await act(async () => {
+    accepted = await result.current.update("sug", { resolution: "not_now" }, { onlyIfOpen: true });
+  });
+
+  expect(accepted).toBe(false);
+  expect(updateSuggestion).toHaveBeenCalledOnce();
+  expect(vi.mocked(updateSuggestion).mock.calls[0][1]).toEqual({ resolution: "useful" });
+});
+
+it("skips a queued bulk dismissal once an explicit response is enqueued for the item", async () => {
+  // The bulk PATCH for "other" waits in the chain behind "sug"'s; the viewer's
+  // explicit response lands meanwhile and must win when the turn comes.
+  const other: Suggestion = { ...item, id: "other", createdAt: 0 };
+  vi.mocked(listSuggestions).mockResolvedValue(page([item, other], 2));
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toEqual([item, other]));
+  const held = deferred<SuggestionUpdateResult>();
+  vi.mocked(updateSuggestion).mockImplementationOnce(() => held.promise);
+
+  let bulkOther: Promise<boolean> = Promise.resolve(true);
+  act(() => {
+    void result.current.update("sug", { resolution: "not_now" }, { onlyIfOpen: true });
+    bulkOther = result.current.update("other", { resolution: "not_now" }, { onlyIfOpen: true });
+  });
+  act(() => {
+    void result.current.update("other", { resolution: "useful" });
+  });
+  await act(async () => {
+    held.resolve(saved({ ...item, status: "dismissed", resolution: "not_now" }));
+  });
+
+  await expect(bulkOther).resolves.toBe(false);
+  expect(vi.mocked(updateSuggestion).mock.calls.map((call) => [call[0], call[1]])).toEqual([
+    ["sug", { resolution: "not_now" }],
+    ["other", { resolution: "useful" }],
+  ]);
+});
+
 it("keeps the item when the update and the recovery fetch both fail", async () => {
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toEqual([item]));
