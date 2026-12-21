@@ -64,7 +64,11 @@ beforeEach(() => {
     });
 });
 afterEach(cleanup);
-function mount(value: SandboxProfileSelection | null = null, remembered: string | null = null) {
+function mount(
+  value: SandboxProfileSelection | null = null,
+  remembered: string | null = null,
+  disabled = false,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onChange = vi.fn();
   function Picker() {
@@ -76,6 +80,7 @@ function mount(value: SandboxProfileSelection | null = null, remembered: string 
           provider="company"
           value={selection}
           rememberedProfileId={remembered}
+          disabled={disabled}
           onChange={(p) => {
             onChange(p);
             setSelection(p);
@@ -210,6 +215,15 @@ it("keeps an explicit choice over the last picked profile and the default", asyn
   expect(
     await screen.findByRole("button", { name: "Sandbox profile: Build profile 5" }),
   ).toBeTruthy();
+});
+
+it("shows the current profile but doesn't open while disabled", async () => {
+  defaults = { company: "profile-3" };
+  mount(null, null, true);
+  const trigger = await screen.findByRole("button", { name: "Sandbox profile: Build profile 3" });
+  expect(trigger).toHaveProperty("disabled", true);
+  fireEvent.click(trigger);
+  expect(screen.queryByRole("combobox", { name: "Search sandbox profiles" })).toBeNull();
 });
 
 it("switches to a listed profile without loading it again", async () => {

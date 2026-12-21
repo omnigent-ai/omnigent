@@ -32,12 +32,16 @@ def databricks_token_source(profile: str) -> "DatabricksProfileTokenProvider":
         validate_workspace_host,
     )
     from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
-    from omnigent.inner.databricks_executor import _read_databrickscfg_host
+    from omnigent.inner.databricks_executor import (
+        _read_databrickscfg_host,
+        databrickscfg_workspace_id_for_profile,
+    )
 
     if not profile.strip():
         raise OmnigentError("Enter a Databricks profile name.", code=ErrorCode.INVALID_INPUT)
     try:
         host = _read_databrickscfg_host(profile)
+        workspace_id = databrickscfg_workspace_id_for_profile(profile)
     except (configparser.Error, OSError, UnicodeError):
         # Parser errors can include entire lines containing credentials.
         raise OmnigentError(
@@ -58,7 +62,7 @@ def databricks_token_source(profile: str) -> "DatabricksProfileTokenProvider":
             code=ErrorCode.INVALID_INPUT,
         ) from None
     return DatabricksProfileTokenProvider(
-        profile, config_factory=lambda name: ProfileAuthConfig(name, host)
+        profile, config_factory=lambda name: ProfileAuthConfig(name, host, workspace_id)
     )
 
 
