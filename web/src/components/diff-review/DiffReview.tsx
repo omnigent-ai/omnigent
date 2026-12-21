@@ -297,16 +297,23 @@ const STEP_SHORTCUTS: readonly { id: ShortcutId; unit: "change" | "file"; direct
   { id: "diffReview.previousFile", unit: "file", direction: -1 },
 ];
 
+const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 // The step buttons and Edit act on the step in flight, so pressing one doesn't end it.
 function isReviewStepControl(node: EventTarget): boolean {
   return node instanceof Element && node.hasAttribute("data-review-step");
 }
-
-const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
-/** A stepping key, or a modifier pressed on the way to one: neither moves the reader. */
-function isStepOrModifierKey(event: KeyboardEvent): boolean {
+/** Input that moves nothing itself: a modifier, or a press on a step control before its click. */
+function keepsReviewPlacement(event: Event): boolean {
+  if (event instanceof KeyboardEvent) return MODIFIER_KEYS.has(event.key);
+  return event.composedPath().some(isReviewStepControl);
+}
+/** A step key the review handles, whose step goes on from the one in flight. */
+function isHandledStepKey(event: Event): boolean {
   return (
-    MODIFIER_KEYS.has(event.key) || STEP_SHORTCUTS.some(({ id }) => matchesShortcut(event, id))
+    event instanceof KeyboardEvent &&
+    !event.isComposing &&
+    STEP_SHORTCUTS.some(({ id }) => matchesShortcut(event, id)) &&
+    !ownsLetterKeys(event)
   );
 }
 
@@ -315,8 +322,8 @@ const LETTER_KEY_OWNERS =
   '[role="menu"], [role="menuitem"], [role="listbox"], [role="option"], [role="tree"], ' +
   '[role="treeitem"], [role="combobox"], [role="dialog"]';
 
-function ownsLetterKeys(event: ReactKeyboardEvent): boolean {
-  const origin = event.nativeEvent.composedPath()[0];
+function ownsLetterKeys(event: KeyboardEvent): boolean {
+  const origin = event.composedPath()[0];
   if (origin instanceof HTMLElement && isTextEntry(origin)) return true;
   return event.target instanceof Element && event.target.closest(LETTER_KEY_OWNERS) !== null;
 }
@@ -854,8 +861,8 @@ export function DiffReview<A = undefined>({
   // Programmatic placement yields to the reader: input on the review cancels
   // pending reveals and restores, and a newer placement supersedes an older one.
   const placement = useRef(0);
-  // Counts only the placements code starts, not the reader's input that cancels them.
-  const programmaticPlacement = useRef(0);
+  // The stop a step is still scrolling to, while the placement scrolling there is current.
+  const stepInFlight = useRef<{ stop: ChangeStop; placement: number } | null>(null);
   const latestRevealPath = useRef(revealPath);
   latestRevealPath.current = revealPath;
   const latestRevealTarget = useRef(revealTarget);
@@ -869,19 +876,23 @@ export function DiffReview<A = undefined>({
    */
   const startPlacement = useCallback((options: { keepsWidthAnchor?: boolean } = {}) => {
     const generation = ++placement.current;
-    programmaticPlacement.current += 1;
     if (!options.keepsWidthAnchor) widthAnchor.current.reset();
     return () => placement.current === generation;
   }, []);
   useEffect(() => {
     if (!shell) return;
-    const takeOver = () => {
+    const takeOver = (event: Event) => {
+      if (keepsReviewPlacement(event)) return;
+      // A step key's own step follows at once and goes on from a step still in flight.
+      const step = stepInFlight.current;
+      const continuesStep = step?.placement === placement.current && isHandledStepKey(event);
       placement.current += 1;
       widthAnchor.current.reset();
       pendingAnchor.current = undefined;
       // The opened file isn't scrolled to later either.
       if (latestRevealPath.current) handledReveal.current = latestRevealPath.current;
       abandonedTarget.current = latestRevealTarget.current ?? null;
+      if (step && continuesStep) step.placement = placement.current;
     };
     const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     for (const event of events) {
@@ -1965,25 +1976,6 @@ export function DiffReview<A = undefined>({
     [listedFiles, contents, headerOnlyPaths],
   );
   const changeCursor = useRef<ChangeStop | null>(null);
-  // The stop a step is still scrolling to, until it lands, a newer placement starts, or the
-  // reader scrolls, clicks or presses a key other than a step.
-  const stepInFlight = useRef<{ stop: ChangeStop; placement: number } | null>(null);
-  useEffect(() => {
-    if (!shell) return;
-    const readerTookOver = (event: Event) => {
-      if (event instanceof KeyboardEvent && isStepOrModifierKey(event)) return;
-      if (event.composedPath().some(isReviewStepControl)) return;
-      stepInFlight.current = null;
-    };
-    const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
-    for (const event of events) {
-      shell.addEventListener(event, readerTookOver, { passive: true, capture: true });
-    }
-    return () => {
-      for (const event of events)
-        shell.removeEventListener(event, readerTookOver, { capture: true });
-    };
-  }, [shell]);
   const [stepAnnouncement, setStepAnnouncement] = useState("");
   const stopOnScreen = useCallback((stop: ChangeStop) => {
     const instance = viewer.current?.getInstance();
@@ -2007,7 +1999,7 @@ export function DiffReview<A = undefined>({
   // the scroll has landed.
   const startStep = useCallback((stop: ChangeStop) => {
     changeCursor.current = stop;
-    const step = { stop, placement: programmaticPlacement.current };
+    const step = { stop, placement: placement.current };
     stepInFlight.current = step;
     return () => {
       if (stepInFlight.current === step) stepInFlight.current = null;
@@ -2017,7 +2009,7 @@ export function DiffReview<A = undefined>({
   const currentStop = useCallback((): ChangeStop | null => {
     const cursor = changeCursor.current;
     const step = stepInFlight.current;
-    const inFlight = step?.stop === cursor && step.placement === programmaticPlacement.current;
+    const inFlight = step?.stop === cursor && step.placement === placement.current;
     return cursor && (inFlight || stopOnScreen(cursor)) ? cursor : null;
   }, [stopOnScreen]);
   const readerPosition = useCallback((): ReviewPosition | undefined => {
@@ -2307,7 +2299,7 @@ export function DiffReview<A = undefined>({
   const onReviewKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing || listedFiles.length === 0) return;
     const step = STEP_SHORTCUTS.find(({ id }) => matchesShortcut(event.nativeEvent, id));
-    if (!step || ownsLetterKeys(event)) return;
+    if (!step || ownsLetterKeys(event.nativeEvent)) return;
     event.preventDefault();
     if (step.unit === "change") stepChange(step.direction);
     else stepFile(step.direction);

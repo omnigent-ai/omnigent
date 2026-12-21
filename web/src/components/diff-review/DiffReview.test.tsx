@@ -92,6 +92,8 @@ const codeView = vi.hoisted(() => ({
   commits: [] as boolean[],
   // The rows each rendered file shows, in place of a single context row.
   rows: undefined as string | undefined,
+  // Items not rendered yet, as for a file whose diff hasn't been laid out.
+  unrendered: new Set<string>(),
 }));
 vi.mock("@pierre/diffs/react", () => ({
   WorkerPoolContextProvider: ({ children }: { children: ReactNode }) => children,
@@ -110,7 +112,7 @@ vi.mock("@pierre/diffs/react", () => ({
       getScrollTop: () => 0,
       getRenderedItems: () =>
         codeView.items
-          .filter((item) => !item.collapsed)
+          .filter((item) => !item.collapsed && !codeView.unrendered.has(item.id))
           .map((item) => ({
             id: item.id,
             type: "diff",
@@ -234,6 +236,7 @@ afterEach(() => {
   codeView.props = undefined;
   codeView.richGate = undefined;
   codeView.rows = undefined;
+  codeView.unrendered.clear();
   device.mobile = false;
   presentation.held = false;
   presentation.queue = [];
@@ -1857,12 +1860,19 @@ describe("stepping through changes and files", () => {
   it("drops a step still scrolling once another key or placement takes over", async () => {
     const view = render(<DiffReview {...twoChangedFiles()} />);
     await settle();
-    // A modifier on the way to a step keeps it; a scrolling key moves the reader on.
+    // A modifier pressed while a step waits on its file's diff neither cancels nor ends it.
+    codeView.unrendered.add(reviewItemId(FIRST));
+    press("n");
+    fireEvent.keyDown(screen.getByTestId("code-view"), { key: "Shift" });
+    codeView.unrendered.clear();
+    await settle();
+    expect(stepped()).toEqual([`${FIRST}:10:deletions:center`]);
     press("n");
     fireEvent.keyDown(screen.getByTestId("code-view"), { key: "Shift" });
     press("n");
     expect(status()).toBe(`Change 2 of 3: ${FIRST}, line 200`);
     await settle();
+    // A scrolling key moves the reader on.
     press("n");
     fireEvent.keyDown(screen.getByTestId("code-view"), { key: "PageDown" });
     press("n");

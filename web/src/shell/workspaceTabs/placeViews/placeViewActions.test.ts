@@ -236,6 +236,12 @@ describe("Changes review's links out", () => {
       link: { place: { kind: "files", path: "src/a.ts" } },
       options: { opener: "user" },
     });
+    // A cited line would open Markdown's read-only source rather than its editor.
+    expect(changedFileEdited("docs/README.md", 12)).toEqual({
+      type: "open",
+      link: { place: { kind: "files", path: "docs/README.md" } },
+      options: { opener: "user" },
+    });
   });
 
   it("leaves a linked comparison for the session's own, keeping the file", () => {

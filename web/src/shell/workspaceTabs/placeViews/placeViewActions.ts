@@ -5,6 +5,7 @@
 import type { OpenOptions } from "../planOpen";
 import type { ComparisonChoice } from "@/lib/comparisonChoice";
 import type { FilePosition } from "@/shell/FileViewerContext";
+import { detectLang } from "@/shell/codeViewerHelpers";
 
 import { pullRequestTabPlace } from "../pullRequestSubpage";
 import type { LineRange, WorkspaceLink, WorkspacePlace } from "../workspacePlace";
@@ -76,9 +77,13 @@ export function changedFileViewed(path: string): PlaceViewAction {
   return { type: "open", link: { place: { kind: "files", path } }, options: USER };
 }
 
-/** Changes review's Edit: the file in a Files tab, its editor at the reviewed line. */
+/**
+ * Changes review's Edit: the file in a Files tab, its editor at the reviewed line. Markdown opens
+ * in its own editor, at its top: a cited line would show its read-only source instead.
+ */
 export function changedFileEdited(path: string, line: number | undefined): PlaceViewAction {
-  const place: FilesPlace = { kind: "files", path, ...(line ? { line: { start: line } } : {}) };
+  const cited = line && detectLang(path) !== "markdown";
+  const place: FilesPlace = { kind: "files", path, ...(cited ? { line: { start: line } } : {}) };
   return { type: "open", link: { place }, options: USER };
 }
 

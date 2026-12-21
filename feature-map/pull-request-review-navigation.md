@@ -86,7 +86,10 @@ navigation buttons, the filter button when the file list is hidden, and the prog
 In any diff review, `n` and `p` step to the next or previous change across files,
 starting from the change on screen and wrapping at either end, and `Shift+N` and
 `Shift+P` step by changed file. ⌘K lists all four; text fields, menus, dialogs and the
-file tree keep the letter keys. With `pull_requests_v2` on and the review under 440 px wide,
+file tree keep the letter keys. In a session's review of its working copy, a person who may
+edit gets **Edit** in each changed file's header, and in ⌘K for the current file. It opens the
+file in a Files tab with its editor at the change being reviewed. Markdown opens in its own
+editor at the top, and deleted or binary files and a commit's diff have no Edit. With `pull_requests_v2` on and the review under 440 px wide,
 the filter button and the view toggles move into **Diff options** (the sliders
 button), which lists the filters first and lights up while one of its filters,
 toggles or line wrapping is on; ⌘K's **Filter changed files** opens it. Its filters include
