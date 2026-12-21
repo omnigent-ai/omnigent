@@ -6321,10 +6321,9 @@ def register_core_routes(
         and the source, so neither the user nor the fork's agent waits
         on results that go to the source's inbox. Only children created
         no later than the fork's newest copied item are named; a child
-        dispatched and finished entirely during the copy is not, and a
-        native CLI that first resumes a copy of the source's own
-        transcript sees the hidden note only once its transcript is
-        rebuilt from the fork's items.
+        dispatched and finished entirely during the copy is not. A
+        same-family native fork that gets the note rebuilds its CLI
+        transcript from the fork's items instead of cloning the source's.
 
         ``body.host_type: "managed"`` gives the fork its own
         server-provisioned sandbox instead of leaving it unbound for the

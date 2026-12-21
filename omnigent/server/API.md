@@ -1420,11 +1420,12 @@ note that harnesses replaying the fork's items feed the agent on its
 first turn, and an info-level `error` item
 (`code: "fork_source_subagents_running"`, `level: "info"`) whose title,
 cause and remediation name those children and the source session id for
-the user. A native CLI (Claude Code, Codex) whose first launch resumes a
-copy of the source's own transcript — a same-family full fork — does not
-see the hidden note until its transcript is rebuilt from the fork's items
-(a truncated or cross-family fork, or a later cold resume); its user
-still sees the notice card. The notice is the last item so the fork does
+the user. A same-family native fork (Claude Code, Codex) that writes this
+note drops its `omnigent.fork.source_external_session_id` directive, so
+the runner rebuilds the native transcript from the fork's items, note
+included, instead of cloning the source's own transcript. Such a fork
+keeps only what the item rebuild carries. At most 10 children are named,
+each title folded to one line and capped at 80 characters. The notice is the last item so the fork does
 not look like an unanswered turn when it binds a runner. Only children
 created no later than the fork's newest copied item are named — a fork
 truncated with `up_to_response_id` omits later dispatches, and so does a

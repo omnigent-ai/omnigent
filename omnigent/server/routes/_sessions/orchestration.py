@@ -527,6 +527,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
+    FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -3184,27 +3185,43 @@ def _fork_subagent_wording(count: int) -> _SubagentWording:
     )
 
 
+#: Running children named in a fork's notices; the rest are counted.
+_FORK_NOTICE_MAX_NAMED_CHILDREN = 10
+#: Longest child title quoted in a fork's notices, in characters.
+_FORK_NOTICE_TITLE_MAX_CHARS = 80
+
+
 def _fork_running_subagent_labels(children: list[Conversation]) -> list[str]:
     """
     Name each in-flight child as ``"<title> (session <id>)"`` for the fork notices.
 
+    Titles are user- or agent-written, so each is folded to one line and
+    capped, and at most :data:`_FORK_NOTICE_MAX_NAMED_CHILDREN` are named.
+
     :param children: The source's in-flight children.
-    :returns: One label per child, in input order.
+    :returns: One label per named child, in input order, plus an
+        ``"N more"`` entry when some are left unnamed.
     """
     labels: list[str] = []
-    for child in children:
+    for child in children[:_FORK_NOTICE_MAX_NAMED_CHILDREN]:
         title = title_without_closed_marker(child.title) or child.sub_agent_name or child.id
+        title = " ".join(title.split())
+        if len(title) > _FORK_NOTICE_TITLE_MAX_CHARS:
+            title = title[: _FORK_NOTICE_TITLE_MAX_CHARS - 1] + "…"
         labels.append(f"{title} (session {child.id})")
+    unnamed = len(children) - _FORK_NOTICE_MAX_NAMED_CHILDREN
+    if unnamed > 0:
+        labels.append(f"{unnamed} more")
     return labels
 
 
 def _fork_running_subagents_agent_note(source_id: str, children: list[Conversation]) -> str:
     """
-    Build the hidden ``[System: ...]`` context a replay-based fork agent sees on its first turn.
+    Build the hidden ``[System: ...]`` context a fork agent sees on its first turn.
 
-    A native CLI whose first launch resumes a copy of the source's own
-    transcript does not see it until its transcript is rebuilt from the
-    fork's items (truncated or cross-family forks, later cold resumes).
+    Harnesses that replay the fork's items feed it directly. A native fork
+    that would clone the source's own transcript rebuilds it from the
+    fork's items instead (see :func:`_persist_fork_running_subagents_note`).
 
     :param source_id: The forked session's id, e.g. ``"conv_src456"``.
     :param children: The source's in-flight children; must be non-empty.
@@ -3272,6 +3289,12 @@ async def _persist_fork_running_subagents_note(
     resumes a history that ends on a user message as an unanswered turn,
     which would start a model turn as soon as the fork binds a runner.
 
+    A same-family native fork would otherwise clone the source's own CLI
+    transcript, which lacks the note. Dropping that one-shot directive makes
+    the runner's carry-history path rebuild the transcript from the fork's
+    items, note included, as it already does for truncated and cross-family
+    forks.
+
     :param fork_id: The fork's session id, e.g. ``"conv_fork123"``.
     :param source_id: The forked session's id, e.g. ``"conv_src456"``.
     :param children: The source's in-flight children; must be non-empty.
@@ -3300,6 +3323,9 @@ async def _persist_fork_running_subagents_note(
         ),
     ]
     await asyncio.to_thread(conversation_store.append, fork_id, items)
+    await asyncio.to_thread(
+        conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+    )
 
 
 async def _resolve_native_delivery(

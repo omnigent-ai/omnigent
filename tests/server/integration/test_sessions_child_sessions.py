@@ -3483,3 +3483,138 @@ async def test_clear_replacement_of_a_child_stays_under_its_parent(
     replacement = response.json()
     assert replacement["id"] != child["id"]
     assert replacement["parent_session_id"] == parent["id"]
+
+
+# ── fork while a sub-agent runs: native forks rebuild with the note ─────
+
+
+async def _fork_with_native_source(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    child_running: bool,
+) -> tuple[str, str, Conversation, SqlAlchemyConversationStore]:
+    """
+    Fork a source that owns a native CLI session and one sub-agent child.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param child_running: Whether the child's turn is in flight at fork time.
+    :returns: ``(source_id, fork_id, child, store)``.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    source = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store.set_external_session_id(source["id"], "native-source-session")
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=source["id"],
+        title="claude:fix\nthe flaky test",
+        agent_id=source["agent_id"],
+    )
+    # The dispatch receipt the fork copies; a child newer than every copied item isn't noted.
+    conv_store.append(
+        source["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_dispatch",
+                data=MessageData(
+                    role="assistant",
+                    agent="test-agent",
+                    content=[{"type": "output_text", "text": "Result will appear in your inbox."}],
+                ),
+            )
+        ],
+    )
+    sessions_module._session_status_cache[child.id] = "running" if child_running else "idle"
+    try:
+        fork = await client.post(f"/v1/sessions/{source['id']}/fork", json={})
+    finally:
+        sessions_module._session_status_cache.pop(child.id, None)
+    assert fork.status_code == 201, fork.text
+    return source["id"], fork.json()["id"], child, conv_store
+
+
+@pytest.mark.parametrize("child_running", [True, False])
+async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_children(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    child_running: bool,
+) -> None:
+    """
+    A native fork that names running sub-agents rebuilds its transcript instead of cloning.
+
+    Cloning the source's own CLI transcript would skip the hidden note, so
+    the fork's agent would keep waiting on its copied inbox receipts. A fork
+    with nothing to note keeps the faithful clone.
+    """
+    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+
+    _source_id, fork_id, child, conv_store = await _fork_with_native_source(
+        client, db_uri, child_running=child_running
+    )
+    fork = conv_store.get_conversation(fork_id)
+    assert fork is not None
+    items = (await client.get(f"/v1/sessions/{fork_id}/items")).json()["data"]
+    notes = [item for item in items if item.get("is_meta") and child.id in json.dumps(item)]
+    if child_running:
+        assert len(notes) == 1
+        assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels
+    else:
+        assert notes == []
+        assert fork.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY) == "native-source-session"
+
+
+async def test_native_fork_rebuilds_its_transcript_with_the_running_children_note(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Any,
+) -> None:
+    """
+    The carry-history rebuild of a noted fork hands the note to Claude Code and Codex.
+
+    Both converters read the fork's items as the runner fetches them, so the
+    agent sees which sub-agents stayed with the original. The child's title
+    is folded to one line before it reaches the agent.
+    """
+    from omnigent.harnesses.claude_native import main as claude_native_main
+    from omnigent.harnesses.codex_native import main as codex_native_main
+
+    source_id, fork_id, child, _conv_store = await _fork_with_native_source(
+        client, db_uri, child_running=True
+    )
+    items = (await client.get(f"/v1/sessions/{fork_id}/items")).json()["data"]
+
+    claude_records = claude_native_main._claude_transcript_records_from_session_items(
+        items,
+        session_id=fork_id,
+        external_session_id="native-fork-session",
+        cwd=tmp_path,
+        bridge_dir=tmp_path,
+    )
+    claude_notes = [
+        record for record in claude_records if child.id in json.dumps(record.get("message"))
+    ]
+    assert len(claude_notes) == 1
+    assert claude_notes[0].get("isMeta") is True
+    assert source_id in json.dumps(claude_notes[0]["message"])
+    assert "claude:fix the flaky test" in json.dumps(claude_notes[0]["message"])
+
+    codex_records = codex_native_main._codex_rollout_records_from_session_items(
+        items,
+        session_id=fork_id,
+        external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+        cwd=tmp_path,
+        model_provider="openai",
+        cli_version="0.154.0",
+    )
+    codex_notes = [
+        record
+        for record in codex_records
+        if record["type"] == "response_item"
+        and record["payload"].get("role") == "user"
+        and child.id in json.dumps(record["payload"])
+    ]
+    assert len(codex_notes) == 1
