@@ -19,6 +19,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeHookRecord,
     record_hook_event,
 )
+from omnigent.util.http_retry import RateLimitGate
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _seed_subagent_on_disk,
@@ -725,7 +726,11 @@ async def test_subagent_idle_observation_preserves_timing_and_deduplication(
 async def test_subagent_idle_observation_waits_out_an_open_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
-    """An open tool step keeps the child running past the short gap; a turn end restores it."""
+    """
+    An open tool step keeps the child running past the short gap; a turn end restores it.
+
+    A message a hook then blocks from the child does not reopen its turn.
+    """
     now = 1000.0
     monkeypatch.setattr(
         forwarder, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
@@ -813,15 +818,35 @@ async def test_subagent_idle_observation_waits_out_an_open_turn(
         await tick()
         assert statuses == ["running", "idle", "running", "idle"]
 
+        blocked = 'Blocked\n\nOriginal prompt: <agent-message from="lead">Recheck</agent-message>'
+        with child_path.open("a", encoding="utf-8") as handle:
+            record = {"isSidechain": True, "type": "system", "uuid": "blocked"}
+            content = f"UserPromptSubmit operation blocked by hook:\n{blocked}"
+            handle.write(json.dumps({**record, "content": content}) + "\n")
+        await tick()
+        now += forwarder._SUBAGENT_IDLE_THRESHOLD_S + 1
+        await tick()
+        assert statuses == ["running", "idle", "running", "idle", "running", "idle"]
 
-async def test_subagent_idle_unsupported_cache_covers_other_children(tmp_path: Path) -> None:
-    """One old-server rejection suppresses other children's idle events, not failures."""
+
+async def test_subagent_idle_unsupported_cache_covers_other_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One old-server rejection suppresses other children's idle events, not failures.
+
+    Neither the rejected idle event nor a skipped one is a delivery, so neither resets the
+    session's rate-limit backoff; the delivered failure does.
+    """
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.touch()
     bridge_dir = tmp_path / "bridge"
     capability = forwarder._SubagentStatusCapability()
     state = forwarder.SubagentForwardState(subagents={})
     events: list[dict[str, Any]] = []
+    gate = RateLimitGate()
+    resets: list[str] = []
+    monkeypatch.setattr(gate, "reset", lambda: resets.append(child_id))
+    status_retries = forwarder._PostRetryTracker(rate_limit_gate=gate)
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -865,13 +890,14 @@ async def test_subagent_idle_unsupported_cache_covers_other_children(tmp_path: P
                 agent_name="claude-native-ui",
                 start_retry_tracker=forwarder._PostRetryTracker(),
                 item_retry_tracker=forwarder._PostRetryTracker(),
-                status_retry_tracker=forwarder._PostRetryTracker(),
+                status_retry_tracker=status_retries,
                 status_capability=capability,
             )
     assert events == [
         {"type": "subagent.status", "data": {"idle": True}},
         {"type": "external_session_status", "data": {"status": "failed", "output": "lost output"}},
     ]
+    assert resets == ["failed"]
 
 
 @pytest.mark.parametrize(

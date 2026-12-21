@@ -12,6 +12,8 @@ filesystem service.
 from __future__ import annotations
 
 import base64
+import hashlib
+import logging
 import os
 import re
 import stat
@@ -196,6 +198,8 @@ def split_glob_list(raw: str | None) -> list[str]:
     return [p.strip() for p in patterns if p.strip()]
 
 
+_logger = logging.getLogger(__name__)
+
 _BENEATH_SUPPORTED = (
     os.open in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
@@ -204,7 +208,7 @@ _BENEATH_SUPPORTED = (
 )
 
 
-def _lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
+def lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
     """``lstat`` *root*/*rel* without letting any component be a symlink.
 
     Every parent is opened with ``O_NOFOLLOW`` relative to the previous one,
@@ -262,7 +266,7 @@ def _open_directory_beneath(root: Path, parts: Sequence[str], *, follow_root: bo
 def read_regular_file_beneath(root: Path, rel: str, max_bytes: int) -> bytes | None:
     """Read at most ``max_bytes + 1`` bytes of the regular file *root*/*rel*.
 
-    Like :func:`_lstat_beneath`, no component may be a symlink, even if one
+    Like :func:`lstat_beneath`, no component may be a symlink, even if one
     is swapped in mid-read, and a FIFO cannot block the open. Unlike it,
     *root* itself may not be a symlink and *rel* may not step outside it.
 
@@ -341,17 +345,7 @@ def search_indexed_paths(
     q = query.strip().lower()
     if not q:
         return []
-    inc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in include]
-    exc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in exclude]
-
-    def kept(rel: str) -> bool:
-        parts = rel.split("/")
-        ancestors = ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
-        if any(r.match(a) for a in ancestors for r in exc):
-            return False
-        if kept_path is not None and not kept_path(rel):
-            return False
-        return not inc or any(r.match(rel) for r in inc)
+    kept = indexed_path_filter(include, exclude, kept_path)
 
     # A directory whose path contains q is a prefix of every file under it,
     # so only files that match can contribute matching directories.
@@ -376,30 +370,76 @@ def search_indexed_paths(
     for rel in sorted(candidates):
         if not kept(rel):
             continue
-        st = _lstat_beneath(root, rel)
-        if st is None:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            if describe_link is not None and not candidates[rel]:
-                entries.append(describe_link(rel, st))
-                if len(entries) >= limit:
-                    break
-            continue
-        # A submodule is one index entry but a directory on disk.
-        is_dir = candidates[rel] or stat.S_ISDIR(st.st_mode)
-        entries.append(
-            FilesystemEntry(
-                id=rel,
-                name=rel.rsplit("/", 1)[-1],
-                path=rel,
-                type="directory" if is_dir else "file",
-                bytes=None if is_dir else st.st_size,
-                modified_at=int(st.st_mtime),
-            )
+        entry = describe_indexed_path(
+            root, rel, listed_directory=candidates[rel], describe_link=describe_link
         )
+        if entry is None:
+            continue
+        entries.append(entry)
         if len(entries) >= limit:
             break
     return entries
+
+
+def indexed_path_filter(
+    include: Sequence[str],
+    exclude: Sequence[str],
+    kept_path: Callable[[str], bool] | None = None,
+) -> Callable[[str], bool]:
+    """Whether an indexed path passes the globs and *kept_path*, as the walk's would.
+
+    :param include: Pre-split include globs; when any, a path must match one.
+    :param exclude: Pre-split exclude globs; an excluded directory takes its
+        whole subtree with it, as the walk's pruning does.
+    :param kept_path: Returns False for a path to leave out.
+    """
+    inc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in include]
+    exc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in exclude]
+
+    def kept(rel: str) -> bool:
+        parts = rel.split("/")
+        ancestors = ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+        if any(r.match(a) for a in ancestors for r in exc):
+            return False
+        if kept_path is not None and not kept_path(rel):
+            return False
+        return not inc or any(r.match(rel) for r in inc)
+
+    return kept
+
+
+def describe_indexed_path(
+    root: Path,
+    rel: str,
+    *,
+    listed_directory: bool = False,
+    describe_link: Callable[[str, os.stat_result], FilesystemEntry] | None = None,
+) -> FilesystemEntry | None:
+    """Describe an indexed path from its own ``lstat``, never through a symlink.
+
+    :param root: Absolute directory *rel* is relative to.
+    :param listed_directory: The path is a directory of indexed files.
+    :param describe_link: Describes a file that is a symlink; without it, such
+        paths are left out.
+    :returns: The entry, or ``None`` when the path is gone or is a link left out.
+    """
+    st = lstat_beneath(root, rel)
+    if st is None:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        if describe_link is not None and not listed_directory:
+            return describe_link(rel, st)
+        return None
+    # A submodule is one index entry but a directory on disk.
+    is_dir = listed_directory or stat.S_ISDIR(st.st_mode)
+    return FilesystemEntry(
+        id=rel,
+        name=rel.rsplit("/", 1)[-1],
+        path=rel,
+        type="directory" if is_dir else "file",
+        bytes=None if is_dir else st.st_size,
+        modified_at=int(st.st_mtime),
+    )
 
 
 def merge_entries(
@@ -672,6 +712,10 @@ def _entry_from_stat(
         bytes=size,
         modified_at=int(st.st_mtime),
     )
+
+
+class ContentTooLargeToHash(Exception):
+    """A file is past the read cap, so its content cannot be hashed in full."""
 
 
 class CallerProcessFilesystem:
@@ -1300,6 +1344,29 @@ print(json.dumps({'r': results, 't': truncated}))
             truncated=bool(result.get("truncated")) or byte_truncated or line_truncated,
         )
 
+    async def content_sha256(self, path: str) -> str | None:
+        """SHA-256 over exactly the bytes a :meth:`read` serves, or ``None``.
+
+        A file read's strong ``ETag`` is this digest, and a write's
+        ``If-Match`` precondition is checked against it, so both sides hash
+        the same canonical form: the re-encoded UTF-8 of the decoded text, or
+        the raw bytes for binary. ``None`` — the path is missing or
+        unreadable — never matches, so a save that pinned content it can no
+        longer verify is refused rather than overwriting it.
+
+        :param path: Relative file path, or an absolute path in reach.
+        :returns: The hex digest, or ``None`` when the content cannot be read.
+        :raises ContentTooLargeToHash: The file is past the read cap, so it
+            cannot be hashed in full.
+        """
+        try:
+            content = await self.read(path, limit=None)
+        except (FilesystemPathNotFound, InvalidPath, PathUnreachable):
+            return None
+        if content.truncated:
+            raise ContentTooLargeToHash(path)
+        return hashlib.sha256(content.data).hexdigest()
+
     async def write(
         self,
         path: str,
@@ -1450,9 +1517,8 @@ print(json.dumps({'r': results, 't': truncated}))
         resolved = self._resolve(path)
         if resolved.is_dir():
             raise InvalidPath(f"Path {path!r} is a directory")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = self._open_download_fd(resolved)
         except OSError as exc:
             raise FilesystemPathNotFound(f"Path {path!r} not found") from exc
         try:
@@ -1477,6 +1543,37 @@ print(json.dumps({'r': results, 't': truncated}))
             os.close(fd)
             raise
         return os.fdopen(fd, "rb"), resolved, st.st_size
+
+    def _open_download_fd(self, resolved: Path) -> int:
+        """Open a download without following components beneath the workspace root.
+
+        Paths outside the workspace and unsupported platforms use a path-based open.
+        Set ``OMNIGENT_DOWNLOAD_PATH_OPEN=1`` to use path-based opens throughout.
+        """
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parts = resolved.relative_to(self._root).parts
+        except ValueError:
+            parts = ()
+        if (
+            not parts
+            or not _BENEATH_SUPPORTED
+            or os.environ.get("OMNIGENT_DOWNLOAD_PATH_OPEN") == "1"
+        ):
+            return os.open(resolved, flags)
+        try:
+            parent = _open_directory_beneath(self._root, parts[:-1], follow_root=False)
+            try:
+                return os.open(parts[-1], flags, dir_fd=parent)
+            finally:
+                os.close(parent)
+        except OSError:
+            _logger.warning(
+                "Refused download of %s: a component under the workspace root is a "
+                "symlink or could not be opened",
+                resolved,
+            )
+            raise
 
     async def edit_text(
         self,

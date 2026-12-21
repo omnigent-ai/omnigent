@@ -31,6 +31,8 @@ import {
   forwardRef,
   useCallback,
   useContext,
+  useLayoutEffect,
+  useMemo,
   useRef,
 } from "react";
 import {
@@ -193,6 +195,25 @@ function useRouting(): RoutingApi {
   return useContext(RoutingContext) ?? reactRouterRouting;
 }
 
+/** Share event navigation among consumers in the same route scope. */
+export function ScopedStableNavigation({ children }: { children: ReactNode }) {
+  const routing = useRouting();
+  const navigate = routing.useNavigate();
+  const committedNavigate = useRef(navigate);
+  useLayoutEffect(() => {
+    committedNavigate.current = navigate;
+  }, [navigate]);
+  const stableNavigate = useCallback((to: To | number, options?: NavigateOptions) => {
+    if (typeof to === "number") return committedNavigate.current(to);
+    return committedNavigate.current(to, options);
+  }, []);
+  const value = useMemo(
+    () => ({ ...routing, useNavigate: () => stableNavigate }),
+    [routing, stableNavigate],
+  );
+  return <RoutingProvider value={value}>{children}</RoutingProvider>;
+}
+
 export const useNavigate: typeof useRRNavigate = () => useRouting().useNavigate();
 
 export function useParams<
@@ -212,8 +233,11 @@ export function useReplaceSearchParams() {
   const navigate = useRRNavigate();
   const { hash, state } = useRRLocation();
   return useCallback(
-    (params: URLSearchParams) =>
-      navigate({ search: params.toString(), hash }, { replace: true, state }),
+    (params: URLSearchParams | string) =>
+      navigate(
+        { search: typeof params === "string" ? params : params.toString(), hash },
+        { replace: true, state },
+      ),
     [navigate, hash, state],
   );
 }
