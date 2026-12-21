@@ -13,6 +13,7 @@ import {
   HomeProjectNote,
   HomeProjectSendButton,
 } from "./newSessionHome/HomeProjectControls";
+import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { type HomeProjectRequest, useHomeProject } from "./newSessionHome/useHomeProject";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
@@ -5107,6 +5108,24 @@ function NewChatLandingContent({
     APPROVAL_SKIPPING_PERMISSION_MODES.has(selectedDirectMode)
       ? nativeDefaultPermissionMode(selectedNativeHarness)
       : null;
+  const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
+  const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
+  // Roles take only the modes Factory offers them, on a server that can save one;
+  // otherwise the project keeps the harness default.
+  const rolePermissionMode =
+    projectModesSaved &&
+    identityPermissionModes(projectLeadHarness).some(({ value }) => value === selectedDirectMode)
+      ? selectedDirectMode
+      : undefined;
+  const projectLeadIssue =
+    homeProjectDraft === null
+      ? null
+      : homeProjectLeadIssue({
+          harness: projectLeadHarness,
+          agentName: nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName ?? "this agent",
+          permissionMode: rolePermissionMode,
+          modesSaved: projectModesSaved,
+        });
   const applyProjectFallbackMode = useStableCallback(() => {
     if (projectFallbackMode === null || selectedDirectMode === undefined) return;
     const replaced = directModeOptions.find((option) => option.value === selectedDirectMode);
@@ -6423,6 +6442,7 @@ function NewChatLandingContent({
           message: "A project can't start with an unsaved custom agent. Choose a saved agent.",
         };
       }
+      if (projectLeadIssue !== null) return { field: "other", message: projectLeadIssue };
     }
     if (selectedAgent == null || creating) return { field: "other", message: null };
     return null;
@@ -6866,15 +6886,6 @@ function NewChatLandingContent({
     const { model, effort } = launchModelSettings(
       agentList.find((entry) => entry.id === effectiveAgentId),
     );
-    const harness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
-    // Roles take only the modes Factory offers them, on a server that can save one;
-    // otherwise the project keeps the harness default.
-    const rolePermissionMode =
-      info !== "loading" &&
-      info.factory_project_permission_modes === true &&
-      identityPermissionModes(harness).some(({ value }) => value === selectedDirectMode)
-        ? selectedDirectMode
-        : undefined;
     return {
       brief: message.trim(),
       sandbox: sandboxSelected
@@ -6884,7 +6895,7 @@ function NewChatLandingContent({
       workspace: workspaceValid ? workspaceTrimmed : null,
       launch: {
         ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
-        harness,
+        harness: projectLeadHarness,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(rolePermissionMode ? { permissionMode: rolePermissionMode } : {}),
@@ -9190,6 +9201,7 @@ function NewChatLandingContent({
                 "the default mode"
               }
               error={homeProject.error}
+              leadIssue={projectLeadIssue}
               retryDisabled={creating}
               onRetry={() => void handleCreate()}
             />

@@ -245,6 +245,7 @@ export function HomeProjectNote({
   modeReset,
   defaultModeLabel,
   error,
+  leadIssue,
   retryDisabled,
   onRetry,
 }: {
@@ -255,6 +256,8 @@ export function HomeProjectNote({
   modeReset: string | null;
   defaultModeLabel: string;
   error: HomeProjectError | null;
+  /** Why the project's Lead couldn't start with the composer's settings. */
+  leadIssue: string | null;
   retryDisabled: boolean;
   onRetry: () => void;
 }) {
@@ -280,6 +283,18 @@ export function HomeProjectNote({
             </button>
           )}
         </span>
+      </p>
+    );
+  }
+  if (leadIssue !== null) {
+    return (
+      <p
+        className="home-project-note home-project-note-error text-sm"
+        role="status"
+        data-testid="home-project-lead-issue"
+      >
+        <CircleAlertIcon className="size-4 shrink-0" aria-hidden="true" />
+        <span>{leadIssue}</span>
       </p>
     );
   }

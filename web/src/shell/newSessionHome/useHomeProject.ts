@@ -124,8 +124,8 @@ export function useHomeProject({
   const handOff = ({ project, factory, leadSessionId }: CreatedFactoryProject, brief: string) => {
     if (factory) queueProjectSetup(project.id, { leadSessionId: leadSessionId ?? null, brief });
     createdFolder.current = null;
-    reset();
-    setDraft(null);
+    // The Lead's page replaces the composer, which says "Starting Lead…" until then.
+    setPhase("starting");
     onCreated(project);
   };
 

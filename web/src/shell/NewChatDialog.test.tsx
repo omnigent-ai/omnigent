@@ -15321,6 +15321,8 @@ describe("starter card project mode", () => {
         projectLeadHomePath("Codebase migration", "proj_1"),
       ),
     );
+    // No flash of the ordinary composer before the Lead's page replaces it.
+    expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Starting Lead…");
   });
 
   it("leaves the mode out on a server that can't save one for a project", async () => {
@@ -15331,6 +15333,49 @@ describe("starter card project mode", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
     expect(factoryProject.create.mock.calls[0][0].launch).not.toHaveProperty("permissionMode");
+  });
+
+  it("refuses an agent whose Lead can't start before creating anything", async () => {
+    mockAgents([testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" })]);
+    const prompt = await chooseCard();
+    expect(screen.getByTestId("home-project-lead-issue")).toHaveTextContent(
+      "A project’s Lead can’t run on Pi yet. Choose another agent.",
+    );
+    expect(screen.queryByTestId("home-project-note")).toBeNull();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await act(async () => {});
+    expect(factoryProject.create).not.toHaveBeenCalled();
+    expect(createDirectory).not.toHaveBeenCalled();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
+  });
+
+  it("updates the Lead's reason as the agent and mode change", async () => {
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
+      testAgent("a_cursor", "cursor-native-ui", {
+        display_name: "Cursor",
+        harness: "cursor-native",
+      }),
+    ]);
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
+
+    selectUnconfiguredAgent("a_pi");
+    expect(screen.getByTestId("home-project-lead-issue")).toHaveTextContent("run on Pi");
+    selectUnconfiguredAgent("a_cursor");
+    expect(screen.getByTestId("home-project-lead-issue")).toHaveTextContent(
+      "A project’s Lead on Cursor needs the Ask, Plan, or Auto-review permission mode.",
+    );
+    pickPermissionOption("ask");
+    expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
+    expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      "Creates the Factory project",
+    );
   });
 
   it("shows a failed create with Try again and keeps the prompt", async () => {
