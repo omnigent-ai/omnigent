@@ -130,6 +130,10 @@ const TOOL_USE_ERROR_RE = /^<tool_use_error>([\s\S]*?)(?:<\/tool_use_error>)?\s*
 // "[error] <message>". Case-sensitive: "[ERROR] ..." also starts build logs.
 const BRACKETED_ERROR_RE = /^\[error\](?:\s+([\s\S]*))?$/;
 const UNNAMED_ERROR = "The tool reported an error.";
+// Refusals a harness writes in place of a tool's output beyond `isToolPermissionDenial`:
+// Claude Code's user rejections, and claude-sdk's `PermissionResultDeny` defaults.
+const PERMISSION_DENIAL_RE =
+  /^(?:Permission to use [^\n]*?\bdenied\b[^\n]*|The user doesn't want to (?:proceed with this tool use|take this action right now)\.|(?:Denied via Omnigent elicitation|Denied by Omnigent TOOL_CALL policy|Approval required by Omnigent TOOL_CALL policy)$|Unexpected Omnigent TOOL_CALL policy verdict: [^\n]*)/;
 
 /** Native Claude permission results do not carry an `Error:` prefix. */
 export function isToolPermissionDenial(message: string): boolean {
@@ -172,6 +176,27 @@ export function editErrorMessage(output: string): string | null {
     if (bracketed !== null) return nonEmpty(bracketed[1]?.trim()) ?? UNNAMED_ERROR;
   }
   return toolErrorMessage(parsed);
+}
+
+/**
+ * A failure the harness wrote in place of a tool's output: Claude's
+ * `<tool_use_error>` wrapper or permission denial, or with `bracketed` the
+ * "[error] <message>" form. Unlike {@link toolErrorMessage}, output merely
+ * starting with "Error:" is not one.
+ */
+export function harnessErrorMessage(
+  parsed: ParsedToolOutput,
+  { bracketed }: { bracketed: boolean },
+): string | null {
+  if (parsed.kind !== "text") return null;
+  const text = stripAnsi(parsed.text).trim();
+  if (isToolPermissionDenial(text)) return text;
+  const denial = text.match(PERMISSION_DENIAL_RE);
+  if (denial !== null) return denial[0];
+  const match =
+    text.match(TOOL_USE_ERROR_RE) ?? (bracketed ? text.match(BRACKETED_ERROR_RE) : null);
+  if (match === null) return null;
+  return nonEmpty(match[1]?.trim()) ?? UNNAMED_ERROR;
 }
 
 function nonEmpty(value: unknown): string | null {

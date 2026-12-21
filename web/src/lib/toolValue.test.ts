@@ -10,6 +10,7 @@ import {
   statusLabel,
   statusTone,
   editErrorMessage,
+  harnessErrorMessage,
   toolErrorMessage,
 } from "./toolValue";
 
@@ -178,6 +179,80 @@ describe("editErrorMessage", () => {
     const output = "[error] recovered cache entry";
     expect(editErrorMessage(output)).toBe("recovered cache entry");
     expect(toolErrorMessage(parseToolOutput(output))).toBeNull();
+  });
+});
+
+describe("harnessErrorMessage", () => {
+  const read = (output: string, bracketed: boolean) =>
+    harnessErrorMessage(parseToolOutput(output), { bracketed });
+
+  it.each([
+    ["<tool_use_error>Permission denied</tool_use_error>", false, "Permission denied"],
+    ["\u001b[31m<tool_use_error>Denied", false, "Denied"],
+    ["[error] Permission denied", true, "Permission denied"],
+    ["[error]", true, "The tool reported an error."],
+    ["Permission for this tool use was denied.", false, "Permission for this tool use was denied."],
+    ["Permission to use Bash has been denied.", false, "Permission to use Bash has been denied."],
+    [
+      "Permission to use Bash with command ls has been denied.",
+      false,
+      "Permission to use Bash with command ls has been denied.",
+    ],
+    [
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: X.",
+      false,
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: X.",
+    ],
+    [
+      "Permission for this action has been denied. Reason: Approval is required.",
+      false,
+      "Permission for this action has been denied. Reason: Approval is required.",
+    ],
+    [
+      "Claude requested permissions to use Bash, but you haven't granted it yet.",
+      false,
+      "Claude requested permissions to use Bash, but you haven't granted it yet.",
+    ],
+    // claude-sdk's own refusals, from `ClaudeSDKExecutor`'s permission gate.
+    ["Denied via Omnigent elicitation", false, "Denied via Omnigent elicitation"],
+    ["Denied by Omnigent TOOL_CALL policy", false, "Denied by Omnigent TOOL_CALL policy"],
+    [
+      "Approval required by Omnigent TOOL_CALL policy",
+      false,
+      "Approval required by Omnigent TOOL_CALL policy",
+    ],
+    [
+      "Unexpected Omnigent TOOL_CALL policy verdict: 'BOGUS'",
+      false,
+      "Unexpected Omnigent TOOL_CALL policy verdict: 'BOGUS'",
+    ],
+    [
+      "Permission to use Bash has been auto-denied (prompts unavailable).",
+      false,
+      "Permission to use Bash has been auto-denied (prompts unavailable).",
+    ],
+    [
+      "The user doesn't want to take this action right now. STOP what you are doing.",
+      false,
+      "The user doesn't want to take this action right now.",
+    ],
+    [
+      "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+      false,
+      "The user doesn't want to proceed with this tool use.",
+    ],
+  ])("reports %j as a failure", (output, bracketed, message) => {
+    expect(read(output, bracketed)).toBe(message);
+  });
+
+  it.each([
+    ["[error] printed by the command", false],
+    ["Error: printed by the command", true],
+    ["[ERROR] build log", true],
+    ['{"error": "a JSON field"}', true],
+    ["Denied via Omnigent elicitation, then retried", false],
+  ])("treats %j as output", (output, bracketed) => {
+    expect(read(output, bracketed)).toBeNull();
   });
 });
 
