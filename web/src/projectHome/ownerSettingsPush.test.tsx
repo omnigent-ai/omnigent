@@ -128,7 +128,7 @@ describe("useOwnerSettingsPush", () => {
 describe("CardStatusProvider settings clock", () => {
   function settingsRefetches(spy: ReturnType<typeof vi.spyOn>): number {
     return spy.mock.calls.filter(
-      ([filter]) =>
+      ([filter]: unknown[]) =>
         JSON.stringify((filter as { queryKey: unknown }).queryKey) ===
         JSON.stringify(factoryKeys.settings("project-one")),
     ).length;
