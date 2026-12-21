@@ -18,6 +18,7 @@ const CONTEXT: ShortcutPageContext = {
   browser: true,
   submitWithModEnter: false,
   preventsKeyboardSubmit: false,
+  mobileLayout: false,
   contentSearch: true,
   grids: true,
   splitTerminal: true,
