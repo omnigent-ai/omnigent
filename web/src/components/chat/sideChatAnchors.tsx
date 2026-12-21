@@ -88,12 +88,13 @@ export function SideChatAnchorsProvider({
   // first send) sets this signal, so this is the one place the list refreshes.
   const opened = useChatStore((s) => s.sideChatToOpen);
   useEffect(() => {
-    if (conversationId !== null && opened?.parentId === conversationId) {
+    // The Workspace rail watches the same query, so a disabled provider must not refetch it.
+    if (enabled && conversationId !== null && opened?.parentId === conversationId) {
       if (!opened.childId.startsWith("pending:")) {
         void queryClient.invalidateQueries({ queryKey: sideChatsQueryKey(conversationId) });
       }
     }
-  }, [opened, conversationId, queryClient]);
+  }, [enabled, opened, conversationId, queryClient]);
 
   const creating = useRef(false);
   const startFromResponse = useCallback(

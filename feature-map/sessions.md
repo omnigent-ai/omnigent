@@ -453,8 +453,9 @@ the header menu), and each place is a separate entry point.
   whole history. Each side chat records the response it branched from (the last
   assistant reply when none is chosen), and the parent shows "1 side chat" or "N side
   chats" under that response: one opens its tab, several open a menu. Only the owner
-  sees them. Neither appears inside a side chat or for Codex native sessions, and side
-  chats from before this was recorded get no link.
+  sees them. Neither appears inside a side chat. The action is withheld for Codex native
+  sessions and while a response is streaming, but a link already recorded for an
+  earlier response still shows. Side chats from before this was recorded get no link.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
   menu of an archived session. Unarchiving a row in Settings › Archived opens
   the restored session, unless you have moved on before it finishes. An archived session opened from ⌘K search or a

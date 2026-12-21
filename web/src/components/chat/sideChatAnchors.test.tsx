@@ -1,4 +1,6 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+// Tests the transcript's side-chat anchors: the response action, the link under a response,
+// and the feature flag that gates both.
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -8,7 +10,7 @@ import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type * as SideChatAnchorsModule from "@/lib/sideChatAnchors";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { createSideChat } from "@/lib/sessionsApi";
-import { fetchSideChats, type SideChatRow } from "@/lib/sideChatAnchors";
+import { fetchSideChats, sideChatsQueryKey, type SideChatRow } from "@/lib/sideChatAnchors";
 import type { Session } from "@/lib/types";
 import type { Bubble } from "@/lib/renderItems";
 import { useChatStore } from "@/store/chatStore";
@@ -184,6 +186,35 @@ describe("side chat from a response", () => {
     expect(screen.queryByTestId("side-chat-from-response")).toBeNull();
     expect(screen.queryByTestId("side-chat-link")).toBeNull();
     expect(fetchSideChats).not.toHaveBeenCalled();
+  });
+
+  it("does not refetch the shared list when a side chat opens while the flag is off", async () => {
+    mockFeatures = { side_chat_anchors: false };
+    listSideChats([]);
+    // Stands in for the Workspace rail, which watches the same query.
+    function RailObserver() {
+      useQuery({
+        queryKey: sideChatsQueryKey(PARENT),
+        queryFn: ({ signal }) => fetchSideChats(PARENT, signal),
+      });
+      return null;
+    }
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <RailObserver />
+        <SideChatAnchorsProvider conversationId={PARENT} harness="claude-sdk" canStartSideChat>
+          {null}
+        </SideChatAnchorsProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(fetchSideChats).toHaveBeenCalledTimes(1));
+
+    useChatStore.getState().openSideChatWithDraft("conv_side", "", PARENT);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(fetchSideChats).toHaveBeenCalledTimes(1);
   });
 
   it("is not offered outside the transcript provider", () => {

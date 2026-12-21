@@ -1,3 +1,4 @@
+// Tests the side-chat anchor helpers: grouping side chats by response and reading the list.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authenticatedFetch } from "@/lib/identity";
