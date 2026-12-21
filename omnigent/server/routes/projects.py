@@ -454,6 +454,11 @@ def create_projects_router(
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             if factory is not None and project is not None:
+                # The project is committed: its agents return to their owner
+                # here, bounded and best-effort, never inside the deletion's
+                # transaction — a deletion that failed above left them
+                # project-scoped, exactly where they were.
+                await asyncio.to_thread(factory.detach_deleted_project_agents, project)
                 # The project is committed; collect cleanup failures without leaking their content.
                 (cleanup,) = await asyncio.gather(
                     asyncio.to_thread(

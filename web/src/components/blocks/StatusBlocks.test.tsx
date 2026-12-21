@@ -657,7 +657,9 @@ describe("ErrorBanner", () => {
       ),
     );
     expect(screen.getByRole("button", { name: "Resume session" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Dismiss error message" })).toHaveFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Dismiss error message" })).toHaveFocus(),
+    );
     // The retry-error status row must not toggle the pill when clicked.
     fireEvent.click(screen.getByRole("status"));
     expect(screen.queryByText("Message")).toBeNull();

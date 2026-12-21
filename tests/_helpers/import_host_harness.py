@@ -18,7 +18,7 @@ import tempfile
 import time
 import types
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -39,6 +39,8 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.host.identity import HostIdentity
+from omnigent.server import feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import host_tunnel
 from omnigent.server.routes import imports as imports_module
@@ -322,6 +324,20 @@ def patch_local_sessions(
     stack.enter_context(mock.patch(f"{local}.list_recent_local_session_ids", _recent))
     stack.enter_context(mock.patch(f"{local}.load_local_session", _load))
     return stack
+
+
+@contextlib.contextmanager
+def serving_features(enabled: set[Feature]) -> Iterator[set[Feature]]:
+    """Serve the release features in ``enabled`` as this process's live flags.
+
+    Yields the set itself, so a test can turn a feature off while an import runs.
+    """
+
+    def current() -> FeatureFlags:
+        return FeatureFlags(enabled_features=frozenset(enabled))
+
+    with mock.patch.object(feature_flags, "_serving_feature_flags", current):
+        yield enabled
 
 
 def patch_builtin_agent() -> contextlib.ExitStack:

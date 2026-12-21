@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
-import { CardStatusProvider } from "./FactoryTicketCardStatus";
+import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
 import type { ComponentProps } from "react";
 
@@ -298,4 +298,28 @@ describe("ticket card stall note", () => {
     fireEvent.click(wake);
     expect(comments).toHaveLength(0);
   });
+});
+
+it("uses sign-off attention wording for a person wait with no responders", () => {
+  const status = {
+    ...cardWith(null).card_status!,
+    wait: {
+      kind: "person" as const,
+      reason: "risk-ok",
+      responders: [],
+      raised_at: nowSeconds(),
+      until: null,
+    },
+  };
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <CardStatusProvider projectId="project" enabled visible={false}>
+        <TicketCardStatusLine
+          status={status}
+          ask={{ reason: "risk-ok", responders: [], question: null }}
+        />
+      </CardStatusProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Sign-off needed$/);
 });
