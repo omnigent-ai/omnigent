@@ -519,6 +519,9 @@ function serve({
     // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
     if (path === `${PROJECT}/factory/mandate-proposals` && method === "GET")
       return json({ items: [], next_cursor: null });
+    // Project settings' repository picker lists GitHub repos; none are connected here.
+    if (path === "/v1/connections/github/repos" && method === "GET")
+      return json({ connected: false, repos: [] });
     unhandled.push(`${method} ${path}`);
     return json(
       { error: { code: "not_found", message: `Unexpected request: ${method} ${path}` } },
@@ -1186,6 +1189,7 @@ it.each([
   ["jira", false, true],
   ["linear", false, false],
   ["github", false, false],
+  ["gitlab", false, false],
   ["pagerduty", false, false],
   ["github", true, false],
   ["github", true, "google_calendar"],
@@ -1272,7 +1276,7 @@ it.each([
       }
     }
     fireEvent.change(screen.getByTestId("task-trigger-scope"), {
-      target: { value: provider === "github" ? "example/repo" : "PAY" },
+      target: { value: provider === "github" || provider === "gitlab" ? "example/repo" : "PAY" },
     });
     if (ordinary) {
       expect(screen.getByTestId("task-trigger-instructions")).toHaveValue("");

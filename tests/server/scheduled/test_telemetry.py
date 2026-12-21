@@ -32,6 +32,7 @@ def task() -> ScheduledTask:
         ("ui", "jira", "ui", "jira"),
         ("ui", "slack", "ui", "slack"),
         ("ui", "github", "ui", "github"),
+        ("ui", "gitlab", "ui", "gitlab"),
         ("ui", "linear", "ui", "linear"),
         ("ui", "pagerduty", "ui", "pagerduty"),
         ("ui", "google_calendar", "ui", "google_calendar"),

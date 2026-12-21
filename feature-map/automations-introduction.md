@@ -24,7 +24,7 @@ beside the Automations heading reopens it.
   `automations_v2` off; generated watchers cannot be edited,
   reset or deleted there, even while the project is opted out. A manual run requires
   the current active binding of an opted-in project.
-- `capabilities`: show periodic Jira/Slack/GitHub/Linear/PagerDuty/Google Calendar checks only with session
+- `capabilities`: show periodic Jira/Slack/GitHub/GitLab/Linear/PagerDuty/Google Calendar checks only with session
   continuity and orchestration; show continuity and sandbox copy only when
   supported. Use the deployment's app name.
 - `remember-dismissal`: local storage keeps dismissal across reloads, separately
