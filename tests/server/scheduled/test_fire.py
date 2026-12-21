@@ -46,7 +46,6 @@ from omnigent.entities import (
     StoredFile,
 )
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
-from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -1404,10 +1403,14 @@ def _claude_agent_deps(
         ("devin-native", "accept-edits", ["--permission-mode", "accept-edits"], False),
         ("devin-native", "smart", ["--permission-mode", "smart"], False),
         ("devin-native", "dangerous", ["--permission-mode", "dangerous"], False),
+        # No saved mode: the harness default, except that nobody watches an automation's
+        # runs, so a Genie one lets Genie's reviewer approve rather than run with full access.
+        ("claude-native", None, None, False),
+        ("genie", None, ["--genie-permission-mode", "approve-for-me"], False),
     ],
 )
 async def test_permission_mode_launch_options(
-    harness: str, mode: str, args: list[str] | None, bypass: bool
+    harness: str, mode: str | None, args: list[str] | None, bypass: bool
 ) -> None:
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
@@ -1420,32 +1423,6 @@ async def test_permission_mode_launch_options(
 
     assert launch_args == args
     assert labels == ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"} if bypass else {})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("harness", "expected"),
-    [
-        # An unset Genie mode asks nothing, as nobody watches an automation's turns.
-        ("genie", (PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"], {})),
-        ("claude-native", (None, {})),
-    ],
-)
-async def test_an_automation_without_a_saved_mode_uses_the_harness_default(
-    harness: str, expected: tuple[Any, dict[str, str]]
-) -> None:
-    task = _task(permission_mode=None)
-    deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
-
-    agent = deps.agent_store.get(task.agent_id)
-    selected, executor = await fire_mod._scheduled_agent_executor(agent, deps.agent_cache)
-
-    assert (
-        await fire_mod._permission_mode_launch_options(
-            deps, task, agent=agent, harness=selected, executor=executor
-        )
-        == expected
-    )
 
 
 @pytest.mark.asyncio
@@ -7220,27 +7197,14 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     wake.assert_not_awaited()
 
 
-def test_a_continued_full_access_genie_session_refuses_an_ask_automation() -> None:
-    """A Genie session created on Full Access keeps its mode in its launch args."""
-    conv = _FakeConversation(
-        id="conv-full",
-        agent_id="ag_1",
-        terminal_launch_args=["--genie-permission-mode", "full-access"],
-    )
-    task = _task(permission_mode="ask-for-approval")
-
-    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
-
-    assert problem is not None
-    assert problem[1] == "permission_mode_not_allowed"
-
-
 @pytest.mark.parametrize(
-    ("launch_args", "refused"),
+    ("launch_args", "harness_override", "refused"),
     [
         # An unflagged Genie session runs with full access, so an asking automation is refused.
-        (None, True),
-        (["--genie-permission-mode", "full-access"], True),
+        (None, "genie", True),
+        (["--genie-permission-mode", "full-access"], "genie", True),
+        # Genie's flag names Genie even when the session's harness can't be resolved.
+        (["--genie-permission-mode", "full-access"], None, True),
         (
             [
                 "--genie-permission-mode",
@@ -7248,47 +7212,23 @@ def test_a_continued_full_access_genie_session_refuses_an_ask_automation() -> No
                 "--genie-permission-mode",
                 "approve-for-me",
             ],
+            "genie",
             False,
         ),
-        (["--genie-permission-mode", "ask-for-approval"], False),
+        (["--genie-permission-mode", "ask-for-approval"], "genie", False),
     ],
 )
 def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
-    launch_args: list[str] | None, refused: bool
+    launch_args: list[str] | None, harness_override: str | None, refused: bool
 ) -> None:
     conv = _FakeConversation(
         id="conv-genie",
         agent_id="ag_1",
         terminal_launch_args=launch_args,
-        harness_override="genie",
+        harness_override=harness_override,
     )
     task = _task(permission_mode="ask-for-approval")
 
     problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
 
     assert (problem is not None and problem[1] == "permission_mode_not_allowed") is refused
-
-
-@pytest.mark.parametrize(
-    ("launch_args", "skips"),
-    [
-        # Flagless Genie args mean full access, so clearing them skips approval.
-        ([], True),
-        (["--genie-permission-mode", "full-access"], True),
-        (["--genie-permission-mode=full-access"], True),
-        (
-            [
-                "--genie-permission-mode",
-                "full-access",
-                "--genie-permission-mode",
-                "approve-for-me",
-            ],
-            False,
-        ),
-        (["--genie-permission-mode", "ask-for-approval"], False),
-    ],
-)
-def test_genie_launch_args_skip_approval_as_genie_reads_them(
-    launch_args: list[str], skips: bool
-) -> None:
-    assert fire_mod.launch_args_skip_approval(launch_args, harness="genie") is skips

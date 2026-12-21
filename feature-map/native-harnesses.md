@@ -136,6 +136,16 @@ implements them separately, so a fix for one harness does not reach the others.
   the harness declares it. The web picker should offer what the CLI offers.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
+- `genie-permission-modes`: a `genie` session starts in the mode New Chat
+  picked (Ask for approval, Approve for me, or Full Access; see
+  [composer](composer.md)), and Genie's own sandbox enforces it. Approve for me
+  lets Genie's reviewer decide; without one the user is asked, and an
+  automation refuses instead of waiting. Sessions an agent or an automation
+  starts ask, except that an automation with no saved mode uses Approve for me.
+  The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
+  the mode at session start. A runner older than the modes would ignore them,
+  so a session that asks doesn't start there and the error says to update the
+  host. Genie's command, file-change and question cards name Genie, not Codex.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness. Shared relay calls exclude their own human
   approval waits from the five-minute execution budget. A pending approval

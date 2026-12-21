@@ -7162,16 +7162,20 @@ describe("automation harness settings", () => {
     },
   );
 
-  it("starts a new Codex automation on Approve for me", async () => {
-    mockHarness("codex-native");
-    render(
-      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
-    );
-    expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Approve for me");
-    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
-  });
+  // Genie's too: nobody watches an automation's runs, so its reviewer approves.
+  it.each(["codex-native", "genie"])(
+    "starts a new %s automation on Approve for me",
+    async (harness) => {
+      mockHarness(harness);
+      render(
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
+      );
+      expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Approve for me");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
+    },
+  );
 
   it("saves no Codex override when the user picks Default", async () => {
     mockHarness("codex-native");

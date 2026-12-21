@@ -2,43 +2,39 @@
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+
 from tests.runtime.test_provider_spawn_env import _make_spec
 
+_UNSET = object()
 
-def test_the_spawn_env_carries_a_genie_mode_passed_by_the_caller() -> None:
+
+@pytest.mark.parametrize(
+    ("passed", "expected"),
+    [
+        ("ask-for-approval", "ask-for-approval"),
+        ("approve-for-me", "approve-for-me"),
+        ("full-access", "full-access"),
+        # Set, not absent, so an ambient value can't reach Genie; a caller with no mode asks.
+        (_UNSET, "ask-for-approval"),
+        # A value that isn't a Genie mode asks too, and is logged.
+        ("bypass", "ask-for-approval"),
+    ],
+)
+def test_the_spawn_env_carries_the_genie_mode(
+    caplog: pytest.LogCaptureFixture, passed: object, expected: str
+) -> None:
     from omnigent.runner.app import _build_spawn_env_from_spec
 
-    env = _build_spawn_env_from_spec(
-        _make_spec(harness="genie"), "genie", genie_permission_mode="ask-for-approval"
-    )
-
-    assert env is not None
-    assert env["HARNESS_GENIE_PERMISSION_MODE"] == "ask-for-approval"
-
-
-def test_a_spawn_with_no_mode_asks_for_approval() -> None:
-    from omnigent.runner.app import _build_spawn_env_from_spec
-
-    env = _build_spawn_env_from_spec(_make_spec(harness="genie"), "genie")
-
-    assert env is not None
-    # Set, not absent, so an ambient value can't reach Genie; a caller with no mode asks.
-    assert env["HARNESS_GENIE_PERMISSION_MODE"] == "ask-for-approval"
-
-
-def test_the_spawn_env_asks_for_an_unknown_genie_mode_and_logs_it(caplog) -> None:
-    import logging
-
-    from omnigent.runner.app import _build_spawn_env_from_spec
-
+    kwargs = {} if passed is _UNSET else {"genie_permission_mode": passed}
     with caplog.at_level(logging.WARNING):
-        env = _build_spawn_env_from_spec(
-            _make_spec(harness="genie"), "genie", genie_permission_mode="bypass"
-        )
+        env = _build_spawn_env_from_spec(_make_spec(harness="genie"), "genie", **kwargs)
 
     assert env is not None
-    assert env["HARNESS_GENIE_PERMISSION_MODE"] == "ask-for-approval"
-    assert "bypass" in caplog.text
+    assert env["HARNESS_GENIE_PERMISSION_MODE"] == expected
+    assert ("bypass" in caplog.text) is (passed == "bypass")
 
 
 def test_the_spawn_env_tells_genie_an_automation_session_is_unattended(tmp_path) -> None:

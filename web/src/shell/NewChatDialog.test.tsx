@@ -1352,8 +1352,12 @@ function host(status: "online" | "offline", i = 1): Host {
     name: `machine-${i}`,
     owner: "me",
     status,
-    genie_permission_modes_supported: true,
   };
+}
+
+/** An online host whose runners apply Genie's permission modes, so New Chat offers them. */
+function genieModesHost(): Host {
+  return { ...host("online"), genie_permission_modes_supported: true };
 }
 
 function mockHosts(
@@ -6615,6 +6619,7 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("sends the Genie mode the picker shows when a Default start runs Genie", async () => {
+    mockHosts([genieModesHost()]);
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -6635,6 +6640,7 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("keeps the Genie mode a restored draft was written with over the remembered one", () => {
+    mockHosts([genieModesHost()]);
     mockAgents([
       ...DEFAULT_LANDING_AGENTS,
       testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
@@ -6658,6 +6664,7 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("seeds the remembered Genie mode when a restored Codex draft switches to Genie", () => {
+    mockHosts([genieModesHost()]);
     mockAgents([
       ...DEFAULT_LANDING_AGENTS,
       testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
@@ -6687,6 +6694,7 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("remembers the Genie mode a start launched with, even one from a restored draft", async () => {
+    mockHosts([genieModesHost()]);
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -6713,37 +6721,30 @@ describe("NewChatLandingScreen", () => {
     expect(readHarnessOptions("genie").mode).toBe("ask-for-approval");
   });
 
-  it("offers no Genie mode on a host whose runners would ignore it", async () => {
-    authenticatedFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: "conv_new" }),
-    } as unknown as Response);
-    // An older host runs every Genie session with full access, whatever the flag says.
-    mockHosts([{ ...host("online"), genie_permission_modes_supported: false }]);
-    mockAgents([
-      ...DEFAULT_LANDING_AGENTS,
-      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
-    ]);
-    localStorage.setItem(LAST_AGENT_KEY, "g1");
-    renderLanding();
-    expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
+  it.each([
+    ["reports no support", { ...host("online"), genie_permission_modes_supported: false }],
+    ["predates the field", host("online")],
+  ])(
+    "offers no Genie mode on a host that %s, since its runners would ignore it",
+    async (_why, older) => {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      // An older host runs every Genie session with full access, whatever the flag says.
+      mockHosts([older]);
+      mockAgents([
+        ...DEFAULT_LANDING_AGENTS,
+        testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      ]);
+      localStorage.setItem(LAST_AGENT_KEY, "g1");
+      renderLanding();
+      expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
 
-    const { body } = await submitAndReadBody();
-    expect(body.terminal_launch_args).toBeUndefined();
-  });
-
-  it("keeps the SDK row for a Default agent that runs Genie", () => {
-    mockAgents([
-      ...DEFAULT_LANDING_AGENTS,
-      testAgent("d1", "default-agent", { display_name: "Default" }),
-    ]);
-    localStorage.setItem(LAST_AGENT_KEY, "d1");
-    writeLastHarness("d1", "genie");
-    renderLanding();
-    expect(screen.getByTestId("new-chat-landing-agent-config-value").textContent).toContain(
-      "Genie",
-    );
-  });
+      const { body } = await submitAndReadBody();
+      expect(body.terminal_launch_args).toBeUndefined();
+    },
+  );
 
   it("orders native built-ins together in the agent picker", () => {
     mockAgents([

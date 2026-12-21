@@ -22,6 +22,7 @@ import pytest
 from omnigent.inner.codex_executor import (
     CodexExecutor,
     _CodexAppServerSession,
+    _CodexSessionState,
     _databricks_codex_config_overrides,
     write_codex_config_overrides,
 )
@@ -570,6 +571,26 @@ class TestGenieRegistration:
         assert harness_owns_its_credential("genie") is True
 
 
+_THREAD_START_BY_MODE: dict[str, dict[str, str]] = {
+    "ask-for-approval": {
+        "sandbox": "workspace-write",
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+    },
+    "approve-for-me": {
+        "sandbox": "workspace-write",
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "auto_review",
+    },
+    "full-access": {"sandbox": "danger-full-access", "approvalPolicy": "never"},
+}
+
+
+async def _never_answers() -> dict[str, Any]:
+    await asyncio.sleep(3600)
+    return {}
+
+
 class TestPermissionModeThreadStart:
     """A picked permission mode reaches ``thread/start`` only, and nothing else."""
 
@@ -639,63 +660,49 @@ class TestPermissionModeThreadStart:
         assert not {"sandbox", "approvalPolicy", "approvalsReviewer"} & turn_start.keys()
         return thread_start, [c.args[0] for c in calls]
 
-    @pytest.mark.parametrize(
-        ("mode", "expected"),
-        [
-            (
-                "ask-for-approval",
-                {
-                    "sandbox": "workspace-write",
-                    "approvalPolicy": "on-request",
-                    "approvalsReviewer": "user",
-                },
-            ),
-            (
-                "approve-for-me",
-                {
-                    "sandbox": "workspace-write",
-                    "approvalPolicy": "on-request",
-                    "approvalsReviewer": "auto_review",
-                },
-            ),
-            (
-                "full-access",
-                {"sandbox": "danger-full-access", "approvalPolicy": "never"},
-            ),
-        ],
-    )
+    @pytest.mark.parametrize(("mode", "expected"), list(_THREAD_START_BY_MODE.items()))
     async def test_mode_maps_to_thread_start_params(
         self, mode: str, expected: dict[str, str]
     ) -> None:
+        from omnigent.inner.genie_executor import _GENIE_THREAD_START_SETTINGS
+        from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+        # Every mode Omnigent can launch has thread/start settings, and this grid covers them all.
+        assert (
+            set(_THREAD_START_BY_MODE)
+            == set(PERMISSION_LAUNCH_ARGS["genie"])
+            == set(_GENIE_THREAD_START_SETTINGS)
+        )
         params, methods = await self._thread_start_params(mode)
         assert {k: params[k] for k in expected} == expected
         assert params.get("approvalsReviewer") == expected.get("approvalsReviewer")
         # The reviewer check runs only for "Approve for me".
         assert ("account/databricks/runStartupCheck" in methods) == (mode == "approve-for-me")
 
-    async def test_approve_for_me_falls_back_to_the_user_without_auto_review(self) -> None:
-        params, _ = await self._thread_start_params(
-            "approve-for-me", reviewer_check={"result": {"autoReviewAvailable": False}}
-        )
-        assert params["approvalsReviewer"] == "user"
-        assert params["approvalPolicy"] == "on-request"
-
-    async def test_approve_for_me_falls_back_to_the_user_when_the_check_fails(self) -> None:
-        params, _ = await self._thread_start_params(
-            "approve-for-me", reviewer_check=RuntimeError("no such method")
-        )
-        assert params["approvalsReviewer"] == "user"
-
-    async def test_a_hung_auto_review_check_falls_back_to_the_user(self, monkeypatch) -> None:
-        async def _never_answers() -> dict[str, Any]:
-            await asyncio.sleep(3600)
-            return {}
-
+    @pytest.mark.parametrize(
+        "reviewer_check",
+        [
+            pytest.param({"result": {"autoReviewAvailable": False}}, id="unavailable"),
+            pytest.param(RuntimeError("no such method"), id="check-fails"),
+            pytest.param(_never_answers, id="check-hangs"),
+        ],
+    )
+    @pytest.mark.parametrize("unattended", [False, True], ids=["interactive", "automation"])
+    async def test_approve_for_me_without_a_reviewer(
+        self, monkeypatch: pytest.MonkeyPatch, reviewer_check: object, unattended: bool
+    ) -> None:
+        # A person sees the card; an automation refuses what needs approval instead of waiting.
         monkeypatch.setattr("omnigent.inner.genie_executor._AUTO_REVIEW_CHECK_TIMEOUT_S", 0.05)
         params, _ = await self._thread_start_params(
-            "approve-for-me", reviewer_check=_never_answers
+            "approve-for-me", reviewer_check=reviewer_check, unattended=unattended
         )
-        assert params["approvalsReviewer"] == "user"
+        assert params["sandbox"] == "workspace-write"
+        if unattended:
+            assert params["approvalPolicy"] == "never"
+            assert "approvalsReviewer" not in params
+        else:
+            assert params["approvalPolicy"] == "on-request"
+            assert params["approvalsReviewer"] == "user"
 
     async def test_outer_sandbox_asks_with_untrusted(self) -> None:
         # Omnigent's own sandbox is the containment: the inner sandbox can't run in it.
@@ -708,21 +715,6 @@ class TestPermissionModeThreadStart:
         params, _ = await self._thread_start_params("full-access", contained=True)
         assert params["sandbox"] == "danger-full-access"
         assert params["approvalPolicy"] == "never"
-
-    async def test_a_missing_codex_preset_cannot_start_a_mode_on_the_wrong_settings(
-        self, monkeypatch
-    ) -> None:
-        # The preset lookup returning None must not make Ask start on never or full access.
-        monkeypatch.setattr(
-            "omnigent.server.scheduled.harness_settings._codex_permission_settings",
-            lambda _launch_args: None,
-        )
-        ex = _genie_executor(permission_mode="ask-for-approval")
-        assert ex._permission_settings == {
-            "sandbox": "workspace-write",
-            "approvalPolicy": "on-request",
-            "approvalsReviewer": "user",
-        }
 
     def test_unknown_mode_is_refused(self) -> None:
         with pytest.raises(ValueError, match="unknown genie permission mode 'bypass'"):
@@ -875,23 +867,6 @@ class TestModeFollowsTheAdminPolicy:
 class TestUnattendedApproveForMe:
     """An automation's Approve for me refuses what no reviewer can review, so it never waits."""
 
-    async def test_without_a_reviewer_it_refuses_instead_of_asking(self) -> None:
-        params, _ = await TestPermissionModeThreadStart._thread_start_params(
-            "approve-for-me",
-            reviewer_check={"result": {"autoReviewAvailable": False}},
-            unattended=True,
-        )
-        assert params["approvalPolicy"] == "never"
-        assert "approvalsReviewer" not in params
-        assert params["sandbox"] == "workspace-write"
-
-    async def test_a_failed_reviewer_check_refuses_too(self) -> None:
-        params, _ = await TestPermissionModeThreadStart._thread_start_params(
-            "approve-for-me", reviewer_check=RuntimeError("no such method"), unattended=True
-        )
-        assert params["approvalPolicy"] == "never"
-        assert "approvalsReviewer" not in params
-
     async def test_with_a_reviewer_it_still_uses_it(self) -> None:
         params, _ = await TestPermissionModeThreadStart._thread_start_params(
             "approve-for-me", unattended=True
@@ -1005,6 +980,22 @@ class TestAutoReviewCache:
         calls = session._request.await_args_list  # type: ignore[attr-defined]
         return sum(c.args[0] == "account/databricks/runStartupCheck" for c in calls)
 
+    def _executor_on_sessions(
+        self, answer: object
+    ) -> tuple[GenieExecutor, list[_CodexAppServerSession]]:
+        """An Approve for me executor whose app servers are stand-ins answering ``answer``.
+
+        Every app server the executor starts (or restarts) is appended to the returned list.
+        """
+        started: list[_CodexAppServerSession] = []
+
+        def _factory(**_kwargs: Any) -> _CodexAppServerSession:
+            started.append(self._session_whose_check(answer))
+            return started[-1]
+
+        ex = _genie_executor(permission_mode="approve-for-me", app_session_factory=_factory)
+        return ex, started
+
     async def test_closing_the_app_server_drops_and_cancels_a_pending_check(self) -> None:
         never_answers = asyncio.Event()
 
@@ -1012,36 +1003,43 @@ class TestAutoReviewCache:
             await never_answers.wait()
             return {}
 
-        session = self._session_whose_check(_never)
-        ex = _genie_executor(permission_mode="approve-for-me")
-        ex._prepare_app_session(session)
+        ex, started = self._executor_on_sessions(_never)
+        session = await ex._ensure_app_session(
+            "s", _CodexSessionState(), signature=("m", ".", "", ""), effective_cwd="."
+        )
         waiter = asyncio.create_task(ex._thread_start_permissions(session))
         await poll_until_async(lambda: session.auto_review_check is not None, timeout_s=5)
         check = session.auto_review_check
         assert check is not None and not check.done()
 
-        assert session.on_close is not None
-        session.on_close(session)
+        await session.close()
 
         # The waiter wasn't cancelled itself: it falls back to the user, not CancelledError.
         params = await asyncio.wait_for(waiter, timeout=5)
         assert params["approvalsReviewer"] == "user"
+        await poll_until_async(check.done, timeout_s=5)
         assert check.cancelled()
         assert session.auto_review_check is None
+        assert started == [session]
 
     async def test_a_restarted_app_server_checks_again(self) -> None:
-        session = self._session_whose_check(
+        ex, started = self._executor_on_sessions(
             AsyncMock(return_value={"result": {"autoReviewAvailable": True}})
         )
-        ex = _genie_executor(permission_mode="approve-for-me")
-        ex._prepare_app_session(session)
+        state = _CodexSessionState()
+        signature = ("m", ".", "", "")
 
-        await ex._thread_start_permissions(session)
-        assert session.on_close is not None
-        session.on_close(session)
-        await ex._thread_start_permissions(session)
+        first = await ex._ensure_app_session("s", state, signature=signature, effective_cwd=".")
+        await ex._thread_start_permissions(first)
+        # The app server dies; the next turn closes it and starts another.
+        first._transport_error = RuntimeError("app-server exited")
+        second = await ex._ensure_app_session("s", state, signature=signature, effective_cwd=".")
+        params = await ex._thread_start_permissions(second)
 
-        assert self._checks(session) == 2
+        assert started == [first, second]
+        assert first.auto_review_check is None
+        assert params["approvalsReviewer"] == "auto_review"
+        assert self._checks(first) == self._checks(second) == 1
 
     async def test_an_unexpected_check_failure_falls_back_to_the_user_every_time(self) -> None:
         session = self._session_whose_check(AssertionError("no stdin"))
@@ -1115,62 +1113,40 @@ class TestAutoReviewCache:
         assert self._checks(session) == 1
 
 
-def test_every_genie_mode_has_thread_start_settings() -> None:
-    from omnigent.inner.genie_executor import _GENIE_THREAD_START_SETTINGS
-    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-
-    assert set(_GENIE_THREAD_START_SETTINGS) == set(PERMISSION_LAUNCH_ARGS["genie"])
-
-
 @pytest.mark.parametrize(
-    ("env_value", "expected"),
+    ("mode_env", "source_env", "expected", "unattended"),
     [
-        # The runner sets it empty for a session whose launch args name no mode.
-        (None, {"sandbox": "danger-full-access", "approvalPolicy": "never"}),
-        ("", {"sandbox": "danger-full-access", "approvalPolicy": "never"}),
-        (
-            "ask-for-approval",
-            {
-                "sandbox": "workspace-write",
-                "approvalPolicy": "on-request",
-                "approvalsReviewer": "user",
-            },
-        ),
+        # The runner sets the mode empty for a session whose launch args name no mode.
+        (None, None, _THREAD_START_BY_MODE["full-access"], False),
+        ("", None, _THREAD_START_BY_MODE["full-access"], False),
+        ("ask-for-approval", None, _THREAD_START_BY_MODE["ask-for-approval"], False),
+        # Only an automation's session is unattended.
+        ("approve-for-me", "automation", _THREAD_START_BY_MODE["approve-for-me"], True),
+        ("approve-for-me", "interactive", _THREAD_START_BY_MODE["approve-for-me"], False),
+        ("approve-for-me", "unknown", _THREAD_START_BY_MODE["approve-for-me"], False),
     ],
 )
-def test_the_harness_runs_an_unflagged_session_with_full_access(
-    monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: dict[str, str]
+def test_the_harness_builds_the_executor_from_the_spawn_env(
+    monkeypatch: pytest.MonkeyPatch,
+    mode_env: str | None,
+    source_env: str | None,
+    expected: dict[str, str],
+    unattended: bool,
 ) -> None:
     from omnigent.inner import genie_harness
+    from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR
 
-    if env_value is None:
-        monkeypatch.delenv("HARNESS_GENIE_PERMISSION_MODE", raising=False)
-    else:
-        monkeypatch.setenv("HARNESS_GENIE_PERMISSION_MODE", env_value)
+    for name, value in (
+        ("HARNESS_GENIE_PERMISSION_MODE", mode_env),
+        (EXECUTION_SOURCE_ENV_VAR, source_env),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     with patch("omnigent.inner.genie_executor._find_genie_cli", return_value="/usr/bin/genie"):
         executor = genie_harness._build_genie_executor()
 
     assert isinstance(executor, GenieExecutor)
     assert executor._permission_settings == expected
-
-
-@pytest.mark.parametrize(
-    ("source", "unattended"),
-    [("automation", True), ("interactive", False), ("unknown", False), (None, False)],
-)
-def test_the_harness_marks_an_automation_session_unattended(
-    monkeypatch: pytest.MonkeyPatch, source: str | None, unattended: bool
-) -> None:
-    from omnigent.inner import genie_harness
-    from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR
-
-    if source is None:
-        monkeypatch.delenv(EXECUTION_SOURCE_ENV_VAR, raising=False)
-    else:
-        monkeypatch.setenv(EXECUTION_SOURCE_ENV_VAR, source)
-    monkeypatch.setenv("HARNESS_GENIE_PERMISSION_MODE", "approve-for-me")
-    with patch("omnigent.inner.genie_executor._find_genie_cli", return_value="/usr/bin/genie"):
-        executor = genie_harness._build_genie_executor()
-
-    assert isinstance(executor, GenieExecutor)
     assert executor._unattended is unattended

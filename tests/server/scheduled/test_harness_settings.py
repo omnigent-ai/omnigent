@@ -522,6 +522,32 @@ _CODEX_FULL_ACCESS = (_CODEX_ARGS["full-access"], {})
             id="bypass-off-host",
         ),
         pytest.param("codex-native", {}, None, True, None, id="mode-unknown"),
+        pytest.param(
+            "genie",
+            {},
+            ["--genie-permission-mode", "approve-for-me"],
+            True,
+            (["--genie-permission-mode", "approve-for-me"], {}),
+            id="genie-approve-for-me",
+        ),
+        pytest.param(
+            "genie",
+            {},
+            ["--genie-permission-mode", "ask-for-approval"],
+            True,
+            (["--genie-permission-mode", "ask-for-approval"], {}),
+            id="genie-ask",
+        ),
+        # Genie's Full Access is never passed on, even on the creator's host; the create asks.
+        pytest.param(
+            "genie",
+            {},
+            ["--genie-permission-mode", "full-access"],
+            True,
+            None,
+            id="genie-full-access-on-host",
+        ),
+        pytest.param("genie", {}, None, True, None, id="genie-unflagged"),
     ],
 )
 def test_session_another_session_starts_uses_the_creators_mode(
@@ -689,30 +715,3 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
     )
 
     assert session_skips_scheduled_task_review(session, "genie") is (not reviewed)
-
-
-@pytest.mark.parametrize(
-    ("creator_launch_args", "expected"),
-    [
-        (
-            ["--genie-permission-mode", "approve-for-me"],
-            (["--genie-permission-mode", "approve-for-me"], {}),
-        ),
-        (
-            ["--genie-permission-mode", "ask-for-approval"],
-            (["--genie-permission-mode", "ask-for-approval"], {}),
-        ),
-        # Full access is never inherited, even on the creator's host; the create asks instead.
-        (["--genie-permission-mode", "full-access"], None),
-        (None, None),
-    ],
-)
-def test_a_genie_creator_passes_on_only_a_mode_that_asks(
-    creator_launch_args: list[str] | None,
-    expected: tuple[list[str] | None, dict[str, str]] | None,
-) -> None:
-    creator = SimpleNamespace(labels={}, terminal_launch_args=creator_launch_args)
-    options = creator_session_launch_options(
-        creator, harness="genie", creator_harness="genie", on_creator_host=True
-    )
-    assert options == expected
