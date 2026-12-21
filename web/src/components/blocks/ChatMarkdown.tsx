@@ -1090,7 +1090,7 @@ function ZoomableMarkdownImage({
 // never sees a new `components` identity and re-parses needlessly.
 /** Same pink as the composer's mention tokens, so a tag looks alike before and after send. */
 const MENTION_PILL_CLASS =
-  "inline-flex min-w-0 max-w-full items-center gap-1 rounded-[4px] bg-brand-accent/10 px-1 align-baseline text-[0.95em] leading-snug text-brand-accent no-underline ring-2 ring-brand-accent/10 hover:bg-brand-accent/20";
+  "inline-flex max-w-full items-center gap-1 rounded-[4px] bg-brand-accent/10 px-1 align-baseline text-[0.95em] leading-snug text-brand-accent no-underline ring-2 ring-brand-accent/10 hover:bg-brand-accent/20";
 const PERSON_MENTION_ATTRIBUTE = "data-omnigent-person-mention";
 const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
 const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
