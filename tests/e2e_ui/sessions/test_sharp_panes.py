@@ -190,12 +190,14 @@ def test_a_narrow_desktop_window_keeps_the_header_toggle_reachable(
     open_right_rail(page)
     _workspace_width(page)
     close = page.locator(_WORKSPACE).get_by_role("button", name="Close right panel", exact=True)
-    shown_by_sidebar_width: dict[float, bool] = {}
+    shown_by_sidebar_width: dict[int, bool] = {}
     for width in range(800, 1201, 40):
         page.set_viewport_size({"width": width, "height": 900})
         page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
         assert page.evaluate(_HEADER_TOGGLE_JS), width
-        sidebar_width = _workspace_width(page)
+        _settle(page)
+        # The X's container query measures the sidebar's content box, inside its border.
+        sidebar_width = page.locator(_WORKSPACE).evaluate("(el) => el.clientWidth")
         shown_by_sidebar_width[sidebar_width] = close.is_visible()
         assert shown_by_sidebar_width[sidebar_width] == (sidebar_width >= 240), (
             width,

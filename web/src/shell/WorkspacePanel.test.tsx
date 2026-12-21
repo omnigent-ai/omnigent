@@ -2279,9 +2279,9 @@ describe("WorkspacePanel maximize", () => {
     const fullScreen = screen.getByRole("button", { name: "Full screen" });
     const close = screen.getByRole("button", { name: "Close right panel" });
     expect(close.querySelector(".lucide-x")).not.toBeNull();
-    expect(
-      fullScreen.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    // The X's tooltip wrapper sits in the header's control group, which ends Full screen, X.
+    const controls = within(close.parentElement!.parentElement!).getAllByRole("button");
+    expect(controls.slice(-2)).toEqual([fullScreen, close]);
 
     rerender({ withHide: false });
     expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();

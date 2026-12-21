@@ -504,8 +504,6 @@ describe("the panel's placement", () => {
 
 describe("the strip's Close right panel button", () => {
   const close = () => screen.getByRole("button", { name: "Close right panel", hidden: true });
-  const precedes = (first: Element, second: Element) =>
-    Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
 
   // The header's toggle beside Share collapses the panel; the corner holds a distinct X.
   it("closes the sidebar from an X after Full screen, not a Collapse", () => {
@@ -515,9 +513,14 @@ describe("the strip's Close right panel button", () => {
     expect(
       screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
     ).not.toBeInTheDocument();
-    expect(
-      precedes(screen.getByRole("button", { name: "Full screen", hidden: true }), close()),
-    ).toBe(true);
+    // The X's tooltip wrapper sits in the strip's trailing controls, which end Full screen, X.
+    const controls = within(close().parentElement!.parentElement!).getAllByRole("button", {
+      hidden: true,
+    });
+    expect(controls.slice(-2)).toEqual([
+      screen.getByRole("button", { name: "Full screen", hidden: true }),
+      close(),
+    ]);
     fireEvent.click(close());
     expect(onHide).toHaveBeenCalledTimes(1);
   });
