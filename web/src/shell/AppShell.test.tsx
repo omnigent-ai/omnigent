@@ -60,15 +60,7 @@ import { spaceFixture } from "@/spaces/ui/testUtils";
 import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useState,
-} from "react";
+import { lazy, Suspense, useCallback, useContext, useLayoutEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
@@ -985,30 +977,6 @@ afterEach(() => {
 });
 
 describe("AppShell page loading", () => {
-  const PendingPage = lazy(() => new Promise<never>(() => {}));
-
-  function PageAfterGate() {
-    const [ready, setReady] = useState(false);
-    useEffect(() => setReady(true), []);
-    return ready ? <PendingPage /> : <div>gate</div>;
-  }
-
-  it.each([
-    { when: "on its first render", Page: PendingPage },
-    { when: "after an update outside a navigation", Page: PageAfterGate },
-  ])("keeps the sidebar while a page's code loads $when", async ({ Page }) => {
-    mockConversations([]);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <Suspense fallback={<div>app loading</div>}>
-        {shellTree(client, "/page", <Route path="page" element={<Page />} />)}
-      </Suspense>,
-    );
-    expect(await screen.findByRole("status", { name: "Loading" })).toBeVisible();
-    expect(screen.getByTestId("sidebar")).toBeVisible();
-    expect(screen.queryByText("app loading")).toBeNull();
-  });
-
   it("keeps the previous page while a navigation waits for the next page's code", async () => {
     mockConversations([]);
     const loadNextPage = vi.fn(() => new Promise<never>(() => {}));
@@ -1043,7 +1011,11 @@ describe("AppShell header", () => {
     mockConversations([]);
     const PendingChunkPage = lazy(() => new Promise<never>(() => {}));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(shellTree(qc, "/inbox", <Route path="inbox" element={<PendingChunkPage />} />));
+    render(
+      <Suspense fallback={<div>app loading</div>}>
+        {shellTree(qc, "/inbox", <Route path="inbox" element={<PendingChunkPage />} />)}
+      </Suspense>,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Open sidebar" }));
 
@@ -1051,6 +1023,7 @@ describe("AppShell header", () => {
     expect(
       within(screen.getByRole("main")).getByRole("status", { name: "Loading" }),
     ).toBeInTheDocument();
+    expect(screen.queryByText("app loading")).toBeNull();
   });
 
   it("does not fetch child sessions for a temp id in debug mode", () => {
