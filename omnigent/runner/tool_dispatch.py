@@ -114,6 +114,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsWriteTool,
 )
 from omnigent.tools.builtins.scheduled_tasks import (
+    canonical_scheduled_task_id,
     reminder_name,
     reminder_prompt,
     reminder_rrule,
@@ -5332,7 +5333,7 @@ async def _execute_timer_cancel(
         return json.dumps({"error": "timer_cancel requires conversation_id"})
     if _app.cancel_timer(conversation_id, timer_id):
         return json.dumps({"timer_id": timer_id, "status": "cancelled"})
-    if server_client is None or not _SCHEDULED_TASK_ID_RE.fullmatch(timer_id):
+    if server_client is None or canonical_scheduled_task_id(timer_id) is None:
         return json.dumps({"timer_id": timer_id, "status": "not_found"})
     try:
         resp = await server_client.delete(
@@ -5484,6 +5485,7 @@ async def _execute_browser_tool(
     )
     from omnigent.runner.chrome_browser_agent_routing import (
         host_chrome_browser_enabled,
+        mac_chrome_eligible,
         session_browser_mode,
         watch_the_flag,
     )
@@ -5508,10 +5510,14 @@ async def _execute_browser_tool(
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
     action = tool_name[len("browser_") :]
+    request: _JsonObject = {"action": action, "args": args}
+    # Sent only when true, so an ineligible action's request is unchanged.
+    if await mac_chrome_eligible(server_client, agent_spec, harness=harness):
+        request["mac_chrome_eligible"] = True
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/browser/action_request",
-            json={"action": action, "args": args},
+            json=request,
             timeout=_BROWSER_ACTION_TIMEOUT,
         )
     except httpx.ReadTimeout:
@@ -5743,9 +5749,6 @@ _TRIGGER_SUBSCRIPTION_UPDATE_FIELDS = (
     "mute_session_ids",
     "unmute_session_ids",
 )
-_SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-# IDs a deployment allocates in another form, limited to characters safe in one path segment.
-_SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _RETRIES_TURNED_OFF = (
     "has automatic retries turned off; omit max_retries, or send 0, which on an update "
     "clears the number the task has saved"
@@ -5843,11 +5846,8 @@ async def _scheduled_task_session_fields_refusal(
 
 def _scheduled_task_url(task_id: object) -> str | None:
     """Return a safe scheduled-task URL path for a task id, lowercasing a hex UUID."""
-    if not isinstance(task_id, str) or not _SCHEDULED_TASK_ID_RE.fullmatch(task_id):
-        return None
-    if _SCHEDULED_TASK_UUID_RE.fullmatch(task_id):
-        task_id = task_id.lower()
-    return f"/v1/scheduled-tasks/{task_id}"
+    canonical = canonical_scheduled_task_id(task_id)
+    return f"/v1/scheduled-tasks/{canonical}" if canonical is not None else None
 
 
 async def _project_id_for_name(
@@ -6091,6 +6091,7 @@ async def _execute_scheduled_task_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None = None,
+    guarded_task_change: bool = False,
 ) -> str:
     """
     Runner-local handler for the ``sys_scheduled_task_*`` family.
@@ -6120,9 +6121,13 @@ async def _execute_scheduled_task_tool(
         return await _execute_reminder_set(
             args, server_client=server_client, conversation_id=conversation_id
         )
+    # Older servers must reject guarded writes instead of silently ignoring a new header.
+    guard_suffix = "/guarded" if guarded_task_change else ""
     if tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
         action = "create" if tool_name == "sys_scheduled_task_create" else "update"
-        error = scheduled_task_review_error(args, action=action)
+        error = scheduled_task_review_error(
+            args, action=action, require_complete=not (action == "update" and guarded_task_change)
+        )
         if error:
             return json.dumps({"error": f"{tool_name}: {error}"})
     if "project_name" in args and "project_id" in args:
@@ -6235,7 +6240,7 @@ async def _execute_scheduled_task_tool(
                 if default_project is not None:
                     payload["project_id"] = default_project
             resp = await server_client.post(
-                "/v1/scheduled-tasks",
+                f"/v1/scheduled-tasks{guard_suffix}",
                 json=payload,
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
@@ -6315,7 +6320,10 @@ async def _execute_scheduled_task_tool(
                         )
                 if resp is None:
                     resp = await server_client.patch(
-                        task_url, json=payload, headers=mutation_headers, timeout=30.0
+                        task_url + guard_suffix,
+                        json=payload,
+                        headers=mutation_headers,
+                        timeout=30.0,
                     )
         else:  # pragma: no cover — routing guarantees a known name
             return json.dumps({"error": f"unknown scheduled-task tool {tool_name!r}"})
@@ -9014,6 +9022,7 @@ async def execute_tool(
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     watch_approval_checked: bool = False,
+    guarded_task_change: bool = False,
     session_inboxes: Mapping[str, asyncio.Queue[_JsonObject]] | None = None,
 ) -> str:
     """
@@ -9369,6 +9378,7 @@ async def execute_tool(
             output = await _execute_scheduled_task_tool(
                 tool_name,
                 arguments,
+                guarded_task_change=guarded_task_change,
                 server_client=server_client,
                 conversation_id=conversation_id,
             )

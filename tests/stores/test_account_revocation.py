@@ -644,6 +644,42 @@ def test_deleted_accounts_names_only_tombstoned_users(db_uri):
     assert permissions.deleted_accounts(["alice"]) == set()
 
 
+def test_one_read_names_the_registration_and_whether_the_account_is_gone(db_uri):
+    """The single-row read answers as the three batch reads it stands in for, in every state."""
+    from omnigent.stores.permission_store import PermissionStore
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    live = accounts.create_user_with_password("bob", "bob-hash")
+    accounts.create_user_with_password("alice", "alice-hash")
+    assert accounts.delete_user("alice") is True
+    old = accounts.create_user_with_password("dave", "dave-hash")
+    assert accounts.delete_user("dave") is True
+    accounts.create_user_with_password("dave", "dave-hash-2")
+    permissions.ensure_user("legacy")  # a row without a registration
+
+    def both(user_id: str) -> tuple[tuple[str | None, bool], tuple[str | None, bool]]:
+        return (
+            permissions.account_registration_state(user_id),
+            PermissionStore.account_registration_state(permissions, user_id),
+        )
+
+    for user_id in ("bob", "alice", "legacy", "carol", "dave"):
+        one, composed = both(user_id)
+        assert one == composed, user_id
+    assert permissions.account_registration_state("bob")[0] is not None
+    assert permissions.account_registration_state("alice") == (None, True)
+    assert permissions.account_registration_state("legacy") == (None, False)
+    assert permissions.account_registration_state("carol") == (None, False)
+    # A request that authenticated as the first "dave" outlived it; as the live bob, not.
+    with account_authority_scope("dave", old.account_generation):
+        one, composed = both("dave")
+        assert one == composed == (None, True)
+    with account_authority_scope("bob", live.account_generation):
+        one, composed = both("bob")
+        assert one == composed and one[1] is False
+
+
 def test_deletion_removes_all_preferences_only_for_user_in_workspace(db_uri: str) -> None:
     from sqlalchemy import select
     from sqlalchemy.orm import Session
