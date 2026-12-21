@@ -11,6 +11,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { cn } from "@/lib/utils";
 import { fetchGithubBranches, fetchGithubRepos, type GithubRepo } from "@/lib/githubIntegration";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
@@ -19,6 +20,7 @@ import {
   isValidSandboxBranch,
   isValidSandboxRepoUrl,
   isValidSandboxWorkspaceLength,
+  repoIdentity,
 } from "@/lib/sandboxRepositories";
 
 const INVALID_BRANCH_MESSAGE = "Enter a valid branch name, or leave blank for the default branch.";
@@ -28,17 +30,6 @@ const COMBOBOX_TRIGGER_CLASS =
 
 function repoCloneUrl(repo: GithubRepo): string {
   return repo.clone_url ?? `https://github.com/${repo.full_name}.git`;
-}
-
-function repoIdentity(url: string): string {
-  const normalized = url
-    .trim()
-    .replace(/^git@([^:]+):/, "https://$1/")
-    .replace(/\/+$/, "");
-  const identity = /^https:\/\/github\.com\//i.test(normalized)
-    ? normalized.toLowerCase()
-    : normalized;
-  return identity.replace(/\.git$/, "");
 }
 
 function SandboxRepoCombobox({
@@ -59,7 +50,7 @@ function SandboxRepoCombobox({
           role="combobox"
           aria-expanded={open}
           aria-label="GitHub repository"
-          className={COMBOBOX_TRIGGER_CLASS}
+          className={cn("mobile-touch-target", COMBOBOX_TRIGGER_CLASS)}
           data-testid={`${testIdPrefix}-select`}
         >
           <span className="truncate">Choose a repository…</span>
@@ -67,14 +58,19 @@ function SandboxRepoCombobox({
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-(--radix-popover-trigger-width) min-w-72 p-0">
-        <Command>
-          <CommandInput placeholder="Search repositories…" data-testid={`${testIdPrefix}-search`} />
+        <Command className="mobile-app:[&_[data-slot=input-group]]:min-h-[44px]">
+          <CommandInput
+            placeholder="Search repositories…"
+            className="mobile-touch-target"
+            data-testid={`${testIdPrefix}-search`}
+          />
           <CommandList>
             <CommandEmpty>No repositories found.</CommandEmpty>
             <CommandGroup>
               {repos.map((repo) => (
                 <CommandItem
                   key={repo.full_name}
+                  className="mobile-touch-target"
                   value={repo.full_name}
                   onSelect={() => {
                     onSelect(repo);

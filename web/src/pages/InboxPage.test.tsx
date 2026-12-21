@@ -3,26 +3,43 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
-// approval prompts and unseen file comments.
+// approval prompts, unseen file comments, failed automations and suggestions.
 //
 // The page composes several live data sources, so we mock at their seams:
 //  - `useConversations` (the session list + its paging drain),
 //  - `useCommentInbox` (the comment side of the inbox),
-//  - `getSession` / `approve` (per-session snapshot fetch + the verdict POST),
-//  - `postEvent` (the reply POST).
+//  - `getSession` / `approve` (per-session snapshot fetch + the verdict POST).
 // The pure assembly helper `collectInboxItems` and the display helpers are
 // left REAL, so raw events follow the production parse path. Native delivery
 // tests also use the real ApprovalCard; other prompts use an Accept-button stub.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
+import type * as InboxPaletteCommandsModule from "./inboxPaletteCommands";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import {
+  chooseSettingValue,
+  expectSetting,
+  markupWithoutReactIds as markup,
+  registeredPaletteCommands,
+} from "@/test/paletteCommands";
 import type { ComponentProps } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
+import * as automationInboxHook from "@/hooks/useAutomationInbox";
+import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
+import type { Suggestion } from "@/lib/proactiveInbox";
+import * as proactiveInboxApi from "@/lib/proactiveInbox";
+import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
 import * as commentInboxHook from "@/hooks/useCommentInbox";
+import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
 import {
   type AskUserQuestionDraft,
@@ -32,24 +49,38 @@ import {
   saveAskUserQuestionDraft,
 } from "@/lib/askUserQuestionDrafts";
 import type { CommentInbox } from "@/hooks/useCommentInbox";
-import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import {
   isConversationUnseen,
-  isExplicitlyUnread,
   resetReadStateForTests,
   seedReadState,
 } from "@/hooks/useUnseenConversations";
+import { getSeenCommentIds } from "@/hooks/useSeenComments";
+import { RESUME_INTERRUPTED_RUN_PROMPT } from "@/lib/inbox";
 
 // Keep real controls for native delivery and directory grants.
 vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
   const actual = await importActual<typeof approvalCard>();
   return {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
-      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion)
+      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
-      const { elicitationId, message, status, allowAutoMode, onSubmit, requester } = props;
+      const {
+        elicitationId,
+        message,
+        status,
+        allowAutoMode,
+        onSubmit,
+        readOnly,
+        answerable,
+        requester,
+      } = props;
       return (
-        <div data-testid="approval-card" data-status={status}>
+        <div
+          data-testid="approval-card"
+          data-status={status}
+          data-read-only={readOnly}
+          data-answerable={answerable}
+        >
           <span>{message}</span>
           {requester && (
             <span data-testid="approval-card-requester">
@@ -77,11 +108,50 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
   ...(await importActual<typeof conversationsHook>()),
   useConversations: vi.fn(),
 }));
+vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
+// Counts renders of the Inbox's ⌘K commands, which render nothing themselves.
+const inboxPaletteCommands = vi.hoisted(() => ({ renders: 0 }));
+vi.mock("./inboxPaletteCommands", async (importOriginal) => {
+  const original = await importOriginal<typeof InboxPaletteCommandsModule>();
+  return {
+    ...original,
+    InboxPaletteCommands: (props: Parameters<typeof original.InboxPaletteCommands>[0]) => {
+      inboxPaletteCommands.renders += 1;
+      return original.InboxPaletteCommands(props);
+    },
+  };
+});
+vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
+// The settings query: `settings` undefined with `available` means still loading
+// or failed, which the page must not read as "no suggestions".
+const advisor = vi.hoisted(() => ({
+  available: true,
+  settings: { enabled: true, agent_id: "agent_advisor" } as
+    { enabled: boolean; agent_id?: string } | undefined,
+  failed: false,
+  refetch: (() => {}) as () => void,
+}));
+vi.mock("@/hooks/useProactiveAgentSettings", () => ({
+  useProactiveAgentSettings: () => ({
+    available: advisor.available,
+    settings: advisor.available ? advisor.settings : undefined,
+    query: {
+      isPending: advisor.available && advisor.settings === undefined && !advisor.failed,
+      isError: advisor.available && advisor.failed,
+      refetch: advisor.refetch,
+    },
+  }),
+}));
 vi.mock("@/hooks/useCommentInbox", () => ({ useCommentInbox: vi.fn() }));
+vi.mock("@/lib/proactiveInbox", async (importActual) => ({
+  ...(await importActual<typeof proactiveInboxApi>()),
+  listSuggestions: vi.fn(),
+}));
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
+  getSessionSlim: vi.fn(),
   approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
   postEvent: vi.fn(),
@@ -144,25 +214,87 @@ function commentInboxStub(overrides: Partial<CommentInbox> = {}): CommentInbox {
 
 function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  taskDetailsEnabled = false,
+  features: Record<string, boolean> = {},
 ) {
-  // Fresh client per render so cached queries never leak between tests.
-  return render(
+  // Fresh client per render so cached queries never leak between tests. A
+  // fresh element per render too: React skips an identical element object.
+  const tree = () => (
     <QueryClientProvider client={queryClient}>
-      <SidebarDataProvider>
-        <MemoryRouter>
-          <InboxPage />
-        </MemoryRouter>
-      </SidebarDataProvider>
-    </QueryClientProvider>,
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { automations_v2: taskDetailsEnabled, ...features },
+        }}
+      >
+        <SidebarDataProvider>
+          <MemoryRouter>
+            <InboxPage />
+            <LocationProbe />
+          </MemoryRouter>
+        </SidebarDataProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>
   );
+  const result = render(tree());
+  return { ...result, rerenderPage: () => result.rerender(tree()) };
+}
+
+let lastLocation = { pathname: "", search: "" };
+
+/** Records where the page navigated, e.g. to the new-session composer. */
+function LocationProbe() {
+  const location = useLocation();
+  lastLocation = { pathname: location.pathname, search: location.search };
+  return null;
+}
+
+function automationInboxStub(overrides: Record<string, unknown> = {}) {
+  return {
+    items: [],
+    isLoading: false,
+    isError: false,
+    hasNextPage: false,
+    markRead: vi.fn(),
+    refetch: vi.fn(),
+    fetchNextPage: vi.fn(),
+    ...overrides,
+  } as unknown as ReturnType<typeof automationInboxHook.useAutomationInbox>;
+}
+
+function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
+  return {
+    enabled: true,
+    items: [],
+    unreadCount: 0,
+    unreadCountCapped: false,
+    isLoading: false,
+    isError: false,
+    hasNextPage: false,
+    isFetchingNextPage: false,
+    fetchNextPage: vi.fn(),
+    refetch: vi.fn(),
+    update: vi.fn().mockResolvedValue(true),
+    ...overrides,
+  } as unknown as ReturnType<typeof proactiveInboxHook.useProactiveInbox>;
 }
 
 beforeEach(() => {
+  advisor.available = true;
+  advisor.settings = { enabled: true, agent_id: "agent_advisor" };
+  advisor.failed = false;
+  advisor.refetch = vi.fn();
+  window.localStorage.removeItem("omnigent:inbox-filter");
+  vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(automationInboxStub());
+  vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(proactiveInboxStub());
   vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
   vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(commentInboxStub());
   vi.mocked(sessionsApi.getSession).mockResolvedValue({
     pendingElicitations: [],
   } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+    labels: {},
+  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
   vi.mocked(sessionsApi.approve).mockResolvedValue(
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
   );
@@ -170,10 +302,33 @@ beforeEach(() => {
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
 });
 
+it("refreshes suggestions when the Inbox page opens", async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["proactive-inbox", "server", "viewer", ["unread", "read"]];
+  queryClient.setQueryData(key, { data: [] });
+  const fetchItems = vi.fn().mockResolvedValue({ data: [{ id: "new" }] });
+  const observer = new QueryObserver(queryClient, {
+    queryKey: key,
+    queryFn: fetchItems,
+    staleTime: Infinity,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    expect(fetchItems).not.toHaveBeenCalled();
+    renderPage(queryClient);
+    await waitFor(() => expect(fetchItems).toHaveBeenCalledOnce());
+    expect(queryClient.getQueryData(key)).toEqual({ data: [{ id: "new" }] });
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
+});
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   resetReadStateForTests();
+  resetLocalElicitationResolutionsForTests();
   localStorage.clear();
   clearAskUserQuestionDraft("eli_1");
   clearAskUserQuestionDraft("eli_question");
@@ -194,13 +349,20 @@ function unreadConversation(overrides: Partial<Conversation> = {}): Conversation
   return row;
 }
 
-function assistantReply(text: string) {
+/** An unseen file comment another user left on `sess_1`, created at `createdAt`. */
+function unseenComment(createdAt = 1_700_000_000): CommentInbox["items"][number] {
   return {
-    id: "item_reply",
-    type: "message",
-    role: "assistant",
-    content: [{ type: "output_text", text }],
-  } as unknown as Awaited<ReturnType<typeof sessionsApi.fetchSessionItemsPage>>["items"][number];
+    row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
+    comment: {
+      id: "cm_1",
+      path: "src/app.ts",
+      body: "Please reconsider this line.",
+      created_by: "alice",
+      created_at: createdAt,
+      updated_at: createdAt * 1000,
+      status: "draft",
+    } as CommentInbox["items"][number]["comment"],
+  };
 }
 
 function selectTab(name: string) {
@@ -301,9 +463,22 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument();
     // The collapsed row previews the same gating message with its bold tool
-    // name, not the raw `**Bash**` markers.
+    // name, not the raw `**Bash**` markers, and keeps preview and time in its accessible name.
     expect(within(toggle).getByText("Bash", { selector: "strong" })).toBeInTheDocument();
     expect(toggle.textContent).not.toContain("**");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining("wants to call Bash"));
+    const timeText = toggle.querySelector(".min-w-8")?.textContent ?? "";
+    expect(timeText).not.toBe("");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining(timeText));
+  });
+
+  it("does not point the filter tabs at panels that are not rendered", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
+    renderPage();
+
+    const tabs = await screen.findAllByRole("tab");
+    expect(tabs.length).toBeGreaterThan(1);
+    for (const tab of tabs) expect(tab).not.toHaveAttribute("aria-controls");
   });
 
   it("keeps a question card's answers when its row is collapsed and reopened", async () => {
@@ -349,6 +524,29 @@ describe("InboxPage approval items", () => {
     expect(toggle.querySelector("strong")).toBeNull();
   });
 
+  it("names the Bash command in the collapsed row instead of only the tool", async () => {
+    // WHY: a collapsed row must say what would run; "wants to call Bash" alone does not.
+    const row = conversation({ id: "sess_1" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("eli_1", "Claude wants to call **Bash**", {
+          content_preview: 'Bash({"command": "git push origin release\\n# later"})',
+          cwd: "/work/project",
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-item");
+    expect(within(item).getByTestId("approval-card-cwd")).toHaveTextContent("/work/project");
+    const toggle = within(item).getByRole("button", { name: /My Session/ });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
+    expect(toggle.textContent).toContain("Bash · git push origin release");
+    expect(toggle.textContent).not.toContain("wants to call");
+  });
+
   it("submits an approve verdict via approve() and flips the card to responded", async () => {
     // WHY: clicking Accept optimistically marks responded then POSTs the
     // verdict through `approve()` to the resolve-target session.
@@ -382,8 +580,11 @@ describe("InboxPage approval items", () => {
         }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    renderPage();
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Auto Mode" }));
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_auto", {
@@ -497,18 +698,116 @@ describe("InboxPage approval items", () => {
     );
   });
 
+  it("shows a session's new prompt, not the one it answered before, when its count comes back", async () => {
+    // WHY: a prompt answered elsewhere drops its row to zero, and the session's next prompt brings
+    // the count back to one with the same `updated_at`. That repeats the snapshot query key, and
+    // the query still holds the answered prompt. Inside the app's stale time it is served as-is.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (count: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([conversation({ id: "sess_1", pending_elicitations_count: count })]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    // Answered elsewhere: the row drops out of the Inbox.
+    rerender(page(0));
+    await waitFor(() => expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument());
+
+    // The session asks again, with the same `updated_at`.
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
+  });
+
+  it("refetches a re-asked prompt when only the pending revision changes", async () => {
+    // WHY: the count and `updated_at` stay the same across the re-ask (a count of one before and
+    // after an answer inside one stream tick). Only the pending revision tells the Inbox to read
+    // the snapshot again, so the new prompt replaces the answered one.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (revision: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({
+            id: "sess_1",
+            pending_elicitations_count: 1,
+            pending_elicitations_revision: revision,
+          }),
+        ]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(10));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(11));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
+  });
+
   it("routes the verdict to the child session when the prompt is mirrored", async () => {
     // WHY: a mirrored child prompt carries target_session_id; the resolve POST
-    // must target that session, not the row it surfaced under.
-    const row = conversation({ id: "parent" });
+    // must target that session, not the row it surfaced under. The server
+    // authorizes it through the parent, so the viewer's direct read grant on
+    // the child must not hide an answer their parent edit access allows.
+    const row = conversation({ id: "parent", permission_level: LEVEL_EDIT });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [
         rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
       ],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    renderPage();
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      labels: {},
+      permissionLevel: LEVEL_READ,
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
 
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-read-only", "false"),
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child", "eli_child", { action: "accept" }),
@@ -530,6 +829,65 @@ describe("InboxPage approval items", () => {
     expect(await screen.findByRole("button", { name: "Stub Accept" })).toBeInTheDocument();
     expect(screen.queryByTestId("approval-card-requester")).toBeNull();
   });
+
+  it("keeps a mirrored Claude subagent approval visible but non-actionable", async () => {
+    const row = conversation({ id: "parent" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("eli_child", "Child approval?", { target_session_id: "child" }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage(undefined, false, { inbox_subagent_read_only: true });
+
+    const card = await screen.findByTestId("approval-card");
+    await waitFor(() => expect(card).toHaveAttribute("data-read-only", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Stub Accept" }));
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(card).toHaveAttribute("data-status", "pending");
+  });
+
+  it.each([
+    ["off", false, 0, "false"],
+    ["on", true, 1, "true"],
+  ])(
+    "reads a mirrored sub-agent's session only with the check %s",
+    async (_state, checks, reads, readOnly) => {
+      // WHY: the check costs one session read per sub-agent, so off it must read none.
+      const actual = await vi.importActual<typeof sessionsApi>("@/lib/sessionsApi");
+      vi.mocked(sessionsApi.getSessionSlim).mockImplementation(actual.getSessionSlim);
+      const fetchMock = vi.fn(
+        async (_input: RequestInfo | URL, _init?: RequestInit) =>
+          new Response("{}", { status: 404 }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      const row = conversation({ id: "parent", pending_elicitations_count: 2 });
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          rawElicitation("eli_child_1", "First?", { target_session_id: "child" }),
+          rawElicitation("eli_child_2", "Second?", { target_session_id: "child" }),
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      renderPage(undefined, false, { inbox_subagent_read_only: checks });
+
+      // Both prompts are listed; only the newest card is expanded.
+      await waitFor(() => expect(screen.getAllByTestId("inbox-item")).toHaveLength(2));
+      const childReads = () =>
+        fetchMock.mock.calls.filter(([input]) => /\/v1\/sessions\/child\?/.test(String(input)));
+      await waitFor(() => expect(childReads()).toHaveLength(reads));
+      expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(reads);
+      for (const card of screen.getAllByTestId("approval-card")) {
+        expect(card).toHaveAttribute("data-read-only", readOnly);
+      }
+    },
+  );
 });
 
 describe("InboxPage comments and errors", () => {
@@ -563,7 +921,7 @@ describe("InboxPage comments and errors", () => {
     expect(within(item).getByRole("img", { name: "Unread" })).toBeInTheDocument();
     expect(screen.getByText("1 comment")).toBeInTheDocument();
 
-    fireEvent.click(within(item).getByRole("button", { name: /Comment: My Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /Comment.*My Session/ }));
     expect(item).toHaveAttribute("data-expanded", "true");
     expect(within(item).getByText("src/app.ts")).toBeInTheDocument();
     expect(within(item).getByText("Please reconsider this line.")).toBeInTheDocument();
@@ -591,789 +949,51 @@ describe("InboxPage comments and errors", () => {
   });
 });
 
-describe("InboxPage unread sessions", () => {
-  it("lists a session with unseen output, previewing its latest reply", async () => {
-    // WHY: agents often finish with output that needs follow-up but raise no
-    // approval; the inbox surfaces the same sessions the sidebar dots.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: [assistantReply("Refactor finished; 3 files changed.")],
-      hasMore: false,
-    });
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-kind", "done");
-    expect(within(item).getByText("Unread Session")).toBeInTheDocument();
-    expect(
-      await within(item).findByText(/Refactor finished; 3 files changed\./),
-    ).toBeInTheDocument();
-    expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledWith("sess_unread", { limit: 12 });
-    expect(screen.getByText("1 unread")).toBeInTheDocument();
-    expect(screen.queryByText("Nothing waiting on you")).not.toBeInTheDocument();
-  });
-
-  it("labels a failed unseen turn as an error", async () => {
-    const row = unreadConversation({ status: "failed" });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-kind", "error");
-    expect(within(item).getByText("Error")).toBeInTheDocument();
-  });
-
-  it("leaves sessions the viewer has already read out of the inbox", async () => {
-    const row = conversation({ id: "sess_read", status: "idle", pending_elicitations_count: 0 });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at }]);
+describe("InboxPage leaves unread sessions to the sidebar", () => {
+  it.each([
+    { status: "idle" as const, label: "a finished" },
+    { status: "failed" as const, label: "a failed" },
+  ])("neither lists nor counts $label turn the viewer hasn't read", async ({ status }) => {
+    // WHY: the sidebar dot and Kanban board already flag unread sessions; the
+    // Inbox keeps to items that need the viewer, so a finished turn adds nothing.
+    const row = unreadConversation({ status });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     renderPage();
 
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
-  });
-
-  it("expands to the session actions and drops the row on Mark as read", async () => {
-    // WHY: marking read writes the shared read-state mirror, which the page
-    // subscribes to — the row must clear at once, not on the next list poll.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-expanded", "false");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    expect(item).toHaveAttribute("data-expanded", "true");
-    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
-      "href",
-      "/c/sess_unread",
-    );
-
-    fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
-  });
-
-  it("clears an explicitly marked-unread session when opened from the inbox", async () => {
-    // WHY: a freshly mounted chat keeps an explicit "Mark as unread" override,
-    // so Open session must mark the session read itself or the row lingers.
-    const row = conversation({
-      id: "sess_flagged",
-      title: "Flagged Session",
-      status: "idle",
-      pending_elicitations_count: 0,
-    });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at - 1, viewer_unread: true }]);
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
-    fireEvent.click(within(item).getByRole("link", { name: /Open session/ }));
-
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(isExplicitlyUnread("sess_flagged")).toBe(false);
-  });
-
-  it("re-surfaces a row collapsed after it was expanded and marked read", async () => {
-    // WHY: the expand toggle is dropped on read, so a later reply on the same
-    // session lands collapsed like any new unread row.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = () => (
-      <QueryClientProvider client={queryClient}>
-        <SidebarDataProvider>
-          <MemoryRouter>
-            <InboxPage />
-          </MemoryRouter>
-        </SidebarDataProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(tree());
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-
-    // A new reply lands after the read baseline (which is anchored at "now").
-    const replied = { ...row, updated_at: Math.floor(Date.now() / 1000) + 60 };
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([replied]));
-    rerender(tree());
-
-    expect(await screen.findByTestId("inbox-unread")).toHaveAttribute("data-expanded", "false");
-  });
-
-  it("shows the whole latest reply on hover when the preview cut it", async () => {
-    // WHY: the preview keeps 3 lines and 280 characters, but the full reply is
-    // already loaded, so hovering shows the rest without another request.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    const reply = ["First line.", "Second line.", "Third line.", "**Fourth** has the verdict."];
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: [assistantReply(reply.join("\n"))],
-      hasMore: false,
-    });
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    const preview = await within(item).findByText(/Third line\./);
-    expect(preview).toHaveAttribute("tabindex", "0");
-    expect(screen.queryByText(/has the verdict/)).not.toBeInTheDocument();
-
-    fireEvent.pointerEnter(preview);
-
-    // Rendered like the chat: the markdown bold renders as bold, not asterisks.
-    expect(await screen.findByText("Fourth")).toHaveAttribute("data-streamdown", "strong");
-    expect(screen.getByText(/has the verdict/)).toBeInTheDocument();
-    expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledTimes(1);
-  });
-
-  it("offers no hover card when the preview already shows the whole reply", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: [assistantReply("All done.\n\nNothing else to report.")],
-      hasMore: false,
-    });
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    const preview = await within(item).findByText(/Nothing else to report\./);
-    expect(preview).not.toHaveAttribute("data-slot", "hover-card-trigger");
-    expect(preview).not.toHaveAttribute("tabindex");
-  });
-
-  it("keeps the row usable when its preview fetch fails", async () => {
-    // WHY: a missing preview isn't a load failure — the row still renders
-    // without one, raises no error banner, and can be marked read.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockRejectedValue(new Error("boom"));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    // The preview query retries once before settling into its error state.
-    await waitFor(() => expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledTimes(2), {
-      timeout: 3_000,
-    });
-    expect(item).toHaveTextContent("Unread Session");
-    expect(item).not.toHaveTextContent("—");
-    expect(screen.queryByTestId("inbox-load-error")).not.toBeInTheDocument();
-
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-  });
-});
-
-describe("InboxPage replies", () => {
-  function expandUnread(): HTMLElement {
-    const item = screen.getByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    return item;
-  }
-
-  /** Types a reply and sends it once the preview has loaded and Send is live. */
-  async function typeAndSend(item: HTMLElement, text: string): Promise<HTMLElement> {
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: text } });
-    const send = within(item).getByRole("button", { name: "Send" });
-    await waitFor(() => expect(send).toBeEnabled());
-    fireEvent.click(send);
-    return box;
-  }
-
-  /** Renders the page and returns a hook that pushes refetched session rows. */
-  function renderWithRows(initial: Conversation[]): (rows: Conversation[]) => void {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = () => (
-      <QueryClientProvider client={queryClient}>
-        <SidebarDataProvider>
-          <MemoryRouter>
-            <InboxPage />
-          </MemoryRouter>
-        </SidebarDataProvider>
-      </QueryClientProvider>
-    );
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub(initial));
-    const { rerender } = render(tree());
-    return (rows) => {
-      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub(rows));
-      rerender(tree());
-    };
-  }
-
-  function sessionItems(...items: unknown[]) {
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: items as Awaited<ReturnType<typeof sessionsApi.fetchSessionItemsPage>>["items"],
-      hasMore: false,
-    });
-  }
-
-  /** Sends "Ship it" from a Done row whose preview shows "Refactor done.". */
-  async function sendFromDoneRow(initial: Conversation) {
-    sessionItems({ ...assistantReply("Refactor done."), id: "item_done" });
-    const pushRows = renderWithRows([initial]);
-    await within(await screen.findByTestId("inbox-unread")).findByText(/Refactor done\./);
-    await typeAndSend(expandUnread(), "Ship it");
-    await within(screen.getByTestId("inbox-unread")).findByRole("status");
-    return pushRows;
-  }
-
-  it("posts the reply as a user message and waits for the agent's answer", async () => {
-    const toasts: unknown[] = [];
-    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
-    window.addEventListener("omnigent:toast", onToast);
-    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    const row = unreadConversation();
-    sessionItems(assistantReply("Refactor done."));
-    renderWithRows([row]);
-
-    await within(await screen.findByTestId("inbox-unread")).findByText(/Refactor done\./);
-    const item = expandUnread();
-    expect(within(item).getByRole("button", { name: "Send" })).toBeDisabled();
-    await typeAndSend(item, "Ship it");
-
-    expect(await within(item).findByRole("status")).toHaveTextContent("Reply sent.");
-    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
-    expect(sessionsApi.postEvent).toHaveBeenCalledWith(
-      "sess_unread",
-      {
-        type: "message",
-        data: {
-          role: "user",
-          content: [{ type: "input_text", text: "Ship it" }],
-          stable_id: expect.any(String),
-        },
-      },
-      { holdWhenHostOffline: true },
-    );
-    expect(toasts).toEqual(["Reply sent to Unread Session"]);
-    // The baseline didn't move: only the session's next output decides.
-    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
-  });
-
-  it("brings the row back when the replied turn fails in the same second", async () => {
-    // WHY: `updated_at` has whole-second precision, so a baseline moved to
-    // "now" on send would read a failure recorded in that second as seen.
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-
-    sessionItems(
-      { ...assistantReply("Refactor done."), id: "item_done" },
-      { id: "item_failed", type: "error", message: "The host is offline." },
-    );
-    pushRows([{ ...row, status: "failed", updated_at: Math.floor(Date.now() / 1000) }]);
-
-    const failed = screen.getByTestId("inbox-unread");
-    await waitFor(() => expect(failed).toHaveAttribute("data-kind", "error"));
-    expect(await within(failed).findByText("The host is offline.")).toBeInTheDocument();
-    expect(within(failed).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(failed).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
-  });
-
-  it("shows an answer that lands in the second whose preview was already fetched", async () => {
-    // WHY: persisting the reply bumps `updated_at` before the runner reports
-    // running, and the preview for that second is cached with the old output.
-    // An answer in the same second must still replace it.
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-    const replySecond = row.updated_at + 1;
-
-    pushRows([{ ...row, updated_at: replySecond }]);
-    await waitFor(() => expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledTimes(2));
-    await act(async () => {});
-    expect(within(screen.getByTestId("inbox-unread")).getByRole("status")).toHaveTextContent(
-      "Reply sent.",
-    );
-
-    pushRows([{ ...row, status: "running", updated_at: replySecond }]);
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-
-    sessionItems(
-      { ...assistantReply("Refactor done."), id: "item_done" },
-      { ...assistantReply("Shipped."), id: "item_answer" },
-    );
-    pushRows([{ ...row, status: "idle", updated_at: replySecond }]);
-    const answered = await screen.findByTestId("inbox-unread");
-    expect(await within(answered).findByText("Shipped.")).toBeInTheDocument();
-    expect(within(answered).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(answered).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
-  });
-
-  it("shows a same-second answer even when the running turn is never seen", async () => {
-    // WHY: with no status change and no new `updated_at`, nothing would
-    // refetch the preview; the post-send re-check catches the answer.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    onTestFinished(() => {
-      vi.useRealTimers();
-    });
-    const row = unreadConversation();
-    await sendFromDoneRow(row);
-
-    sessionItems(
-      { ...assistantReply("Refactor done."), id: "item_done" },
-      { ...assistantReply("Shipped."), id: "item_answer" },
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_000);
-    });
-
-    const item = screen.getByTestId("inbox-unread");
-    expect(await within(item).findByText("Shipped.")).toBeInTheDocument();
-    expect(within(item).queryByRole("status")).not.toBeInTheDocument();
-  });
-
-  it("keeps the sent note when a preview refetch fails", async () => {
-    // WHY: a failed fetch carries no output, so it says nothing about an answer.
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockRejectedValue(new Error("boom"));
-    const callsBefore = vi.mocked(sessionsApi.fetchSessionItemsPage).mock.calls.length;
-
-    pushRows([{ ...row, updated_at: row.updated_at + 1 }]);
-    // The preview query retries once before settling into its error state.
-    await waitFor(
-      () =>
-        expect(vi.mocked(sessionsApi.fetchSessionItemsPage).mock.calls.length).toBe(
-          callsBefore + 2,
-        ),
-      { timeout: 3_000 },
-    );
-    await act(async () => {});
-    expect(within(screen.getByTestId("inbox-unread")).getByRole("status")).toHaveTextContent(
-      "Reply sent.",
-    );
-  });
-
-  it("waits on the turn after replying from an Error row", async () => {
-    const row = unreadConversation({ status: "failed" });
-    sessionItems({ id: "item_failed", type: "error", message: "Model overloaded" });
-    renderWithRows([row]);
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-kind", "error");
-    await within(item).findByText(/Model overloaded/);
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    await typeAndSend(item, "Try a smaller model");
-
-    // The row is still failed until the new turn runs; that alone settles nothing.
-    expect(await within(item).findByRole("status")).toHaveTextContent("Reply sent.");
-  });
-
-  it("drops the sent note when the turn fails without writing an error item", async () => {
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-
-    pushRows([{ ...row, status: "failed" }]);
-
-    const failed = screen.getByTestId("inbox-unread");
-    await waitFor(() => expect(failed).toHaveAttribute("data-kind", "error"));
-    expect(within(failed).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(failed).getByRole("textbox", { name: /Reply to/ })).toBeInTheDocument();
-  });
-
-  it("holds Send until the row's preview has loaded", async () => {
-    // WHY: the send records the current output to tell the answer from it.
-    let loadPreview!: (page: { items: never[]; hasMore: boolean }) => void;
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockReturnValueOnce(
-      new Promise((resolve) => {
-        loadPreview = resolve;
-      }),
-    );
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    const send = within(item).getByRole("button", { name: "Send" });
-    expect(send).toBeDisabled();
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    await act(async () => loadPreview({ items: [], hasMore: false }));
-    await waitFor(() => expect(send).toBeEnabled());
-  });
-
-  it("won't send until a preview loads, even after the preview fetch fails", async () => {
-    // WHY: a failed fetch carries no baseline; sending anyway would record
-    // `null` and read the next fetch's old reply as the agent's answer.
-    const row = unreadConversation();
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockRejectedValue(new Error("boom"));
-    const pushRows = renderWithRows([row]);
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    // The preview query retries once before settling into its error state.
     expect(
-      await within(item).findByText(/replying here is paused/, {}, { timeout: 3_000 }),
-    ).toBeInTheDocument();
-    const send = within(item).getByRole("button", { name: "Send" });
-    expect(send).toBeDisabled();
-    fireEvent.keyDown(box, { key: "Enter" });
-    fireEvent.click(send);
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    // A later successful fetch supplies the baseline.
-    sessionItems({ ...assistantReply("Refactor done."), id: "item_done" });
-    pushRows([{ ...row, updated_at: row.updated_at + 1 }]);
-    await waitFor(() => expect(send).toBeEnabled());
-    expect(within(item).queryByText(/replying here is paused/)).not.toBeInTheDocument();
-    fireEvent.click(send);
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("sends on Enter and leaves Shift+Enter to the textarea", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Line one" } });
-    await waitFor(() => expect(within(item).getByRole("button", { name: "Send" })).toBeEnabled());
-    fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("sends only on Mod+Enter when that preference is on", async () => {
-    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "true");
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    await waitFor(() => expect(within(item).getByRole("button", { name: "Send" })).toBeEnabled());
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("never sends on Enter with a touch pointer", async () => {
-    const realMatchMedia = window.matchMedia;
-    window.matchMedia = ((query: string) => ({
-      matches: query === "(pointer: coarse)",
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      dispatchEvent: () => false,
-    })) as typeof window.matchMedia;
-    onTestFinished(() => {
-      window.matchMedia = realMatchMedia;
-    });
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    const send = within(item).getByRole("button", { name: "Send" });
-    await waitFor(() => expect(send).toBeEnabled());
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.click(send);
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("inserts a newline on Alt+Enter instead of sending", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const box = within(expandUnread()).getByRole<HTMLTextAreaElement>("textbox", {
-      name: /Reply to/,
-    });
-    fireEvent.change(box, { target: { value: "firstsecond" } });
-    box.setSelectionRange(5, 5);
-
-    expect(fireEvent.keyDown(box, { key: "Enter", altKey: true })).toBe(false);
-    expect(box).toHaveValue("first\nsecond");
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-  });
-
-  it("never sends the Enter that confirms an IME candidate", async () => {
-    // WHY: Safari confirms a candidate with an Enter that isn't flagged as
-    // composing (keyCode 229), which would send a half-typed reply.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "にほんご" } });
-    await waitFor(() => expect(within(item).getByRole("button", { name: "Send" })).toBeEnabled());
-
-    fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
-    fireEvent.compositionStart(box);
-    fireEvent.keyDown(box, { key: "Enter" });
-    fireEvent.compositionEnd(box);
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("locks the reply while it sends, keeping focus and refusing a second send", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(new Promise(() => {}));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Ship it");
-
-    expect(box).toHaveAttribute("readonly");
-    expect(box).not.toBeDisabled();
-    const send = within(item).getByRole("button", { name: "Send" });
-    expect(send).toBeDisabled();
-    // Leaving would drop reply state the pending POST is about to write.
-    expect(within(item).getByRole("button", { name: /Mark as read/ })).toBeDisabled();
-    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    fireEvent.keyDown(box, { key: "Enter" });
-    fireEvent.click(send);
-    // Alt+Enter's fallback edits even a read-only box; it must not unlock it.
-    expect(fireEvent.keyDown(box, { key: "Enter", altKey: true })).toBe(false);
-    fireEvent.change(box, { target: { value: "Ship it twice" } });
-    expect(box).toHaveValue("Ship it");
-    expect(send).toBeDisabled();
-    expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the draft and the row when the reply is refused", async () => {
-    // WHY: a failed send has no server-side record, so the inbox must hand
-    // the text back rather than drop it with the row.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new Error("No host can restart this session's runner, so your message was not sent."),
-    );
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Try again");
-
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "No host can restart this session's runner",
-    );
-    expect(box).toHaveValue("Try again");
-    expect(box).not.toHaveAttribute("readonly");
-    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
-
-    // Editing the draft clears the stale error.
-    fireEvent.change(box, { target: { value: "Try again now" } });
-    expect(within(item).queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("says the reply wasn't sent when the session's host is offline", async () => {
-    // WHY: the server's hold message promises a resend that only the chat
-    // composer performs.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new sessionsApi.ApiError(
-        "The host for this session is offline. Your message will be sent when it reconnects.",
-        503,
-        sessionsApi.HOST_OFFLINE_CODE,
+      screen.getByText(
+        "When an agent needs your input, or someone comments on a file, it will show up here.",
       ),
-    );
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Wake up");
-
-    const alert = await within(item).findByRole("alert");
-    expect(alert).toHaveTextContent(
-      "The host for this session is offline, so the reply wasn’t sent.",
-    );
-    expect(alert).not.toHaveTextContent("will be sent when it reconnects");
-    expect(box).toHaveValue("Wake up");
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\d+ unread$/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    // No latest-reply preview is fetched for a session the Inbox doesn't show.
+    expect(sessionsApi.fetchSessionItemsPage).not.toHaveBeenCalled();
+    // The session stays unread for the sidebar's dot.
+    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
+    // There is no Unread tab to list them under.
+    expect(screen.queryByRole("tab", { name: "Unread" })).toBeNull();
   });
 
-  it("retries an untouched failed reply under the same stable id, an edited one under a new id", async () => {
-    // WHY: an untouched retry reuses the id so the server dedupes a reply that
-    // already landed, after a lost response or a refusal after saving.
-    const row = unreadConversation();
+  it("still lists the approval of a session that also has unseen output", async () => {
+    const row = unreadConversation({ pending_elicitations_count: 1 });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent)
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockRejectedValueOnce(
-        new sessionsApi.ApiError("The runner didn't come online", 503, "runner_unavailable"),
-      )
-      .mockRejectedValueOnce(new Error("still down"))
-      .mockResolvedValueOnce({ queued: true });
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
 
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Ship it");
-    expect(await within(item).findByRole("alert")).toHaveTextContent("Failed to fetch");
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "The runner didn't come online",
-    );
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent("still down");
-    fireEvent.change(box, { target: { value: "Ship it now" } });
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(4));
-
-    const stableIds = vi
-      .mocked(sessionsApi.postEvent)
-      .mock.calls.map(([, event]) => (event.data as { stable_id: string }).stable_id);
-    expect(stableIds[1]).toBe(stableIds[0]);
-    expect(stableIds[2]).toBe(stableIds[0]);
-    expect(stableIds[3]).not.toBe(stableIds[0]);
-  });
-
-  it("settles a successful retry at once, since the server may have deduped it", async () => {
-    // WHY: a retry that matches a send that already ran starts no new turn,
-    // so a "Reply sent" note would never clear.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent)
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockResolvedValueOnce({ queued: true });
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    await typeAndSend(item, "Ship it");
-    await within(item).findByRole("alert");
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-
-    await waitFor(() =>
-      expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue(""),
-    );
-    expect(within(item).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(item).queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("reports a policy-denied reply and keeps the draft and the row", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({ queued: false, denied: true });
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "rm -rf /");
-
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "A policy blocked this reply.",
-    );
-    expect(box).toHaveValue("rm -rf /");
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
-  });
-
-  it("keeps a draft across collapsing and re-expanding the card", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    fireEvent.change(within(item).getByRole("textbox", { name: /Reply to/ }), {
-      target: { value: "Half-written" },
-    });
-    const toggle = within(item).getByRole("button", { name: /Unread Session/ });
-    fireEvent.click(toggle);
-    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
-    fireEvent.click(toggle);
-
-    expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue("Half-written");
-  });
-
-  it.each([
-    ["Mark as read", "button"],
-    ["Open session", "link"],
-  ] as const)("drops a stale draft and error once %s clears the row", async (name, role) => {
-    const row = unreadConversation();
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(new Error("boom"));
-    const pushRows = renderWithRows([row]);
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    await typeAndSend(item, "Never mind");
-    await within(item).findByRole("alert");
-    fireEvent.click(within(item).getByRole(role, { name: new RegExp(name) }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-
-    pushRows([{ ...row, updated_at: Math.floor(Date.now() / 1000) + 60 }]);
-    await screen.findByTestId("inbox-unread");
-    const resurfaced = expandUnread();
-    expect(within(resurfaced).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
-    expect(within(resurfaced).queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("undoes an explicit Mark as unread when a reply is sent", async () => {
-    const row = conversation({
-      id: "sess_flagged",
-      title: "Flagged Session",
-      status: "idle",
-      pending_elicitations_count: 0,
-    });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at - 1, viewer_unread: true }]);
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
-    await typeAndSend(item, "Ship it");
-
-    await within(item).findByRole("status");
-    expect(isExplicitlyUnread("sess_flagged")).toBe(false);
-  });
-
-  it("offers no reply box on a session shared read-only", async () => {
-    // WHY: the server refuses user messages below edit access.
-    const row = unreadConversation({ permission_level: 1 });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
-    expect(within(item).queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
-    expect(within(item).getByRole("link", { name: /Open session/ })).toBeInTheDocument();
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+    expect(screen.getByText("1 approval")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
   });
 });
 
 describe("InboxPage recency groups", () => {
   it("interleaves kinds newest first under recency headers", async () => {
-    // WHY: items of every kind share one timeline, so a fresh reply sits
+    // WHY: items of every kind share one timeline, so a fresh comment sits
     // above an older approval — the approval still opens by default.
     const nowSeconds = Math.floor(Date.now() / 1000);
     const approvalRow = conversation({
@@ -1381,9 +1001,9 @@ describe("InboxPage recency groups", () => {
       title: "Approval Session",
       updated_at: nowSeconds - 3 * 86_400,
     });
-    const unreadRow = unreadConversation({ updated_at: nowSeconds - 30 });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([approvalRow, unreadRow]),
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([approvalRow]));
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment(nowSeconds - 30)] }),
     );
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
@@ -1393,19 +1013,19 @@ describe("InboxPage recency groups", () => {
     await screen.findByTestId("inbox-item");
     const regions = screen.getAllByRole("region");
     expect(regions.map((r) => r.getAttribute("aria-label"))).toEqual(["Just now", "This week"]);
-    expect(within(regions[0]).getByTestId("inbox-unread")).toBeInTheDocument();
+    expect(within(regions[0]).getByTestId("inbox-comment")).toBeInTheDocument();
     expect(within(regions[1]).getByTestId("inbox-item")).toHaveAttribute("data-expanded", "true");
     // The header pill totals every kind; its label spells out the breakdown.
-    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+    expect(screen.getByText("1 approval · 1 comment")).toBeInTheDocument();
   });
 });
 
 describe("InboxPage filter tabs", () => {
   function renderMixedInbox() {
     const approvalRow = conversation({ id: "sess_approval", title: "Approval Session" });
-    const unreadRow = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([approvalRow, unreadRow]),
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([approvalRow]));
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
     );
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
@@ -1413,41 +1033,47 @@ describe("InboxPage filter tabs", () => {
     renderPage();
   }
 
-  it("shows every kind under All, then narrows to one kind per tab", async () => {
+  it("shows every kind under All, then narrows to approvals under Awaiting response", async () => {
     renderMixedInbox();
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-comment")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
 
     selectTab("Awaiting response");
     expect(screen.getByTestId("inbox-item")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-comment")).not.toBeInTheDocument();
 
-    selectTab("Unread");
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
     // The header still totals every kind, so other tabs' contents stay visible.
-    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+    expect(screen.getByText("1 approval · 1 comment")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Unread" })).toBeNull();
   });
 
   it("restores the persisted tab on the next visit", async () => {
     renderMixedInbox();
     await screen.findByTestId("inbox-item");
-    selectTab("Unread");
-    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("unread");
+    selectTab("Awaiting response");
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("awaiting");
     cleanup();
 
     renderMixedInbox();
-    expect(screen.getByRole("tab", { name: "Unread" })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByTestId("inbox-unread")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Awaiting response" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-comment")).not.toBeInTheDocument();
+  });
+
+  it("opens on All when the removed Unread tab was the stored pick", async () => {
+    localStorage.setItem("omnigent:inbox-filter", "unread");
+    renderMixedInbox();
+    expect(await screen.findByTestId("inbox-comment")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("shows a tab-specific empty state", async () => {
     renderPage();
     await screen.findByText("Nothing waiting on you");
-    selectTab("Unread");
-    expect(screen.getByText("You’re all caught up")).toBeInTheDocument();
     selectTab("Awaiting response");
     expect(screen.getByText("No approvals waiting")).toBeInTheDocument();
   });
@@ -1537,9 +1163,10 @@ it("recovers a native request after an empty snapshot without reloading", async 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false } },
   });
+  // Long enough for at least one re-read at the capped back-off delay.
   const poll = () =>
     act(async () => {
-      await vi.advanceTimersByTimeAsync(1001);
+      await vi.advanceTimersByTimeAsync(15_001);
     });
   try {
     await act(async () => {
@@ -1561,4 +1188,943 @@ it("recovers a native request after an empty snapshot without reloading", async 
     queryClient.clear();
     vi.useRealTimers();
   }
+});
+
+describe("interrupted runs", () => {
+  // The in-memory dismissal store outlives a test, so each test uses its own session.
+  function interruptedConversation(id: string, overrides: Partial<Conversation> = {}) {
+    return conversation({
+      id,
+      title: "Migrate tables",
+      status: "idle",
+      pending_elicitations_count: 0,
+      permission_level: null,
+      labels: { "omnigent.run_interrupted_at": "1700000200" },
+      ...overrides,
+    });
+  }
+
+  it("asks to resume a run a host disconnect interrupted, in place of its unread card", async () => {
+    const row = unreadConversation({
+      ...interruptedConversation("sess_interrupted_shown"),
+      updated_at: 1_700_000_100,
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(within(item).getByText("Run interrupted")).toBeInTheDocument();
+    expect(screen.getByText("1 interrupted run")).toBeInTheDocument();
+    // The newest interruption opens expanded, with Resume one click away.
+    expect(item).toHaveAttribute("data-expanded", "true");
+    expect(within(item).getByText(/host disconnected while the agent was working/)).toBeVisible();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
+      "href",
+      "/c/sess_interrupted_shown",
+    );
+    expect(within(item).getByRole("button", { name: "Resume" })).toBeEnabled();
+    selectTab("Awaiting response");
+    expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
+  });
+
+  it("keeps the interrupted card collapsed beside a waiting approval", async () => {
+    const approvalRow = conversation({ id: "sess_interrupted_tab_approval", title: "Deploy" });
+    const row = interruptedConversation("sess_interrupted_unread_tab");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([approvalRow, row]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    expect(await screen.findByText("Approve this?")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-interrupted")).toHaveAttribute("data-expanded", "false");
+  });
+
+  it("leaves out sub-agents, running sessions, and sessions without an interruption", () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([
+        interruptedConversation("sess_interrupted_child", { parent_session_id: "sess_parent" }),
+        interruptedConversation("sess_interrupted_running", { status: "running" }),
+        interruptedConversation("sess_interrupted_cleared", {
+          labels: { "omnigent.run_interrupted_at": "" },
+        }),
+      ]),
+    );
+    renderPage();
+    expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
+    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+  });
+
+  it("resumes the run with the recovery prompt and drops the card", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const row = interruptedConversation("sess_interrupted_resume");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    expect(sessionsApi.postEvent).toHaveBeenCalledWith(
+      "sess_interrupted_resume",
+      {
+        type: "message",
+        data: {
+          role: "user",
+          content: [{ type: "input_text", text: RESUME_INTERRUPTED_RUN_PROMPT }],
+          stable_id: expect.any(String),
+        },
+      },
+      { holdWhenHostOffline: true },
+    );
+    expect(toasts).toContain("Resumed Migrate tables");
+  });
+
+  it.each([
+    {
+      code: sessionsApi.HOST_OFFLINE_CODE,
+      message: "The host for this session is still offline, so the run can’t resume yet.",
+    },
+    {
+      code: sessionsApi.SANDBOX_STARTING_CODE,
+      message:
+        "The session's sandbox is still starting, so the run can’t resume yet. Try again shortly.",
+    },
+  ])("keeps a refused $code card and retries under the same id", async ({ code, message }) => {
+    const row = interruptedConversation("sess_interrupted_offline", { host_online: false });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+      new sessionsApi.ApiError("Not accepted yet.", 503, code),
+    );
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(within(item).getByText(/The host is still offline/)).toBeInTheDocument();
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
+
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(second![1]).toEqual(first![1]);
+  });
+
+  it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {
+    const row = interruptedConversation("sess_interrupted_denied");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({ queued: false, denied: true });
+    const { rerenderPage } = renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "A policy blocked this message.",
+    );
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([{ ...row, labels: { "omnigent.run_interrupted_at": "1700000900" } }]),
+    );
+    rerenderPage();
+    const later = await screen.findByTestId("inbox-interrupted");
+    expect(within(later).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(later).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    // The new interruption's Resume is a new message, not a retry of the denied one.
+    const [denied, fresh] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(fresh![1].data).not.toEqual(denied![1].data);
+  });
+
+  it("dismisses one interruption, and shows a later one again", async () => {
+    const row = interruptedConversation("sess_interrupted_dismiss");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    const { rerenderPage } = renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: /Dismiss/ }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([
+        {
+          ...row,
+          labels: { "omnigent.run_interrupted_at": "1700000900" },
+          updated_at: 1_700_000_900,
+        },
+      ]),
+    );
+    rerenderPage();
+    expect(await screen.findByTestId("inbox-interrupted")).toBeInTheDocument();
+  });
+
+  it("dismisses interruptions with Mark all as read", async () => {
+    const row = interruptedConversation("sess_interrupted_mark_all");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(screen.getByRole("button", { name: /Mark all as read/ }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+  });
+
+  it("offers no Resume on a session shared read-only", async () => {
+    const row = interruptedConversation("sess_interrupted_viewer", { permission_level: 1 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(within(item).queryByRole("button", { name: "Resume" })).toBeNull();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toBeInTheDocument();
+  });
+});
+
+describe("automation failures", () => {
+  it.each([false, true])(
+    "renders and dismisses failures with task details enabled=%s",
+    (taskDetailsEnabled) => {
+      const markRead = vi.fn();
+      vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+        automationInboxStub({
+          markRead,
+          items: [
+            {
+              taskId: "task",
+              taskName: "Daily report",
+              runId: "run",
+              scheduledAt: 1_700_000_000,
+              finishedAt: 1_700_000_010,
+              errorCode: "host_offline",
+            },
+          ],
+        }),
+      );
+      renderPage(undefined, taskDetailsEnabled);
+      fireEvent.click(screen.getByRole("button", { name: /Automation failed.*Daily report/ }));
+      expect(screen.getByText("Host · The host was offline.")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /Open automation/ })).toHaveAttribute(
+        "href",
+        taskDetailsEnabled ? "/tasks/task" : "/tasks",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Mark as read" }));
+      expect(markRead).toHaveBeenCalledWith("run");
+      selectTab("Awaiting response");
+      expect(screen.queryByTestId("inbox-automation-item")).toBeNull();
+      selectTab("All");
+      expect(screen.getByTestId("inbox-automation-item")).toBeInTheDocument();
+    },
+  );
+
+  it.each(["loading", "error", "continuation"])("renders an independent %s feed state", (state) => {
+    const fetchNextPage = vi.fn();
+    const refetch = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        hasNextPage: state === "continuation",
+        fetchNextPage,
+        isLoading: state === "loading",
+        isError: state === "error",
+        refetch,
+      }),
+    );
+    renderPage();
+    if (state === "loading") {
+      expect(screen.getByText("Loading inbox…")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+    } else if (state === "error") {
+      expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t load automation failures.");
+      fireEvent.click(screen.getByRole("button", { name: "Retry automations" }));
+      expect(refetch).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Nothing waiting in the loaded items")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Check more automations" }));
+      expect(fetchNextPage).toHaveBeenCalledOnce();
+    }
+    if (state !== "continuation") expect(screen.queryByText(/Nothing waiting/)).toBeNull();
+  });
+});
+
+describe("agent suggestions", () => {
+  function suggestion(overrides: Partial<Suggestion> = {}): Suggestion {
+    return {
+      id: "sug_1",
+      kind: "followup",
+      title: "Ramp up the flag",
+      bodyMd: "The PR merged yesterday.",
+      links: [
+        { type: "pr", ref: "https://github.com/acme/app/pull/7", label: "PR 7" },
+        { type: "session", ref: "sess_src" },
+      ],
+      actions: [
+        { label: "Ramp to 50%", prompt: "Ramp the flag to 50%" },
+        { label: "Check metrics", prompt: "Check the flag's metrics" },
+      ],
+      media: [],
+      sourceSessionId: "sess_src",
+      agentId: "agent_advisor",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+      ...overrides,
+    };
+  }
+
+  function stub(overrides: Record<string, unknown>) {
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(proactiveInboxStub(overrides));
+  }
+
+  it("summarizes listed suggestions, so one read suggestion is counted like it is shown", () => {
+    stub({ items: [suggestion({ status: "read" })], unreadCount: 0 });
+    renderPage();
+    expect(screen.getByText(/1 suggestion\b/)).toBeInTheDocument();
+    expect(screen.queryByText(/unread/)).toBeNull();
+    cleanup();
+
+    stub({ items: [suggestion(), suggestion({ id: "sug_2" })], unreadCount: 2 });
+    renderPage();
+    expect(screen.getByText(/2 suggestions \(2 unread\)/)).toBeInTheDocument();
+  });
+
+  it("marks a suggestion read on expand and shows its evidence", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    stub({ items: [suggestion()], unreadCount: 1, update });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+
+    expect(update).toHaveBeenCalledWith("sug_1", { status: "read" });
+    expect(screen.getByRole("link", { name: "PR 7" })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/app/pull/7",
+    );
+    expect(screen.getByRole("link", { name: "Open session" })).toHaveAttribute(
+      "href",
+      "/c/sess_src",
+    );
+  });
+
+  it("lists a suggestion's links under Source", () => {
+    stub({ items: [suggestion()], unreadCount: 1 });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+
+    const source = screen.getByRole("region", { name: "Source" });
+    expect(within(source).getByRole("link", { name: "PR 7" })).toBeInTheDocument();
+  });
+
+  it("filters to Omni Advisor suggestions only", () => {
+    stub({ items: [suggestion()], unreadCount: 1 });
+    renderPage();
+
+    selectTab("Omni Advisor");
+
+    expect(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    ).toBeInTheDocument();
+    expect(vi.mocked(proactiveInboxHook.useProactiveInbox).mock.lastCall?.[1]).toEqual([
+      "unread",
+      "read",
+    ]);
+    stub({ items: [] });
+    selectTab("All");
+    selectTab("Omni Advisor");
+    expect(screen.getByText("No suggestions from Omni Advisor")).toBeInTheDocument();
+  });
+
+  it("names the session behind another agent's item and keeps it off the Omni Advisor tab", () => {
+    advisor.settings = { enabled: true, agent_id: "agent_advisor" };
+    const other = suggestion({
+      id: "sug_2",
+      title: "Check the deploy",
+      agentId: "agent_other",
+      sourceSessionId: "sess_other",
+      createdAt: 1_700_000_100,
+    });
+    stub({ items: [other, suggestion()], unreadCount: 2 });
+    renderPage();
+
+    expect(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Check the deploy/ }));
+    const origin = screen.getByTestId("inbox-suggestion-origin");
+    expect(within(origin).getByRole("link", { name: "its session" })).toHaveAttribute(
+      "href",
+      "/c/sess_other",
+    );
+
+    selectTab("Omni Advisor");
+    expect(screen.queryByRole("button", { name: /Check the deploy/ })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows other agents' items where the deployment does not offer Omni Advisor", () => {
+    advisor.available = false;
+    stub({ items: [suggestion({ agentId: "agent_other" })], unreadCount: 1 });
+    renderPage();
+
+    expect(screen.queryByRole("tab", { name: "Omni Advisor" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Ramp up the flag/ }));
+    expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
+  });
+
+  it("has no Omni Advisor tab while it is off for the viewer", () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "advisor");
+    advisor.settings = { enabled: false };
+    renderPage();
+
+    expect(screen.queryByRole("tab", { name: "Omni Advisor" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("drops an expanded suggestion once Omni Advisor is turned off", () => {
+    stub({ items: [suggestion()], unreadCount: 1 });
+    renderPage();
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+    expect(screen.getByRole("region", { name: "Source" })).toBeInTheDocument();
+
+    // Another client turned the agent off; the next settings refresh disables the hook.
+    advisor.settings = { enabled: false };
+    stub({ items: [], enabled: false });
+    selectTab("Awaiting response");
+    selectTab("All");
+
+    expect(screen.queryByText("Ramp up the flag")).toBeNull();
+  });
+
+  it("shows a suggestion load failure instead of an empty Inbox", () => {
+    const refetch = vi.fn();
+    stub({ isError: true, refetch });
+    renderPage();
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t load suggestions.");
+    expect(screen.queryByText("Nothing waiting on you")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry suggestions" }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not show the Omni Advisor tab while the settings are unknown, unless it was selected", () => {
+    advisor.settings = undefined;
+    stub({ items: [], enabled: true });
+    renderPage();
+    expect(screen.queryByRole("tab", { name: "Omni Advisor" })).toBeNull();
+    // Other agents' items do not wait on Omni Advisor's settings.
+    expect(screen.queryByText("Loading inbox…")).toBeNull();
+  });
+
+  it("keeps loading while the Omni Advisor settings are unknown", () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "advisor");
+    advisor.settings = undefined;
+    stub({ items: [], enabled: false });
+    renderPage();
+
+    expect(screen.getByRole("tab", { name: "Omni Advisor" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("Loading inbox…")).toBeInTheDocument();
+    expect(screen.queryByText("No suggestions from Omni Advisor")).toBeNull();
+  });
+
+  it("shows a settings load failure instead of an empty Omni Advisor tab", () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "advisor");
+    advisor.settings = undefined;
+    advisor.failed = true;
+    stub({ items: [], enabled: false });
+    renderPage();
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t load Omni Advisor settings");
+    expect(screen.queryByText("No suggestions from Omni Advisor")).toBeNull();
+    expect(screen.queryByText("Loading inbox…")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry settings" }));
+    expect(advisor.refetch).toHaveBeenCalledOnce();
+  });
+
+  it("keeps showing suggestions when a settings refetch fails but the settings are cached", () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "advisor");
+    advisor.failed = true;
+    stub({ items: [suggestion()], unreadCount: 1 });
+    renderPage();
+
+    expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry settings" })).toBeNull();
+  });
+
+  it("takes an agent action and opens the composer with its prompt", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    stub({ items: [suggestion({ status: "read" })], update });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Check metrics" }));
+
+    expect(update).toHaveBeenCalledWith("sug_1", {
+      resolution: "action_taken",
+      resolutionAction: 1,
+    });
+    const token = new URLSearchParams(lastLocation.search).get(NEW_SESSION_HANDOFF_PARAM);
+    expect(lastLocation.pathname).toBe("/");
+    expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
+  });
+
+  it("hides a dismissed suggestion at once", async () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "all");
+    const update = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
+    stub({ items: [suggestion()], unreadCount: 1, update });
+    const page = renderPage();
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+    fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Not now" }));
+
+    // The hook drops the card from its list while the PATCH is in flight.
+    stub({ items: [], unreadCount: 0, update });
+    page.rerenderPage();
+    expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+
+  it("dismisses with a reason from the menu", async () => {
+    const update = vi.fn().mockResolvedValue(true);
+    stub({ items: [suggestion({ status: "read" })], update });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+    fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Useful, no action needed" }));
+
+    expect(update).toHaveBeenCalledWith("sug_1", { resolution: "useful" });
+  });
+
+  it("offers the next page of suggestions", () => {
+    const fetchNextPage = vi.fn();
+    stub({ items: [suggestion({ status: "read" })], hasNextPage: true, fetchNextPage });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more suggestions" }));
+
+    expect(fetchNextPage).toHaveBeenCalledOnce();
+  });
+
+  it("keeps suggestions off the Awaiting response tab", () => {
+    stub({ items: [suggestion()] });
+    renderPage();
+
+    selectTab("Awaiting response");
+    expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+});
+
+describe("InboxPage mark all as read", () => {
+  function suggestionItem(overrides: Partial<Suggestion>): Suggestion {
+    return {
+      id: "sug_unread",
+      kind: "followup",
+      title: "Ramp up the flag",
+      bodyMd: "",
+      links: [],
+      actions: [],
+      media: [],
+      sourceSessionId: "sess_src",
+      agentId: "agent_advisor",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+      ...overrides,
+    };
+  }
+
+  it("clears every unread kind in one click and leaves approvals and sessions alone", async () => {
+    // WHY: each kind keeps its own read state; one click must reach all of them.
+    // An unread session isn't listed, so its sidebar dot is not the Inbox's to clear.
+    const unread = unreadConversation();
+    const approval = conversation({ id: "sess_approval", title: "Approval Session" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unread, approval]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Run the migration?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
+    );
+    const markRead = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        markRead,
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
+    );
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({}), suggestionItem({ id: "sug_read", status: "read" })],
+        unreadCount: 1,
+        update,
+      }),
+    );
+    renderPage();
+    await screen.findByTestId("inbox-comment");
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    expect(getSeenCommentIds().has("cm_1")).toBe(true);
+    expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(true);
+    expect(markRead).toHaveBeenCalledWith("run");
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+  });
+
+  it("on the advisor tab marks only that agent's unread suggestions", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [
+          suggestionItem({ id: "sug_advisor" }),
+          suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
+        ],
+        unreadCount: 2,
+        update,
+      }),
+    );
+    renderPage();
+    selectTab("Omni Advisor");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_advisor", { status: "read" }, expect.anything());
+  });
+
+  it("reaches unread suggestions past the loaded pages", async () => {
+    // WHY: the header's unread total counts suggestions no page has loaded yet.
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({ id: "sug_read", status: "read" })],
+        unreadCount: 2,
+        hasNextPage: true,
+        update,
+      }),
+    );
+    vi.mocked(proactiveInboxApi.listSuggestions)
+      .mockResolvedValueOnce({
+        data: [suggestionItem({ id: "sug_older" })],
+        nextCursor: "cursor_1",
+        unreadCount: 2,
+        unreadCountCapped: false,
+      })
+      .mockResolvedValueOnce({
+        data: [suggestionItem({ id: "sug_oldest" })],
+        nextCursor: null,
+        unreadCount: 2,
+        unreadCountCapped: false,
+      });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(1, null, ["unread"]);
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(2, "cursor_1", ["unread"]);
+    expect(update).toHaveBeenCalledWith("sug_older", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_oldest", { status: "read" }, expect.anything());
+  });
+
+  it("reports failed suggestions in one toast", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn((_id: string, _change: unknown, options?: { onError?: () => void }) => {
+      options?.onError?.();
+      return Promise.resolve(false);
+    });
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: ["sug_a", "sug_b", "sug_c"].map((id) => suggestionItem({ id })),
+        unreadCount: 3,
+        update,
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual(["Couldn’t mark 3 suggestions as read. Try again."]),
+    );
+    expect(update).toHaveBeenCalledTimes(3);
+  });
+
+  it("still marks the loaded suggestions when listing the rest fails", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({})],
+        unreadCount: 5,
+        hasNextPage: true,
+        update,
+      }),
+    );
+    vi.mocked(proactiveInboxApi.listSuggestions).mockRejectedValueOnce(new Error("offline"));
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Couldn’t load every unread suggestion, so some are still unread. Try again.",
+      ]),
+    );
+    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+  });
+
+  it("says when listing stops at the page cap on a server without one-call marking", async () => {
+    // WHY: the run leaves the rest unread on purpose, and the user needs to know to click again.
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [], unreadCount: 5_000, hasNextPage: true, update }),
+    );
+    let listed = 0;
+    vi.mocked(proactiveInboxApi.listSuggestions).mockImplementation(async () => {
+      listed += 1;
+      return {
+        data: [suggestionItem({ id: `sug_${listed}` })],
+        nextCursor: `cursor_${listed}`,
+        unreadCount: 5_000,
+        unreadCountCapped: true,
+      };
+    });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      ]),
+    );
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenCalledTimes(20);
+    expect(update).toHaveBeenCalledTimes(20);
+  });
+
+  it("uses one call for every suggestion when the server offers it", async () => {
+    const markAllRead = vi.fn().mockResolvedValue("done");
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({})],
+        unreadCount: 40,
+        hasNextPage: true,
+        canMarkAllRead: true,
+        markAllRead,
+        update,
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(markAllRead).toHaveBeenCalledWith(null));
+    expect(update).not.toHaveBeenCalled();
+    expect(proactiveInboxApi.listSuggestions).not.toHaveBeenCalled();
+    cleanup();
+
+    renderPage();
+    selectTab("Omni Advisor");
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(markAllRead).toHaveBeenLastCalledWith("agent_advisor"));
+  });
+
+  it.each([
+    ["failed", "Couldn’t mark every suggestion as read. Try again."],
+    [
+      "partial",
+      "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+    ],
+  ])("reports a %s mark-all in one toast", async (outcome, message) => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [suggestionItem({}), suggestionItem({ id: "sug_2" })],
+        unreadCount: 2,
+        canMarkAllRead: true,
+        markAllRead: vi.fn().mockResolvedValue(outcome),
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(toasts).toEqual([message]));
+  });
+
+  it("is offered only while the tab lists something unread", async () => {
+    renderPage();
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    cleanup();
+
+    // An unread session alone offers nothing to mark: the Inbox doesn't list it.
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    renderPage();
+    await screen.findByText("Nothing waiting on you");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    cleanup();
+
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
+    );
+    renderPage();
+    await screen.findByTestId("inbox-comment");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+    selectTab("Awaiting response");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+  });
+
+  it("stays off Awaiting response while an earlier click is still marking", async () => {
+    // WHY: tabs stay switchable mid-run, and the pending run must not carry the button over.
+    let settle: (accepted: boolean) => void = () => {};
+    const update = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          settle = resolve;
+        }),
+    );
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [suggestionItem({})], unreadCount: 1, update }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    expect(update).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeDisabled();
+    selectTab("Awaiting response");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+
+    await act(async () => settle(true));
+    selectTab("All");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeEnabled();
+  });
+});
+
+describe("the Inbox in ⌘K", () => {
+  const command = (label: string) =>
+    registeredPaletteCommands().find((candidate) => candidate.label === label);
+
+  beforeEach(() => {
+    inboxPaletteCommands.renders = 0;
+  });
+  afterEach(() => usePaletteCommandsStore.setState({ groups: {} }));
+
+  it("mounts nothing with quick_pick_palette off, and the page renders the same", async () => {
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
+    );
+    const off = renderPage(undefined, false, { quick_pick_palette: false });
+    await screen.findByTestId("inbox-comment");
+    const withoutCommands = markup(off.container);
+    expect(inboxPaletteCommands.renders).toBe(0);
+    expect(registeredPaletteCommands()).toEqual([]);
+    off.unmount();
+
+    // The commands render nothing themselves, so turning the flag on changes no markup.
+    const on = renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-comment");
+    expect(inboxPaletteCommands.renders).toBeGreaterThan(0);
+    expect(markup(on.container)).toBe(withoutCommands);
+  });
+
+  it("marks a failed automation read and switches the tab from ⌘K, as the card and tabs do", async () => {
+    const markRead = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        markRead,
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByTestId("inbox-automation-item");
+
+    act(() => command("Mark failed “Daily report” as read")!.run());
+    expect(markRead).toHaveBeenCalledWith("run");
+
+    const filter = expectSetting(registeredPaletteCommands(), "Inbox filter", { current: "All" });
+    await act(async () => chooseSettingValue(filter, "Awaiting response"));
+    expect(screen.getByRole("tab", { name: "Awaiting response" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("awaiting");
+  });
+
+  it("offers no commands for an unread session, which the Inbox doesn't list", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    renderPage(undefined, false, { quick_pick_palette: true });
+    await screen.findByText("Nothing waiting on you");
+    expect(registeredPaletteCommands().map(({ label }) => label)).toEqual(["Inbox filter"]);
+  });
 });

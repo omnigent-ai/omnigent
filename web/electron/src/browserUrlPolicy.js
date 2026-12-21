@@ -10,8 +10,9 @@ const dns = require("node:dns");
 // javascript:, ...) is a privileged surface or code channel and is rejected.
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
 
-// The exact loopback hosts an eligible session context may open. Other
-// loopback spellings and DNS names that resolve to loopback stay blocked.
+// Exact loopback hosts an eligible context may open without an IP check; its
+// `*.localhost` subdomains must also connect to loopback (isAgentConnectionAllowed).
+// Other loopback spellings and DNS names that resolve to loopback stay blocked.
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /**
@@ -166,6 +167,45 @@ function isBlockedHostname(hostname) {
   return isIpLiteral(host) && isInternalAddress(host);
 }
 
+/** True for an RFC 6761 `*.localhost` subdomain without empty labels or a trailing dot. */
+function isLocalhostSubdomain(hostname) {
+  if (!hostname.endsWith(".localhost")) return false;
+  const labels = hostname.slice(0, -".localhost".length).split(".");
+  return labels.every((label) => label !== "");
+}
+
+/** True for a host an eligible context may open as a loopback preview. */
+function isLoopbackName(hostname) {
+  return LOOPBACK_HOSTS.has(hostname) || isLocalhostSubdomain(hostname);
+}
+
+/** True for an http(s) URL whose host is a loopback preview name, including `*.localhost`. */
+function isLoopbackPreviewUrl(url) {
+  if (typeof url !== "string" || !URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return ALLOWED_SCHEMES.has(protocol) && isLoopbackName(hostname);
+}
+
+/** True if an IP address is in 127.0.0.0/8 or is ::1 (including IPv4-mapped forms). */
+function isLoopbackAddress(address) {
+  const canonical = canonicalAddress(address);
+  return canonical === "0:0:0:0:0:0:0:1" || (canonical?.startsWith("127.") ?? false);
+}
+
+/**
+ * True for a loopback name or a loopback IP literal (127.0.0.0/8, ::1, IPv4-mapped too): the
+ * Mac's own addresses, which Mac Chrome always opens (`allowLoopback`).
+ */
+function isLoopbackHost(hostname) {
+  const host = relativeHostname(hostname);
+  return isLoopbackName(host) || (isIpLiteral(host) && isLoopbackAddress(host));
+}
+
+/** A hostname without an absolute name's trailing dot: "localhost." is "localhost". */
+function relativeHostname(hostname) {
+  return hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+}
+
 /**
  * Decide whether a renderer-issued navigation to `url` is allowed: `{ ok: true }`
  * for an http(s) URL to a non-internal host (or eligible loopback), else
@@ -173,9 +213,9 @@ function isBlockedHostname(hostname) {
  * Judges the URL alone; `checkAgentNavigation` adds DNS resolution.
  *
  * @param {string} url
- * @returns {{ ok: true } | { ok: false, error: string }}
+ * @returns {{ ok: true } | { ok: false, error: string, localhostBlocked?: true }}
  */
-function isAgentNavigationAllowed(url, { allowLocalhost = false } = {}) {
+function isAgentNavigationAllowed(url, { allowLocalhost = false, allowLoopback = false } = {}) {
   if (typeof url !== "string" || url.trim() === "") {
     return { ok: false, error: "navigation blocked: empty url" };
   }
@@ -192,13 +232,14 @@ function isAgentNavigationAllowed(url, { allowLocalhost = false } = {}) {
     };
   }
   const hostname = parsed.hostname;
-  if (allowLocalhost && LOOPBACK_HOSTS.has(hostname)) {
+  if ((allowLocalhost && isLoopbackName(hostname)) || (allowLoopback && isLoopbackHost(hostname))) {
     return { ok: true };
   }
   if (isBlockedHostname(hostname)) {
     return {
       ok: false,
       error: `navigation blocked: host "${hostname}" is a loopback/internal host`,
+      ...(isLoopbackName(hostname) ? { localhostBlocked: true } : {}),
     };
   }
   return { ok: true };
@@ -221,24 +262,30 @@ async function lookupHostAddresses(hostname) {
  * address it resolves to must be public. Resolution failure blocks.
  *
  * @param {string} url
- * @param {{ allowLocalhost?: boolean, resolveHost?: (hostname: string) => Promise<string[]> }} [options]
- * @returns {Promise<{ ok: true } | { ok: false, error: string }>}
+ * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean, resolveHost?: (hostname: string) => Promise<string[]> }} [options]
+ * @returns {Promise<{ ok: true } | { ok: false, error: string, localhostBlocked?: true }>}
  */
 async function checkAgentNavigation(
   url,
-  { allowLocalhost = false, resolveHost = lookupHostAddresses } = {},
+  { allowLocalhost = false, allowLoopback = false, resolveHost = lookupHostAddresses } = {},
 ) {
-  const verdict = isAgentNavigationAllowed(url, { allowLocalhost });
+  const verdict = isAgentNavigationAllowed(url, { allowLocalhost, allowLoopback });
   if (!verdict.ok) return verdict;
   const { hostname } = new URL(url);
-  if ((allowLocalhost && LOOPBACK_HOSTS.has(hostname)) || isIpLiteral(hostname)) {
+  if ((allowLocalhost && isLoopbackName(hostname)) || isIpLiteral(hostname)) {
     return verdict;
   }
+  if (allowLoopback && isLoopbackName(relativeHostname(hostname))) return verdict;
   let addresses = [];
   try {
     addresses = await resolveHost(hostname);
   } catch {
     // Unresolvable here means no public endpoint to allow.
+  }
+  // With `allowLoopback`, a name whose every address is loopback is the Mac's own, as a
+  // loopback name is; one that mixes in another private address is not.
+  if (allowLoopback && addresses.length > 0 && addresses.every(isLoopbackAddress)) {
+    return verdict;
   }
   if (addresses.length === 0 || addresses.some(isInternalAddress)) {
     // One message for both cases so the agent can't probe internal DNS.
@@ -258,23 +305,37 @@ async function checkAgentNavigation(
  *
  * @param {string} url
  * @param {string | undefined} ip
- * @param {{ allowLocalhost?: boolean }} [options]
+ * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean }} [options]
  * @returns {{ ok: true } | { ok: false, error: string }}
  */
-function isAgentConnectionAllowed(url, ip, { allowLocalhost = false } = {}) {
+function isAgentConnectionAllowed(url, ip, { allowLocalhost = false, allowLoopback = false } = {}) {
   let hostname = "";
   try {
     hostname = new URL(url).hostname;
   } catch {
     // Judge the address alone.
   }
-  if (allowLocalhost && LOOPBACK_HOSTS.has(hostname)) return { ok: true };
+  const loopbackNamesAllowed = allowLocalhost || allowLoopback;
+  // Mac Chrome takes "localhost." as "localhost"; the in-app browser's names stay as they are.
+  const loopbackName = allowLoopback ? relativeHostname(hostname) : hostname;
+  if (loopbackNamesAllowed && LOOPBACK_HOSTS.has(loopbackName)) return { ok: true };
+  if (loopbackNamesAllowed && isLocalhostSubdomain(loopbackName)) {
+    // Chromium connects these names to loopback itself; anything else means a
+    // resolver or proxy sent the request elsewhere.
+    if (ip && isLoopbackAddress(ip)) return { ok: true };
+    return {
+      ok: false,
+      error: `navigation blocked: host "${hostname}" did not connect to a loopback address`,
+    };
+  }
   if (!ip) {
     return {
       ok: false,
       error: `navigation blocked: host "${hostname}" reported no connected address`,
     };
   }
+  // The Mac's own loopback, under any name that led there (`allowLoopback`).
+  if (allowLoopback && isLoopbackAddress(ip)) return { ok: true };
   if (isInternalAddress(ip)) {
     return {
       ok: false,
@@ -301,6 +362,15 @@ function proxyHosts(pacResult) {
     hosts.push(bracketed ? bracketed[1] : hostPort.replace(/:\d+$/, ""));
   }
   return hosts;
+}
+
+/** True if a PAC-style `resolveProxy` result lists only DIRECT entries. */
+function isDirectOnly(pacResult) {
+  const entries = String(pacResult ?? "")
+    .split(";")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return entries.length > 0 && entries.every((entry) => entry.toUpperCase() === "DIRECT");
 }
 
 /**
@@ -332,7 +402,11 @@ module.exports = {
   checkAgentNavigation,
   isAgentConnectionAllowed,
   isProxyAddress,
+  isLoopbackPreviewUrl,
+  isDirectOnly,
+  isLocalhostSubdomain,
   lookupHostAddresses,
+  relativeHostname,
   // Exported for focused unit tests.
   proxyHosts,
   parseIpv4,
@@ -341,5 +415,7 @@ module.exports = {
   isBlockedIpv6,
   isInternalAddress,
   isBlockedHostname,
+  isLoopbackName,
+  isLoopbackAddress,
   ALLOWED_SCHEMES,
 };

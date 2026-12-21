@@ -30,6 +30,7 @@ from typing import Any, Literal, Protocol, TypeAlias, cast
 import httpx
 
 from omnigent._platform import IS_WINDOWS
+from omnigent.databricks_ai_gateway import gateway_request_tag_headers
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.llms.errors import is_context_length_exceeded as _is_context_length_exceeded
 from omnigent.models import model_catalog
@@ -118,6 +119,22 @@ ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 # Parsed tool arguments / tool-call-output dict. JSON-shaped bag handed
 # to the Omnigent tool executor.
 ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+
+
+def _tool_output_text(value: object) -> str:
+    """Render a tool result as the text the model reads in a function call output.
+
+    The Agents SDK passes a non-string return value through ``str()``, which gives a
+    Python repr (single quotes, ``True``, ``None``). Strings pass through; other values
+    are JSON. The SDK also keeps the callback's return value for result classification,
+    which parses this same JSON, so the text must not drop any classifying field.
+
+    :param value: Tool executor result, e.g. ``{"space": {...}}`` or ``{"error": "..."}``.
+    :returns: Text for the model.
+    """
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, default=str, ensure_ascii=False)
 
 
 def _normalize_responses_items_for_chat(
@@ -521,6 +538,7 @@ def _get_openai_async_client(
             gateway_auth = _ShellCommandBearerAuth(databricks_auth_command)
         return AsyncOpenAI(
             base_url=_gateway_base_url_for_model(base_url_override, model),
+            default_headers=gateway_request_tag_headers(base_url_override),
             api_key=_OPENAI_KEY_PLACEHOLDER,
             http_client=httpx.AsyncClient(auth=gateway_auth),
             **retry_kwargs,
@@ -547,6 +565,7 @@ def _get_openai_async_client(
         return AsyncOpenAI(
             api_key=api_key,
             base_url=_gateway_base_url_for_model(base_url, model) if base_url else None,
+            default_headers=gateway_request_tag_headers(base_url),
             **retry_kwargs,
         )
 
@@ -564,10 +583,10 @@ def _get_openai_async_client(
 
         try:
             auth, host = _resolve_databricks_auth(profile)
+            base_url = base_url_override or _databricks_openai_base_url(host)
             return AsyncOpenAI(
-                base_url=_gateway_base_url_for_model(
-                    base_url_override or _databricks_openai_base_url(host), model
-                ),
+                base_url=_gateway_base_url_for_model(base_url, model),
+                default_headers=gateway_request_tag_headers(base_url),
                 api_key=_OPENAI_KEY_PLACEHOLDER,
                 http_client=httpx.AsyncClient(auth=auth),
                 **retry_kwargs,
@@ -598,6 +617,7 @@ def _get_openai_async_client(
     if os.environ.get("OPENAI_BASE_URL"):
         return AsyncOpenAI(
             base_url=_gateway_base_url_for_model(os.environ["OPENAI_BASE_URL"], model),
+            default_headers=gateway_request_tag_headers(os.environ["OPENAI_BASE_URL"]),
             api_key=os.environ.get("OPENAI_API_KEY", _OPENAI_KEY_PLACEHOLDER),
             **retry_kwargs,
         )
@@ -630,10 +650,10 @@ def _get_openai_async_client(
             "the package (`pip install 'omnigent[databricks]'`) or set "
             "OPENAI_API_KEY/OPENAI_BASE_URL for non-Databricks OpenAI access."
         ) from exc
+    base_url = base_url_override or _databricks_openai_base_url(host)
     return AsyncOpenAI(
-        base_url=_gateway_base_url_for_model(
-            base_url_override or _databricks_openai_base_url(host), model
-        ),
+        base_url=_gateway_base_url_for_model(base_url, model),
+        default_headers=gateway_request_tag_headers(base_url),
         api_key=_OPENAI_KEY_PLACEHOLDER,
         http_client=httpx.AsyncClient(auth=auth),
         **retry_kwargs,
@@ -1650,7 +1670,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 _tool_name: str = tool_name,
             ) -> ToolResult:
                 if self._tool_executor is None:
-                    return {"error": f"No tool executor for '{_tool_name}'"}
+                    return _tool_output_text({"error": f"No tool executor for '{_tool_name}'"})
 
                 try:
                     args = json.loads(input_json) if input_json else {}
@@ -1660,7 +1680,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                 result = self._tool_executor(_tool_name, args)
                 if hasattr(result, "__await__"):
                     result = await result  # type: ignore[assignment]
-                return result
+                return _tool_output_text(result)
 
             sdk_tools.append(
                 agents_sdk.FunctionTool(

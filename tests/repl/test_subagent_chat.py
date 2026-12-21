@@ -195,17 +195,26 @@ class _DiscoverySessions:
         self._by_parent = by_parent
 
     async def child_sessions(
-        self, session_id: str, *, limit: int = 100, after: str | None = None
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        after: str | None = None,
+        **_server_flags: object,  # e.g. descendants=True: answered like an older server
     ) -> PaginatedList:
         return PaginatedList(data=list(self._by_parent.get(session_id, [])), has_more=False)
 
     async def child_sessions_tree(
-        self, session_id: str, *, max_depth: int = 3, limit: int = 100
+        self, session_id: str, *, max_depth: int = 3, limit: int = 100, **kwargs: Any
     ) -> list[dict[str, Any]]:
         # The recursion now lives in the SDK; reuse the real implementation
         # (it only needs this stub's ``child_sessions``).
         return await SessionsNamespace.child_sessions_tree(
-            self, session_id, max_depth=max_depth, limit=limit
+            self,  # type: ignore[arg-type]
+            session_id,
+            max_depth=max_depth,
+            limit=limit,
+            **kwargs,
         )
 
 
@@ -296,9 +305,11 @@ class _ChatSessions:
         self.bind_runner_calls.append(session_id)
         return _snapshot(session_id)
 
-    async def stream(self, session_id: str):  # type: ignore[no-untyped-def]
+    async def stream(self, session_id: str, *, opened: asyncio.Event | None = None):  # type: ignore[no-untyped-def]
         # Like the server, confirm the subscription; then block until a turn is
         # posted, emit one terminal idle status and park until cancelled.
+        if opened is not None:
+            opened.set()
         yield SessionHeartbeatEvent(type="session.heartbeat")
         await self._posted.wait()
         if not self._idle_delivered.is_set():

@@ -2,12 +2,13 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { Profiler, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserMessageBlock } from "@/lib/blocks";
-import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
+import { DIFF_REVIEW_SCROLLBAR } from "@/components/diff-review/reviewLayout";
+import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT, TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { useChatStore } from "@/store/chatStore";
 import {
   HistoryAutoLoader,
   JumpToTopButton,
-  KeepBottomOnViewportResize,
+  KeepBottomOnResize,
   LatestTurnSpacer,
 } from "./ChatPage";
 
@@ -70,17 +71,19 @@ function setScrollMetrics(
   });
 }
 
-describe("KeepBottomOnViewportResize", () => {
+describe("KeepBottomOnResize", () => {
   let resize: (() => void) | null;
   let disconnectSpy = vi.fn<() => void>();
   let nextFrameId: number;
   let frames: Map<number, FrameRequestCallback>;
+  let observed: Element[];
 
   beforeEach(() => {
     resize = null;
     disconnectSpy.mockClear();
     nextFrameId = 1;
     frames = new Map();
+    observed = [];
     stickContext.scrollRef.current = null;
     stickContext.contentRef.current = null;
     stickContext.isAtBottom = false;
@@ -92,7 +95,9 @@ describe("KeepBottomOnViewportResize", () => {
       constructor(callback: ResizeObserverCallback) {
         resize = () => callback([], this as unknown as ResizeObserver);
       }
-      observe() {}
+      observe(target: Element) {
+        observed.push(target);
+      }
       disconnect() {
         disconnectSpy();
       }
@@ -145,7 +150,7 @@ describe("KeepBottomOnViewportResize", () => {
     stickContext.isAtBottom = true;
     stickContext.state.isAtBottom = true;
     stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnViewportResize />);
+    render(<KeepBottomOnResize />);
 
     metrics.clientHeight = 650;
     act(() => resize?.());
@@ -160,7 +165,7 @@ describe("KeepBottomOnViewportResize", () => {
 
   it("leaves an escaped reader anchored by the browser", () => {
     const { metrics } = makeScrollRoot(800);
-    render(<KeepBottomOnViewportResize />);
+    render(<KeepBottomOnResize />);
 
     metrics.clientHeight = 650;
     act(() => resize?.());
@@ -175,7 +180,7 @@ describe("KeepBottomOnViewportResize", () => {
     stickContext.isAtBottom = true;
     stickContext.state.isAtBottom = false;
     stickContext.state.escapedFromLock = true;
-    render(<KeepBottomOnViewportResize />);
+    render(<KeepBottomOnResize />);
 
     metrics.clientHeight = 650;
     act(() => resize?.());
@@ -190,7 +195,7 @@ describe("KeepBottomOnViewportResize", () => {
     stickContext.isAtBottom = true;
     stickContext.state.isAtBottom = true;
     stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnViewportResize />);
+    render(<KeepBottomOnResize />);
 
     metrics.scrollTop = 1250;
     stickContext.state.isAtBottom = false;
@@ -207,34 +212,169 @@ describe("KeepBottomOnViewportResize", () => {
     expect(metrics.scrollTop).toBe(1250);
   });
 
-  it("ignores content-only resize notifications", () => {
-    const { metrics } = makeScrollRoot();
-    stickContext.isAtBottom = true;
-    render(<KeepBottomOnViewportResize />);
+  it("pins a following reader in the frame the transcript grows", () => {
+    const { metrics, scrollRoot } = makeScrollRoot();
+    const content = document.createElement("div");
+    stickContext.contentRef.current = content;
+    stickContext.state.isAtBottom = true;
+    stickContext.state.escapedFromLock = false;
+    render(<KeepBottomOnResize />);
+    expect(observed).toEqual([scrollRoot, content]);
 
-    metrics.scrollHeight = 2200;
+    metrics.scrollHeight = 2021;
     act(() => resize?.());
 
-    expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
-    expect(frames.size).toBe(0);
+    expect(metrics.scrollTop).toBe(1320);
+    expect(stickContext.scrollToBottom).toHaveBeenCalledWith("instant");
+
+    // The pin's own scroll event arrives after the next line already grew the transcript.
+    metrics.scrollHeight = 2042;
+    fireEvent.scroll(scrollRoot);
+    act(() => resize?.());
+    expect(metrics.scrollTop).toBe(1341);
+
+    // A scroll up before the follow-up frame runs is kept.
+    metrics.scrollTop = 1100;
+    fireEvent.scroll(scrollRoot);
+    flushFrames();
+    expect(metrics.scrollTop).toBe(1100);
   });
 
-  it("disconnects the observer and cancels a queued follow-up frame", () => {
+  it("keeps following after a shrink clamps the reader before its resize callback", () => {
+    const { metrics, scrollRoot } = makeScrollRoot();
+    stickContext.state.isAtBottom = true;
+    stickContext.state.escapedFromLock = false;
+    render(<KeepBottomOnResize />);
+
+    metrics.scrollHeight = 1950;
+    metrics.scrollTop = 1250;
+    fireEvent.scroll(scrollRoot);
+    act(() => resize?.());
+    metrics.scrollHeight = 1971;
+    act(() => resize?.());
+
+    expect(metrics.scrollTop).toBe(1270);
+  });
+
+  it.each([
+    { change: "the transcript grows", scrollHeight: 2021, clientHeight: 700, scrollTop: 1100 },
+    // Both layouts end at 1300, so the reader is 50px above either end.
+    {
+      change: "the transcript grows as the viewport expands",
+      scrollHeight: 2100,
+      clientHeight: 800,
+      scrollTop: 1250,
+    },
+  ])(
+    "leaves the reader alone once they scroll up, before the library notices, as $change",
+    ({ scrollHeight, clientHeight, scrollTop }) => {
+      const { metrics, scrollRoot } = makeScrollRoot();
+      stickContext.state.isAtBottom = true;
+      stickContext.state.escapedFromLock = false;
+      render(<KeepBottomOnResize />);
+
+      metrics.scrollHeight = scrollHeight;
+      metrics.clientHeight = clientHeight;
+      metrics.scrollTop = scrollTop;
+      fireEvent.scroll(scrollRoot);
+      act(() => resize?.());
+
+      expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
+      expect(metrics.scrollTop).toBe(scrollTop);
+    },
+  );
+
+  it("leaves transcript growth alone once the library releases a reader at the end", () => {
+    const { metrics } = makeScrollRoot();
+    stickContext.state.isAtBottom = true;
+    stickContext.state.escapedFromLock = false;
+    render(<KeepBottomOnResize />);
+
+    metrics.scrollHeight = 2021;
+    act(() => resize?.());
+    expect(metrics.scrollTop).toBe(1320);
+
+    // A wheel up releases the lock before any scroll event moves the reader:
+    // neither the pending follow-up frame nor the next line moves the view.
+    stickContext.state.isAtBottom = false;
+    stickContext.state.escapedFromLock = true;
+    metrics.scrollHeight = 2042;
+    flushFrames();
+    act(() => resize?.());
+
+    expect(stickContext.scrollToBottom).toHaveBeenCalledOnce();
+    expect(frames.size).toBe(0);
+    expect(metrics.scrollTop).toBe(1320);
+  });
+
+  it("holds still while the reader drags a selection in the transcript", () => {
+    const { metrics, scrollRoot } = makeScrollRoot();
+    scrollRoot.textContent = "streamed reply";
+    document.body.append(scrollRoot);
+    document.getSelection()!.selectAllChildren(scrollRoot);
+    stickContext.state.isAtBottom = true;
+    stickContext.state.escapedFromLock = false;
+    try {
+      render(<KeepBottomOnResize />);
+
+      fireEvent.pointerDown(scrollRoot);
+      metrics.scrollHeight = 2021;
+      act(() => resize?.());
+      metrics.clientHeight = 650;
+      act(() => resize?.());
+      expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
+      expect(metrics.scrollTop).toBe(1300);
+
+      // A finished selection stays in place but no longer holds the view.
+      fireEvent.pointerUp(scrollRoot);
+      metrics.scrollHeight = 2042;
+      act(() => resize?.());
+      expect(metrics.scrollTop).toBe(1391);
+
+      // A drag that starts before the follow-up frame runs holds that frame too.
+      fireEvent.pointerDown(scrollRoot);
+      metrics.scrollHeight = 2063;
+      flushFrames();
+      expect(metrics.scrollTop).toBe(1391);
+    } finally {
+      document.getSelection()!.removeAllRanges();
+      scrollRoot.remove();
+    }
+  });
+
+  it("disconnects the observer, removes its listeners and cancels a queued follow-up frame", () => {
     const { metrics } = makeScrollRoot();
     stickContext.isAtBottom = true;
     stickContext.state.isAtBottom = true;
     stickContext.state.escapedFromLock = false;
-    const { unmount } = render(<KeepBottomOnViewportResize />);
+    const addListener = vi.spyOn(document, "addEventListener");
+    const removeListener = vi.spyOn(document, "removeEventListener");
+    try {
+      const { unmount } = render(<KeepBottomOnResize />);
 
-    metrics.clientHeight = 650;
-    act(() => resize?.());
-    expect(frames.size).toBe(1);
+      metrics.clientHeight = 650;
+      act(() => resize?.());
+      expect(frames.size).toBe(1);
 
-    unmount();
+      unmount();
 
-    expect(disconnectSpy).toHaveBeenCalledOnce();
-    expect(cancelAnimationFrame).toHaveBeenCalled();
-    expect(frames.size).toBe(0);
+      expect(disconnectSpy).toHaveBeenCalledOnce();
+      expect(cancelAnimationFrame).toHaveBeenCalled();
+      expect(frames.size).toBe(0);
+      const pointerListeners = addListener.mock.calls.filter(([type]) =>
+        type.startsWith("pointer"),
+      );
+      expect(pointerListeners.map(([type]) => type)).toEqual([
+        "pointerdown",
+        "pointerup",
+        "pointercancel",
+      ]);
+      for (const [type, listener, options] of pointerListeners)
+        expect(removeListener).toHaveBeenCalledWith(type, listener, options);
+    } finally {
+      addListener.mockRestore();
+      removeListener.mockRestore();
+    }
   });
 });
 
@@ -694,6 +834,41 @@ describe("HistoryAutoLoader", () => {
     expect(loadMoreHistory).toHaveBeenCalledTimes(2);
     button.remove();
     textarea.remove();
+    scrollRoot.remove();
+  });
+
+  it("doesn't count a press on another pane's overlay scrollbar as a press in the transcript", () => {
+    const loadMoreHistory = vi.fn(async () => {});
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
+    const scrollRoot = document.createElement("div");
+    document.body.appendChild(scrollRoot);
+    setScrollMetrics(scrollRoot, { scrollTop: 800, scrollHeight: 3000, clientHeight: 700 });
+    stickContext.scrollRef.current = scrollRoot;
+    // A diff review beside the chat, drawing the same overlay bar under its own marker.
+    const diffRoot = document.createElement("div");
+    document.body.appendChild(diffRoot);
+    setScrollMetrics(diffRoot, { scrollTop: 0, scrollHeight: 3000, clientHeight: 700 });
+    const scroller = { el: diffRoot, stopScroll: () => undefined };
+
+    const { getByTestId } = render(
+      <>
+        <HistoryAutoLoader rowCount={1} />
+        <TranscriptScrollbar scroller={scroller} topInset={4} {...DIFF_REVIEW_SCROLLBAR} />
+        <TranscriptScrollbar scroller={{ el: scrollRoot, stopScroll: () => undefined }} />
+      </>,
+    );
+    // Grabbing the diff's thumb, then paging it with the keyboard, asks the chat for nothing.
+    fireEvent.pointerDown(getByTestId(`${DIFF_REVIEW_SCROLLBAR.testId}-thumb`));
+    fireEvent.keyDown(document.body, { key: "PageUp" });
+    fireEvent.keyDown(document.body, { key: "ArrowUp" });
+    fireEvent.keyDown(document.body, { key: "Home" });
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+
+    // The chat's own thumb still counts, so the press above was told apart, not ignored.
+    fireEvent.pointerDown(getByTestId("transcript-scrollbar-thumb"));
+    fireEvent.keyDown(document.body, { key: "PageUp" });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+    diffRoot.remove();
     scrollRoot.remove();
   });
 

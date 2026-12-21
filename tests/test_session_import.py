@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
+import tracemalloc
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native import bridge as codex_native_bridge
@@ -15,6 +20,8 @@ from omnigent.harnesses.kiro_native.session_forwarder import (
     KiroConversationMessage,
     parse_kiro_jsonl_line,
 )
+from omnigent.harnesses.opencode_native.app_server import OpenCodeCliNotFoundError
+from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeSession
 from omnigent.harnesses.pi_native.resume import pi_session_records_from_session_items
 from omnigent.session_import import local as local_import
 from omnigent.session_import.local import (
@@ -27,13 +34,19 @@ from omnigent.session_import.local import (
     load_pi_session,
     load_qwen_session,
 )
-from omnigent.session_import.models import LocalSessionImport, SessionImportNotFoundError
+from omnigent.session_import.models import (
+    LocalSessionImport,
+    SessionImportEmptyError,
+    SessionImportNotFoundError,
+)
+from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 from tests._helpers.codex_rollout import (
     CodexRollout,
     CodexThreadRow,
     codex_message,
     write_codex_thread_store,
 )
+from tests.opencode_v2_fixtures import load_messages
 
 
 def test_import_adapters_use_stable_forwarder_parser_contracts(tmp_path: Path) -> None:
@@ -179,106 +192,372 @@ def test_long_source_ids_get_distinct_bounded_response_ids(
     assert all(len(response_id) <= 64 for response_id in response_ids)
 
 
-def test_list_recent_opencode_sessions_uses_public_cli(
+class _FakeImportClient:
+    """Stand-in for the import server's OpenCode client."""
+
+    def __init__(
+        self,
+        *,
+        sessions: list[OpenCodeSession] | None = None,
+        session: OpenCodeSession | None = None,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._sessions = sessions or []
+        self._session = session
+        self._messages = messages or []
+        self.list_limits: list[int] = []
+
+    async def list_root_sessions(self, *, limit: int = 100) -> list[OpenCodeSession]:
+        self.list_limits.append(limit)
+        return self._sessions
+
+    async def get_session(self, session_id: str) -> OpenCodeSession | None:
+        return self._session if self._session and self._session.id == session_id else None
+
+    async def list_messages(
+        self, session_id: str, *, after_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self._messages
+
+
+def _use_import_client(monkeypatch: pytest.MonkeyPatch, fake: _FakeImportClient) -> None:
+    @contextlib.asynccontextmanager
+    async def _fake_cm() -> AsyncIterator[_FakeImportClient]:
+        yield fake
+
+    monkeypatch.setattr(local_import, "_opencode_import_client", _fake_cm)
+    monkeypatch.setattr(local_import, "_opencode_user_store_exists", lambda: True)
+
+
+def _session(session_id: str, *, updated: int, parent: str | None = None) -> OpenCodeSession:
+    return OpenCodeSession(
+        id=session_id,
+        parent_id=parent,
+        raw={"id": session_id, "time": {"created": 1, "updated": updated}},
+    )
+
+
+def test_list_recent_opencode_sessions_uses_server_listing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OpenCode batch discovery uses its supported JSON listing command."""
-    calls: list[tuple[str, ...]] = []
-
-    def fake_run(
-        *arguments: str, opencode_path: str | None = None, empty_ok: bool = False
-    ) -> object:
-        assert opencode_path is None
-        calls.append(arguments)
-        return [
-            {"id": "ses_old", "updated": 10, "directory": "/old"},
-            {"id": "ses_child", "updated": 30, "parentID": "ses_parent"},
-            {"id": "ses_new", "updated": 20, "directory": "/new"},
+    """Batch discovery lists top-level sessions across projects, newest first."""
+    fake = _FakeImportClient(
+        sessions=[
+            _session("ses_old", updated=10),
+            _session("ses_child", updated=30, parent="ses_parent"),
+            _session("ses_new", updated=20),
+            _session("--help", updated=40),
         ]
-
-    monkeypatch.setattr(local_import, "_run_opencode_json", fake_run)
+    )
+    _use_import_client(monkeypatch, fake)
 
     assert list_recent_local_session_ids("opencode", limit=2) == ("ses_new", "ses_old")
-    assert calls == [("session", "list", "--format", "json", "--pure")]
+    assert fake.list_limits == [2]
 
 
-def test_list_recent_opencode_sessions_rejects_schema_drift(
+@pytest.mark.parametrize(
+    "error",
+    [
+        OpenCodeClientError("list failed: 500", status_code=500),
+        httpx.ReadTimeout("slow import server"),
+    ],
+    ids=["status", "transport"],
+)
+def test_list_recent_opencode_sessions_reports_server_failures_as_not_found(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A failing import server must not abort the caller's cross-harness listing."""
+
+    class _FailingClient(_FakeImportClient):
+        async def list_root_sessions(self, *, limit: int = 100) -> list[OpenCodeSession]:
+            raise error
+
+    _use_import_client(monkeypatch, _FailingClient())
+
+    with pytest.raises(SessionImportNotFoundError, match="OpenCode session list failed"):
+        list_recent_local_session_ids("opencode", limit=2)
+
+
+def test_list_recent_opencode_sessions_without_store_skips_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A changed public listing schema reports a contract error."""
-    monkeypatch.setattr(local_import, "_run_opencode_json", lambda *arguments, **kwargs: {})
+    """No local OpenCode DB means no sessions, without starting a server."""
 
-    with pytest.raises(SessionImportNotFoundError, match="invalid session list"):
-        list_recent_local_session_ids("opencode", limit=1)
+    @contextlib.asynccontextmanager
+    async def _fail_cm() -> AsyncIterator[_FakeImportClient]:
+        raise AssertionError("the import server must not start without a store")
+        yield  # pragma: no cover
 
-
-def test_list_recent_opencode_sessions_treats_empty_output_as_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """With no sessions OpenCode prints nothing (exit 0) — not an error."""
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(local_import, "find_opencode_cli", lambda path: "/fake/opencode")
-    monkeypatch.setattr(
-        local_import.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
-    )
+    monkeypatch.setattr(local_import, "_opencode_import_client", _fail_cm)
+    monkeypatch.setattr(local_import, "_opencode_user_store_exists", lambda: False)
 
     assert list_recent_local_session_ids("opencode", limit=5) == ()
 
 
-def test_load_opencode_session_preserves_messages_files_and_tools(
+def test_opencode_user_store_exists(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("OPENCODE_DB", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert local_import._opencode_user_store_exists() is False
+    (tmp_path / "opencode").mkdir()
+    (tmp_path / "opencode" / "opencode.db").write_bytes(b"")
+    assert local_import._opencode_user_store_exists() is True
+
+
+def test_opencode_user_store_exists_honours_opencode_db(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Discovery checks the same DB the import snapshots, even outside the data dir."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    custom = tmp_path / "elsewhere" / "custom.db"
+    monkeypatch.setenv("OPENCODE_DB", str(custom))
+    assert local_import._opencode_user_store_exists() is False
+    custom.parent.mkdir()
+    custom.write_bytes(b"")
+    assert local_import._opencode_user_store_exists() is True
+
+
+def test_opencode_import_client_reports_missing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _missing(_path: str | None = None) -> str:
+        raise OpenCodeCliNotFoundError("opencode CLI not found on PATH")
+
+    monkeypatch.setattr(local_import, "find_opencode_cli", _missing)
+
+    async def _open() -> None:
+        async with local_import._opencode_import_client():
+            pass
+
+    with pytest.raises(SessionImportNotFoundError, match="not found"):
+        local_import._run_opencode_import(_open())
+
+
+class _FakeImportServer:
+    """Records how the import server is built, started, and stopped."""
+
+    instances: list[_FakeImportServer] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.base_url = "http://127.0.0.1:1"
+        self.auth_secret = "pw"
+        self.started = False
+        self.closed = False
+        _FakeImportServer.instances.append(self)
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeHttpClient:
+    def __init__(self, *, fail_close: bool = False) -> None:
+        self.fail_close = fail_close
+        self.closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self.fail_close:
+            raise RuntimeError("aclose failed")
+
+
+def _patch_import_server(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    snapshot_ok: bool,
+    client: _FakeHttpClient | None = None,
+) -> list[tuple[Path, Path]]:
+    snapshots: list[tuple[Path, Path]] = []
+
+    def _snapshot(source: Path, dest_bridge_dir: Path) -> bool:
+        snapshots.append((source, dest_bridge_dir))
+        return snapshot_ok
+
+    _FakeImportServer.instances = []
+    monkeypatch.setattr(local_import, "find_opencode_cli", lambda _path=None: "/fake/opencode")
+    monkeypatch.setattr(local_import, "snapshot_opencode_database", _snapshot)
+    monkeypatch.setattr(local_import, "OpenCodeNativeServer", _FakeImportServer)
+    monkeypatch.setattr(
+        local_import, "client_for_state", lambda **_kwargs: client or _FakeHttpClient()
+    )
+    # Never inspect the developer's real OpenCode store.
+    monkeypatch.setattr(local_import, "_opencode_store_is_v1", lambda _db: False)
+    return snapshots
+
+
+def test_opencode_import_client_serves_a_snapshot_of_the_user_db(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The import server boots on a copy, never on the user's live store."""
+    user_db = tmp_path / "custom.db"
+    monkeypatch.setenv("OPENCODE_DB", str(user_db))
+    snapshots = _patch_import_server(monkeypatch, snapshot_ok=True)
+
+    async def _open() -> None:
+        async with local_import._opencode_import_client():
+            pass
+
+    local_import._run_opencode_import(_open())
+
+    [server] = _FakeImportServer.instances
+    assert snapshots == [(user_db, server.kwargs["bridge_dir"])]
+    assert "user_data_store" not in server.kwargs
+    assert server.started and server.closed
+
+
+def test_opencode_import_client_reports_failed_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The public export maps ordered parts to durable Omnigent items."""
-    export = {
-        "info": {
-            "id": "ses_import",
-            "directory": "/repo",
-            "title": "OpenCode session title",
-            "version": "1.17.18",
-        },
-        "messages": [
+    _patch_import_server(monkeypatch, snapshot_ok=False)
+
+    async def _open() -> None:
+        async with local_import._opencode_import_client():
+            pass
+
+    with pytest.raises(SessionImportNotFoundError, match="could not be copied"):
+        local_import._run_opencode_import(_open())
+    assert _FakeImportServer.instances == []
+
+
+@pytest.mark.parametrize(
+    ("tables", "message"),
+    [
+        (["session"], "written by OpenCode 1.x"),
+        (["session", "session_v2"], "could not be copied"),
+    ],
+    ids=["v1-store", "v2-store"],
+)
+def test_opencode_import_client_names_a_v1_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tables: list[str], message: str
+) -> None:
+    """A store still on OpenCode 1.x's schema is reported as such, not as a copy failure."""
+    user_db = tmp_path / "opencode.db"
+    with contextlib.closing(sqlite3.connect(user_db)) as conn:
+        for table in tables:
+            conn.execute(f"CREATE TABLE {table} (id TEXT PRIMARY KEY)")
+    store_is_v1 = local_import._opencode_store_is_v1
+    _patch_import_server(monkeypatch, snapshot_ok=False)
+    monkeypatch.setattr(local_import, "opencode_db_path", lambda: user_db)
+    monkeypatch.setattr(local_import, "_opencode_store_is_v1", store_is_v1)
+
+    async def _open() -> None:
+        async with local_import._opencode_import_client():
+            pass
+
+    with pytest.raises(SessionImportNotFoundError, match=message):
+        local_import._run_opencode_import(_open())
+
+
+def test_opencode_import_client_stops_server_when_client_close_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _FakeHttpClient(fail_close=True)
+    _patch_import_server(monkeypatch, snapshot_ok=True, client=client)
+
+    async def _open() -> None:
+        async with local_import._opencode_import_client():
+            pass
+
+    with pytest.raises(RuntimeError, match="aclose failed"):
+        local_import._run_opencode_import(_open())
+    [server] = _FakeImportServer.instances
+    assert client.closed and server.closed
+
+
+_V2_MESSAGES: list[dict[str, Any]] = [
+    {
+        "id": "msg_user",
+        "type": "user",
+        "text": "inspect TODO.md",
+        "files": [
             {
-                "info": {"id": "msg_user", "role": "user"},
-                "parts": [
-                    {"type": "text", "text": "inspect TODO.md"},
-                    {
-                        "type": "file",
-                        "mime": "image/png",
-                        "url": "data:image/png;base64,AAAA",
-                    },
-                ],
+                "data": "AAAA",
+                "mime": "image/png",
+                "source": {"type": "inline"},
+                "name": "shot.png",
             },
             {
-                "info": {"id": "msg_assistant", "role": "assistant"},
-                "parts": [
-                    {"type": "reasoning", "text": "private reasoning"},
-                    {"type": "text", "text": "Checking."},
-                    {
-                        "type": "tool",
-                        "callID": "call_1",
-                        "tool": "bash",
-                        "state": {
-                            "status": "completed",
-                            "input": {"command": "rg TODO"},
-                            "output": "",
-                            "metadata": {"output": "TODO.md:1:item"},
-                        },
-                    },
-                    {"type": "text", "text": "Done."},
-                ],
+                "data": "Zm9v",
+                "mime": "text/plain",
+                "source": {"type": "inline"},
+                "name": "notes.txt",
             },
         ],
-    }
+        "time": {"created": 1},
+    },
+    {
+        "id": "msg_model",
+        "type": "model-switched",
+        "model": {"id": "m", "providerID": "p"},
+        "time": {"created": 2},
+    },
+    {
+        "id": "msg_assistant",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"id": "claude-sonnet-4-5", "providerID": "anthropic"},
+        "time": {"created": 3, "completed": 4},
+        "content": [
+            {"type": "reasoning", "text": "private reasoning"},
+            {"type": "text", "text": "Checking."},
+            {
+                "type": "tool",
+                "id": "call_1",
+                "name": "shell",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "rg TODO"},
+                    "content": [{"type": "text", "text": "TODO.md:1:item"}],
+                    "metadata": {},
+                },
+                "time": {"created": 3},
+            },
+            {"type": "text", "text": "Done."},
+        ],
+    },
+    {"id": "msg_seed", "type": "synthetic", "text": "seeded context", "time": {"created": 5}},
+    {
+        "id": "msg_failed",
+        "type": "assistant",
+        "agent": "build",
+        "model": {"id": "claude-sonnet-4-5", "providerID": "anthropic"},
+        "time": {"created": 6},
+        "content": [
+            {
+                "type": "tool",
+                "id": "call_2",
+                "name": "edit",
+                "state": {
+                    "status": "error",
+                    "input": {"path": "a.py"},
+                    "error": {"type": "permission", "message": "denied by policy"},
+                },
+                "time": {"created": 6},
+            },
+            {
+                "type": "tool",
+                "id": "call_3",
+                "name": "shell",
+                "state": {"status": "streaming", "input": '{"command": "l'},
+                "time": {"created": 6},
+            },
+        ],
+    },
+]
 
-    def fake_run(*arguments: str, opencode_path: str | None = None) -> object:
-        assert arguments == ("export", "ses_import", "--pure")
-        assert opencode_path is None
-        return export
 
-    monkeypatch.setattr(local_import, "_run_opencode_json", fake_run)
+def test_load_opencode_session_maps_v2_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """v2 typed messages map to ordered Omnigent items."""
+    fake = _FakeImportClient(
+        session=OpenCodeSession(
+            id="ses_import",
+            title="OpenCode session title",
+            directory="/repo",
+            raw={"id": "ses_import", "location": {"directory": "/repo"}},
+        ),
+        messages=_V2_MESSAGES,
+    )
+    _use_import_client(monkeypatch, fake)
 
     imported = load_opencode_session("ses_import")
     dumped = [item.data.model_dump(mode="json", exclude_none=True) for item in imported.items]
@@ -287,51 +566,109 @@ def test_load_opencode_session_preserves_messages_files_and_tools(
     assert imported.external_session_id == "ses_import"
     assert imported.workspace == "/repo"
     assert imported.native_title == "OpenCode session title"
-    assert imported.title == "OpenCode session title"
     assert [item.type for item in imported.items] == [
         "message",
         "message",
         "function_call",
         "function_call_output",
         "message",
+        "function_call",
+        "function_call_output",
+        "function_call",
     ]
     assert dumped[0] == {
         "role": "user",
         "content": [
             {"type": "input_text", "text": "inspect TODO.md"},
             {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            {"type": "input_text", "text": "[attachment: notes.txt]"},
         ],
     }
-    assert dumped[1]["content"] == [{"type": "output_text", "text": "Checking."}]
-    assert dumped[1]["agent"] == "opencode-native-ui"
+    assert dumped[1] == {
+        "role": "assistant",
+        "agent": "opencode-native-ui",
+        "content": [{"type": "output_text", "text": "Checking."}],
+    }
     assert dumped[2] == {
         "agent": "opencode-native-ui",
-        "name": "bash",
+        "name": "shell",
         "arguments": '{"command":"rg TODO"}',
         "call_id": "call_1",
     }
     assert dumped[3] == {"call_id": "call_1", "output": "TODO.md:1:item"}
     assert dumped[4]["content"] == [{"type": "output_text", "text": "Done."}]
-    assert {item.response_id for item in imported.items[1:]} == {"opencode:msg_assistant"}
+    assert dumped[6] == {"call_id": "call_2", "output": "[error] denied by policy"}
+    assert dumped[7]["arguments"] == '{"command": "l'
+    assert {item.response_id for item in imported.items[1:5]} == {"opencode:msg_assistant"}
 
 
-def test_load_opencode_session_rejects_invalid_or_mismatched_ids(
+def test_load_opencode_session_parses_captured_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The recon capture of a real 2.0.x turn imports with a shell call."""
+    messages = load_messages()["data"]
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_fixture", raw={"id": "ses_fixture"}),
+        messages=messages,
+    )
+    _use_import_client(monkeypatch, fake)
+
+    imported = load_opencode_session("ses_fixture")
+
+    kinds = [item.type for item in imported.items]
+    assert kinds[0] == "message"
+    assert "function_call" in kinds
+    calls = [
+        item.data.model_dump(mode="json")
+        for item in imported.items
+        if item.type == "function_call"
+    ]
+    assert any(call["name"] == "shell" for call in calls)
+
+
+def test_load_opencode_session_rejects_unsafe_or_missing_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unsafe CLI arguments and mismatched exports cannot claim an import id."""
+    """Unsafe ids and unknown sessions are reported as not found."""
     with pytest.raises(SessionImportNotFoundError, match="was not found"):
         load_opencode_session("--help")
 
-    monkeypatch.setattr(
-        local_import,
-        "_run_opencode_json",
-        lambda *arguments, opencode_path=None: {
-            "info": {"id": "ses_other"},
-            "messages": [],
-        },
+    _use_import_client(monkeypatch, _FakeImportClient(session=None))
+    with pytest.raises(SessionImportNotFoundError, match="was not found"):
+        load_opencode_session("ses_missing")
+
+
+def test_load_opencode_session_without_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_empty", raw={"id": "ses_empty"}),
+        messages=[{"id": "msg_s", "type": "synthetic", "text": "x", "time": {"created": 1}}],
     )
-    with pytest.raises(SessionImportNotFoundError, match="did not match"):
-        load_opencode_session("ses_expected")
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+        load_opencode_session("ses_empty")
+
+
+def test_load_opencode_session_with_a_message_type_that_is_not_a_string_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_bad", raw={"id": "ses_bad"}),
+        messages=[{"id": "msg_b", "type": 5, "text": "kept", "time": {"created": 1}}],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(json.JSONDecodeError):
+        load_opencode_session("ses_bad")
+
+
+def test_load_opencode_session_with_an_unrecognised_message_type_is_skipped_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decodable message of a type the loader doesn't convert is skipped, as before."""
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_mystery", raw={"id": "ses_mystery"}),
+        messages=[{"id": "msg_m", "type": "mystery", "text": "kept", "time": {"created": 1}}],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(SessionImportEmptyError):
+        load_opencode_session("ses_mystery")
 
 
 def test_load_claude_session_normalizes_parent_transcript(tmp_path: Path) -> None:
@@ -550,6 +887,7 @@ def test_load_claude_session_keeps_full_history_below_size_threshold(tmp_path: P
     _write_claude_transcript_with_compaction(tmp_path, session_id)
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is False
 
     # Pre-compaction turn, the summary, and the post-compaction turn all present.
     texts = [
@@ -566,6 +904,7 @@ def test_load_claude_session_keeps_full_history_below_size_threshold(tmp_path: P
 def test_load_claude_session_trims_to_last_compaction_when_large(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A transcript past the size threshold imports only from the last compaction summary."""
     session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
@@ -573,7 +912,12 @@ def test_load_claude_session_trims_to_last_compaction_when_large(
     # Force the large-file path without writing multiple megabytes.
     monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
 
-    imported = load_claude_session(session_id, claude_home=tmp_path)
+    with caplog.at_level("WARNING", logger=local_import.__name__):
+        imported = load_claude_session(session_id, claude_home=tmp_path)
+
+    # A compaction that names no kept turns is not incomplete.
+    assert "metadata is incomplete" not in caplog.text
+    assert imported.trimmed is True
 
     texts = [
         block["text"]
@@ -600,6 +944,7 @@ def test_load_claude_session_large_without_compaction_imports_all(
     monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is False
 
     # No isCompactSummary boundary → trimming is a no-op, first message stays.
     assert imported.title == "inspect TODO.md"
@@ -645,6 +990,7 @@ def test_load_claude_session_trims_to_final_compaction_with_multiple(
     monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is True
 
     texts = [
         block["text"]
@@ -656,6 +1002,139 @@ def test_load_claude_session_trims_to_final_compaction_with_multiple(
     assert "first summary" not in texts
     assert "second summary" in texts
     assert "after second" in texts
+
+
+def _retained_compaction_records(
+    session_id: str, *, segment_only: bool = False
+) -> list[dict[str, Any]]:
+    """The shared kept-turns compaction, plus one turn after it."""
+    return [
+        *retained_compaction_transcript(session_id=session_id, segment_only=segment_only),
+        claude_record("user", "next", "summary", "post-compaction request", session_id=session_id),
+    ]
+
+
+def _compact_metadata(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ``compactMetadata`` of the records' compaction boundary."""
+    return next(record for record in records if record.get("type") == "system")["compactMetadata"]
+
+
+def _write_claude_records(tmp_path: Path, session_id: str, records: list[dict[str, Any]]) -> Path:
+    """Write ``records`` as the session's transcript under a fake Claude home."""
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+    return transcript
+
+
+@pytest.mark.parametrize("segment_only", [False, True], ids=["messages", "segment"])
+@pytest.mark.parametrize("request_written_last", [False, True], ids=["as-written", "reordered"])
+def test_load_claude_session_trim_keeps_the_turns_the_compaction_kept(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segment_only: bool,
+    request_written_last: bool,
+) -> None:
+    """A trimmed import keeps the turns Claude kept outside its summary, after the summary.
+
+    They follow the compaction's own order, as the live snapshot does, even when the
+    file has them in another order. The turn before them stays summarized.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id, segment_only=segment_only)
+    call = next(record for record in records if record["uuid"] == "call")
+    call["message"]["content"].insert(0, {"type": "text", "text": "reading the file"})
+    if request_written_last:
+        records.insert(3, records.pop(1))
+    _write_claude_records(tmp_path, session_id, records)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is True
+
+    data = [item.data.model_dump(exclude_none=True) for item in imported.items]
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "message",
+        "function_call",
+        "function_call_output",
+        "message",
+    ]
+    assert data[0]["content"][0]["text"] == "summary of older context"
+    assert data[1]["content"][0]["text"] == "continue the retained request"
+    assert data[2]["content"][0]["text"] == "reading the file"
+    assert (data[3]["call_id"], data[4]["call_id"]) == ("call-1", "call-1")
+    assert data[4]["output"] == "retained tool result"
+    assert data[5]["content"][0]["text"] == "post-compaction request"
+    # The kept request is the first real user turn left, so it titles the import.
+    assert imported.title == "continue the retained request"
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("names-none", None),
+        ("message-missing", "Claude retained message is not available yet"),
+        ("segment-missing", "Incomplete Claude preserved segment"),
+    ],
+)
+def test_load_claude_session_trim_starts_at_the_summary_without_kept_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+    reason: str | None,
+) -> None:
+    """A boundary that names no kept turns, or names a missing one, trims from the summary on.
+
+    Naming none is the usual case and stays quiet; a missing record logs why.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id, segment_only=fault == "segment-missing")
+    metadata = _compact_metadata(records)
+    if fault == "names-none":
+        del metadata["preservedMessages"], metadata["preservedSegment"]
+    elif fault == "segment-missing":
+        metadata["preservedSegment"]["tailUuid"] = "missing"
+    else:
+        metadata["preservedMessages"]["uuids"].append("missing")
+    _write_claude_records(tmp_path, session_id, records)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    with caplog.at_level("WARNING", logger=local_import.__name__):
+        imported = load_claude_session(session_id, claude_home=tmp_path)
+
+    texts = [item.data.model_dump()["content"][0]["text"] for item in imported.items]
+    assert imported.trimmed is True
+    assert texts == ["summary of older context", "post-compaction request"]
+    if reason is None:
+        assert "metadata is incomplete" not in caplog.text
+    else:
+        assert f"Claude compaction metadata is incomplete ({reason})" in caplog.text
+
+
+def test_claude_compaction_records_hold_turns_only_when_a_compaction_names_kept_ones(
+    tmp_path: Path,
+) -> None:
+    """Without kept-turn metadata, a trim reads only the compaction's own records."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id)
+    transcript = _write_claude_records(tmp_path, session_id, records)
+
+    assert set(local_import._claude_compaction_records(transcript)) == {
+        record["uuid"] for record in records
+    }
+
+    metadata = _compact_metadata(records)
+    del metadata["preservedMessages"], metadata["preservedSegment"]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    assert set(local_import._claude_compaction_records(transcript)) == {"boundary", "summary"}
 
 
 def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> None:
@@ -694,6 +1173,7 @@ def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> N
     assert transcript.stat().st_size > 2 * 1024 * 1024
 
     imported = load_claude_session(session_id, claude_home=tmp_path)
+    assert imported.trimmed is True
 
     texts = [
         block["text"]
@@ -704,6 +1184,257 @@ def test_load_claude_session_trims_at_real_two_mb_threshold(tmp_path: Path) -> N
     assert not any(text.startswith("pre-compaction") for text in texts)
     assert any("post compaction summary marker" in text for text in texts)
     assert any("question after compaction marker" in text for text in texts)
+
+
+def _claude_cold_resume_context(
+    imported: LocalSessionImport, *, cwd: Path
+) -> list[tuple[str, object]]:
+    """Each message a cold resume sends Claude from the import, as ``(role, content)``."""
+    from omnigent.harnesses.claude_native.main import (
+        _claude_transcript_records_from_session_items,
+    )
+
+    stored_items = [
+        {
+            "id": f"item_{index}",
+            "type": item.type,
+            "response_id": item.response_id,
+            **item.data.model_dump(mode="json", exclude_none=True),
+        }
+        for index, item in enumerate(imported.items)
+    ]
+    records = _claude_transcript_records_from_session_items(
+        stored_items,
+        session_id="conv_import",
+        external_session_id=imported.external_session_id,
+        cwd=cwd,
+        bridge_dir=cwd,
+    )
+    return [
+        (record["message"]["role"], record["message"]["content"])
+        for record in records
+        if isinstance(record.get("message"), dict)
+    ]
+
+
+_KEPT_TURNS_RESUME = [
+    ("user", "summary of older context"),
+    ("user", "continue the retained request"),
+    (
+        "assistant",
+        [{"type": "tool_use", "id": "call-1", "name": "Read", "input": {"file_path": "test.txt"}}],
+    ),
+    (
+        "user",
+        [{"type": "tool_result", "tool_use_id": "call-1", "content": "retained tool result"}],
+    ),
+]
+
+
+@pytest.mark.parametrize("segment_only", [False, True], ids=["messages", "segment"])
+def test_load_claude_session_full_history_keeps_every_turn_and_resumes_where_the_agent_did(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segment_only: bool,
+) -> None:
+    """``full_history`` keeps the summarized turns, and a resume matches the trimmed import.
+
+    The summary becomes a compaction item whose context is the summary, then the turns
+    the compaction kept, so a cold resume starts from them as the agent did.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_records(
+        tmp_path, session_id, _retained_compaction_records(session_id, segment_only=segment_only)
+    )
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+    assert not imported.trimmed
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "function_call",
+        "function_call_output",
+        "compaction",
+        "message",
+    ]
+    assert imported.items[4].data.model_dump()["summary"] == "summary of older context"
+    assert not imported.trimmed
+    resumed = _claude_cold_resume_context(imported, cwd=tmp_path)
+    assert resumed == [*_KEPT_TURNS_RESUME, ("user", "post-compaction request")]
+    trimmed = load_claude_session(session_id, claude_home=tmp_path)
+    assert _claude_cold_resume_context(trimmed, cwd=tmp_path) == resumed
+
+
+def test_load_claude_session_full_history_resumes_from_a_summary_that_kept_no_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A compaction that kept nothing resumes from its summary, as the trimmed import does."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_transcript_with_compaction(tmp_path, session_id)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "message",
+        "compaction",
+        "message",
+        "message",
+    ]
+    resumed = _claude_cold_resume_context(imported, cwd=tmp_path)
+    assert resumed == [
+        ("user", "summary of the conversation so far"),
+        ("user", "follow-up after compaction"),
+        ("assistant", [{"type": "text", "text": "later reply"}]),
+    ]
+    trimmed = load_claude_session(session_id, claude_home=tmp_path)
+    assert _claude_cold_resume_context(trimmed, cwd=tmp_path) == resumed
+
+
+def test_load_claude_session_full_history_with_two_compactions_resumes_from_the_second(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each summary becomes a compaction item; resume and the item cap use the last one."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    turns = [
+        ("user-0", False, "original"),
+        ("compact-1", True, "first summary"),
+        ("user-between", False, "between compactions"),
+        ("compact-2", True, "second summary"),
+        ("user-final", False, "after second"),
+    ]
+    transcript.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": uuid_value,
+                    "cwd": "/repo",
+                    "isCompactSummary": is_summary,
+                    "message": {"role": "user", "content": text},
+                }
+            )
+            + "\n"
+            for uuid_value, is_summary, text in turns
+        ),
+        encoding="utf-8",
+    )
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "compaction",
+        "message",
+        "compaction",
+        "message",
+    ]
+    assert [
+        item.data.model_dump()["summary"] for item in imported.items if item.type == "compaction"
+    ] == ["first summary", "second summary"]
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        ("user", "second summary"),
+        ("user", "after second"),
+    ]
+
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+    capped = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in capped.items] == ["compaction", "message"]
+    assert capped.items[0].data.model_dump()["summary"] == "second summary"
+    assert capped.trimmed
+
+
+@pytest.mark.parametrize("content", ["", [], [{"type": "text", "text": "  "}]])
+def test_load_claude_session_full_history_resumes_from_fallback_text_for_an_empty_summary(
+    tmp_path: Path,
+    content: object,
+) -> None:
+    """An empty summary shows and resumes from the fallback text, never an empty turn."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    transcript = tmp_path / "projects" / "-repo" / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "uuid": "u0",
+            "cwd": "/repo",
+            "message": {"role": "user", "content": "before"},
+        },
+        {
+            "type": "user",
+            "uuid": "c1",
+            "isCompactSummary": True,
+            "message": {"role": "user", "content": content},
+        },
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "after"}},
+    ]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    fallback = local_import._CLAUDE_COMPACTION_FALLBACK_SUMMARY
+    assert imported.items[1].data.model_dump()["summary"] == fallback
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        ("user", fallback),
+        ("user", "after"),
+    ]
+
+
+def test_load_claude_session_full_history_keeps_a_summary_as_a_message_when_kept_turns_are_missing(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Metadata naming a record the transcript lacks leaves no compaction item to resume from.
+
+    The summary stays a message, so a resume replays the whole history instead of
+    dropping the turns the compaction kept.
+    """
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id)
+    _compact_metadata(records)["preservedMessages"]["uuids"].append("missing")
+    _write_claude_records(tmp_path, session_id, records)
+
+    with caplog.at_level("WARNING", logger=local_import.__name__):
+        imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert "compaction" not in [item.type for item in imported.items]
+    kept_turns = _KEPT_TURNS_RESUME[1:]
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        ("user", "older context already summarized"),
+        *kept_turns,
+        ("user", "summary of older context"),
+        ("user", "post-compaction request"),
+    ]
+    assert "Claude compaction metadata is incomplete" in caplog.text
+
+
+def test_load_claude_session_full_history_trims_to_the_last_compaction_above_the_item_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the import's item cap, a full-history import keeps its last compaction onward."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    _write_claude_records(tmp_path, session_id, _retained_compaction_records(session_id))
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path, full_history=True)
+
+    assert [item.type for item in imported.items] == ["compaction", "message"]
+    assert imported.trimmed
+    assert _claude_cold_resume_context(imported, cwd=tmp_path) == [
+        *_KEPT_TURNS_RESUME,
+        ("user", "post-compaction request"),
+    ]
 
 
 def test_load_claude_session_titles_from_user_message_not_compaction_summary(
@@ -1335,6 +2066,7 @@ def test_load_codex_session_trims_to_the_last_compaction_only_above_the_item_cap
     imported = load_codex_session(session_id, codex_home=tmp_path)
 
     assert _codex_item_texts(imported) == (post if trimmed else pre + post)
+    assert imported.trimmed is trimmed
     assert imported.items[0].type == ("compaction" if trimmed else "message")
     baseline = [["compaction summary baseline"]] if compacted else []
     assert _codex_compaction_baselines(imported) == baseline
@@ -1978,6 +2710,140 @@ def test_load_codex_session_ignores_a_history_base_with_an_invalid_cutoff(
     assert _codex_item_texts(imported) == ["child question", "child answer"]
 
 
+def test_a_malformed_base_record_does_not_shift_the_fork_cutoff(tmp_path: Path) -> None:
+    """A malformed record before the cutoff keeps its place, so a later record stays past it."""
+    base_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child_id = "019f680e-3edc-7fa3-9d50-1c4be395fa27"
+    stamp = "2026-10-02T00:00:00.000Z"
+
+    def user(text: str) -> dict[str, object]:
+        message = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        return {"timestamp": stamp, "type": "response_item", "payload": message}
+
+    base_lines = [
+        {"timestamp": stamp, "type": "session_meta", "payload": {"id": base_id, "cwd": "/repo"}},
+        # No top-level type: malformed, and it occupies position 1.
+        {"timestamp": stamp, "payload": {"type": "message", "role": "user", "content": []}},
+        # Position 2 is past the cutoff of 2.
+        user("inherited past cutoff"),
+    ]
+    child_lines = [
+        {
+            "timestamp": stamp,
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "cwd": "/repo",
+                "history_base": {"thread_id": base_id, "end_ordinal_exclusive": 2},
+            },
+        },
+        user("own question"),
+    ]
+    sessions = tmp_path / "sessions" / "2026" / "10" / "02"
+    sessions.mkdir(parents=True)
+    base_path = sessions / f"rollout-2026-10-02T00-00-00-{base_id}.jsonl"
+    fork_path = sessions / f"rollout-2026-10-02T10-30-00-{child_id}.jsonl"
+    base_path.write_text("".join(json.dumps(line) + "\n" for line in base_lines), encoding="utf-8")
+    fork_path.write_text(
+        "".join(json.dumps(line) + "\n" for line in child_lines), encoding="utf-8"
+    )
+
+    imported = load_codex_session(child_id, codex_home=tmp_path)
+
+    assert _codex_item_texts(imported) == ["own question"]
+
+
+_FORK_STAMP = "2026-10-02T00:00:00.000Z"
+_FORK_DAMAGE = {
+    "payload-only": json.dumps(
+        {"timestamp": _FORK_STAMP, "payload": {"type": "message", "role": "user", "content": []}}
+    ).encode()
+    + b"\n",
+    "not-json": b"not-json\n",
+}
+# An unfinished last line, as a writer leaves it when it is cut off mid-record.
+_FORK_TORN_TAIL = (
+    b'{"timestamp": "2026-10-02T00:00:00.000Z", "type": "response_item", '
+    b'"payload": {"type": "message", "role": "user", "content": [{"text": "hel'
+)
+
+
+_FORK_TURN = (
+    json.dumps(
+        {
+            "timestamp": _FORK_STAMP,
+            "type": "turn_context",
+            "payload": {"turn_id": "t0", "cwd": "/repo"},
+        }
+    ).encode()
+    + b"\n"
+)
+
+
+def _write_fork_pair(tmp_path: Path, base_after_meta: list[bytes], cutoff: int) -> str:
+    """A base whose first record is its metadata, then ``base_after_meta`` (each element with
+    its own newline), and a metadata-only child inheriting it up to ``cutoff``."""
+    base_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child_id = "019f680e-3edc-7fa3-9d50-1c4be395fa27"
+    meta = json.dumps(
+        {"timestamp": _FORK_STAMP, "type": "session_meta", "payload": {"id": base_id}}
+    ).encode()
+    child = json.dumps(
+        {
+            "timestamp": _FORK_STAMP,
+            "type": "session_meta",
+            "payload": {
+                "id": child_id,
+                "cwd": "/repo",
+                "history_base": {"thread_id": base_id, "end_ordinal_exclusive": cutoff},
+            },
+        }
+    ).encode()
+    sessions = tmp_path / "sessions" / "2026" / "10" / "02"
+    sessions.mkdir(parents=True, exist_ok=True)
+    # Each element carries its own newline, so a torn tail really is unterminated.
+    base_lines = [meta + b"\n", *base_after_meta]
+    (sessions / f"rollout-2026-10-02T00-00-00-{base_id}.jsonl").write_bytes(b"".join(base_lines))
+    (sessions / f"rollout-2026-10-02T10-30-00-{child_id}.jsonl").write_bytes(child + b"\n")
+    return child_id
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param([_FORK_TURN, _FORK_DAMAGE["payload-only"]], id="payload-only-record"),
+        pytest.param([_FORK_TURN, _FORK_DAMAGE["not-json"]], id="not-json-line"),
+        pytest.param([_FORK_TURN, _FORK_TORN_TAIL], id="torn-tail"),
+    ],
+)
+def test_damage_at_or_past_a_fork_cutoff_leaves_a_metadata_only_child_empty(
+    tmp_path: Path, tail: list[bytes]
+) -> None:
+    """Damage at position 2 is past a cutoff of 2, so the child never reads it."""
+    child_id = _write_fork_pair(tmp_path, tail, cutoff=2)
+    with pytest.raises(SessionImportEmptyError):
+        load_codex_session(child_id, codex_home=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(_FORK_DAMAGE["payload-only"], id="payload-only-record"),
+        pytest.param(_FORK_DAMAGE["not-json"], id="not-json-line"),
+    ],
+)
+def test_damage_before_a_fork_cutoff_still_counts(tmp_path: Path, damage: bytes) -> None:
+    """Damage the child inherits is malformed history, so it isn't reported as empty."""
+    # Position 2 is the cutoff; the damage sits at position 1, inside it.
+    child_id = _write_fork_pair(tmp_path, [damage], cutoff=2)
+    with pytest.raises(json.JSONDecodeError):
+        load_codex_session(child_id, codex_home=tmp_path)
+
+
 def test_load_codex_session_imports_fork_alone_when_base_rollout_is_missing(
     tmp_path: Path,
 ) -> None:
@@ -2128,7 +2994,7 @@ def test_load_codex_session_rejects_empty_history(tmp_path: Path) -> None:
     rollout.parent.mkdir(parents=True)
     rollout.write_text("not-json\n", encoding="utf-8")
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(json.JSONDecodeError):
         load_codex_session(session_id, codex_home=tmp_path)
 
 
@@ -2305,6 +3171,52 @@ def test_codex_discovery_includes_configured_and_private_homes(
     assert _codex_item_texts(newest_duplicate) == ["regular newest"]
     scoped_duplicate = load_codex_session(duplicate_id, codex_home=private_home)
     assert _codex_item_texts(scoped_duplicate) == ["private older"]
+
+
+@pytest.mark.parametrize("home_count", [1, 32])
+@pytest.mark.parametrize("with_thread_store", [False, True])
+def test_codex_thread_location_scans_rollout_candidates_at_most_once(
+    tmp_path: Path, home_count: int, with_thread_store: bool
+) -> None:
+    """Private homes must not each rescan every other home's rollout candidates."""
+
+    class CountedRollouts(list[local_import._CodexRolloutFile]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[local_import._CodexRolloutFile]:
+            for rollout in super().__iter__():
+                self.visited += 1
+                yield rollout
+
+    homes = tuple(tmp_path / f"home-{index}" for index in range(home_count))
+    session_id = "019f7777-0001-7000-8000-000000000000"
+    newest = None
+    for index, home in enumerate(homes):
+        thread_id = (
+            session_id if index in (0, len(homes) - 1) else f"019f7777-0001-7000-8000-{index:012d}"
+        )
+        newest = _write_codex_rollout(home, thread_id, first_message=f"question {index}")
+        os.utime(newest, (index + 1, index + 1))
+    if with_thread_store:
+        _write_codex_threads_db(
+            homes[-1],
+            session_id,
+            title="Newest thread",
+            first_user_message=f"question {home_count - 1}",
+            rollout_path=newest,
+        )
+    rollouts = CountedRollouts(local_import._codex_rollout_candidates(homes))
+
+    selected = local_import._codex_thread_location(homes, session_id, rollouts)
+
+    assert selected is not None
+    assert selected[:2] == (newest, homes[-1])
+    if with_thread_store:
+        assert selected[2] is not None
+        assert selected[2]["title"] == "Newest thread"
+    else:
+        assert selected[2] is None
+    assert rollouts.visited == (0 if home_count == 1 and with_thread_store else len(rollouts))
 
 
 @pytest.mark.parametrize("named_rollout", [True, False], ids=["named-rollout", "store-only"])
@@ -2583,7 +3495,7 @@ def test_load_qwen_session_rejects_malformed_links(
         "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
     )
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(FileNotFoundError, match="broken parent chain"):
         load_qwen_session(session_id, qwen_home=tmp_path)
 
 
@@ -2853,7 +3765,7 @@ def test_load_pi_session_rejects_an_orphaned_active_leaf(tmp_path: Path) -> None
         "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
     )
 
-    with pytest.raises(SessionImportNotFoundError, match="no importable history"):
+    with pytest.raises(FileNotFoundError, match="broken parent chain"):
         load_pi_session(session_id, pi_home=tmp_path)
 
 
@@ -3232,3 +4144,44 @@ def test_pi_import_retains_compaction_for_resume(
             row["message"] for row in rebuilt if row.get("message", {}).get("role") == "toolResult"
         )
         assert result["toolName"] == "read"
+
+
+def test_load_codex_session_does_not_hold_ignored_records(tmp_path: Path) -> None:
+    """Records the import ignores are read past, so peak memory does not grow with them."""
+    session_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    rollout = tmp_path / "sessions" / "2026" / "07" / "15" / f"rollout-x-{session_id}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    ignored = json.dumps(
+        {"type": "event_msg", "payload": {"type": "token_count", "info": "x" * 2000}}
+    )
+    with rollout.open("w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"type": "session_meta", "payload": {"id": session_id, "cwd": "/repo"}})
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "prompt"}],
+                    },
+                }
+            )
+            + "\n"
+        )
+        # About 8 MiB of records the import ignores.
+        handle.writelines(ignored + "\n" for _ in range(4000))
+
+    tracemalloc.start()
+    try:
+        imported = load_codex_session(session_id, codex_home=tmp_path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert imported.title == "prompt"
+    # Holding every raw line would peak near the file size, which is several MiB here.
+    assert peak < 2 * 1024 * 1024

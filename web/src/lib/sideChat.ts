@@ -1,3 +1,5 @@
+import type { Bubble } from "@/lib/renderItems";
+
 /**
  * `/side` side-chat helpers.
  *
@@ -25,7 +27,7 @@ export function newPendingSideChatId(): string {
 }
 
 /**
- * Whether a harness supports the `/side` panel side chat.
+ * Whether the viewer can start a `/side` panel side chat in this session.
  *
  * The single onboarding point for side chat across the web app: the composer
  * slash command, the `+` trays, the busy-send bypass, and the text-selection
@@ -34,9 +36,14 @@ export function newPendingSideChatId(): string {
  * on for all of them. Codex uses its native ephemeral fork
  * (:func:`usesNativeSideChatFork`); the rest fork server-side and run in the
  * parent's workspace. To withhold side chat from a future harness, gate it here.
+ * Only the owner of the session's root can start side chats (see
+ * `useCanStartSideChat`); the server enforces it too.
  */
-export function supportsSideChat(harness: string | null | undefined): boolean {
-  return typeof harness === "string" && harness.length > 0;
+export function supportsSideChat(
+  harness: string | null | undefined,
+  canStartSideChat: boolean,
+): boolean {
+  return typeof harness === "string" && harness.length > 0 && canStartSideChat;
 }
 
 /**
@@ -68,4 +75,26 @@ export function isSideChatCommand(text: string): boolean {
 export interface SideChatModelSettings {
   modelOverride?: string;
   reasoningEffort?: string | null;
+}
+
+/** Whether the side chat has said something worth summarising: a final-answer text reply. */
+export function sideChatHasAnswer(bubbles: readonly Bubble[]): boolean {
+  return bubbles.some(
+    (bubble) =>
+      bubble.kind === "assistant" &&
+      bubble.items.some(
+        (item) => item.kind === "text" && item.phase !== "commentary" && item.text.trim() !== "",
+      ),
+  );
+}
+
+/**
+ * The message "Send to main chat" puts in the side chat. The agent does the summarising and
+ * delivery, so the main session is named explicitly: a side chat's agent is not told its source.
+ */
+export function sideChatSendToMainPrompt(mainSessionId: string): string {
+  return (
+    "Please write a short summary of this side chat and send it to the main chat " +
+    `(session ${mainSessionId}) with sys_session_message.`
+  );
 }
