@@ -3228,6 +3228,53 @@ describe("WorkspacePanel sub-agent tabs", () => {
     });
   });
 
+  it.each(["collapsing the panel", "visiting Files"])(
+    "restores the last subagent after %s without creating tabs",
+    (action) => {
+      writeSessionWorkspaceState("conv_ws", {
+        openSubagentTabs: [SUBAGENT_TAB],
+        selectedSideChatId: SUBAGENT_TAB,
+      });
+      const host = document.body.appendChild(document.createElement("div"));
+      onTestFinished(() => host.remove());
+      const { rerender, onHide, onRightRailTabChange } = renderWorkspace({
+        rightRailTab: "sidechat",
+        toolStripHost: host,
+        queryClient: clientWithSubagent(),
+      });
+      const rail = screen.getByRole("complementary", { name: "Workspace" });
+      const tabCount = within(rail).getAllByRole("tab").length;
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_child");
+
+      if (action === "collapsing the panel") {
+        fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
+        expect(onHide).toHaveBeenCalledOnce();
+        rerender({ open: false });
+      } else {
+        fireEvent.click(within(host).getByRole("button", { name: "Files" }));
+        rerender({ rightRailTab: "files" });
+      }
+      fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
+      rerender({ open: true, rightRailTab: onRightRailTabChange.mock.lastCall?.[0] });
+
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_child");
+      expect(within(rail).getAllByRole("tab")).toHaveLength(tabCount);
+      expect(readSessionWorkspaceState("conv_ws")).toMatchObject({
+        openSubagentTabs: [SUBAGENT_TAB],
+        selectedSideChatId: SUBAGENT_TAB,
+      });
+
+      rerender({ rightRailTab: "subagents" });
+      fireEvent.click(within(host).getByRole("button", { name: "Files" }));
+      rerender({ rightRailTab: "files" });
+      fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
+      expect(onRightRailTabChange).toHaveBeenLastCalledWith("subagents");
+      rerender({ rightRailTab: "subagents" });
+      expect(screen.queryByTestId("side-chat-pane-stub")).toBeNull();
+      expect(within(rail).getAllByRole("tab")).toHaveLength(tabCount);
+    },
+  );
+
   it("bulk closes stop side chats, only hide sub-agent tabs, and ask once about unsaved edits", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     writeSessionWorkspaceState("conv_ws", {

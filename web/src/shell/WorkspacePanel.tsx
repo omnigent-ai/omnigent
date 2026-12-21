@@ -2286,6 +2286,7 @@ function WorkspacePanelImpl({
     changes?: string;
     shell?: string;
     sideChat?: string;
+    subagent?: string;
   }>({ conversationId });
   useEffect(() => {
     if (lastResources.current.conversationId !== conversationId) {
@@ -2301,6 +2302,15 @@ function WorkspacePanelImpl({
     }
     if (sideChats.selected !== null && subagentSessionIdFromTab(sideChats.selected) === null) {
       resources.sideChat = sideChats.selected;
+    }
+    if (rightRailTab === "subagents") {
+      resources.subagent = undefined;
+    } else if (
+      rightRailTab === "sidechat" &&
+      sideChats.selected !== null &&
+      subagentSessionIdFromTab(sideChats.selected) !== null
+    ) {
+      resources.subagent = sideChats.selected;
     }
     if (resources.files && !openFiles.includes(resources.files)) delete resources.files;
     if (resources.changes && !openFiles.includes(resources.changes)) delete resources.changes;
@@ -2444,6 +2454,14 @@ function WorkspacePanelImpl({
         onRightRailTabChange("sidechat");
       } else {
         onNewSideChat?.();
+      }
+    } else if (id === "subagents") {
+      const previous = lastResources.current.subagent;
+      if (previous && sideChats.tabs.includes(previous)) {
+        sideChats.select(previous);
+        onRightRailTabChange("sidechat");
+      } else {
+        selectPermanentTab("subagents");
       }
     } else if (id === "content-search") {
       selectPermanentTab("content-search");
