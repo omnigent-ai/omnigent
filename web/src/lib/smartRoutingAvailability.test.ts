@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   SMART_ROUTING_ARMS,
   hostBacksHarnessWithGateway,
+  nexusAutoHarnessesOnHost,
   smartRoutingDroppedMessage,
   smartRoutingSourceFor,
   smartRoutingUnavailableReason,
@@ -288,5 +289,67 @@ describe("smartRoutingDroppedMessage", () => {
     expect(
       smartRoutingDroppedMessage({ kind: "harnesses-unready", harnesses: ["codex-native"] }),
     ).toBe("Smart Routing needs Codex ready — switched to the default agent.");
+  });
+});
+
+describe("Nexus execution-host candidates", () => {
+  it.each(["codex-native", "pi-native"])(
+    "offers a single ready %s without another router",
+    (harness) => {
+      expect(
+        nexusAutoHarnessesOnHost(
+          {
+            status: "online",
+            nexus_auto: { [harness]: true },
+            configured_harnesses: { [harness]: true },
+          },
+          [harness],
+        ),
+      ).toEqual([harness]);
+    },
+  );
+  it.each([undefined, false, "needs-auth", "binary-missing"])(
+    "rejects unknown or unavailable readiness %s",
+    (readiness) => {
+      expect(
+        nexusAutoHarnessesOnHost(
+          {
+            status: "online",
+            nexus_auto: { "codex-native": true },
+            configured_harnesses: readiness === undefined ? {} : { "codex-native": readiness },
+          },
+          ["codex-native"],
+        ),
+      ).toEqual([]);
+    },
+  );
+  it("never offers Claude or an offline host", () => {
+    expect(
+      nexusAutoHarnessesOnHost(
+        {
+          status: "offline",
+          nexus_auto: { "claude-native": true, "codex-native": true },
+          configured_harnesses: { "claude-native": true, "codex-native": true },
+        },
+        ["claude-native", "codex-native"],
+      ),
+    ).toEqual([]);
+  });
+  it("requires a registered wrapper and provider capability report", () => {
+    expect(
+      nexusAutoHarnessesOnHost({ status: "online", configured_harnesses: { "pi-native": true } }, [
+        "pi-native",
+      ]),
+    ).toEqual([]);
+    expect(
+      nexusAutoHarnessesOnHost(
+        {
+          status: "online",
+          nexus_auto: { "pi-native": true },
+          configured_harnesses: { "pi-native": true },
+        },
+        [],
+      ),
+    ).toEqual([]);
   });
 });

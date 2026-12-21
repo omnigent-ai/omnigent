@@ -79,3 +79,33 @@ the optional judge is unavailable, Omnigent falls back deterministically to an
 eligible ready harness; it never invents a model id or credential. Keep a pinned
 harness or model by selecting Codex, Pi, `glm-latest`, or `kimi-latest` instead
 of automatic.
+
+
+## Eligibility and execution location
+
+The selected execution host reports Nexus capability without reporting provider
+configuration or credentials. Its effective Codex/Pi inference binding must use
+the Nexus endpoint, default to exact model `auto`, and support the harness wire
+protocol. Codex requires Responses; Pi accepts the configured chat/Responses
+protocol. Explicit provider bindings, model allowlists, and other provider
+defaults win. Claude is not offered. Unknown readiness, missing binaries, and
+missing sign-in do not qualify. A Pi-only ready host is supported.
+
+Omnigent never borrows the execution host's credentials for a server judge.
+A separately configured server-local judge can choose either eligible harness;
+a failed, invalid, or timed-out judge produces a visible deterministic fallback
+(Codex, then Pi) while still using Nexus `auto`. Failure of inference itself is
+not a successful model selection: the harness reports the provider error and
+keeps its configured provider/model rather than switching to another service.
+
+Select Smart Routing in the new-session harness picker for automatic harness
+selection. Select Codex or Pi to pin the harness, optionally keeping its model
+on Smart Routing. Select `glm-latest` or `kimi-latest` to pin a concrete Nexus
+model. `omnigent codex --smart-routing` and `omnigent pi --smart-routing` pin
+the CLI and leave model choice to Nexus on the local execution host.
+
+Codex's existing native subagent hook can redirect a child to an eligible Pi
+harness in an automatic session. Pi has no native subagent interception hook;
+Omnigent-managed child sessions use shared routing. Pinned child harnesses and
+models remain authoritative. Managed sandboxes need their own compatible
+provider binding and host report; a laptop-only login does not qualify them.

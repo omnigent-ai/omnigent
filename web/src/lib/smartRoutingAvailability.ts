@@ -20,6 +20,26 @@ export const SMART_ROUTING_ARMS = ["claude-native", "codex-native"] as const;
 /** Native harnesses eligible for provider-managed auto model routing. */
 export const NEXUS_AUTO_ARMS = ["codex-native", "pi-native"] as const;
 
+export function nexusAutoHarnessesOnHost(
+  host:
+    | {
+        status?: string;
+        nexus_auto?: Record<string, boolean> | null;
+        configured_harnesses?: Record<string, boolean | string> | null;
+      }
+    | null
+    | undefined,
+  registeredHarnesses: readonly string[],
+): string[] {
+  return NEXUS_AUTO_ARMS.filter(
+    (harness) =>
+      host?.status === "online" &&
+      host.nexus_auto?.[harness] === true &&
+      host.configured_harnesses?.[harness] === true &&
+      registeredHarnesses.includes(harness),
+  );
+}
+
 /** Why Smart Routing is unavailable, in the shape the notice needs. */
 export type SmartRoutingUnavailableCause =
   /** The server has routing switched off (`smart_routing_enabled: false`). */

@@ -20,7 +20,16 @@ implements them separately, so a fix for one harness does not reach the others.
 - `nexus-auto-routing`: with Fireworks Nexus as the harness default, Omnigent
   picks a ready Codex or Pi terminal and passes Nexus model `auto`. The chip
   distinguishes Omnigent's harness pick (`nexus-auto`) from Nexus's downstream
-  model choice. Pinned harnesses and models bypass this behavior.
+  model choice. Select Smart Routing in the harness picker to let Omnigent
+  choose the terminal. Selecting Codex or Pi pins the harness; selecting a model
+  pins inference. Execution-host reports must qualify the effective provider,
+  exact `auto` default, supported wire protocol, and ready CLI. Unknown or
+  unauthenticated harnesses do not qualify. No Databricks router is required.
+  An independently configured server-local judge may choose the harness; an
+  unavailable judge produces a visible deterministic Codex-then-Pi fallback.
+  Native Codex spawn hooks can redirect supported children to Pi. Pi does not
+  acquire a native spawn hook; generic automatic child sessions use the shared
+  routing path. Explicit child model pins are retained.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare

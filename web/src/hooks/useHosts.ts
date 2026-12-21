@@ -36,6 +36,7 @@ export interface Host {
    * or server — and must not gate anything away; only an explicit `false` does.
    */
   gateway_inference?: Record<string, boolean> | null;
+  nexus_auto?: Record<string, boolean> | null;
 }
 
 interface HostsResponse {

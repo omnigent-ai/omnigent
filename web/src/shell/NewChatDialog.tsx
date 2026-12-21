@@ -208,7 +208,7 @@ import {
   useBrainHarnessLabels,
 } from "@/lib/agentLabels";
 import {
-  NEXUS_AUTO_ARMS,
+  nexusAutoHarnessesOnHost,
   SMART_ROUTING_ARMS,
   hostBacksHarnessWithGateway,
   smartRoutingDroppedMessage,
@@ -3307,15 +3307,19 @@ export function NewChatLandingScreen() {
   // family instead of losing the row — and loses it only when neither router
   // can answer.
   const smartRoutingEligible =
-    !sandboxHasModelCatalog &&
-    smartRoutingEnabled &&
-    selectedNativeHarness !== null &&
-    SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness) &&
-    smartRoutingSourceFor({
-      externalConfigured: externalRoutingConfigured,
-      ossConfigured: ossRoutingConfigured,
-      gatewayBacked: hostBacksHarnessWithGateway(harnessWarningHost, selectedNativeHarness),
-    }) !== null;
+    (selectedNativeHarness !== null &&
+      harnessWarningHost?.status === "online" &&
+      harnessWarningHost.nexus_auto?.[selectedNativeHarness] === true &&
+      harnessWarningHost.configured_harnesses?.[selectedNativeHarness] === true) ||
+    (!sandboxHasModelCatalog &&
+      smartRoutingEnabled &&
+      selectedNativeHarness !== null &&
+      SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness) &&
+      smartRoutingSourceFor({
+        externalConfigured: externalRoutingConfigured,
+        ossConfigured: ossRoutingConfigured,
+        gatewayBacked: hostBacksHarnessWithGateway(harnessWarningHost, selectedNativeHarness),
+      }) !== null);
   // Top-level Smart Routing (the "Harnesses" row, no bundle agent): the router
   // picks native Claude Code or Codex per task. It rides a placeholder wrapper
   // agent for the create call, so the pick lives in pickedHarness alone.
@@ -4353,18 +4357,27 @@ export function NewChatLandingScreen() {
       pi: byHarness("pi-native"),
     };
   }, [harnessEntries]);
-  const nexusAutoRoutingConfigured =
-    info !== "loading" && info.smart_routing_sources.nexus_auto === true;
+  const nexusAutoCandidates = useMemo(
+    () =>
+      nexusAutoHarnessesOnHost(harnessWarningHost, [
+        ...(smartRoutingWrappers.codex ? ["codex-native"] : []),
+        ...(smartRoutingWrappers.pi ? ["pi-native"] : []),
+      ]),
+    [harnessWarningHost, smartRoutingWrappers],
+  );
+  const nexusAutoRoutingConfigured = nexusAutoCandidates.length > 0;
   // Why Smart Routing can't be offered right now, or null when it can. The
   // notice below quotes this, so "unavailable" is never reported as the wrong
   // cause (a server with routing off is not a host missing a CLI).
   const smartRoutingUnavailableCause = useMemo(
     (): SmartRoutingUnavailableCause | null =>
       smartRoutingUnavailableReason({
-        routingEnabled: smartRoutingEnabled,
-        wrappersRegistered: smartRoutingWrappers.codex != null && smartRoutingWrappers.pi != null,
+        routingEnabled: smartRoutingEnabled || nexusAutoRoutingConfigured,
+        wrappersRegistered:
+          nexusAutoRoutingConfigured ||
+          (smartRoutingWrappers.codex != null && smartRoutingWrappers.claude != null),
         unreadyHarnesses: (nexusAutoRoutingConfigured
-          ? NEXUS_AUTO_ARMS
+          ? nexusAutoCandidates
           : SMART_ROUTING_ARMS
         ).filter((harness) => harnessUnconfiguredOnHost(harness, harnessWarningHost)),
         nexusAutoAvailable: nexusAutoRoutingConfigured,
@@ -4383,6 +4396,7 @@ export function NewChatLandingScreen() {
       harnessWarningHost,
       externalRoutingConfigured,
       nexusAutoRoutingConfigured,
+      nexusAutoCandidates,
     ],
   );
   const smartRoutingHarnessAvailable = smartRoutingUnavailableCause === null;
@@ -5117,7 +5131,9 @@ export function NewChatLandingScreen() {
     agentExplicitlySelectedRef.current = true;
     setSmartRoutingDropped(null);
     const placeholder = nexusAutoRoutingConfigured
-      ? smartRoutingWrappers.codex
+      ? nexusAutoCandidates.includes("codex-native")
+        ? smartRoutingWrappers.codex
+        : smartRoutingWrappers.pi
       : smartRoutingWrappers.claude;
     if (placeholder == null) return;
     setPickerEdits(null);
@@ -5440,7 +5456,8 @@ export function NewChatLandingScreen() {
       const pinnedNativeRoutes =
         routingOwnsModel &&
         !smartRoutingHarnessSelected &&
-        SMART_ROUTING_ARMS.some((harness) => harness === nativeAgent?.harness);
+        (SMART_ROUTING_ARMS.some((harness) => harness === nativeAgent?.harness) ||
+          nexusAutoCandidates.some((harness) => harness === nativeAgent?.harness));
 
       // Normalized create-time model / effort — shared by the optimistic seed
       // and the POST body so the temp composer shows exactly what the create
