@@ -1096,6 +1096,7 @@ def _chat_with_server(
     progress: RunnerStartupProgress | None = None,
     attach_only: bool = False,
     attach_harness: str | None = None,
+    created_here: bool = False,
 ) -> None:
     """
     Connect to a server URL and run a one-shot query or REPL.
@@ -1160,6 +1161,8 @@ def _chat_with_server(
         (``progress.finish()``) the instant before this function produces
         terminal output — a native-wrapper redirect notice, the one-shot
         reply, or the REPL's first paint.
+    :param created_here: When ``True``, *resume_conversation_id* was just
+        created by this process, so the native-wrapper resume probe is skipped.
     """
     base_url = server_url.rstrip("/")
 
@@ -1179,6 +1182,7 @@ def _chat_with_server(
     if (
         resume_conversation_id is not None
         and not attach_only
+        and not created_here
         and _redirect_native_resume_if_needed(
             base_url=base_url,
             conversation_id=resume_conversation_id,
@@ -2204,6 +2208,7 @@ def _chat_via_daemon(
                     fork_session_id=None,
                     agent_name=agent_name,
                     runner_id=prepared.runner_id,
+                    created_here=effective_resume_id is None and fork_session_id is None,
                     runner_recover=None,
                     log=log,
                     agent_yaml=spec_path,
