@@ -533,6 +533,7 @@ def _forget_live_claude_discovery() -> Generator[None, None, None]:
     module = sys.modules.get("omnigent.harnesses.claude_native.main")
     if module is not None:
         module._live_claude_discovery.clear()
+        module._live_claude_discovery_attempts.clear()
 
 
 @pytest.fixture(autouse=True)
