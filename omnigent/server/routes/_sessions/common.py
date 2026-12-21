@@ -758,6 +758,7 @@ class _NativeOpenerReceipts:
 
     enabled: Callable[[], bool]
     receipts: deque[tuple[str, str]] = field(default_factory=lambda: deque(maxlen=16))
+    acknowledged: tuple[str, str] | None = None
 
 
 # Eligible receipt IDs survive status/receipt reordering, bounded to 16 per 1024 sessions.
@@ -789,7 +790,7 @@ def _reconcile_native_response_opener(
     if native[1] is not None:
         return native
     candidates = [item for turn, item in receipts or () if turn == native[0]]
-    if len(candidates) != 1:
+    if not candidates:
         return None
     item = candidates[0]
     _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16)).append(item)

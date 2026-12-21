@@ -174,6 +174,42 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
 
 
 @pytest.mark.asyncio
+async def test_factory_off_deduplicated_saved_echo_restores_pending_input(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    content = [{"type": "input_text", "text": "saved message"}]
+    stable_id = "a" * 32
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_native",
+                data=MessageData(role="user", content=content, user_authored=True),
+                stable_id=stable_id,
+                created_by="alice@example.com",
+            )
+        ],
+    )
+    pending_id = pending_inputs.record(
+        conv.id, content, stable_id=stable_id, created_by="alice@example.com"
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": content},
+            "response_id": "resp_native",
+        },
+    )
+
+    assert await _persist_external_conversation_item(conv.id, conv, body, store) == stable_id
+    assert len(store.list_items(conv.id).data) == 1
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(conv.id)] == [pending_id]
+    pending_inputs.resolve(conv.id, pending_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("saved_delivery", [True, False], ids=["saved_delivery", "flag_off"])
 async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded(
     db_uri: str, saved_delivery: bool

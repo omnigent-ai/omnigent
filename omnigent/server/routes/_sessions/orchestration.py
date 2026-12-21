@@ -4163,7 +4163,9 @@ async def _persist_external_conversation_item_unlocked(
         _reconcile_native_response_opener(session_id, opening_response_id, persisted.id)
     if persisted.deduplicated:
         # A saved input's exact echo may establish proof without appending another item.
-        saved_echo = drained is not None and drained.stable_id == persisted.id
+        saved_echo = (
+            drained is not None and drained.opener_eligible and drained.stable_id == persisted.id
+        )
         _restore_drained_inputs(
             session_id,
             [*skipped_pending, *uncertain_pending, *held_older],
@@ -12200,9 +12202,6 @@ async def _relay_runner_stream_once(
                                     )
                                 else:
                                     continue
-                            previous_native_opener = _session_native_response_opener_cache.get(
-                                session_id
-                            )
                             _publish_status(
                                 session_id,
                                 status,
@@ -12244,7 +12243,6 @@ async def _relay_runner_stream_once(
                             if (
                                 native_opener is not None
                                 and native_opener[1] is not None
-                                and native_opener != previous_native_opener
                                 and status in {"running", "waiting"}
                                 and (
                                     receipt_state := _session_native_opener_receipts.get(
@@ -12253,21 +12251,37 @@ async def _relay_runner_stream_once(
                                 )
                                 is not None
                                 and receipt_state.enabled()
+                                and native_opener != receipt_state.acknowledged
                             ):
                                 try:
-                                    await runner_client.post(
+                                    acknowledgement = await runner_client.post(
                                         f"/v1/sessions/{session_id}/events",
                                         json={
                                             "type": "native_turn_opener_receipt",
                                             "response_id": native_opener[0],
                                             "persisted_item_id": native_opener[1],
                                         },
+                                        timeout=5.0,
                                     )
+                                    if acknowledgement.is_client_error:
+                                        _logger.debug(
+                                            "Runner rejected native opener acknowledgement "
+                                            "for session=%s status=%s",
+                                            session_id,
+                                            acknowledgement.status_code,
+                                        )
+                                    elif acknowledgement.is_server_error:
+                                        acknowledgement.raise_for_status()
                                 except httpx.HTTPError:
                                     _logger.warning(
                                         "Could not acknowledge native opener for session=%s",
                                         session_id,
                                         exc_info=True,
+                                    )
+                                else:
+                                    receipt_state.acknowledged = (
+                                        native_opener[0],
+                                        native_opener[1],
                                     )
                         if status == "running":
                             text_acc.clear()

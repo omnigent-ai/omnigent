@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,11 +121,16 @@ async def _deliver_runner_events(
     events: list[dict[str, Any]],
     *,
     runner: httpx.AsyncClient | None = None,
+    post_interceptor: Callable[[httpx.Request], httpx.Response | None] | None = None,
 ) -> None:
     payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
 
     async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and runner is not None:
+            if post_interceptor is not None:
+                intercepted = post_interceptor(request)
+                if intercepted is not None:
+                    return intercepted
             return await runner.post(request.url.path, json=json.loads(request.content))
         return httpx.Response(200, text=payload, headers={"content-type": "text/event-stream"})
 
@@ -862,7 +869,9 @@ async def test_legacy_native_status_keeps_the_snapshot_response(turn_session) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_session", ["claude-native", "codex-native"], indirect=True)
-async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_path: Path) -> None:
+async def test_native_factory_writes_keep_the_opening_sender(
+    turn_session, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     case = turn_session
     client, agent, store, conversation = case.client, case.agent, case.store, case.conversation
     session_id, harness = conversation.id, conversation.harness_override
@@ -904,6 +913,26 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
     transcript = tmp_path / "transcript.jsonl"
     boundaries = ClaudeInputBoundaries()
     tool_headers: list[dict[str, str]] = []
+    acknowledgements: list[dict[str, Any]] = []
+    fail_next_acknowledgement = False
+    reject_acknowledgements = False
+
+    def intercept_acknowledgement(request: httpx.Request) -> httpx.Response | None:
+        nonlocal fail_next_acknowledgement
+        payload = json.loads(request.content)
+        assert payload["type"] == "native_turn_opener_receipt", payload
+        assert request.extensions["timeout"] == dict.fromkeys(
+            ("connect", "read", "write", "pool"), 5.0
+        )
+        acknowledgements.append(payload)
+        if reject_acknowledgements:
+            return httpx.Response(422)
+        if fail_next_acknowledgement:
+            fail_next_acknowledgement = False
+            if harness == "claude-native":
+                raise httpx.ReadTimeout("Acknowledgement timed out", request=request)
+            return httpx.Response(503)
+        return None
 
     async def capture_tool_headers(request: httpx.Request) -> None:
         if request.method != "POST":
@@ -954,6 +983,7 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                         runner_app.state.session_event_queues.get(session_id)
                     ),
                     runner=runner,
+                    post_interceptor=intercept_acknowledgement,
                 )
 
             async def status(value: str, turn: str, *, pane: bool = False) -> None:
@@ -1134,12 +1164,41 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     )
                     assert retry.status_code == 202, retry.text
                     assert retry.headers.get("X-Omnigent-Turn-Pending-Item-Id")
+                    # Two eligible people can be mirrored before the running edge arrives.
+                    third_headers = dict(case.receipt_headers)
+                    await send("Another person's steering", ALICE, "third")
+                    steering = await server.post(
+                        f"/v1/sessions/{session_id}/events",
+                        headers=third_headers,
+                        json={
+                            "type": "external_conversation_item",
+                            "data": {
+                                "item_type": "message",
+                                "item_data": _message("Another person's steering")["data"],
+                                "response_id": third_headers["X-Omnigent-Turn-Id"],
+                                "source_id": "followup-steering-input",
+                            },
+                        },
+                    )
+                    assert steering.status_code == 202, steering.text
+                    assert steering.headers.get("X-Omnigent-Turn-Pending-Item-Id")
+                    assert steering.json()["item_id"] != retry.json()["item_id"]
                     after_status = writes.create_task(
                         tool("ticket_create", {"title": "Before status acknowledgement"})
                     )
                     with pytest.raises(TimeoutError):
                         await asyncio.wait_for(asyncio.shield(after_status), 0.1)
-                    await status("running", "third")
+                    acknowledged_before = len(acknowledgements)
+                    fail_next_acknowledgement = True
+                    await status("running", "third", pane=True)
+                    assert len(acknowledgements) == acknowledged_before + 1
+                    assert not before_status.done() and not after_status.done()
+                    await status("running", "third", pane=True)
+                    assert len(acknowledgements) == acknowledged_before + 2
+                    assert acknowledgements[-1] == acknowledgements[-2]
+                    assert acknowledgements[-1]["persisted_item_id"] == retry.json()["item_id"]
+                    await status("running", "third", pane=True)
+                    assert len(acknowledgements) == acknowledged_before + 2
                     third_response = _session_active_response_cache[session_id]
                     replayed = await server.post(
                         f"/v1/sessions/{session_id}/events",
@@ -1156,8 +1215,6 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                     )
                     assert replayed.status_code == 202, replayed.text
                     assert _session_active_response_cache[session_id] == third_response
-                    await send("Another person's steering", ALICE, "third")
-                    await mirror("Another person's steering", "third")
                 after_receipt = await tool("ticket_create", {"title": "After late receipt"})
                 for followup in (before_status.result(), after_status.result(), after_receipt):
                     failed, events = await _call(
@@ -1171,6 +1228,23 @@ async def test_native_factory_writes_keep_the_opening_sender(turn_session, tmp_p
                 assert not any(
                     event.get("type") == "response.completed" for event in terminal_events
                 ), terminal_events
+                await send("Input for an older runner", BOB, "unsupported")
+                await mirror("Input for an older runner", "unsupported")
+                acknowledged_before = len(acknowledgements)
+                reject_acknowledgements = True
+                caplog.clear()
+                with caplog.at_level(logging.DEBUG, logger="omnigent.server.routes.sessions"):
+                    await status("running", "unsupported", pane=True)
+                    assert len(acknowledgements) == acknowledged_before + 1
+                    await status("running", "unsupported", pane=True)
+                    assert len(acknowledgements) == acknowledged_before + 1
+                acknowledgement_logs = [
+                    record for record in caplog.records if "native opener" in record.getMessage()
+                ]
+                assert [record.levelno for record in acknowledgement_logs] == [logging.DEBUG]
+                assert "422" in acknowledgement_logs[0].getMessage()
+                reject_acknowledgements = False
+                await status("failed", "unsupported")
                 await send("Unverified person input", BOB, "fourth")
                 await status("running", "fourth")
                 pending_inputs.mark_uncertain(session_id)
