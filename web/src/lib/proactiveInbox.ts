@@ -98,6 +98,14 @@ export const DISMISS_REASONS: readonly {
   { resolution: "not_now", label: "Not now" },
 ];
 
+/**
+ * What the plain Dismiss click records. The server closes an item only through
+ * a resolution, so the least committal one stands in for "no reason": unlike
+ * the others it claims nothing about the item's usefulness, relevance, or
+ * correctness.
+ */
+export const DISMISS_WITHOUT_REASON: SuggestionUpdate = { resolution: "not_now" };
+
 export function suggestionFromWire(wire: SuggestionWire): Suggestion {
   return {
     id: wire.id,

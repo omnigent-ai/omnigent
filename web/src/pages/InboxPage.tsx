@@ -81,6 +81,7 @@ import { approvalActionSummary } from "@/lib/approvalSubject";
 import { PageScroll } from "@/components/PageScroll";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
@@ -103,6 +104,7 @@ import {
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   DISMISS_REASONS,
+  DISMISS_WITHOUT_REASON,
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
@@ -170,7 +172,7 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
 const UNREAD_ONLY = ["unread"] as const;
 // "Mark all as read" lists at most this many pages of unread suggestions per click.
 const MARK_ALL_SUGGESTION_PAGES = 20;
-// A capped run, on either path; on the advisor tab it may have passed only other
+// A capped run; on the advisor tab it may have passed only other
 // agents' items, so it says where it stopped rather than what is still unread.
 const MARK_ALL_STOPPED_PARTWAY =
   "Stopped partway through your suggestions. Click Mark all as read again to continue.";
@@ -340,7 +342,8 @@ export function InboxPage() {
   const emptyState = EMPTY_STATES[filter];
 
   // "Mark all as read" covers what the current tab lists as unread; approvals
-  // stay, since only an answer clears them.
+  // stay, since only an answer clears them, and suggestions are dismissed, so
+  // they leave the list instead of staying on as read.
   const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
   // A run whose Resume is sending stays: a failed send hands it back.
   const interruptedToDismiss = visibleInterrupted.filter(
@@ -361,20 +364,10 @@ export function InboxPage() {
   // Tabs stay switchable while a click is still marking, but Awaiting response
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
-  const markSuggestionsRead = async () => {
-    // The server marks across every page; on the advisor tab, only that agent's items.
-    if (proactiveInbox.canMarkAllRead) {
-      if (advisorOnly && advisorSettings === undefined) return;
-      const outcome = await proactiveInbox.markAllRead(
-        advisorOnly && advisorSettings ? advisorSettings.agent_id : null,
-      );
-      if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
-      else if (outcome === "partial") {
-        showToast(MARK_ALL_STOPPED_PARTWAY);
-      }
-      return;
-    }
-    // Older servers mark one suggestion at a time, so list those past the loaded pages.
+  const dismissSuggestions = async () => {
+    // Mark-read's batch endpoint cannot dismiss, so list the unread items and
+    // close each one; the page walk is capped like the mark-one-at-a-time path
+    // it replaces. On the advisor tab, only that agent's items.
     const targets = new Set(unreadSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
@@ -400,11 +393,11 @@ export function InboxPage() {
       failures += 1;
     };
     await Promise.all(
-      [...targets].map((id) => proactiveInbox.update(id, { status: "read" }, { onError })),
+      [...targets].map((id) => proactiveInbox.update(id, DISMISS_WITHOUT_REASON, { onError })),
     );
     if (failures > 0) {
       showToast(
-        `Couldn’t mark ${failures === 1 ? "1 suggestion" : `${failures} suggestions`} as read. Try again.`,
+        `Couldn’t dismiss ${failures === 1 ? "1 suggestion" : `${failures} suggestions`}. Try again.`,
       );
     } else if (listingFailed) {
       showToast("Couldn’t load every unread suggestion, so some are still unread. Try again.");
@@ -418,7 +411,7 @@ export function InboxPage() {
     for (const item of interruptedToDismiss) dismissInterruptedRun(item);
     if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
       setMarkingAll(true);
-      void markSuggestionsRead().finally(() => setMarkingAll(false));
+      void dismissSuggestions().finally(() => setMarkingAll(false));
     }
   };
 
@@ -606,31 +599,45 @@ export function InboxPage() {
             />
           )}
           <InboxActions>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className={OUTLINE_ACTION}
-                  componentId="inbox.suggestion.dismiss"
-                >
-                  Dismiss <ChevronDownIcon className="size-3.5" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-52">
-                {DISMISS_REASONS.map((reason) => (
-                  <DropdownMenuItem
-                    key={reason.resolution}
-                    onSelect={() => {
-                      trackClick(`inbox.suggestion.dismiss.${reason.resolution}`, "button");
-                      resolve({ resolution: reason.resolution });
-                    }}
+            {/* Split button: Dismiss closes the item at once; the caret opens
+                the reason menu for a dismissal that says why. */}
+            <ButtonGroup>
+              <Button
+                variant="outline"
+                size="xs"
+                className={OUTLINE_ACTION}
+                componentId="inbox.suggestion.dismiss"
+                onClick={() => resolve(DISMISS_WITHOUT_REASON)}
+              >
+                Dismiss
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    className={OUTLINE_ACTION}
+                    aria-label="More dismiss options"
+                    componentId="inbox.suggestion.dismiss_options"
                   >
-                    {reason.label}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+                    <ChevronDownIcon className="size-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-52">
+                  {DISMISS_REASONS.map((reason) => (
+                    <DropdownMenuItem
+                      key={reason.resolution}
+                      onSelect={() => {
+                        trackClick(`inbox.suggestion.dismiss.${reason.resolution}`, "button");
+                        resolve({ resolution: reason.resolution });
+                      }}
+                    >
+                      {reason.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </ButtonGroup>
             {item.actions.map((action, index) => (
               <Button
                 // Agent actions are a fixed list per item; the label can repeat.

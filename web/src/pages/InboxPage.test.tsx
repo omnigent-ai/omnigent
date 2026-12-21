@@ -1687,6 +1687,20 @@ describe("agent suggestions", () => {
     expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
   });
 
+  it("dismisses at once from the plain Dismiss half of the split button", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    stub({ items: [suggestion({ status: "read" })], update });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+
+    expect(update).toHaveBeenCalledWith("sug_1", { resolution: "not_now" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("hides a dismissed suggestion at once", async () => {
     window.localStorage.setItem("omnigent:inbox-filter", "all");
     const update = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
@@ -1695,7 +1709,7 @@ describe("agent suggestions", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
-    fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More dismiss options" }), {
       button: 0,
       ctrlKey: false,
     });
@@ -1715,7 +1729,7 @@ describe("agent suggestions", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
-    fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More dismiss options" }), {
       button: 0,
       ctrlKey: false,
     });
@@ -1810,11 +1824,11 @@ describe("InboxPage mark all as read", () => {
     expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(true);
     expect(markRead).toHaveBeenCalledWith("run");
     expect(update).toHaveBeenCalledOnce();
-    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
   });
 
-  it("on the advisor tab marks only that agent's unread suggestions", () => {
+  it("on the advisor tab dismisses only that agent's unread suggestions", () => {
     const update = vi.fn().mockResolvedValue(true);
     vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
       proactiveInboxStub({
@@ -1832,10 +1846,14 @@ describe("InboxPage mark all as read", () => {
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
     expect(update).toHaveBeenCalledOnce();
-    expect(update).toHaveBeenCalledWith("sug_advisor", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith(
+      "sug_advisor",
+      { resolution: "not_now" },
+      expect.anything(),
+    );
   });
 
-  it("reaches unread suggestions past the loaded pages", async () => {
+  it("dismisses unread suggestions past the loaded pages", async () => {
     // WHY: the header's unread total counts suggestions no page has loaded yet.
     const update = vi.fn().mockResolvedValue(true);
     vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
@@ -1866,8 +1884,8 @@ describe("InboxPage mark all as read", () => {
     await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
     expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(1, null, ["unread"]);
     expect(proactiveInboxApi.listSuggestions).toHaveBeenNthCalledWith(2, "cursor_1", ["unread"]);
-    expect(update).toHaveBeenCalledWith("sug_older", { status: "read" }, expect.anything());
-    expect(update).toHaveBeenCalledWith("sug_oldest", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_older", { resolution: "not_now" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_oldest", { resolution: "not_now" }, expect.anything());
   });
 
   it("reports failed suggestions in one toast", async () => {
@@ -1890,13 +1908,11 @@ describe("InboxPage mark all as read", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() =>
-      expect(toasts).toEqual(["Couldn’t mark 3 suggestions as read. Try again."]),
-    );
+    await waitFor(() => expect(toasts).toEqual(["Couldn’t dismiss 3 suggestions. Try again."]));
     expect(update).toHaveBeenCalledTimes(3);
   });
 
-  it("still marks the loaded suggestions when listing the rest fails", async () => {
+  it("still dismisses the loaded suggestions when listing the rest fails", async () => {
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
     window.addEventListener("omnigent:toast", onToast);
@@ -1921,10 +1937,10 @@ describe("InboxPage mark all as read", () => {
       ]),
     );
     expect(update).toHaveBeenCalledOnce();
-    expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
+    expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
   });
 
-  it("says when listing stops at the page cap on a server without one-call marking", async () => {
+  it("says when listing stops at the page cap", async () => {
     // WHY: the run leaves the rest unread on purpose, and the user needs to know to click again.
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
@@ -1957,14 +1973,14 @@ describe("InboxPage mark all as read", () => {
     expect(update).toHaveBeenCalledTimes(20);
   });
 
-  it("uses one call for every suggestion when the server offers it", async () => {
+  it("dismisses one suggestion at a time even when the server offers batch mark-read", async () => {
+    // WHY: the batch endpoint can only mark read, and the button must dismiss.
     const markAllRead = vi.fn().mockResolvedValue("done");
     const update = vi.fn().mockResolvedValue(true);
     vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
       proactiveInboxStub({
         items: [suggestionItem({})],
         unreadCount: 40,
-        hasNextPage: true,
         canMarkAllRead: true,
         markAllRead,
         update,
@@ -1973,41 +1989,9 @@ describe("InboxPage mark all as read", () => {
     renderPage();
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    await waitFor(() => expect(markAllRead).toHaveBeenCalledWith(null));
-    expect(update).not.toHaveBeenCalled();
-    expect(proactiveInboxApi.listSuggestions).not.toHaveBeenCalled();
-    cleanup();
-
-    renderPage();
-    selectTab("Omni Advisor");
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    await waitFor(() => expect(markAllRead).toHaveBeenLastCalledWith("agent_advisor"));
-  });
-
-  it.each([
-    ["failed", "Couldn’t mark every suggestion as read. Try again."],
-    [
-      "partial",
-      "Stopped partway through your suggestions. Click Mark all as read again to continue.",
-    ],
-  ])("reports a %s mark-all in one toast", async (outcome, message) => {
-    const toasts: unknown[] = [];
-    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
-    window.addEventListener("omnigent:toast", onToast);
-    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      proactiveInboxStub({
-        items: [suggestionItem({}), suggestionItem({ id: "sug_2" })],
-        unreadCount: 2,
-        canMarkAllRead: true,
-        markAllRead: vi.fn().mockResolvedValue(outcome),
-      }),
-    );
-    renderPage();
-
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    await waitFor(() => expect(toasts).toEqual([message]));
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(markAllRead).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith("sug_unread", { resolution: "not_now" }, expect.anything());
   });
 
   it("is offered only while the tab lists something unread", async () => {
