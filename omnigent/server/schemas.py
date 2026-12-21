@@ -5240,8 +5240,9 @@ class SessionInterruptedPayload(BaseModel):
 
     :param requested_at: Unix epoch seconds when the interrupt
         request reached the server, e.g. ``1704067200``.
-    :param response_id: Optional active response id for terminal-backed
-        integrations, e.g. ``"codex_turn_abc123"``.
+    :param response_id: Id of the turn the Stop targeted, when the server
+        knew it, e.g. ``"resp_abc123"`` or ``"codex_turn_abc123"``. Clients
+        ignore the event for display when it names a different active turn.
     """
 
     requested_at: int

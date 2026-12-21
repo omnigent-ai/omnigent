@@ -2843,6 +2843,9 @@ def register_events_routes(
             codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
             response_id = None
             queued_pending_ids: list[str] = []
+            # The turn this Stop targets, named on ``session.interrupted`` so a
+            # client can tell a late ack for it from a newer turn's events.
+            stopped_turn_id: str | None = None
             if codex_child:
                 # Native child boundaries come from the Codex forwarder.
                 child_thread_id = (conv.labels or {}).get(
@@ -2882,18 +2885,21 @@ def register_events_routes(
                     codex_side_turn_id=response_id.removeprefix("codex_"),
                 )
             else:
-                _publish_interrupted(session_id)
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
                 queued_pending_ids = pending_inputs.pending_ids(session_id)
+                # Captured before the forward: by the time the runner answers, a
+                # newer turn may own the session's active response id.
+                stopped_turn_id = _session_active_response_cache.get(session_id)
             runner_client = await _get_runner_client(
                 target_session_id,
                 runner_router,
                 for_control=True,
             )
             interrupt_delivered = False
+            interrupt_refused = False
             if runner_client is not None:
                 try:
                     interrupt_resp = await runner_client.post(
@@ -2902,12 +2908,22 @@ def register_events_routes(
                         timeout=5.0,
                     )
                     interrupt_delivered = interrupt_resp.status_code < 400
+                    interrupt_refused = not interrupt_delivered
                 except (httpx.HTTPError, ConnectionError):
                     # WSTunnelTransport raises bare ConnectionError on tunnel close.
                     _logger.exception(
                         "Interrupt forward failed for %r",
                         session_id,
                     )
+            # A different turn active now owns the session's events: a Stop for
+            # the captured turn is stale for it. Compared by id only, so pane
+            # idle/running pairs for the same turn never suppress a real stop.
+            superseded = (
+                not codex_child
+                and stopped_turn_id is not None
+                and (current_turn_id := _session_active_response_cache.get(session_id)) is not None
+                and current_turn_id != stopped_turn_id
+            )
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(
@@ -2915,9 +2931,27 @@ def register_events_routes(
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 # The turn keeps running and nothing else lifts the fence —
-                # remove it so the turn's remaining output isn't dropped.
-                _interrupt_fenced_sessions.discard(session_id)
-            elif not codex_child:
+                # remove it so the turn's remaining output isn't dropped. A
+                # superseded stop's fence was already lifted by the newer turn's
+                # running edge, so anything set now belongs to a later Stop.
+                if not superseded:
+                    _interrupt_fenced_sessions.discard(session_id)
+                if interrupt_refused:
+                    # The runner answered that the turn was not stopped, so it
+                    # keeps running: report that instead of an "Interrupted".
+                    raise OmnigentError(
+                        "Couldn't stop this turn. Please try again.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+                # No runner, or one that cannot be reached, may be gone for
+                # good; still publish so a stuck UI can clear. Omitted when a
+                # newer turn is active, since the session-wide event would
+                # finalize that turn's display.
+                if not superseded:
+                    _publish_interrupted(session_id, response_id=stopped_turn_id)
+            elif not codex_child and not superseded:
+                # Fence left as is: it was set for this Stop and nothing has lifted it.
+                _publish_interrupted(session_id, response_id=stopped_turn_id)
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
             if stop_codex_side_chat:
                 await asyncio.to_thread(

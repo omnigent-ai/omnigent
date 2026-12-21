@@ -16572,6 +16572,102 @@ def _mcp_ok_text_json_response(
     return Response(content=body, media_type="application/json")
 
 
+_TASK_REVIEW_POLICIES = frozenset(
+    {"__ask_on_scheduled_task_change", "__check_scheduled_task_change"}
+)
+
+
+async def _can_guard_task_change(
+    request: Request,
+    tool_name: str,
+    arguments: dict[str, Any],
+    caller: Conversation,
+    user_id: str | None,
+    conversations: ConversationStore,
+) -> bool:
+    """Check eligibility only. The write independently enforces scope and rechecks the target."""
+    from omnigent.server.agent_session_scope import require_automation_scope
+    from omnigent.server.proactive_agent import is_proactive_task
+    from omnigent.server.routes.scheduled_task_permissions import (
+        owns_scheduled_task,
+        scheduled_task_owner_id,
+    )
+    from omnigent.server.scheduled.harness_settings import (
+        owned_project_continuation,
+        owned_task_update_allowed,
+    )
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    owner = scheduled_task_owner_id(user_id)
+    permissions = getattr(request.app.state, "permission_store", None)
+    try:
+        if tool_name == "sys_scheduled_task_create":
+            target = arguments.get("session_id")
+            if (
+                arguments.get("session_mode") != "continue"
+                or not isinstance(target, str)
+                or target == caller.id
+                or "project_name" in arguments
+            ):
+                return False
+            project = arguments.get("project_id")
+            rule = arguments.get("rrule")
+            if (project is not None and not isinstance(project, str)) or (
+                rule is not None and not isinstance(rule, str)
+            ):
+                return False
+            await require_automation_scope(request, target, project, rrule=rule)
+            return await asyncio.to_thread(
+                owned_project_continuation,
+                caller.id,
+                target,
+                loaded_caller=caller,
+                owner=owner,
+                project_id=project,
+                agent_id=arguments.get("agent_id"),
+                conversations=conversations,
+                permissions=permissions,
+            )
+
+        task_id = canonical_scheduled_task_id(arguments.get("scheduled_task_id"))
+        store = getattr(request.app.state, "scheduled_task_store", None)
+        if store is None or task_id is None:
+            return False
+
+        def owned_task():
+            task = store.get(task_id)
+            return (
+                task
+                if task and not is_proactive_task(task) and owns_scheduled_task(task, owner)
+                else None
+            )
+
+        task = await asyncio.to_thread(owned_task)
+        if task is None:
+            return False
+        await require_automation_scope(request, task.session_id, task.project_id, rrule=task.rrule)
+        target = arguments.get("session_id", task.session_id)
+        rule = arguments.get("rrule", task.rrule)
+        if (arguments.get("session_mode") or task.session_mode) == "new":
+            target = None
+        if (target is not None and not isinstance(target, str)) or not isinstance(rule, str):
+            return False
+        if target != task.session_id or rule != task.rrule:
+            await require_automation_scope(request, target, task.project_id, rrule=rule)
+        return await asyncio.to_thread(
+            owned_task_update_allowed,
+            task,
+            arguments,
+            caller.id,
+            loaded_caller=caller,
+            conversations=conversations,
+            permissions=permissions,
+        )
+    except OmnigentError:
+        # Keep policy evaluation and JSON-RPC errors intact for out-of-scope calls.
+        return False
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -16691,6 +16787,48 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
+    scheduled_change = namespaced_name in (
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    )
+
+    from omnigent.runner.identity import (
+        GUARDED_TASK_CHANGE_HEADER,
+        GUARDED_TASK_CHANGE_SDK_V1,
+        GUARDED_TASK_CHANGE_V1,
+        ORCHESTRATION_SOURCE_HEADER,
+    )
+    from omnigent.server.mcp_identity import runner_authorized
+
+    # Only the bound runner advertises the private envelope and its active SDK mode.
+    # A replaced or downgraded runner cannot execute an envelope it does not recognize.
+    task_protocol = (
+        request.headers.get(GUARDED_TASK_CHANGE_HEADER)
+        if scheduled_change
+        and request is not None
+        and execute_tool is None
+        and (actor or {}).get("run_as") == credential_user
+        and request.headers.get(ORCHESTRATION_SOURCE_HEADER) == session_id
+        and runner_authorized(request, conv, bound_only=True)
+        else None
+    )
+
+    async def can_guard_change() -> bool:
+        # Only runner dispatch supports the second check at the point of mutation.
+        return (
+            task_protocol in (GUARDED_TASK_CHANGE_V1, GUARDED_TASK_CHANGE_SDK_V1)
+            and request is not None
+            and isinstance(arguments, dict)
+            and await _can_guard_task_change(
+                request,
+                namespaced_name,
+                arguments,
+                conv,
+                credential_user,
+                conversation_store,
+            )
+        )
+
     if is_retry:
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
@@ -16753,8 +16891,11 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
+        guarded_change = await can_guard_change()
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16782,6 +16923,16 @@ async def _handle_mcp_tools_call(
         # Recheck after policy evaluation yields: another retry may have consumed it.
         if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        # A person may have approved a different target or a more permissive mode.
+        # An unrelated policy's approval still needs the locked target check.
+        if scheduled_change and (
+            _TASK_REVIEW_POLICIES.intersection(retry_result.deciding_policies or ())
+        ):
+            if not pending.reviewed_task_change:
+                return _mcp_error_response(
+                    rpc_id, -32000, "The task or its policy changed. Retry for review."
+                )
+            guarded_change = False
         # Approval never overrides transforms required by the current policy.
         if retry_result.data is not None:
             arguments = cast("dict[str, object]", retry_result.data)
@@ -16798,8 +16949,11 @@ async def _handle_mcp_tools_call(
         # Fall through to execution.
     else:
         # ── First call: evaluate TOOL_CALL policy ────────────────────
+        guarded_change = await can_guard_change()
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16841,6 +16995,8 @@ async def _handle_mcp_tools_call(
                 state_updates=call_result.state_updates,
                 set_labels=call_result.set_labels,
                 from_mcp=True,
+                reviewed_task_change=scheduled_change
+                and bool(_TASK_REVIEW_POLICIES.intersection(call_result.deciding_policies or ())),
                 reviewed_arguments=arguments,
                 transformed_arguments=cast("dict[str, object] | None", call_result.data),
                 mcp_call_identity=(
@@ -16930,6 +17086,9 @@ async def _handle_mcp_tools_call(
             exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
             if namespaced_name == "sys_watch_set":
                 exec_params["watchApprovalChecked"] = True
+            if guarded_change:
+                # An older runner sees no arguments and cannot write.
+                exec_params["guardedTaskChange"] = exec_params.pop("arguments")
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(
