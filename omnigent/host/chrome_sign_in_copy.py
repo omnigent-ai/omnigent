@@ -429,8 +429,9 @@ def _now_chrome_time() -> int:
     return (int(time.time()) + _CHROME_EPOCH_OFFSET_S) * 1_000_000
 
 
-def read_cookie_rows(copied: Path, domains: Sequence[str]) -> list[CookieRow]:
-    """Read the unexpired cookies of *domains* from *copied*, a private copy of the database.
+def read_cookie_rows(copied: Path, domains: Sequence[str] | None) -> list[CookieRow]:
+    """Read the unexpired cookies of *domains* (every site's when None) from *copied*, a
+    private copy of the database.
 
     Session cookies are kept: they work until the host's Chrome next restarts.
     Partitioned cookies are left out, since set without their partition they
@@ -447,7 +448,7 @@ def read_cookie_rows(copied: Path, domains: Sequence[str]) -> list[CookieRow]:
     try:
         connection.execute("PRAGMA query_only = ON")
         columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(cookies)")}
-        where, params = domain_filter(domains)
+        where, params = ("1", []) if domains is None else domain_filter(domains)
         where = f"({where}) AND (expires_utc = 0 OR expires_utc > ?)"
         params = [*params, _now_chrome_time()]
         if "top_frame_site_key" in columns:
@@ -829,12 +830,21 @@ class SignInCopier:
         )
 
     async def copy(
-        self, session_id: str, domains: Sequence[str] | None = None
+        self, session_id: str, domains: Sequence[str] | None = None, *, all_sites: bool = False
     ) -> SignInCopyResult:
-        """Copy the cookies of *domains* (the setting's when None) into the host's Chrome."""
+        """Copy the cookies of *domains* (the setting's when None) into the host's Chrome.
+
+        With *all_sites*, every site the everyday Chrome has, each cookie counted for its own.
+        """
         not_now = self._not_now()
         if not_now is not None:
             return not_now
+        if all_sites:
+            self._copying = True
+            try:
+                return await self._run(session_id, None)
+            finally:
+                self._copying = False
         try:
             chosen = tuple(
                 normalize_sign_in_domains(self._setting() if domains is None else domains)
@@ -864,11 +874,17 @@ class SignInCopier:
                 self._keychain_retry_at = self._clock() + KEYCHAIN_COOLDOWN_S
             raise
 
-    async def _run(self, session_id: str, domains: tuple[str, ...]) -> SignInCopyResult:
+    async def _run(self, session_id: str, wanted: tuple[str, ...] | None) -> SignInCopyResult:
         try:
-            source, rows = await asyncio.to_thread(self._read_rows, domains)
+            source, rows = await asyncio.to_thread(self._read_rows, wanted)
         except SignInCopyRefused as refused:
             return SignInCopyResult.refused(refused)
+        # Every site: each cookie's own site is the one it counts for.
+        domains = (
+            wanted
+            if wanted is not None
+            else tuple(sorted({row.host_key.removeprefix(".") for row in rows}))
+        )
         without = tuple(
             domain
             for domain in domains
@@ -923,7 +939,7 @@ class SignInCopier:
             domains_rejected=tuple(rejected),
         )
 
-    def _read_rows(self, domains: Sequence[str]) -> tuple[CookieSource, list[CookieRow]]:
+    def _read_rows(self, domains: Sequence[str] | None) -> tuple[CookieSource, list[CookieRow]]:
         source = self._find_source()
         # The snapshot is still encrypted, and it is gone once the rows are read.
         with tempfile.TemporaryDirectory(prefix="omnigent-cookies-") as workspace:

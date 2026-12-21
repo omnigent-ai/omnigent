@@ -202,12 +202,14 @@ async function addCookies(connection, cookies) {
 }
 
 /**
- * Copy the everyday Chrome's cookies for `domains` into the Mac Chrome on `connect()`.
+ * Copy the everyday Chrome's cookies for `domains`, or with `all` for every site it has, into
+ * the Mac Chrome on `connect()`.
  *
  * @returns {Promise<object>} the copy route's result shape
  */
 async function copySignInsToMacChrome({
   domains: rawDomains,
+  all = false,
   connect,
   rootDir,
   run,
@@ -218,26 +220,30 @@ async function copySignInsToMacChrome({
   nowMs = Date.now(),
   log = () => {},
 }) {
-  const parsed = copyDomains(rawDomains);
+  const parsed = all ? { domains: [] } : copyDomains(rawDomains);
   if (parsed.error) return emptyCopyResult("invalid", { error: parsed.error });
-  const { domains } = parsed;
+  let { domains } = parsed;
   const profile = await everydayChromeProfile({ rootDir, fsImpl });
   if (!profile) {
     return emptyCopyResult("refused", { reason: "no_source", domains });
   }
   let rows;
   try {
-    rows = await cookieStore.readCookieRows({
-      cookieDbPath: profile.cookieDbPath,
-      scopes: domains,
-      run,
-      fsImpl,
-    });
+    rows = all
+      ? await cookieStore.readAllSitesRows({ cookieDbPath: profile.cookieDbPath, run, fsImpl })
+      : await cookieStore.readCookieRows({
+          cookieDbPath: profile.cookieDbPath,
+          scopes: domains,
+          run,
+          fsImpl,
+        });
   } catch (error) {
     return emptyCopyResult("failed", { error: error.message, domains });
   }
-  // Each row counts for every listed site it applies to, parents' domain cookies included.
   const live = cookieStore.selectUnexpiredCookies(rows, nowMs);
+  // Every site: each cookie's own site is the one it counts for.
+  if (all) domains = [...new Set(live.map((row) => row.hostKey.replace(/^\./, "")))].sort();
+  // Each row counts for every listed site it applies to, parents' domain cookies included.
   const selected = new Map();
   for (const row of live) {
     const sitesOfRow = domains.filter((domain) => cookieInSite(row.hostKey, domain));
@@ -262,7 +268,8 @@ async function copySignInsToMacChrome({
   // which sites have cookies only from a copy the user approved.
   const approved = await confirm({
     sites: sitesWithCookies,
-    requested: domains.length,
+    // Every site was asked for, not a count of them.
+    requested: all ? null : domains.length,
     profileName: profile.name,
     cookieCount: selected.size,
   });

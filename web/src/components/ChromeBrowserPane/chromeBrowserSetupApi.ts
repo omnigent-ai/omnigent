@@ -275,9 +275,16 @@ export function previewCopySignIns(sessionId: string): Promise<CopySignInsResult
   return callCopyRoute(sessionId, "GET");
 }
 
-/** Copy the cookies of *domains* from the owner's everyday Chrome into the running browser. */
-export function copySignIns(sessionId: string, domains: string[]): Promise<CopySignInsResult> {
-  return callCopyRoute(sessionId, "POST", { domains });
+/** The sites an import brings sign-ins over for: chosen ones, or every site in the user's Chrome. */
+export type CopySites = readonly string[] | "all";
+
+/** Copy the sign-ins of *sites* from the owner's everyday Chrome into the running browser. */
+export function copySignIns(sessionId: string, sites: CopySites): Promise<CopySignInsResult> {
+  return callCopyRoute(
+    sessionId,
+    "POST",
+    sites === "all" ? { all_sites: true } : { domains: [...sites] },
+  );
 }
 
 /** The host's setup state: `running`, `idle` or `failed`, read from the host. */
@@ -303,5 +310,5 @@ export interface ChromeBrowserSetupBackend {
   cancelSetup: (sessionId: string) => Promise<ChromeBrowserSetupResult>;
   reset: (sessionId: string) => Promise<ChromeBrowserSetupResult>;
   previewCopy: (sessionId: string) => Promise<CopySignInsResult>;
-  copy: (sessionId: string, domains: string[]) => Promise<CopySignInsResult>;
+  copy: (sessionId: string, sites: CopySites) => Promise<CopySignInsResult>;
 }

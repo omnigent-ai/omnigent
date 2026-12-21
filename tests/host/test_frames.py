@@ -3421,6 +3421,9 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeCopySignInsFrame(
             request_id="r1", session_id="conv_1", preview=True, domains=["example.com"]
         ),
+        lambda frames: frames.HostChromeCopySignInsFrame(
+            request_id="r1", session_id="conv_1", all_sites=True
+        ),
         lambda frames: frames.HostChromeCopySignInsResultFrame(
             request_id="r1",
             status="ok",

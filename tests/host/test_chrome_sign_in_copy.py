@@ -653,6 +653,20 @@ async def test_domains_chosen_for_one_copy_replace_the_settings(tmp_path: Path) 
     assert (result.status, result.copied, result.domains) == ("ok", 3, ("example.com",))
 
 
+async def test_every_site_is_copied_when_all_are_asked_for(tmp_path: Path) -> None:
+    root = _everyday_chrome(tmp_path / "Chrome", _SOURCE_COOKIES)
+    cdp = _FakeCdp()
+
+    # The listed sites are ignored: every site the everyday Chrome has comes over.
+    result = await _copier(root, cdp)[0].copy("session-a", ["unrelated.test"], all_sites=True)
+
+    assert (result.status, result.copied) == ("ok", 4)
+    assert result.domains == ("app.example.com", "evilexample.com", "example.com")
+    assert result.domains_copied == result.domains
+    assert result.domains_without_cookies == ()
+    assert {name for _domain, name, _path in cdp.jar} == {"sid", "sso", "session", "look-alike"}
+
+
 async def test_a_cookie_chrome_refuses_is_reported_and_the_rest_still_copied(
     tmp_path: Path,
 ) -> None:

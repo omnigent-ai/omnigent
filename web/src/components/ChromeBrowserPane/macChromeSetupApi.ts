@@ -302,6 +302,11 @@ export function macChromeSetupBackend(
       const { copySignInDomains } = await setting();
       return copyReply(() => bridge.previewCopySignIns(copySignInDomains, macChromeUser()));
     },
-    copy: (_sessionId, domains) => copyReply(() => bridge.copySignIns(domains, macChromeUser())),
+    copy: (_sessionId, sites) =>
+      copyReply(() =>
+        sites === "all"
+          ? bridge.copySignIns([], { ...macChromeUser(), all: true })
+          : bridge.copySignIns([...sites], macChromeUser()),
+      ),
   };
 }

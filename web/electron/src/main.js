@@ -6865,6 +6865,7 @@ function registerIpc() {
       dialog,
       BrowserWindow,
       log: macChromeLog,
+      openExternal: (url) => shell.openExternal(url),
     });
   }
   registerBrowserIpc({

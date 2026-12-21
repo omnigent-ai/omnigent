@@ -129,6 +129,8 @@ CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
 # The host copies the owner's cookies for chosen sites from their everyday
 # Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
 CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+# The copy also takes ``all_sites``: every site in the owner's everyday Chrome.
+CAP_CHROME_COPY_ALL_SIGN_INS = "chrome_copy_all_sign_ins"
 # The host turns its host-owned Chrome on or off without a restart and saves it as
 # ``host.chrome_browser`` (``host.chrome_browser_config``):
 CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
@@ -170,7 +172,7 @@ HOST_CAPABILITIES: list[str] = [
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
-    HOST_CAPABILITIES.append(CAP_CHROME_COPY_SIGN_INS)
+    HOST_CAPABILITIES.extend([CAP_CHROME_COPY_SIGN_INS, CAP_CHROME_COPY_ALL_SIGN_INS])
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
     HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
@@ -2081,12 +2083,15 @@ class HostChromeCopySignInsFrame:
         domains) or why it can't run; nothing is read beyond Chrome's ``Local State``.
     :param domains: Bare domains to copy, e.g. ``["example.com"]``; the host's
         setting's ``copy_sign_in_domains`` when ``None``.
+    :param all_sites: Copy every site the everyday Chrome has; ``domains`` is then
+        ignored. Sent only to a host with :data:`CAP_CHROME_COPY_ALL_SIGN_INS`.
     """
 
     request_id: str
     session_id: str
     preview: bool = False
     domains: list[str] | None = None
+    all_sites: bool = False
 
 
 @dataclass
@@ -3210,6 +3215,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "session_id": frame.session_id,
                 "preview": frame.preview,
                 "domains": frame.domains,
+                # Absent when off, so the frame stays as an older host knows it.
+                **({"all_sites": True} if frame.all_sites else {}),
             }
         )
     if isinstance(frame, HostChromeCopySignInsResultFrame):
@@ -3870,6 +3877,7 @@ def _decode_known_host_frame(
                 domains=(
                     None if msg.get("domains") is None else _optional_str_list(msg, "domains")
                 ),
+                all_sites=_optional_bool(msg, "all_sites"),
             )
         case HostFrameKind.CHROME_COPY_SIGN_INS_RESULT:
             copied = _optional_nullable_int(msg, "copied")
