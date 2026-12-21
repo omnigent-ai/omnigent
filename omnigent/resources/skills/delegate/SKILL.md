@@ -96,6 +96,7 @@ the code, and tell the user which child produced which finding.
 
 `sys_session_create` also takes `placement` values `same_host`, `host` and
 `managed`, which start independent sessions instead of children. They do not
-report back to you: you would have to read their history and message them with
-`sys_session_message`. Use them only when the user asks for a separate session
-that should outlive this one, such as work on another host or in a new sandbox.
+report back to you: you would have to read their history, and you can message
+them only if you have `sys_session_message`. Use them only when the user asks for
+a separate session that should outlive this one, such as work on another host or
+in a new sandbox.
