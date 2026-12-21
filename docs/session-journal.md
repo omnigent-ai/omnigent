@@ -89,9 +89,19 @@ Limits: a plan has at most 100 steps and 32 KiB of JSON, and its name at most 80
 characters; status text is required except for `started`; a note is at most 4
 KiB. Every stored entry is at most 16,383 bytes after compression, and a
 session's journal holds at most 10,000 entries: an append past that is refused
-with `journal_full`. Step names,
-goals, status text and the agent's questions have no length limit of their own;
-a goal keeps its line breaks.
+with `journal_full`. Step names, goals, status text and the agent's questions
+have no length limit of their own; a goal keeps its line breaks.
+
+While the server's `large_session_journals` feature is on, a journal holds at
+most 1,000,000 entries instead, or the value of
+`OMNIGENT_SESSION_JOURNAL_MAX_ENTRIES`, a whole number from 1 to 2,147,483,647
+(the most a journal's 32-bit positions allow); any other value is logged and
+1,000,000 applies. The server reads the feature on each append, so turning it
+off refuses the next entry past 10,000 while every entry already written stays
+readable. The limit counts positions, so it also applies to journals that
+already exist, and removing old entries doesn't free room. Forking or deleting a
+session takes longer as its journal grows, for example for an automation that
+continues the same session.
 
 Journal content, saved plans and workflow descriptions use bounded binary storage
 envelopes. The frame identifies raw plaintext, compressed plaintext, or ciphertext
