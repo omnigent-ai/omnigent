@@ -2911,6 +2911,15 @@ def register_events_routes(
                         "Interrupt forward failed for %r",
                         session_id,
                     )
+            # A different turn active now owns the session's events: a Stop for
+            # the captured turn is stale for it. Compared by id only, so pane
+            # idle/running pairs for the same turn never suppress a real stop.
+            superseded = (
+                not codex_child
+                and stopped_turn_id is not None
+                and (current_turn_id := _session_active_response_cache.get(session_id)) is not None
+                and current_turn_id != stopped_turn_id
+            )
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(
@@ -2918,8 +2927,11 @@ def register_events_routes(
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 # The turn keeps running and nothing else lifts the fence —
-                # remove it so the turn's remaining output isn't dropped.
-                _interrupt_fenced_sessions.discard(session_id)
+                # remove it so the turn's remaining output isn't dropped. A
+                # superseded stop's fence was already lifted by the newer turn's
+                # running edge, so anything set now belongs to a later Stop.
+                if not superseded:
+                    _interrupt_fenced_sessions.discard(session_id)
                 if interrupt_refused:
                     # The runner answered that the turn was not stopped, so it
                     # keeps running: report that instead of an "Interrupted".
@@ -2928,10 +2940,13 @@ def register_events_routes(
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 # No runner, or one that cannot be reached, may be gone for
-                # good; still publish so a stuck UI can clear. The event names the
-                # stopped turn, so a client that has moved on to a newer turn ignores it.
-                _publish_interrupted(session_id, response_id=stopped_turn_id)
-            elif not codex_child:
+                # good; still publish so a stuck UI can clear. Omitted when a
+                # newer turn is active, since the session-wide event would
+                # finalize that turn's display.
+                if not superseded:
+                    _publish_interrupted(session_id, response_id=stopped_turn_id)
+            elif not codex_child and not superseded:
+                # Fence left as is: it was set for this Stop and nothing has lifted it.
                 _publish_interrupted(session_id, response_id=stopped_turn_id)
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
             if stop_codex_side_chat:

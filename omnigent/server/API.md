@@ -1251,12 +1251,18 @@ an error status returns 503 `runner_unavailable` and emits no
 cannot be reached at all, the route still emits `session.interrupted` so
 a client stuck on a gone runner can clear. `session.interrupted` names
 the turn the Stop targeted as `data.response_id` when the server knew
-it (the session's active response when the Stop arrived). The session
-stream is shared by every turn, so a client whose active response is a
-different, known id ignores the event for display and keeps that turn
-running. A client with no active id, an event without `response_id`
-(an older server, or a turn that had no id when stopped), or a matching
-id treats the event as the stop of its active turn. The internal terminal-observed
+it (the session's active response when the Stop arrived). When another
+turn is active by the time the runner answers (its response id differs
+from the stopped one), the server omits `session.interrupted` on both
+the accepted and the unreachable path, and does not settle the queued
+messages the Stop captured, since the newer turn may own them. The
+fence is left as it is on that path: the newer turn's running edge has
+already lifted it. Clients also ignore a `session.interrupted` whose
+`response_id` names a different, known active response, so an event
+from an older server or from a path the server cannot scope still does
+not finalize the wrong turn. A client with no active id, an event
+without `response_id` (a turn that had no id when stopped), or a
+matching id treats the event as the stop of its active turn. The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient

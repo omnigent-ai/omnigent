@@ -12405,20 +12405,21 @@ async def test_same_turn_idle_running_pair_during_stop_still_publishes_and_settl
         _forget_turn_state(session_id)
 
 
-async def test_late_interrupt_ack_names_the_stopped_turn_when_a_newer_turn_started(
+async def test_late_interrupt_ack_is_omitted_when_a_newer_turn_started(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A runner ack for turn A's stop, arriving after B started, names turn A.
+    A runner ack for turn A's stop, arriving after B started, publishes nothing.
 
-    The route cannot tell which turn is active when the ack lands, so it
-    publishes A's id and lets the client ignore it for display. The accepted
-    stop still settles the input it captured.
+    ``session.interrupted`` is session-wide, and clients from before response
+    ids were scoped finalize whatever turn is active. Turn A is no longer the
+    active turn, so the event is omitted and the input Stop captured is left for
+    the newer turn, which may own it.
     """
     from omnigent.runtime import pending_inputs
 
-    session_id, resp, interrupted, _ = await _interrupt_with_turn_events(
+    session_id, resp, interrupted, queued = await _interrupt_with_turn_events(
         client,
         monkeypatch,
         stopped_turn_id="resp_turn_a",
@@ -12426,9 +12427,8 @@ async def test_late_interrupt_ack_names_the_stopped_turn_when_a_newer_turn_start
     )
     try:
         assert resp.status_code == 202, resp.text
-        assert interrupted == [(session_id, "resp_turn_a")]
-        assert pending_inputs.snapshot_for(session_id) == []
-        assert not pending_inputs.has_pending(session_id)
+        assert interrupted == []
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
     finally:
         _forget_turn_state(session_id)
 
@@ -12456,15 +12456,16 @@ async def test_interrupt_ack_for_a_turn_with_no_id_at_stop_publishes_without_res
         _forget_turn_state(session_id)
 
 
-async def test_late_interrupt_ack_keeps_a_later_stops_fence(
+async def test_late_interrupt_ack_omitted_and_keeps_a_later_stops_fence(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Stop A's late ack must not lift the fence Stop B installed for turn B.
+    Stop A's late ack publishes nothing and leaves the fence Stop B installed.
 
     Interrupts are not serialized: B's running edge clears A's fence, Stop B
-    installs its own, then A's ack arrives. The route must not discard it.
+    installs its own, then A's ack arrives. Neither publishing nor discarding
+    may touch B's fence, or B's trailing output would get through.
     """
     from omnigent.server.routes.sessions import _interrupt_fenced_sessions
 
@@ -12480,7 +12481,7 @@ async def test_late_interrupt_ack_keeps_a_later_stops_fence(
     )
     try:
         assert resp.status_code == 202, resp.text
-        assert interrupted == [(session_id, "resp_turn_a")]
+        assert interrupted == []
         assert session_id in _interrupt_fenced_sessions
     finally:
         _forget_turn_state(session_id)
@@ -12537,16 +12538,16 @@ async def test_interrupt_unreachable_runner_still_interrupts_and_lifts_stop_fenc
         _forget_turn_state(session_id)
 
 
-async def test_unreachable_runner_after_a_newer_turn_started_names_the_stopped_turn(
+async def test_interrupt_unreachable_runner_after_a_newer_turn_started_publishes_nothing(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A transport failure that surfaces after turn B started publishes turn A's id.
+    A transport failure that surfaces after turn B started publishes nothing.
 
-    The fallback publish must not be left unscoped: B's display would be
-    finalized by an id-less event. Naming A lets the client ignore it. Nothing
-    was accepted, so the queued input is not settled.
+    The fallback is the one path that publishes without a runner answer, so it
+    must not reach the active turn either. Nothing was accepted, so the queued
+    input is not settled.
     """
     from omnigent.runtime import pending_inputs
 
@@ -12559,7 +12560,7 @@ async def test_unreachable_runner_after_a_newer_turn_started_names_the_stopped_t
     )
     try:
         assert resp.status_code == 202, resp.text
-        assert interrupted == [(session_id, "resp_turn_a")]
+        assert interrupted == []
         assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
     finally:
         _forget_turn_state(session_id)
