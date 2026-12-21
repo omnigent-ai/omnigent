@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runInlineLoader } from "./inlineLoader";
 import { reloadOnReact18 } from "./reloadOnReact18";
+import { overrideNames } from "./setupReactOverride";
 
 let scriptEvent: "load" | "error";
 let appendToHead: typeof document.head.append;
@@ -46,6 +47,10 @@ afterEach(() => {
 });
 
 describe("inline loader", () => {
+  it("checks the same override globals as setup", () => {
+    const listed = runInlineLoader.toString().match(/__OMNIGENT_[A-Z_]+_OVERRIDE/g) ?? [];
+    expect(new Set(listed)).toEqual(new Set(overrideNames));
+  });
   it("registers the app module script before importing the same URL", async () => {
     delete window.__OMNIGENT_REACT_VERSION;
     const load = vi.fn(async (url: string) => {

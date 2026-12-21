@@ -384,6 +384,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
 - UI:
   - a ⌘K command "Use React 19 / Use React 18 (reload)" that stores `"19"` or `"18"`;
   - `web/src/components/RenderErrorBoundary.tsx` shows "Reload on React 18" when running on 19 (navigates with `?react=18`).
+- Hold the document `load` event on the 19 path too. PR 7's loader appends the app module script only after the React 19 entry and setup resolve, so on 19 `load` can fire first (the default 18 path appends at once). Insert the React 19 entry as a module script as well, or record that `load` doesn't wait on 19.
 - Deprecation note: name the release in which the 18 path is removed (D12).
 - Tests:
   - a unit test of `selectReactVersion` over the input matrix (including stored `"18"` with the server default on), a throwing storage, and garbage values;

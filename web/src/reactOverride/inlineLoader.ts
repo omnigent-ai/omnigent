@@ -1,4 +1,6 @@
 /// <reference lib="dom" />
+// Serialized into index.html with toString(), so it can't import anything: its list of
+// override globals copies setup's overrideNames (a test keeps them equal).
 export async function runInlineLoader(
   importModule: (url: string) => Promise<{ default?: unknown }>,
   reloadOnReact18: () => void,

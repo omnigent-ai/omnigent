@@ -16,7 +16,7 @@ declare global {
   }
 }
 
-const overrideNames = [
+export const overrideNames = [
   "__OMNIGENT_REACT_OVERRIDE",
   "__OMNIGENT_JSX_RUNTIME_OVERRIDE",
   "__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE",
