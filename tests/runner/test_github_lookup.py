@@ -7,6 +7,7 @@ is given run as they really do.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import pytest
 from omnigent.runner import github_lookup
 from omnigent.runner import github_resource as github
 from omnigent.runner.pull_request_errors import InvalidPullRequestInput, PullRequestError
+from omnigent.util.gh_env import gh_subprocess_env
 
 REPOSITORY = "example-org/example-repo"
 GHES = "code.example.com"
@@ -295,7 +297,7 @@ def test_the_read_runs_as_ghs_active_account_never_one_saved_for_the_repository(
     assert saved == []
     assert [call[0] for call in fake.calls] == ["api", "api"]
     # No GH_TOKEN is added: gh answers as its active account on the host.
-    assert fake.envs == [None, None]
+    assert fake.envs == [gh_subprocess_env(os.environ)] * 2
 
 
 @pytest.mark.parametrize(
