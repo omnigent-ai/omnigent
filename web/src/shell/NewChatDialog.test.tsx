@@ -4463,7 +4463,11 @@ describe("NewChatLandingScreen", () => {
       "items-start",
       "overflow-y-auto",
     );
-    expect(landingContent).toHaveClass("min-h-0", "new-session-home-content");
+    expect(landingContent).toHaveClass(
+      "min-h-0",
+      "new-session-home-content",
+      "new-session-home-content-centered",
+    );
     expect(landingContent?.firstElementChild).toHaveClass("new-session-home-heading");
     expect(composerSurface.firstElementChild).toBe(workspaceControls);
     expect(workspaceControls).toContainElement(workspace);
@@ -4617,6 +4621,17 @@ describe("NewChatLandingScreen", () => {
     expect(composerSurface).toContainElement(composer);
     expect(composerSurface).not.toContainElement(notices);
     expect(notices.parentElement).toBe(composerSurface.parentElement);
+  });
+
+  it("centers the home only after Factory ideas are known to be hidden", () => {
+    const { rerenderWith } = renderLanding("loading");
+    const landingContent = screen.getByTestId("new-chat-landing").firstElementChild;
+
+    expect(landingContent).not.toHaveClass("new-session-home-content-centered");
+    rerenderWith({});
+    expect(landingContent).toHaveClass("new-session-home-content-centered");
+    rerenderWith(FACTORY_IDEAS_INFO);
+    expect(landingContent).not.toHaveClass("new-session-home-content-centered");
   });
 
   it("hides the worktree selector for a non-git workspace", () => {

@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
@@ -1411,6 +1412,9 @@ _VIEWER_FILTERED_LABEL_PREFIXES = (
     f"{PINNED_LABEL_KEY}.",
     f"{MUTED_LABEL_KEY}.",
     f"{MANAGED_REPO_LABEL_KEY}.",
+    # The Chrome browser's server-owned labels: the owner's desktop binding (read
+    # through its own owner-only route) and provenance, which no client reads.
+    SERVER_OWNED_LABEL_PREFIX,
 )
 
 
@@ -5859,6 +5863,8 @@ async def _wait_for_host_bound_runner_client(
 
 
 _ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
+# The session-row labels a sandbox wake reads: its requested host and recorded repositories.
+WAKE_LABEL_KEYS = (REQUESTED_HOST_ID_LABEL_KEY, MANAGED_REPO_LABEL_KEY, *_ROLE_REPO_KEYS)
 
 
 def _stopped_role_sandbox(

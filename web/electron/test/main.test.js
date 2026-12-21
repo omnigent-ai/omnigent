@@ -748,6 +748,7 @@ function loadNavigationHarness({
         browserIpcDeps = deps;
       },
     },
+    "./macChromeAgentIpc": { registerMacChromeAgentIpc: () => {} },
     "./session-expiry": require("../src/session-expiry"),
     "./popupPolicy": {
       decideWindowOpen: () => ({ kind: "ignore" }),
