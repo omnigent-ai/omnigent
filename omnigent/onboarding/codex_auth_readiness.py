@@ -121,11 +121,7 @@ def codex_config_effective_auth(
     *,
     env: Mapping[str, str] | None = None,
 ) -> CodexConfigAuth:
-    """Return how Codex authenticates the provider ``config_path`` selects.
-
-    An unreadable or malformed file is ``"codex-login"``; otherwise see
-    :func:`effective_codex_config_auth`.
-    """
+    """Apply :func:`effective_codex_config_auth` to a file; unusable ones are ``"codex-login"``."""
     config = load_codex_config(config_path)
     if config is None:
         return "codex-login"

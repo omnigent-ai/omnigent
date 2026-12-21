@@ -1046,11 +1046,7 @@ _ENV_KEY_GATEWAY_PROVIDER = (
 def test_env_key_config_provider_is_not_login_required(
     _isolated: Path, monkeypatch: pytest.MonkeyPatch, token_exported: bool
 ) -> None:
-    """Codex never shows its sign-in screen for an ``env_key`` provider, so the launch proceeds.
-
-    A wrapper command may supply an unexported variable; otherwise Codex names
-    it in its own first-turn error.
-    """
+    """Codex never shows its sign-in screen for an ``env_key`` provider, so the launch proceeds."""
     _write_ambient_codex_config(
         _isolated, f'model_provider = "gateway"\n\n{_ENV_KEY_GATEWAY_PROVIDER}'
     )

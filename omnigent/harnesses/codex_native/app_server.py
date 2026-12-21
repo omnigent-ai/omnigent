@@ -5054,10 +5054,9 @@ def _ambient_builtin_codex_provider(config_profile: str | None) -> str | None:
 def _codex_config_provider_launch(
     *, model: str | None, terminal_launch_args: Sequence[str], context: str
 ) -> NativeCodexLaunch | None:
-    """Launch deferring to a custom provider Codex's layered config selects, if any.
+    """Launch deferring to a custom config provider Codex authenticates without its login.
 
-    Codex shows its sign-in screen only for providers that require OpenAI auth; an
-    unset ``env_key`` fails the turn with Codex's own missing-variable error instead.
+    Codex reports an unset ``env_key`` itself on the first turn, not with a sign-in screen.
     """
     from omnigent.inner.codex_executor import _clean_codex_env
     from omnigent.onboarding.codex_auth_readiness import (
