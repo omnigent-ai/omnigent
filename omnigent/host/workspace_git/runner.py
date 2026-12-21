@@ -240,6 +240,7 @@ _repository_slots: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 # Cleanups in flight, held so a cancelled call can't drop its own.
 _cleanups: set[asyncio.Task[None]] = set()
+unreaped_owned_pids: set[int] = set()
 
 
 def _host_semaphore() -> asyncio.Semaphore:
@@ -598,7 +599,10 @@ class OwnedProcess:
             await self._exit
         for transport in self._transports:
             transport.close()
-        self.returncode = await asyncio.to_thread(self._process.wait)
+        try:
+            self.returncode = await asyncio.to_thread(self._process.wait)
+        finally:
+            unreaped_owned_pids.discard(self.pid)
 
 
 async def start_owned_process(
@@ -625,6 +629,7 @@ async def start_owned_process(
         stderr=subprocess.PIPE if pipe_stderr else subprocess.DEVNULL,
         start_new_session=True,
     )
+    unreaped_owned_pids.add(process.pid)
     loop = asyncio.get_running_loop()
     transports: list[asyncio.BaseTransport] = []
     streams: list[asyncio.StreamReader] = []
@@ -645,6 +650,7 @@ async def start_owned_process(
         for transport in transports:
             transport.close()
         process.wait()
+        unreaped_owned_pids.discard(process.pid)
         raise
     owned = OwnedProcess(process, streams[0], streams[1] if pipe_stderr else None, transports)
     if stdin is not None:

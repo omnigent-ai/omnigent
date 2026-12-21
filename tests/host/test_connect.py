@@ -6625,6 +6625,20 @@ def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code(owner: str) -
     assert chrome.wait(timeout=5) == 42
 
 
+async def test_reap_orphans_never_steals_an_owned_workspace_git_exit_code(tmp_path: Path) -> None:
+    """A workspace git leader stays unreaped for its owner after it exits."""
+    from omnigent.host.workspace_git.runner import start_owned_process
+
+    host = _make_host_process()
+    owned = await start_owned_process(
+        ["python3", "-c", "import sys; sys.exit(42)"], cwd=tmp_path, env=dict(os.environ)
+    )
+    await owned.exited()
+    host._reap_orphans_once([owned.pid])
+
+    assert await owned.close() == 42
+
+
 def test_reaper_does_not_steal_host_owned_subprocess_exit_code(tmp_path: Path) -> None:
     """The reaper must not reap a host-owned subprocess's child (#1782).
 

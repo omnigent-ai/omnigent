@@ -1917,7 +1917,9 @@ class HostProcess:
             return 0
         if child_pids is None:
             child_pids = self._orphan_child_pids()
-        tracked = self._tracked_runner_pids()
+        from omnigent.host.workspace_git.runner import unreaped_owned_pids
+
+        tracked = self._tracked_runner_pids() | unreaped_owned_pids
         reaped = 0
         for pid in child_pids:
             if pid in tracked:
@@ -7312,13 +7314,12 @@ class HostProcess:
             self._workspace_calls[key] = (frame.method, task)
         try:
             # Closed on cancel too, so a stopped read releases what it holds.
-            with self._host_subprocess_op():
-                async with contextlib.aclosing(
-                    serve_tunnel_call(self._workspace_reader, frame)
-                ) as replies:
-                    # Reply per message so a long ReadFile stays within the per-reply timeout.
-                    async for reply in replies:
-                        await self._send_text(ws, self._encode_frame(reply))
+            async with contextlib.aclosing(
+                serve_tunnel_call(self._workspace_reader, frame)
+            ) as replies:
+                # Reply per message so a long ReadFile stays within the per-reply timeout.
+                async for reply in replies:
+                    await self._send_text(ws, self._encode_frame(reply))
         finally:
             if self._workspace_calls.get(key, (None, None))[1] is task:
                 del self._workspace_calls[key]
