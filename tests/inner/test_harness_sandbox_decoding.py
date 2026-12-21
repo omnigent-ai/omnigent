@@ -1,4 +1,4 @@
-"""Harness startup must restore typed credential policies after JSON transport."""
+"""Harness startup preserves sandbox fields and typed credentials after JSON transport."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ _HARNESSES = {
     "codex": "CodexExecutor",
     "copilot": None,
     "cursor": "CursorExecutor",
+    "genie": "GenieExecutor",
     "goose": "GooseExecutor",
     "hermes": None,
     "kimi": "KimiExecutor",
@@ -175,6 +176,7 @@ def test_harness_preserves_host_write_grant_marker(
 ) -> None:
     sandbox = OSEnvSandboxSpec(
         type="linux_bwrap",
+        docker_build=True,
         write_paths=[WritePathSpec(".", copy_on_write=True), "/srv/example/project"],
         host_write_paths=["/srv/example/project"],
     )
@@ -211,6 +213,7 @@ def test_harness_rejects_invalid_nested_credential_policy(
         '{"start_in_scratch": "false"}',
         '{"/private/host/scan": true}',
         '{"sandbox": {"allow_network": "false"}}',
+        '{"sandbox": {"docker_build": "false"}}',
         '{"sandbox": {"cwd_hidden_scan_overflow": "erorr"}}',
         '{"sandbox": {"cwd_hidden_scan_max_entries": 0}}',
         '{"sandbox": {"cwd_hidden_scan_max_entries": -1}}',

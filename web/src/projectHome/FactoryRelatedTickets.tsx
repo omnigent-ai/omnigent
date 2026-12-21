@@ -5,13 +5,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { copyText } from "@/lib/clipboard";
 import { factoryKeys, listRelatedTickets, type FactoryStage } from "@/lib/factoryApi";
-import { Link, useLocation, useRebasePath, useSearchParams } from "@/lib/routing";
-import { getShareableAppLink } from "@/lib/shareLink";
-import {
-  PROJECT_ID_PARAM,
-  PROJECT_PANEL_TICKET_PARAM,
-  projectTicketPanelSearch,
-} from "./projectHomeNavigation";
+import { Link, useSearchParams } from "@/lib/routing";
+import { projectTicketPanelSearch } from "./projectHomeNavigation";
+import { FactoryTicketNumberLabel, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
+import { useFactoryTicketLink } from "./useFactoryTicketLink";
 
 export function FactoryRelatedTickets({
   projectId,
@@ -40,16 +37,25 @@ export function FactoryRelatedTickets({
   const stageName = (stageId: string) =>
     stages.find((stage) => stage.id === stageId)?.name ?? stageId;
   return (
-    <section aria-label="Related tickets" className="flex flex-col gap-1.5">
-      <h3 className="text-sm font-medium text-muted-foreground">Related tickets</h3>
-      <ul className="flex flex-col gap-1 text-sm">
+    <section
+      aria-label="Related tickets"
+      className="flex flex-col gap-1.5 group-data-[columns=2]/ticket:gap-3"
+    >
+      <h3 className="text-sm font-medium text-muted-foreground group-data-[columns=2]/ticket:text-base group-data-[columns=2]/ticket:font-semibold group-data-[columns=2]/ticket:text-foreground">
+        Related tickets
+      </h3>
+      <ul className="flex flex-col gap-1 text-sm group-data-[columns=2]/ticket:divide-y group-data-[columns=2]/ticket:gap-0 group-data-[columns=2]/ticket:rounded-lg group-data-[columns=2]/ticket:border">
         {tickets.map((ticket) => (
           <li key={ticket.id}>
             <Link
               to={projectTicketPanelSearch(ticket.id, search)}
-              className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline"
+              className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline group-data-[columns=2]/ticket:p-3"
             >
-              <span className="min-w-0 flex-1 truncate" title={ticket.title}>
+              <FactoryTicketNumberLabel number={ticket.number} className="shrink-0" />
+              <span
+                className="min-w-0 flex-1 truncate group-data-[columns=2]/ticket:whitespace-normal"
+                title={factoryTicketNumberWithFallback(ticket.number, ticket.title)}
+              >
                 {ticket.title}
               </span>
               <Badge variant="outline" className="shrink-0">
@@ -89,14 +95,17 @@ export function FactoryRelatedTickets({
 }
 
 /** Copies the absolute link that opens this ticket on its project's board. */
-export function CopyTicketLinkButton({ ticketId }: { ticketId: string }) {
-  const { pathname, search } = useLocation();
-  const rebasePath = useRebasePath();
+export function CopyTicketLinkButton({
+  ticketId,
+  projectId,
+  number,
+}: {
+  ticketId: string;
+  projectId: string;
+  number?: number | null;
+}) {
+  const url = useFactoryTicketLink(ticketId, projectId, number);
   function copy() {
-    const params = new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId });
-    const projectId = new URLSearchParams(search).get(PROJECT_ID_PARAM);
-    if (projectId !== null) params.set(PROJECT_ID_PARAM, projectId);
-    const url = getShareableAppLink(pathname, rebasePath, params);
     void copyText(url).then(
       () => toast.success("Link copied"),
       () => toast.error("Couldn’t copy the link", { description: url }),

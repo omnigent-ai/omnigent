@@ -32,10 +32,12 @@ import {
 import { Link, useNavigate, useParams, useRebasePath, useSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import { PageScroll } from "@/components/PageScroll";
+import { NotFoundPage } from "@/pages/NotFoundPage";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
 import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
@@ -110,6 +112,7 @@ import {
   formatRunDuration,
   formatRunTimestamp,
 } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AUTOMATION_SHARE_PARAM } from "@/lib/automationFromSession";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
@@ -126,20 +129,55 @@ import {
   WAITING_FOR_YOU,
   type StepStatus,
 } from "@/lib/sessionJournal";
+import {
+  FactoryWatcherProvider,
+  useFactoryWatcher,
+  FACTORY_WATCHER_SETTINGS_MESSAGE,
+} from "@/hooks/useFactoryWatcher";
+import { unavailableBecause } from "@/store/paletteCommands";
 import { cn } from "@/lib/utils";
 
 const RUN_HIGHLIGHT_DURATION_MS = 3_000;
 const RUN_HIGHLIGHT_WAIT_MS = 120_000;
 
-export function TaskDetailPage() {
+export function TaskDetailPage({ watcherOnly = false }: { watcherOnly?: boolean }) {
   const { taskId = "" } = useParams<{ taskId: string }>();
   // Remount per task: the run-tracking state below belongs to one task's
   // history, and moving between tasks in browser history can keep this route
   // mounted.
-  return <TaskDetail key={taskId} taskId={taskId} />;
+  return <TaskDetail key={taskId} taskId={taskId} watcherOnly={watcherOnly} />;
 }
 
-function TaskDetail({ taskId }: { taskId: string }) {
+function TaskDetail({ taskId, watcherOnly }: { taskId: string; watcherOnly: boolean }) {
+  const taskQuery = useScheduledTask(taskId);
+  return (
+    <FactoryWatcherProvider task={taskQuery.data}>
+      <TaskDetailAccess taskId={taskId} taskQuery={taskQuery} watcherOnly={watcherOnly} />
+    </FactoryWatcherProvider>
+  );
+}
+
+function TaskDetailAccess({
+  taskId,
+  taskQuery,
+  watcherOnly,
+}: {
+  taskId: string;
+  taskQuery: ReturnType<typeof useScheduledTask>;
+  watcherOnly: boolean;
+}) {
+  const watcher = useFactoryWatcher();
+  if (watcherOnly && taskQuery.data && !watcher.restricted) return <NotFoundPage />;
+  return <TaskDetailContent taskId={taskId} taskQuery={taskQuery} />;
+}
+
+function TaskDetailContent({
+  taskId,
+  taskQuery,
+}: {
+  taskId: string;
+  taskQuery: ReturnType<typeof useScheduledTask>;
+}) {
   const navigate = useNavigate();
   const info = useServerInfo();
   const now = useNow();
@@ -158,7 +196,8 @@ function TaskDetail({ taskId }: { taskId: string }) {
   const pendingRunHighlightRef = useRef<{ runId: string; until: number } | null>(null);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
-  const { data: task, isLoading, isError, error, refetch } = useScheduledTask(taskId);
+  const { data: task, isLoading, isError, error, refetch } = taskQuery;
+  const watcher = useFactoryWatcher();
   // Run history only fetches once we have a real id.
   const {
     data: runs,
@@ -387,9 +426,11 @@ function TaskDetail({ taskId }: { taskId: string }) {
     !task.permissionMode || (permissionOption?.value === "default" && harness !== "claude-native")
       ? "Agent default"
       : (permissionOption?.label ?? task.permissionMode);
-  const scheduleSummary = describeSchedule(task.rrule, task.timezone);
+  const scheduleSummary = task.triggerConfig
+    ? describeOmnigentEventTrigger(task.triggerConfig)
+    : describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
-  const canShare = canShareAutomation(info, viewerId, task.ownerUserId);
+  const canShare = !watcher.restricted && canShareAutomation(info, viewerId, task.ownerUserId);
   // As for sessions, a reason such as sharing off disables Share rather than hiding it.
   const shareDisabledReason = automationShareDisabledReason(info, task);
   const nextRun = formatNextRunAt(task.nextRunAt, now);
@@ -405,18 +446,27 @@ function TaskDetail({ taskId }: { taskId: string }) {
     paused,
     canShare,
     shareDisabledReason,
-  });
+  }).map((action) =>
+    (action.id === "run-now" ? !watcher.canRun : watcher.restricted)
+      ? { ...action, availability: unavailableBecause(FACTORY_WATCHER_SETTINGS_MESSAGE) }
+      : action,
+  );
   const actionAvailable = (id: AutomationDetailActionId) =>
     automationDetailActionAvailable(actions, id);
 
   function handlePauseToggle() {
-    updateMutation.mutate({
-      id: task!.id,
-      input: { state: paused ? "active" : "paused" },
-    });
+    if (watcher.restricted) return;
+    updateMutation.mutate(
+      { id: task!.id, input: { state: paused ? "active" : "paused" } },
+      {
+        onError: (err) =>
+          showActionFailed(paused ? "resume the automation" : "pause the automation", err),
+      },
+    );
   }
 
   function handleRunNow() {
+    if (!watcher.canRun) return;
     pendingRunHighlightRef.current = null;
     // Snapshot the pre-fire newest run id so the awaiting effect knows what
     // "a new row appeared" means.
@@ -467,10 +517,12 @@ function TaskDetail({ taskId }: { taskId: string }) {
   }
 
   function handleDelete() {
+    if (watcher.restricted) return;
     // Optimistic navigation: on success return to the list (the row is already
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
       onSuccess: () => navigate("/tasks"),
+      onError: (err) => showActionFailed("delete the automation", err),
     });
   }
 
@@ -570,7 +622,12 @@ function TaskDetail({ taskId }: { taskId: string }) {
               </Button>
             ))
           )}
-          <OwnerOnly readOnly={readOnly} label="Edit automation" reason={OWNER_ONLY_REASONS.edit}>
+          <OwnerOnly
+            readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
+            label="Edit automation"
+            reason={OWNER_ONLY_REASONS.edit}
+          >
             <Button
               variant="ghost"
               size="icon-sm"
@@ -584,6 +641,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
           </OwnerOnly>
           <OwnerOnly
             readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
             label="Delete automation"
             reason={OWNER_ONLY_REASONS.delete}
           >
@@ -622,12 +680,18 @@ function TaskDetail({ taskId }: { taskId: string }) {
         </div>
       </div>
 
+      {watcher.restricted && (
+        <p role="status" className="mt-3 text-sm text-muted-foreground">
+          {FACTORY_WATCHER_SETTINGS_MESSAGE}
+        </p>
+      )}
       {/* Status line: active toggle (Switch, ON = active) + state pill +
           schedule + next-run. The Switch sits to the LEFT of the pill. */}
       <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
         {/* ON = active. handlePauseToggle derives the next state from `paused`. */}
         <OwnerOnly
           readOnly={readOnly}
+          watcherRestricted={watcher.restricted}
           label={paused ? "Resume automation" : "Pause automation"}
           reason={paused ? OWNER_ONLY_REASONS.resume : OWNER_ONLY_REASONS.pause}
         >
@@ -651,8 +715,8 @@ function TaskDetail({ taskId }: { taskId: string }) {
           {paused ? "Paused" : "Active"}
         </span>
         <span className="text-muted-foreground" data-testid="task-detail-schedule">
-          {triggerMode ? "Runs when new items match" : scheduleSummary}
-          {!triggerMode && nextRun && ` · Next run ${nextRun}`}
+          {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+          {!triggerMode && !task.triggerConfig && nextRun && ` · Next run ${nextRun}`}
         </span>
       </div>
 
@@ -838,7 +902,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
         </>
       )}
 
-      {!readOnly && (
+      {!readOnly && !watcher.restricted && (
         <CreateScheduledTaskDialog
           open={editOpen}
           onOpenChange={setEditOpen}
@@ -857,21 +921,26 @@ function TaskDetail({ taskId }: { taskId: string }) {
   );
 }
 
-/** Shows an owner-only control disabled, with a tooltip saying why, to a viewer. */
+/** Explains owner-only and Slack link restrictions beside a disabled control. */
 function OwnerOnly({
   readOnly,
+  watcherRestricted = false,
   label,
   reason,
   children,
 }: {
   readOnly: boolean;
+  watcherRestricted?: boolean;
   label: string;
   reason: string;
   children: ReactNode;
 }) {
-  if (!readOnly) return children;
   return (
-    <DisabledActionTooltip reason={reason} label={label}>
+    <DisabledActionTooltip
+      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : readOnly ? reason : undefined}
+      label={label}
+      openOnClick={watcherRestricted}
+    >
       {children}
     </DisabledActionTooltip>
   );

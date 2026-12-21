@@ -800,7 +800,7 @@ def test_a_pr_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
     """gh would treat every enterprise host as signed in and send it this token."""
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", TOKEN)
 
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host with gh"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         _read(f"https://{GHES}/{REPOSITORY}/pull/2")
 
     assert fake.calls == []

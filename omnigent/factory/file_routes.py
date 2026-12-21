@@ -13,21 +13,33 @@ browser can't sniff or run.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import contextlib
+import tempfile
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Path, Query, Request, Response
+import anyio
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import FormData, UploadFile
+from starlette.formparsers import MultiPartParser
 from starlette.responses import JSONResponse
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
-from omnigent.factory.ticket_routes import Cursor, TicketId
-from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES
+from omnigent.factory.ticket_routes import Cursor, TicketId, run_write
+from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES, MAX_IMAGE_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.helpers import (
@@ -123,21 +135,36 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
 
     async def upload(
-        request: Request, caller: FactoryCaller, ticket_id: str | None
+        request: Request,
+        caller: FactoryCaller,
+        ticket_id: str | None,
+        background: BackgroundTasks | None = None,
+        *,
+        require_image: bool = False,
     ) -> dict[str, Any]:
         """Read one multipart ``file``, with an optional ``title``, ``description`` and
         ``folder``."""
         # Multipart bodies are CORS-safelisted, so a cross-site page could post one.
         require_trusted_origin(request)
         try:
-            async with request.form(max_files=1, max_fields=4) as form:
+            async with request.form(max_files=1, max_fields=5) as form:
                 sent = form.get("file")
                 if not isinstance(sent, UploadFile) or not sent.filename:
                     raise OmnigentError(
                         "Send the file, with its name, as the multipart field file",
                         code=ErrorCode.INVALID_INPUT,
                     )
-                content_type, limit = files.upload_type(sent.filename, sent.content_type)
+                image_only = "true" if require_image else _form_text(form, "image_only")
+                if image_only not in (None, "true") or (image_only and ticket_id is None):
+                    raise OmnigentError(
+                        "image_only needs a ticket and the value true",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                content_type, limit = (
+                    ("image/png", MAX_IMAGE_UPLOAD_BYTES)
+                    if image_only
+                    else files.upload_type(sent.filename, sent.content_type)
+                )
                 # Large images hold memory, so they share the session uploads' admission gate.
                 admission = (
                     _get_image_compression_gate()
@@ -146,7 +173,11 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 )
                 async with admission:
                     content = await _read_upload_capped(sent, limit)
-                new = files.Upload(sent.filename, sent.content_type, content)
+                    if image_only:
+                        content_type = await asyncio.to_thread(files.image_content_type, content)
+                new = files.Upload(
+                    sent.filename, content_type if image_only else sent.content_type, content
+                )
                 title, description = _form_text(form, "title"), _form_text(form, "description")
                 folder = _form_text(form, "folder")
                 replace_id = _form_text(form, "replace_id")
@@ -154,6 +185,22 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             raise OmnigentError(
                 "Malformed multipart upload", code=ErrorCode.INVALID_INPUT
             ) from exc
+        if ticket_id is not None and background is not None:
+            # An attachment records the ticket's output event, so it runs as a ticket write
+            # and that event is pushed after the response, like the other ticket writes'.
+
+            return await run_write(
+                background,
+                request,
+                caller,
+                files.save_file,
+                new,
+                title=title,
+                description=description,
+                ticket_id=ticket_id,
+                folder=folder,
+                replace_id=replace_id,
+            )
         return await run(
             request,
             caller,
@@ -272,6 +319,55 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             },
         )
 
+    @router.put(file_path + "/content")
+    async def save_content(request: Request, file_id: FileId, caller: editor) -> Any:
+        """Save bytes only when the quoted If-Match revision is still current (Editor).
+
+        If-Match takes the file view's ``revision``, not the ETag from GET ``/content``.
+        """
+        require_trusted_origin(request)
+        if_match = request.headers.get("if-match")
+        if if_match is None:
+            return JSONResponse(
+                status_code=428,
+                content={
+                    "error": {"code": ErrorCode.INVALID_INPUT, "message": "If-Match is required"}
+                },
+            )
+        stored = await run(request, caller, files.content_file, file_id)
+        content_type, limit = files.upload_type(stored.filename, stored.content_type)
+        async with anyio.wrap_file(
+            tempfile.SpooledTemporaryFile(max_size=MultiPartParser.spool_max_size)
+        ) as body:
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > limit:
+                    raise HTTPException(status_code=413, detail="The file exceeds its size limit")
+                if chunk:
+                    await body.write(chunk)
+            await body.seek(0)
+            admission = (
+                _get_image_compression_gate()
+                if content_type in _COMPRESSIBLE_IMAGE_MIMES
+                else contextlib.nullcontext()
+            )
+            async with admission:
+                content = await body.read()
+        try:
+            return await run(request, caller, files.save_content, stored, content, if_match)
+        except files.FileRevisionConflict as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": {
+                        "code": exc.code,
+                        "message": exc.message,
+                        "revision": exc.revision,
+                    }
+                },
+            )
+
     @router.patch(file_path)
     async def move_file(
         request: Request, file_id: FileId, body: FileMove, caller: editor
@@ -345,11 +441,20 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         await run(request, caller, file_comments.delete_comment, file_id, comment_id)
         return {"id": comment_id, "object": "factory.file_comment.deleted", "deleted": True}
 
+    @router.post(attachments_path + "/images/v1", status_code=201)
+    async def attach_image(
+        request: Request, ticket_id: TicketId, caller: editor, background: BackgroundTasks
+    ) -> dict[str, Any]:
+        """Attach a verified raster image; older servers do not serve this path."""
+        return await upload(request, caller, ticket_id, background, require_image=True)
+
     @router.post(attachments_path, status_code=201)
-    async def attach_file(request: Request, ticket_id: TicketId, caller: editor) -> dict[str, Any]:
+    async def attach_file(
+        request: Request, ticket_id: TicketId, caller: editor, background: BackgroundTasks
+    ) -> dict[str, Any]:
         """Attach a file to a ticket (Editor): it's saved to the project and recorded as the
         ticket's output."""
-        return await upload(request, caller, ticket_id)
+        return await upload(request, caller, ticket_id, background)
 
     @router.get(attachments_path)
     async def list_attachments(
