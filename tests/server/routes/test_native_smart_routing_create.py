@@ -52,6 +52,7 @@ from omnigent.server.smart_routing import (
     infer_models,
     route_session_harness,
 )
+from omnigent.spec.types import ProviderAuth
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import Host
@@ -117,6 +118,7 @@ async def _native_wrappers(
     db_uri: str,
     *,
     executor: dict[str, Any] | None = None,  # type: ignore[explicit-any]
+    include_llm: bool = True,
 ) -> dict[str, str]:
     """Register both native wrapper agents and return ``harness -> agent_id``.
 
@@ -141,6 +143,7 @@ async def _native_wrappers(
             client,
             name=f"{harness}-bundle-source",
             executor=executor or {"config": {"harness": harness}},
+            include_llm=include_llm,
         )
         bundle = store.get(str(source["id"]))
         assert bundle is not None
@@ -409,6 +412,80 @@ async def test_child_session_create_is_not_routed_at_create_time(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert conv is not None
     assert conv.model_override is None
+
+
+async def test_nexus_parent_does_not_generically_route_a_conflicting_child(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A child provider pin wins over its parent's inherited Nexus routing."""
+    from omnigent.server.routes._sessions import orchestration
+
+    wrappers = await _native_wrappers(client, db_uri, include_llm=False)
+    host = _host({"codex-native": True, "pi-native": True})
+    registry = get_server_host_registry()
+    assert registry is not None
+    registry.record_nexus_auto(host.host_id, {"codex-native": True, "pi-native": True})
+    with patch.object(
+        orchestration,
+        "_routing_host_for_create",
+        new=AsyncMock(return_value=host),
+    ):
+        parent = await _create_smart_routing_session(client, wrappers, None)
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    parent_conv = SqlAlchemyConversationStore(db_uri).get_conversation(parent_id)
+    assert parent_conv is not None
+    assert parent_conv.labels.get("omnigent.routing.nexus_auto") == "1"
+
+    child_agent = await create_test_agent(
+        client,
+        name="nexus-conflicting-child",
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex-native"},
+            "auth": {"type": "provider", "name": "vendor-provider"},
+        },
+        include_llm=False,
+    )
+    child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": child_agent["id"],
+            "parent_session_id": parent_id,
+            "subagent_routing_override": "on",
+        },
+    )
+    assert child.status_code == 201, child.text
+    child_id = child.json()["id"]
+    child_conv = SqlAlchemyConversationStore(db_uri).get_conversation(child_id)
+    assert child_conv is not None
+
+    routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="must not route"))
+    with patch.object(
+        orchestration,
+        "_session_routing_host",
+        new=AsyncMock(return_value=host),
+    ):
+        assert await orchestration._session_nexus_candidates_for_store(child_conv, None) == ()
+        route = await _route_turn(
+            client,
+            child_id,
+            routing_client,
+            harness="codex-native",
+            prompt=ROUTING_MESSAGE,
+        )
+
+    assert route.status_code == 200, route.text
+    assert route.json()["action"] == "allow"
+    assert route.json()["model"] is None
+    assert route.json()["terminal"] is True
+    assert routing_client.offered == []
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(child_id)
+    assert conv is not None
+    assert conv.harness_override is None
+    assert conv.model_override is None
+    assert conv.labels.get("omnigent.routing.nexus_auto") is None
 
 
 @pytest.mark.parametrize(
@@ -1205,6 +1282,19 @@ def _nexus_auto_config() -> dict[str, Any]:  # type: ignore[explicit-any]
     }
 
 
+def _unbound_spec(harness: str = "codex-native", **executor_kwargs: object) -> object:
+    """A worker spec that leaves inference on the host's ambient binding."""
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    return AgentSpec(
+        spec_version=1,
+        name="worker",
+        executor=ExecutorSpec(  # type: ignore[arg-type]
+            type="omnigent", config={"harness": harness}, **executor_kwargs
+        ),
+    )
+
+
 @pytest.mark.parametrize("harness", ["codex-native", "pi-native"])
 def test_nexus_auto_qualifies_only_compatible_default_harnesses(harness: str) -> None:
     from omnigent.server.nexus_routing import nexus_auto_harnesses
@@ -1218,6 +1308,32 @@ def test_non_nexus_default_stays_outside_nexus_auto() -> None:
     config = _nexus_auto_config()
     config["providers"]["nexus"]["openai"]["models"]["default"] = "glm-latest"
     assert nexus_auto_harnesses(["codex-native", "pi-native"], config=cast("Any", config)) == ()
+
+
+@pytest.mark.parametrize(
+    "executor_kwargs",
+    [
+        {"auth": ProviderAuth(name="vendor-provider")},
+        {"profile": "vendor-profile"},
+        {"connection": "vendor-connection"},
+        {"model": "databricks-gpt-5-6-sol"},
+    ],
+    ids=["auth", "profile", "connection", "databricks-model"],
+)
+def test_nexus_auto_fails_closed_for_conflicting_spec_bindings(
+    executor_kwargs: dict[str, object],
+) -> None:
+    """The session's executor binding, not the host default, decides auto."""
+    from omnigent.nexus_auto import nexus_auto_family_for_spec
+
+    assert (
+        nexus_auto_family_for_spec(
+            _unbound_spec("codex-native", **executor_kwargs),
+            "codex-native",
+            config=cast("Any", _nexus_auto_config()),
+        )
+        is None
+    )
 
 
 async def test_nexus_auto_lets_the_judge_choose_codex_or_pi() -> None:
@@ -1280,6 +1396,7 @@ async def test_nexus_auto_create_sends_exact_auto_and_names_provenance() -> None
             cast("Any", body),
             cast("Any", _routing_request(host)),
             "alice@example.com",
+            spec=_unbound_spec(),
         )
 
     assert error is None
@@ -1310,6 +1427,7 @@ async def test_nexus_auto_create_preserves_an_explicit_model_override() -> None:
             cast("Any", body),
             cast("Any", _routing_request(host)),
             "alice@example.com",
+            spec=_unbound_spec("pi-native"),
         )
 
     assert error is None
@@ -1318,11 +1436,69 @@ async def test_nexus_auto_create_preserves_an_explicit_model_override() -> None:
     assert "pinned explicitly" in verdict["rationale"]
 
 
+async def test_nexus_auto_create_rebinds_an_unbound_native_wrapper(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A real unbound create keeps Nexus Auto as its effective model binding."""
+    from omnigent.server.routes._sessions import orchestration
+
+    wrappers = await _native_wrappers(client, db_uri, include_llm=False)
+    host = _nexus_host({"codex-native": True, "pi-native": True})
+    with patch.object(
+        orchestration,
+        "_routing_host_for_create",
+        new=AsyncMock(return_value=host),
+    ):
+        created = await _create_smart_routing_session(client, wrappers, None)
+
+    assert created.status_code == 201, created.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert conv is not None
+    assert conv.agent_id == wrappers["codex-native"]
+    assert conv.harness_override is None
+    assert conv.model_override == "auto"
+    assert conv.labels["omnigent.routing.nexus_auto"] == "1"
+
+
+async def test_nexus_auto_create_never_rebinds_a_conflicting_provider_spec(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Ambient host Nexus defaults cannot override the agent's provider pin."""
+    from omnigent.server.routes._sessions import orchestration
+
+    wrappers = await _native_wrappers(
+        client,
+        db_uri,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex-native"},
+            "auth": {"type": "provider", "name": "vendor-provider"},
+        },
+        include_llm=False,
+    )
+    host = _nexus_host({"codex-native": True, "pi-native": True})
+    with patch.object(
+        orchestration,
+        "_routing_host_for_create",
+        new=AsyncMock(return_value=host),
+    ):
+        created = await _create_smart_routing_session(client, wrappers, None)
+
+    assert created.status_code == 400, created.text
+    assert "explicit provider binding" in created.text
+
+
 async def test_pinned_nexus_harness_uses_auto_without_another_router() -> None:
     body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
     host = _nexus_host({"codex-native": True})
     model, verdict, error = await _resolve_fixed_native_model_routing(
-        cast("Any", body), cast("Any", _routing_request(host)), "alice@example.com", "codex-native"
+        cast("Any", body),
+        cast("Any", _routing_request(host)),
+        "alice@example.com",
+        "codex-native",
+        spec=_unbound_spec("codex-native"),
     )
 
     assert error is None
@@ -2709,6 +2885,7 @@ async def test_nexus_host_is_authorized_before_routing() -> None:
             _routing_request(_nexus_host({"codex-native": True})),
             "other@example.com",
             "codex-native",
+            spec=_unbound_spec("codex-native"),
         )
     assert caught.value.status_code == 403
 
@@ -2777,6 +2954,7 @@ async def test_nexus_local_judge_can_select_pi_without_external_router() -> None
             body,
             _routing_request(_nexus_host({"codex-native": True, "pi-native": True})),
             "alice@example.com",
+            spec=_unbound_spec(),
         )
     assert (agent, model, error) == ("pi-native-ui", "auto", None)
     assert verdict["router_source"] == "nexus-auto"

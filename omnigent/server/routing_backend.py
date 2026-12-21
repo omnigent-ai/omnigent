@@ -276,10 +276,16 @@ def routing_sources(caps: Any) -> dict[str, bool]:  # type: ignore[explicit-any]
     reads as absent, so ``/v1/info`` stops advertising a router that will only
     decline. Nothing about that is persisted — a restart re-probes.
 
+    ``nexus_auto`` is this server process's local router (an explicitly
+    installed :class:`NexusAutoRoutingClient`), NOT whether execution hosts
+    qualify for Nexus Auto — that capability is reported per host on
+    ``Host.nexus_auto`` and ``Host.configured_harnesses``.
+
     :param caps: A ``RuntimeCaps`` (or structural equivalent), or ``None``.
-    :returns: ``{"external": ..., "oss": ...}`` — ``"external"`` is the
-        workspace AI-Gateway ``task_v1`` client, ``"oss"`` the built-in judge
-        (or a managed factory that will supply one).
+    :returns: ``{"external": ..., "oss": ..., "nexus_auto": ...}`` —
+        ``"external"`` is the workspace AI-Gateway ``task_v1`` client,
+        ``"oss"`` the built-in judge (or a managed factory that will supply
+        one), and ``"nexus_auto"`` a local Nexus Auto router.
     """
     backends = backends_from_caps(caps)
     from omnigent.server.smart_routing import NexusAutoRoutingClient

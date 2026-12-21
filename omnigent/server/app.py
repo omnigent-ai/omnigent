@@ -313,6 +313,12 @@ class _HostOfflineHold:
 
 
 class SmartRoutingSourcesInfo(BaseModel):
+    """Which routers can answer this server process.
+
+    ``nexus_auto`` is a locally installed Nexus Auto router, not an execution
+    host's qualification — read that from each ``Host.nexus_auto``.
+    """
+
     external: bool
     oss: bool
     nexus_auto: bool
@@ -5274,10 +5280,12 @@ def create_app(
         # external, or an explicit routing_backends pair) or a managed
         # deployment's policy_llm_connection_factory.
         # smart_routing_sources names WHICH router can answer: "external" is the
-        # workspace AI-Gateway task_v1 client, "oss" the built-in judge. A
-        # harness whose inference is not gateway-backed can only be served by
-        # the built-in one, so the SPA and the CLI read this to pick a source
-        # instead of hiding the surface.
+        # workspace AI-Gateway task_v1 client, "oss" the built-in judge, and
+        # "nexus_auto" a locally installed Nexus Auto router (execution-host
+        # qualification is separate, on Host.nexus_auto). A harness whose
+        # inference is not gateway-backed can only be served by the built-in
+        # one, so the SPA and the CLI read this to pick a source instead of
+        # hiding the surface.
         # Both come from one helper, so the flag can never claim routing is off
         # for a deployment whose sources say a router would answer.
         try:

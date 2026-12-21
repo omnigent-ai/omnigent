@@ -3332,7 +3332,7 @@ def test_nexus_auto_catalog_is_provider_bound_without_auth_resolution(
         "resolve_model_provider",
         lambda *args: pytest.fail("credential resolution must not run"),
     )
-    listing = list_models_for_worker(SimpleNamespace(auth=None), harness)
+    listing = list_models_for_worker(_worker_spec(harness), harness)
     assert (listing.source, listing.verified) == ("static", False)
     assert [entry.id for entry in listing.models] == ["auto", "glm-latest", "kimi-latest"]
 

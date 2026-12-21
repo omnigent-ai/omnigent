@@ -2343,6 +2343,7 @@ def register_hooks_routes(
             omits ``harness`` / ``prompt``.
         """
         from omnigent.runner.turn_routing import (
+            TurnRouteDecision,
             TurnRouteRequest,
             decision_scope,
             resolve_turn_route,
@@ -2391,6 +2392,21 @@ def register_hooks_routes(
         nexus_harnesses = (
             await _session_nexus_candidates(request, conv) if conv is not None else ()
         )
+        if (
+            conv is not None
+            and parent is not None
+            and parent.labels.get("omnigent.routing.nexus_auto") == "1"
+            and not nexus_harnesses
+        ):
+            decision = TurnRouteDecision(
+                action="allow",
+                rationale="Nexus Auto is unavailable for this child; its provider binding is preserved",
+                terminal=True,
+            )
+            return Response(
+                content=json.dumps(decision.to_payload()),
+                media_type="application/json",
+            )
         runner_client = None
         catalog = None
         if conv is not None and route_request.harness not in nexus_harnesses:
