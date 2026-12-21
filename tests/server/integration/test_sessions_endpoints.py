@@ -3230,8 +3230,9 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             # The advanced browser tools switch was off at creation.
             "browser_agent_tools": False,
             "browser_trusted_input": False,
-            # The server's live host-Chrome answer, off here.
+            # The server's live host-Chrome and chrome_browser answers, off here.
             "chrome_browser_agent_tools": False,
+            "chrome_browser": False,
             # The forwarded message is the meta item; its store id lets the
             # runner dedup it on a cold-cache history reload.
             "persisted_item_id": meta["id"],

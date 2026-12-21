@@ -96,6 +96,12 @@ from omnigent.runner.chrome_browser_state import (
     read_state,
     update_state,
 )
+from omnigent.runner.chrome_sign_in_walls import (
+    is_okta_verify_link,
+    loopback_origin_for,
+    sign_in_walls_for,
+    wall_check_expression,
+)
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
 _logger = logging.getLogger(__name__)
@@ -176,6 +182,11 @@ _AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
 )
 _AGENT_BUSY_NOTICE: Final[str] = "The agent is using this tab; your input was ignored."
 _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
+# A page may ask for Okta Verify again and again; the pane hears of it at most this often.
+_APP_LINK_INTERVAL_S: Final[float] = 5.0
+# How often the shown page is checked for a sign-in this Chrome profile can't finish, while it
+# is on one of their sites: the identity provider shows it without navigating.
+_SIGN_IN_WALL_POLL_S: Final[float] = 2.0
 # Design requests a viewer may have running at once; it asks one at a time per kind.
 _MAX_DESIGN_REQUESTS: Final[int] = 4
 _DESIGN_DEADLINE_S: Final[float] = DESIGN_DEADLINE_S
@@ -860,6 +871,11 @@ class ChromeBrowserSession:
         # different tasks: two switches at once could load a requested page into the wrong tab.
         self._tab_switch_lock = asyncio.Lock()
         self._agent_notice_at = float("-inf")
+        self._app_link_at = float("-inf")
+        # The sign-in wall the shown page shows, as last told to the viewer.
+        self._sign_in_wall: str | None = None
+        # Origins this bridge let reach the host's loopback; Chrome keeps each grant.
+        self._loopback_granted: set[str] = set()
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
         self._design = DesignWorld(cdp)
@@ -893,9 +909,10 @@ class ChromeBrowserSession:
         inputs = asyncio.create_task(self._pump_viewer())
         profile = asyncio.create_task(self._watch_profile_state())
         owned = asyncio.create_task(self._watch_owned())
+        walls = asyncio.create_task(self._watch_sign_in_walls())
         try:
             done, _pending = await asyncio.wait(
-                {events, inputs, profile, owned}, return_when=asyncio.FIRST_COMPLETED
+                {events, inputs, profile, owned, walls}, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
                 task.result()
@@ -905,6 +922,7 @@ class ChromeBrowserSession:
                 inputs,
                 profile,
                 owned,
+                walls,
                 self._reconcile_retry,
                 *self._design_requests,
             ):
@@ -1226,6 +1244,7 @@ class ChromeBrowserSession:
         index = history.get("currentIndex", 0)
         current = entries[index] if 0 <= index < len(entries) else {}
         self._page_url = str(current.get("url", ""))
+        await self._grant_loopback(self._page_url)
         await self._send_json(
             {
                 "type": "state",
@@ -1347,6 +1366,7 @@ class ChromeBrowserSession:
                 await self._send_state()
         elif method == "Page.frameNavigated":
             if params.get("frame", {}).get("id") == self._main_frame_id:
+                await self._grant_loopback(params.get("frame", {}).get("url"))
                 self._design.forget()
                 await self._forget_page_size()
                 await self._reconcile_or_retry()
@@ -1355,6 +1375,74 @@ class ChromeBrowserSession:
             await self._send_state()
         elif method == "Page.javascriptDialogOpening":
             await self._handle_dialog(params)
+        elif method == "Page.frameRequestedNavigation":
+            # Before the page loads, so its device check finds the grant in place.
+            if params.get("frameId") == self._main_frame_id:
+                await self._grant_loopback(params.get("url"))
+            await self._handle_app_link(params)
+
+    async def _grant_loopback(self, url: object) -> None:
+        """Let an Okta page reach the host's loopback, where its device check finds Okta Verify.
+
+        Headless Chrome can't ask, so it refuses the check. The grant is for that origin alone:
+        on a remote host loopback holds the host's and runners' own services.
+        """
+        origin = loopback_origin_for(url)
+        if origin is None or origin in self._loopback_granted:
+            return
+        self._loopback_granted.add(origin)
+        try:
+            await self._cdp.command(
+                "Browser.setPermission",
+                {
+                    "permission": {"name": "loopback-network"},
+                    "setting": "granted",
+                    "origin": origin,
+                },
+            )
+        except (CdpCommandError, TimeoutError) as exc:
+            # A Chrome without the permission keeps refusing the check; the page still works.
+            _logger.info("Chrome browser loopback access not granted to %s: %s", origin, exc)
+
+    async def _handle_app_link(self, params: Mapping[str, Any]) -> None:
+        """Hand the shown page's Okta Verify link to the viewer, which may open the app.
+
+        Headless Chrome can't ask to open another app, so the page's sign-in would wait for
+        good. Only that scheme, only for a viewer that can act, and at most every few seconds.
+        """
+        url = params.get("url")
+        if self._read_only or not is_okta_verify_link(url):
+            return
+        now = time.monotonic()
+        if now - self._app_link_at < _APP_LINK_INTERVAL_S:
+            return
+        self._app_link_at = now
+        await self._send_json({"type": "okta_verify", "url": url})
+
+    async def _watch_sign_in_walls(self) -> None:
+        """Tell the viewer when the shown page refuses this Chrome profile, and when it stops."""
+        while True:
+            await asyncio.sleep(_SIGN_IN_WALL_POLL_S)
+            walls = sign_in_walls_for(self._page_url)
+            wall: str | None = None
+            if walls and self._session_id is not None:
+                try:
+                    result = await self._page(
+                        "Runtime.evaluate",
+                        {"expression": wall_check_expression(walls), "returnByValue": True},
+                    )
+                except (CdpCommandError, TimeoutError):
+                    continue
+                except ConnectionError as exc:
+                    raise ChromeBrowserError(
+                        "Chrome browser disconnected",
+                        close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+                    ) from exc
+                value = result.get("result", {}).get("value")
+                wall = value if isinstance(value, str) else None
+            if wall != self._sign_in_wall:
+                self._sign_in_wall = wall
+                await self._send_json({"type": "sign_in_wall", "reason": wall})
 
     async def _handle_frame(self, params: Mapping[str, Any], session_id: str) -> None:
         # Acknowledge at once; the viewer, not Chrome, is what gets paced.

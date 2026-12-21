@@ -173,17 +173,7 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. With beta availability, **Summary → KPIs** lets
-  Viewers read project values, server target results and daily values for the
-  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
-  from zero; collection limits are shown and permission refusals hide cached
-  values. A lifetime-history limit has its own visible refusal and hides cached
-  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
-  With beta availability, **Summary → Pull requests** lets
-  Viewers read recorded merged PRs and separate commit line counts; Editors can
-  rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
-  and permission refusals hide cached content
-  (`web/src/projectHome/FactoryProjectPrMetrics.test.tsx`).
+  place of session Kanban.
   Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
@@ -270,8 +260,6 @@ the header menu), and each place is a separate entry point.
   Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
-  With beta available, a selected role other than the Lead also shows its own KPI
-  values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
@@ -286,12 +274,6 @@ the header menu), and each place is a separate entry point.
   explicit role; a project without that stage shows **Project owner only**.
   Shared callers can read the selection but cannot change it. Older servers
   show the same empty states beside their single-reviewer selector.
-  A beta-enabled project also offers **Summary → Insights**: a read-only view of
-  recorded ticket, session, message, role and board activity over seven UTC days.
-  It identifies incomplete collections and read limits. Opening it loads the
-  counts; switching sections or returning to Board stops automatic refreshes.
-  Files covering Summary on phones also pauses reads. Shared Viewers can read it.
-  See [Factory Summary](factory-summary.md) for section navigation and retained state.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
@@ -339,8 +321,11 @@ the header menu), and each place is a separate entry point.
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
-  It's hidden without an active Lead session.
-  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
+  in the board header opens the same panel for Editors and above; clicking it again
+  focuses the open chat. **New ticket** stays beside it as a secondary action.
+  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and
+  `web/src/projectHome/ProjectHomeHeader.test.tsx` cover these actions.
   With project pages on, a Lead start that fails or is still pending after one
   retry falls back to the board with `?lead=open`. The Lead panel opens once the
   roster shows a session, unless the viewer opens another panel first. A failed
@@ -506,6 +491,8 @@ the header menu), and each place is a separate entry point.
   the normal actions. This is a UI convenience: an ordinary nest representative
   can still file its whole family, including a hidden role member; API and CLI
   filing rules are unchanged.
+  `omnigent claude|codex --project NAME` files a new native session at creation,
+  creating the project if missing and keeping the launch directory as workspace.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
   sandbox provider (behind the `project_repository_creation` release feature, on by
   default; append `-project_repository_creation` to keep the folder-only dialog).
@@ -746,7 +733,11 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. A session whose panel shows the space
+  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  the page stays while the space's session is looked up (the row shows a
+  spinner), then the session opens with the space loading in its own place: the
+  side panel, or the full-screen space area. On a phone, where a space fills the
+  screen, the space's own page opens at once and shows the wait. A session whose panel shows the space
   uses the mode last chosen for that space in that session, and opens it docked
   if none was. Toggling full screen in a session's panel records the choice for
   that space and that session; the Full screen button of a space beside New
@@ -851,32 +842,32 @@ the header menu), and each place is a separate entry point.
 
 ## How to get to it (user POV)
 
-  With the server's `space_owner_cache` feature on as well, a published space's
-  live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
-  subscribes with its revision and the collections it shows, gets a snapshot of
-  each collection's first records, and then receives a coalesced `changed` frame
-  for each burst of writes, scoped shared or viewer, with a snapshot frame again
-  for a collection with too many changes for one frame. Writes the panel sends
-  itself push back without a re-read. Sockets reconnect (4409, with the space's
-  routing key) when the serving process changes or at a lifetime bound, close
-  with 4404 while the feature is off or the space is gone, and close with
-  `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
-  the viewer's or the space's cap, where the panel falls back to re-reading on
-  its own. A subscribe naming a revision a republish replaced closes with 4412,
-  naming that revision; the panel subscribes again once it shows the published
-  one. With the feature off, sockets are refused at connect and the panel
-  polls its collections as before.
-  To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
-  `space_owner_cache`. For one server with exclusive storage access set
-  `owner_cache_single_process=True`. Custom providers can return true from
-  `writers_publish()` once legacy writes drain and all commits reach the owner.
-  Without that guarantee the server closes with 4404 and clients keep polling.
-  Show a published space beside a session and watch its `updates`
-  socket in the browser's network panel while records change; publish another
-  revision to see the panel reconnect and resubscribe with it. The socket cases
-  in `tests/server/routes/test_spaces_owner_cache.py` and
-  `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
-  browser.
+With the server's `space_owner_cache` feature on as well, a published space's
+live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+subscribes with its revision and the collections it shows, gets a snapshot of
+each collection's first records, and then receives a coalesced `changed` frame
+for each burst of writes, scoped shared or viewer, with a snapshot frame again
+for a collection with too many changes for one frame. Writes the panel sends
+itself push back without a re-read. Sockets reconnect (4409, with the space's
+routing key) when the serving process changes or at a lifetime bound, close
+with 4404 while the feature is off or the space is gone, and close with
+`revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+the viewer's or the space's cap, where the panel falls back to re-reading on
+its own. A subscribe naming a revision a republish replaced closes with 4412,
+naming that revision; the panel subscribes again once it shows the published
+one. With the feature off, sockets are refused at connect and the panel
+polls its collections as before.
+To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+`space_owner_cache`. For one server with exclusive storage access set
+`owner_cache_single_process=True`. Custom providers can return true from
+`writers_publish()` once legacy writes drain and all commits reach the owner.
+Without that guarantee the server closes with 4404 and clients keep polling.
+Show a published space beside a session and watch its `updates`
+socket in the browser's network panel while records change; publish another
+revision to see the panel reconnect and resubscribe with it. The socket cases
+in `tests/server/routes/test_spaces_owner_cache.py` and
+`web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+browser.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
@@ -896,31 +887,6 @@ the header menu), and each place is a separate entry point.
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
-  Choose **Summary → Insights** when available to view recorded activity and its UTC
-  date range. Choose **Board** to return to tickets. Service errors offer
-  **Retry insights**; denied reads hide cached data and explain how to reload.
-  Choose **Summary → KPIs** when available, then use **Window** to select the
-  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
-  A history-too-large notice means the project's lifetime history exceeds the
-  calculation limit; selecting a shorter window cannot resolve it.
-  Choose **Summary → Pull requests** when available to read recorded merged PRs and
-  separate commit reports. Use **Load more PRs** or **Load more commit reports**
-  for later pages; retry the affected list after a service error. Editors can
-  choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
-  to restart; denied reads hide cached data and explain how to reload.
-  In **Summary → KPIs**, choose **KPI definitions** to read the project's targets. The owner
-  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
-  a KPI that is not measured yet needs a reason and may omit its target. Shared
-  Viewers and Managers can read definitions without edit controls. Refused saves
-  show the server's explanation and keep the draft. After a competing edit,
-  **Discard draft and reload** starts from the current definitions; a failed
-  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
-  definitions are preserved. An unreadable-save refusal keeps the draft and asks
-  you to copy changes before discarding and reloading the saved definitions.
-  Closing and reopening the dialog in the same project
-  keeps the draft; **Cancel** discards it. To clear all definitions, use
-  **Remove KPI** for every row, then **Save KPIs**; the editor warns that saving
-  will clear the current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
@@ -997,7 +963,7 @@ the header menu), and each place is a separate entry point.
   a team card: a row per role with its current name, avatar, harness badge and the
   block's one-line summary, which wraps in full. A row opens the role's chat in the
   project's side panel, and the owner and Managers also get **Edit**, which opens the
-  role in Rules → Agent teams. A retired role or one without a session says so on its
+  role in Config → Agent teams. A retired role or one without a session says so on its
   name's line. An invalid block, a role not on the session's project's team, an
   unreadable team or a project without beta stays a code block
   (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
@@ -1008,14 +974,16 @@ the header menu), and each place is a separate entry point.
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** in the project's ⋯ menu, or
-  **Edit access** in Rules, to see who has access and grant, change or remove
-  it. Losing Manager closes the dialog for good
+  **Share** in Config → Ownership & access, to grant, change or remove access.
+  That Config section lists people and permission levels in a bounded, scrolling
+  box; **Load more access** loads another page. Losing Manager closes the dialog for good
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
-  move it by folder path, or confirm permanent deletion. Select text or PDF
+  move it by folder path, or confirm permanent deletion. Folders, files and links
+  share compact rows with single-line names and full-name tooltips. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Toggle Comments,
   reopen the file or refresh to check unsent new comments and edits. Removing a
-  folder placeholder keeps its files and returns to its parent. Tickets and
+  folder keeps its files and subfolders and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
   preview and retain an unavailable history row after their file is deleted.
@@ -1406,7 +1374,11 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. For Factory projects recognized from loaded sessions, owned folders show the Lead and roles that need a response as flat session rows, using cached roster summaries for sessions outside the loaded pages. They update when another client requests or resolves input. Owned folders keep their own management actions; shared projects keep a read-only link and a separate expand control. Expansion is remembered
+per shared project. Its expand control toggles the session list without opening the
+project. Expanding a shared folder loads only the role roster, showing the Lead and
+roles that need a response without fetching session pages. Expand all opens owned
+folders only; Collapse all closes both owned and shared folders. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five

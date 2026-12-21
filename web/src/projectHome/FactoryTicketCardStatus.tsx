@@ -27,7 +27,12 @@ import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import {
+  askAttentionText,
+  askAudience,
+  askNeedsViewer,
+  waitingOnText,
+} from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
 import { useFactoryIdentities } from "./FactoryTicketRoles";
@@ -50,6 +55,7 @@ export function CardStatusProvider({
   enabled,
   visible,
   canEdit = false,
+  refreshSettings = false,
   children,
 }: {
   projectId: string;
@@ -57,6 +63,8 @@ export function CardStatusProvider({
   visible: boolean;
   /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
   canEdit?: boolean;
+  /** Also re-read the project's settings on each refresh, for a change made by an agent. */
+  refreshSettings?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
@@ -81,6 +89,12 @@ export function CardStatusProvider({
           },
           { cancelRefetch: false },
         );
+        if (refreshSettings) {
+          void client.refetchQueries(
+            { queryKey: factoryKeys.settings(projectId), type: "active" },
+            { cancelRefetch: false },
+          );
+        }
       }
     };
     tick();
@@ -90,7 +104,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible]);
+  }, [client, projectId, enabled, visible, refreshSettings]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],
@@ -113,11 +127,11 @@ function waitText(
   ask: TicketAsk | null | undefined,
 ): string {
   if (wait.kind === "person") {
-    const audience = askAudience(
-      ask ?? { reason: "question", question: null, responders: wait.responders },
-      viewerId,
-    );
-    return audience.kind === "none" ? "Waiting on a response" : waitingOnText(audience);
+    const personAsk = ask ?? { reason: "question", question: null, responders: wait.responders };
+    const audience = askAudience(personAsk, viewerId);
+    return audience.kind === "none"
+      ? askAttentionText(personAsk, viewerId)
+      : waitingOnText(audience);
   }
   if (wait.kind === "sign_off") {
     if (wait.reason === "product-ok") return "Waiting on product approval";

@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
@@ -1411,6 +1412,9 @@ _VIEWER_FILTERED_LABEL_PREFIXES = (
     f"{PINNED_LABEL_KEY}.",
     f"{MUTED_LABEL_KEY}.",
     f"{MANAGED_REPO_LABEL_KEY}.",
+    # The Chrome browser's server-owned labels: the owner's desktop binding (read
+    # through its own owner-only route) and provenance, which no client reads.
+    SERVER_OWNED_LABEL_PREFIX,
 )
 
 
@@ -5859,6 +5863,8 @@ async def _wait_for_host_bound_runner_client(
 
 
 _ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
+# The session-row labels a sandbox wake reads: its requested host and recorded repositories.
+WAKE_LABEL_KEYS = (REQUESTED_HOST_ID_LABEL_KEY, MANAGED_REPO_LABEL_KEY, *_ROLE_REPO_KEYS)
 
 
 def _stopped_role_sandbox(
@@ -14703,7 +14709,10 @@ async def _create_session_from_existing_agent(
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
+    from omnigent.server.routes._mac_chrome_input import stamp_provenance_tracking
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
+
+    stamp_provenance_tracking(request, body.labels, parent_session_id=body.parent_session_id)
 
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
 
@@ -15570,6 +15579,44 @@ async def _create_session_from_existing_agent(
         ]
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+    from omnigent.server.routes._mac_chrome_input import (
+        foreign_child_labels,
+        launched_session_labels,
+        tree_tracked,
+    )
+
+    # Marks follow the new session's tree's stamp, not this request's ``chrome_browser``:
+    # its parent's tree, or the stamp its own creation labels carry.
+    if (created_by is not None or _parent_for_routing is not None) and (
+        await asyncio.to_thread(tree_tracked, _parent_for_routing, conversation_store)
+        if _parent_for_routing is not None
+        else PROVENANCE_TRACKED_LABEL_KEY in initial_labels
+    ):
+        # A session launched by an agent others can steer is reached by them too, and a
+        # child's input reaches its parents, so a foreign child marks its tree.
+        foreign = (
+            await launched_session_labels(
+                created_by,
+                user_id,
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                source_reads=getattr(request.state, "orchestration_source_reads", None),
+            )
+            if created_by is not None
+            else {}
+        )
+        if _parent_for_routing is not None:
+            foreign = await foreign_child_labels(
+                _parent_for_routing,
+                user_id,
+                foreign,
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+        initial_labels.update(foreign)
     if launched_by_scheduled_task_id is not None:
         initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
     if mute_launched_session:

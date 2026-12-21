@@ -4,7 +4,7 @@
 
 import { useRef, useState, type ReactNode } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { CircleCheckIcon, HandIcon, PlusIcon, TagIcon, UserRoundIcon } from "lucide-react";
+import { CircleCheckIcon, HandIcon, PlusIcon, UserRoundIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -53,7 +53,7 @@ const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
 const UNASSIGNED = "__unassigned__";
-const LABEL_ICONS = new Map<string, typeof TagIcon>([
+const LABEL_ICONS = new Map<string, typeof CircleCheckIcon>([
   [NEEDS_HUMAN_LABEL, HandIcon],
   [ASSIGNEE_LABEL, UserRoundIcon],
   [APPROVED_LABEL, CircleCheckIcon],
@@ -163,6 +163,10 @@ export function TicketLabelChips({
   fullTextTooltips?: boolean;
   children?: ReactNode;
 }) {
+  const visibleLabels = orderedLabels(labels).filter(
+    (label) => !compact || LABEL_ICONS.has(label.key),
+  );
+  if (visibleLabels.length === 0 && !children) return null;
   return (
     <span
       className={cn(
@@ -170,7 +174,7 @@ export function TicketLabelChips({
         compact ? "gap-1" : "gap-1.5",
       )}
     >
-      {orderedLabels(labels).map((label) =>
+      {visibleLabels.map((label) =>
         compact ? (
           <CompactLabel key={label.key} label={label} ask={ask} viewerId={viewerId} />
         ) : !fullTextTooltips ? (
@@ -232,7 +236,8 @@ function CompactLabel({
   if (label.key === NEEDS_HUMAN_LABEL)
     text = `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`;
   else if (label.key === APPROVED_LABEL) text = approvedText(label);
-  const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
+  const Icon = LABEL_ICONS.get(label.key);
+  if (!Icon) return null;
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>

@@ -28,7 +28,6 @@ _RETIRED_FEATURES = frozenset(
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
-        "sidebar_windowed_rows",
     }
 )
 
@@ -69,6 +68,7 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
@@ -94,6 +94,7 @@ class Feature(StrEnum):
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
+    PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
@@ -489,6 +490,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.SIDEBAR_WINDOWED_ROWS,
+        description="Mount only the sidebar session rows near the viewport",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.29.0.
+        review_by_release="0.29.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
         description="Default the sidebar owner filter to All when no choice is saved",
         owner="web",
@@ -628,6 +637,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.26.0",
     ),
+    # Sessions created while chrome_browser is on are stamped, and only they can use Mac
+    # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
+    # can be turned off and on again; sessions from before it was on use the embedded browser.
+    # The tracked stamp is a .v2 label key, so stamps forged under the first key, which older
+    # servers let clients write, don't count; only the mixed-fleet rollout window remains.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
@@ -668,6 +682,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.29.0",
         follows=Feature.PULL_REQUESTS_V2,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_METADATA_SDK,
+        description=(
+            "Keep pull request list fields in one catalog per browser, revalidated with "
+            "GitHub's ETags through hosts that support it"
+        ),
+        owner="web",
+        review_by_release="0.36.0",
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
@@ -913,6 +936,24 @@ def host_chrome_agent_tools_stamp() -> bool | None:
         )
     except Exception:  # a live provider fails closed
         _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def chrome_browser_stamp() -> bool | None:
+    """
+    Whether ``chrome_browser`` is on right now, stamped beside the host-Chrome answer.
+
+    A runner marks desktop browser actions for the owner's Mac Chrome only while it is,
+    so a connected runner hears a live flip at its next message, with no polling.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.CHROME_BROWSER)
+    except Exception:  # off is the safe side: it only withholds a stamp
+        _logger.warning("Couldn't read chrome_browser; stamping off", exc_info=True)
         return False
 
 
