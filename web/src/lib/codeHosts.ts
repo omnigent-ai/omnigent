@@ -75,6 +75,24 @@ export interface CodeHostPullRequest {
 }
 
 /**
+ * The host, `owner/repo` and number in an https pull request link on any host, recognized or
+ * not, or null. For keys that only need to be stable, such as a repository's kept choices.
+ */
+export function pullRequestLinkParts(
+  url: string,
+): Pick<CodeHostPullRequest, "host" | "repository" | "number"> | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const match = PULL_PATH.exec(parsed.pathname);
+  if (parsed.protocol !== "https:" || !match) return null;
+  return { host: parsed.host, repository: `${match[1]}/${match[2]}`, number: Number(match[3]) };
+}
+
+/**
  * The provider, host, repository, and number in an https pull request link on
  * a recognized code host, or null. Hosts are matched as in `codeHostProvider`.
  */

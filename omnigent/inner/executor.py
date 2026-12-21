@@ -38,6 +38,9 @@ ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 ToolCallMetadata: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ExecutorExtra: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+# ``ExecutorConfig.extra`` key carrying the server conversation id, for executors that
+# expose it to a child process.
+CONVERSATION_ID_EXTRA_KEY = "conversation_id"
 ExecutorUsage: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 CompactedMessages: TypeAlias = list[Message]
 
@@ -296,6 +299,17 @@ class CompactionComplete(ExecutorEvent):
     token_count: int
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
+
+
+@dataclass
+class ModelOptionsReported(ExecutorEvent):
+    """The models the agent itself offers in this session, for the model picker.
+
+    :param models: One row per model, ``{"id", "displayName", "isDefault"}``;
+        ``isDefault`` marks the model a reset returns to.
+    """
+
+    models: list[dict[str, object]]
 
 
 @dataclass

@@ -270,9 +270,10 @@ class ScheduledTaskScheduler:
     def _register(self, task: ScheduledTask) -> None:
         """Validate the task's rrule and arm its timer, replacing any existing.
 
-        Agent timers (``kind="timer"``) need the database scheduler and are skipped.
+        Event-triggered tasks and agent timers need the database scheduler and are skipped.
         """
-        if task.kind == "timer":
+        if task.kind == "timer" or task.trigger_config is not None:
+            self.remove(task.id)
             return
         trigger = validate_rrule(task.rrule)
         self.remove(task.id)  # replace_existing semantics

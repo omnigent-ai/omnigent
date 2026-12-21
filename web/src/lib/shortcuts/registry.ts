@@ -359,13 +359,13 @@ const APP_BINDINGS = {
     chords: () => [],
     menuChords: (environment) => (environment.desktopMenu ? [{ mod: true, code: "KeyQ" }] : []),
   },
-  // The composer's own keys. Touch and narrow layouts insert a newline on Enter instead.
+  // The composer's own keys. Touch and narrow layouts keep Enter a newline and use the
+  // ⌘↵ mapping, so the page lists these rows as in ⌘↵ mode there (see shortcutPage.ts).
   "composer.send": {
     handler: COMPOSER_KEYS,
     group: "chats",
     label: "Send message",
     chords: (environment) => [environment.submitWithModEnter ? MOD_ENTER : ENTER],
-    shownWhen: (context) => !context.preventsKeyboardSubmit,
   },
   "composer.sendWithQueue": {
     handler: COMPOSER_KEYS,
@@ -374,9 +374,14 @@ const APP_BINDINGS = {
     chords: (environment) => [
       environment.submitWithModEnter ? { ...MOD_ENTER, shift: true } : MOD_ENTER,
     ],
-    shownWhen: (context) => !context.preventsKeyboardSubmit,
     rowLabel: (context) =>
       context.alwaysSteer ? "Queue message until the agent finishes" : undefined,
+  },
+  "composer.interruptAndSend": {
+    handler: COMPOSER_KEYS,
+    group: "chats",
+    label: "Interrupt the agent and send now",
+    chords: () => [{ mod: true, alt: true, key: "Enter" }],
   },
   "composer.newLine": {
     handler: COMPOSER_KEYS,
@@ -385,7 +390,6 @@ const APP_BINDINGS = {
     chords: (environment) => [
       environment.submitWithModEnter ? ENTER : { shift: true, key: "Enter" },
     ],
-    shownWhen: (context) => !context.preventsKeyboardSubmit,
   },
   // Alt+Enter is a newline in both modes; the browser inserts the others itself.
   "composer.newLineWithAlt": {
@@ -481,6 +485,13 @@ const APP_BINDINGS = {
     group: "chats",
     label: "Stop response",
     chords: () => [{ key: "Escape" }],
+  },
+  // Literal Control on macOS too, as Claude Code's terminal reads it.
+  "response.runInBackground": {
+    handler: elsewhere("The composer's Ctrl+B while a Claude Code native task runs."),
+    group: "chats",
+    label: "Run task in background",
+    chords: () => [{ ctrl: true, key: "b" }],
   },
   "message.previous": {
     handler: app("hooks/useMessageNavHotkeys.ts"),

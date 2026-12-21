@@ -340,6 +340,22 @@ def test_usage_accumulates_and_dedupes_across_messages(tmp_path: Path) -> None:
   assert.equal(last.cumulative_input_tokens, 350);
   assert.equal(last.cumulative_output_tokens, 100);
   assert.equal(last.cumulative_cache_read_input_tokens, 50);
+  // context_tokens is the latest message's occupancy, not a cumulative sum.
+  assert.equal(usage[0].data.context_tokens, 140);
+  assert.equal(last.context_tokens, 310);
+
+  // Post-compaction: the context fill shrinks but must still POST (gauge, not sum).
+  await handlers.message_end({
+    message: {
+      id: "msg-c",
+      role: "assistant",
+      model: "databricks-claude-sonnet-4-6",
+      usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60 },
+    },
+  }, ctx);
+  const after = usageEvents();
+  assert.equal(after.length, 3, JSON.stringify(postedEvents));
+  assert.equal(after[2].data.context_tokens, 60);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -4869,7 +4885,9 @@ def test_idle_send_stays_a_follow_up() -> None:
     A user message polled while the agent is IDLE keeps follow-up delivery.
 
     With no active turn there is nothing to steer into; ``followUp`` starts
-    the next turn immediately, preserving initiating-message behavior.
+    the next turn immediately, preserving initiating-message behavior. Only a
+    leading ``/skill:`` command also asks Pi to expand it, multi-line brief
+    included; other text, slash commands included, stays literal.
     """
     node = shutil.which("node")
     if node is None:
@@ -4880,10 +4898,18 @@ def test_idle_send_stays_a_follow_up() -> None:
         + r"""
 (async () => {
   await handlers.session_start({}, { isIdle: () => true, abort() {} });
-  enqueue("start a new turn");
+  const literal = [
+    "start a new turn",
+    "Plain text naming /skill:setup-project",
+    "/compact keep it",
+    "$setup-project",
+  ];
+  const skill = "/skill:setup-project Triage escalations.\nAsk me for the repos.";
+  for (const content of [...literal, skill]) enqueue(content);
   await drain();
   assert.deepEqual(sends, [
-    { content: "start a new turn", options: { deliverAs: "followUp" } },
+    ...literal.map((content) => ({ content, options: { deliverAs: "followUp" } })),
+    { content: skill, options: { deliverAs: "followUp", expandPromptTemplates: true } },
   ]);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
