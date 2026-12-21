@@ -460,3 +460,108 @@ def test_new_owner_during_rpc_preparation_is_not_cancelled(
         is None
     )
     assert not any(r.url.path.endswith("/CancelCascadeInvocation") for r in requests)
+
+
+def test_idle_agy_with_no_submitted_input_confirms_the_stop_without_a_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session with nothing running and nothing submitted stops at once, with no cancel."""
+    _bridge(tmp_path)
+    requests = _install_transport(
+        monkeypatch,
+        [{"trajectorySummaries": {_CONVERSATION_ID: _summary("IDLE", "2026-06-01T11:00:00Z")}}],
+    )
+
+    started = time.monotonic()
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 4.5,
+        wait_for_running=False,
+        idle_stop_confirmed=True,
+    )
+
+    assert stopped is not None
+    assert time.monotonic() - started < 1.0
+    assert not [
+        request for request in requests if request.url.path.endswith("/CancelCascadeInvocation")
+    ]
+
+
+def test_idle_agy_with_unreadable_trajectories_is_not_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable RPC never confirms a stop, even when the session looks idle."""
+    _bridge(tmp_path)
+    monkeypatch.setattr(interrupt_module, "resolve_language_server_port", lambda *a, **k: _PORT)
+    reads: list[int] = []
+
+    def _unreadable(port: int, *, timeout_s: float) -> dict[str, object]:
+        reads.append(port)
+        raise httpx.ConnectError("language server is down")
+
+    monkeypatch.setattr(interrupt_module, "get_all_cascade_trajectories", _unreadable)
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 0.3,
+        wait_for_running=False,
+        idle_stop_confirmed=True,
+    )
+
+    assert stopped is None
+    assert reads
+
+
+def test_running_agy_is_cancelled_then_confirmed_idle_without_waiting_for_a_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no submitted input pending, a RUNNING turn is still cancelled and confirmed."""
+    _bridge(tmp_path)
+    requests = _install_transport(
+        monkeypatch,
+        [
+            {
+                "trajectorySummaries": {
+                    _RUNNING_CASCADE_ID: _summary("RUNNING", "2026-06-01T12:00:00Z")
+                }
+            },
+            {
+                "trajectorySummaries": {
+                    _RUNNING_CASCADE_ID: _summary("IDLE", "2026-06-01T12:00:00Z")
+                }
+            },
+        ],
+    )
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 2.0,
+        wait_for_running=False,
+        idle_stop_confirmed=True,
+    )
+
+    assert stopped == _RUNNING_CASCADE_ID
+    assert any(request.url.path.endswith("/CancelCascadeInvocation") for request in requests)
+    assert read_confirmed_agy_interrupt(tmp_path) is not None
+
+
+def test_pending_submitted_input_still_waits_for_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the idle confirmation, an IDLE read before the start is never a success."""
+    _bridge(tmp_path)
+    requests = _install_transport(
+        monkeypatch,
+        [{"trajectorySummaries": {_CONVERSATION_ID: _summary("IDLE", "2026-06-01T11:00:00Z")}}],
+    )
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 0.1,
+        wait_for_running=True,
+    )
+
+    assert stopped is None
+    assert not [
+        request for request in requests if request.url.path.endswith("/CancelCascadeInvocation")
+    ]

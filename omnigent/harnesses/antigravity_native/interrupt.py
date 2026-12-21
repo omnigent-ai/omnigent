@@ -44,12 +44,17 @@ def stop_running_agy_turn(
     wait_for_running: bool = False,
     interrupted_at: str | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    idle_stop_confirmed: bool = False,
 ) -> str | None:
     """Return the running cascade id only after its cancellation is confirmed IDLE.
 
     A pending turn waits for a RUNNING cascade; idle or unreadable state alone
     cannot establish that a newly submitted turn was stopped. The lock prevents
     two concurrent callers from overwriting the reader's pending marker.
+
+    :param idle_stop_confirmed: Caller knows no submitted turn is pending. One
+        successful read showing no RUNNING cascade then confirms the stop without
+        a cancel; a non-None return means confirmed, though no cascade was cancelled.
     """
     if time.monotonic() >= deadline:
         return None
@@ -77,6 +82,7 @@ def stop_running_agy_turn(
                 wait_for_running=wait_for_running,
                 interrupted_at=interrupted_at,
                 should_cancel=should_cancel,
+                idle_stop_confirmed=idle_stop_confirmed,
             )
     except (OSError, Timeout):
         return None
@@ -95,6 +101,7 @@ def _stop_with_lock(
     wait_for_running: bool,
     interrupted_at: str | None,
     should_cancel: Callable[[], bool] | None,
+    idle_stop_confirmed: bool,
 ) -> str | None:
     if port is None:
         remaining = deadline - time.monotonic()
@@ -130,6 +137,14 @@ def _stop_with_lock(
                 target_cascade_id = _running_root_cascade_id(summaries)
             elif wait_for_running and not cancel_sent:
                 target_cascade_id = _running_root_cascade_id(summaries) or target_cascade_id
+            if (
+                idle_stop_confirmed
+                and not cancel_sent
+                and _running_root_cascade_id(summaries) is None
+            ):
+                # Nothing is running and the caller knows nothing was submitted, so there is
+                # nothing to cancel; a non-None return is the confirmation.
+                return target_cascade_id or ""
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
             status = summary.get("status") if isinstance(summary, dict) else None
             if status == _CASCADE_RUN_STATUS_IDLE and cancel_sent:

@@ -3810,15 +3810,21 @@ def interrupt_turn_via_tui(
     should_send: Callable[[], bool] | None = None,
     interrupted_at: str | None = None,
     deadline: float | None = None,
+    wait_for_running: bool = True,
 ) -> bool:
-    """Cancel the bridge's running cascade over RPC, never through terminal keys."""
+    """Cancel the bridge's running cascade over RPC, never through terminal keys.
+
+    :param wait_for_running: Pass True only while a submitted turn may not have
+        started yet. When False, an idle agy with nothing running confirms at once.
+    """
     from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
 
     return (
         stop_running_agy_turn(
             bridge_dir,
             deadline=deadline if deadline is not None else time.monotonic() + max(0.0, timeout_s),
-            wait_for_running=True,
+            wait_for_running=wait_for_running,
+            idle_stop_confirmed=not wait_for_running,
             interrupted_at=interrupted_at,
             should_cancel=should_send,
         )

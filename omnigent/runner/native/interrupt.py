@@ -1048,12 +1048,15 @@ class NativeInterruptRunner:
 
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                # No in-process turn holds the session here (checked above), so nothing this
+                # runner submitted is still waiting to start; an idle agy can confirm at once.
                 stopped = await asyncio.to_thread(
                     interrupt_turn_via_tui,
                     bridge_dir,
                     deadline=deadline,
                     should_send=_should_send,
                     interrupted_at=interrupted_at,
+                    wait_for_running=False,
                 )
         except TimeoutError:
             stopped = False
