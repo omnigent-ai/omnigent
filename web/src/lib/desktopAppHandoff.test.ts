@@ -109,6 +109,31 @@ describe("openInDesktopApp", () => {
     expect(init.credentials).toBe("omit");
   });
 
+  it("adds only the page's workspace to the request, however long its address is", async () => {
+    const sent = async (search: string) => {
+      vi.stubGlobal("location", { ...window.location, search });
+      const fetchMock = appOn(DESKTOP_OPEN_PORTS[0]);
+      await openInDesktopApp(CONVERSATION_ID);
+      const [, init] = fetchMock.mock.calls.at(-1) as unknown as [string, RequestInit];
+      return String(init.body);
+    };
+
+    // A host shared by several servers names the one meant in the address.
+    const body = await sent(`?filter=${"x".repeat(5000)}&o=123`);
+    expect(JSON.parse(body)).toEqual({
+      conversationId: CONVERSATION_ID,
+      pageUrl: `${window.location.origin}/?o=123`,
+    });
+    // Small enough for the app's request limit, old or new, whatever else the address holds.
+    expect(body.length).toBeLessThan(200);
+
+    // No workspace, or something too long to be one: the request is as it always was.
+    for (const search of ["", "?file=notes.md", `?o=${"9".repeat(100)}`]) {
+      // oxlint-disable-next-line no-await-in-loop -- one address at a time
+      expect(JSON.parse(await sent(search))).toEqual({ conversationId: CONVERSATION_ID });
+    }
+  });
+
   it("passes over a port another program answers on, to find the app on the next", async () => {
     const [taken, appPort] = DESKTOP_OPEN_PORTS;
     const fetchMock = appOn(appPort, 204, [taken]);
@@ -415,6 +440,39 @@ describe("desktopAppDeepLink", () => {
   it("has no link for a remote server over plain http", () => {
     pageOn("omnigent.example.com", "http:");
     expect(desktopAppDeepLink(CONVERSATION_ID)).toBeNull();
+  });
+
+  it("has no link once the app says it knows this server by another host", async () => {
+    const answer = (value: string) =>
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () => new Response(null, { status: 204, headers: { "X-Omnigent-Desktop": value } }),
+        ),
+      );
+    // The link would name this page's host, which the app would take for a new server.
+    answer("other-host");
+    expect(await openInDesktopApp(CONVERSATION_ID)).toBe(true);
+    expect(desktopAppDeepLink(CONVERSATION_ID)).toBeNull();
+
+    // The app could not show it: the page keeps the conversation, still without a link.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("/status")
+          ? appAnswer(204)
+          : new Response(null, { status: 504, headers: { "X-Omnigent-Desktop": "other-host" } }),
+      ),
+    );
+    expect(await openInDesktopApp(CONVERSATION_ID)).toBe(false);
+    expect(desktopAppDeepLink(CONVERSATION_ID)).toBeNull();
+
+    // The app's ordinary answer brings the link back.
+    answer("1");
+    expect(await openInDesktopApp(CONVERSATION_ID)).toBe(true);
+    expect(desktopAppDeepLink(CONVERSATION_ID)).toBe(
+      `omnigent://omnigent.example.com/c/${CONVERSATION_ID}`,
+    );
   });
 });
 

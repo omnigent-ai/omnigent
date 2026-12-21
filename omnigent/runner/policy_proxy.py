@@ -15,9 +15,15 @@ import httpcore
 import httpx
 
 from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
+
+# A 429 means the server did not evaluate the request, so the check is sent again once the
+# limit allows, for up to this long before the phase's default verdict applies. That is well
+# under the harness's shortest wait for a verdict (120 s, for the phases no person gates).
+_RATE_LIMIT_BUDGET_S = 60.0
 
 # Read budget for runner→server POSTs that can PARK behind a human-approval
 # ASK gate: policy evaluation (``_evaluate_policy_via_omnigent``) and sub-agent
@@ -84,6 +90,11 @@ async def _evaluate_policy_via_omnigent(
       already executed, so denying would only block an already-incurred
       side effect.
 
+    A 429 is not such a failure: the server did not evaluate the request, so
+    the check is sent again once the limit allows. The phase default applies
+    only when the limit outlasts :data:`_RATE_LIMIT_BUDGET_S`, and is logged as
+    a rate-limit fallback rather than an evaluation failure.
+
     :param server_client: HTTP client pointed at the Omnigent server.
     :param harness_client: HTTP client pointed at the harness subprocess.
     :param conversation_id: Session/conversation identifier,
@@ -111,8 +122,8 @@ async def _evaluate_policy_via_omnigent(
     )
     verdict_data: _JsonObject | None = None
 
-    try:
-        ap_resp = await server_client.post(
+    def _send() -> Awaitable[httpx.Response]:
+        return server_client.post(
             f"/v1/sessions/{conversation_id}/policies/evaluate",
             json={
                 "event": {
@@ -133,7 +144,25 @@ async def _evaluate_policy_via_omnigent(
             # server still fails out promptly into the fail-open path below.
             timeout=_ASK_GATE_DELIVERY_TIMEOUT,
         )
-        if ap_resp.status_code == 200:
+
+    try:
+        ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
+        if ap_resp.status_code == 429:
+            # Still rate limited when the budget ran out: the server never evaluated
+            # the request, so report a rate limit rather than an evaluation failure.
+            if _fail_closed:
+                verdict_reason = (
+                    f"Omnigent policy evaluation was rate limited; failing closed for {phase}."
+                )
+            _logger.warning(
+                "AP policy evaluate for %s still rate limited within its %.0fs budget; "
+                "defaulting to %s",
+                evaluation_id,
+                _RATE_LIMIT_BUDGET_S,
+                _default_action,
+                extra={"session_id": conversation_id, "policy_fallback_reason": "rate_limited"},
+            )
+        elif ap_resp.status_code == 200:
             result = ap_resp.json()
             # A well-formed 200 carries "result"; a malformed body that
             # omits it falls back to _default_action — i.e. DENY on a

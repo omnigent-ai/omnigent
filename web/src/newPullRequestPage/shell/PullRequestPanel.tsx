@@ -53,7 +53,10 @@ import {
 import { CommentReactionsBar } from "@/pullRequestComments/CommentReactionsBar";
 import { PullRequestCommentEditSurface } from "@/pullRequestComments/PullRequestCommentEditSurface";
 import { PullRequestCommentRecoveries } from "@/pullRequestComments/PullRequestCommentRecoveries";
-import { PullRequestCommentComposer } from "./PullRequestCommentComposer";
+import {
+  PullRequestAddCommentButton,
+  PullRequestCommentComposer,
+} from "./PullRequestCommentComposer";
 import {
   EarlierConversations,
   PullRequestChangesReview,
@@ -203,7 +206,7 @@ import {
   openPullRequestAttach,
   usePullRequestAttachStore,
 } from "@/store/pullRequestAttach";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import { useFileViewPreference, writeFileViewPreference } from "@/lib/fileViewPreferences";
 import { type PullRequestTimingMark, usePullRequestTiming } from "@/hooks/usePullRequestTiming";
 import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
 import {
@@ -241,7 +244,7 @@ import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWor
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
 import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
-import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { changesTabCount, pullRequestLineTotals } from "@/pullRequestPage/pullRequestSections";
 import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
@@ -392,6 +395,7 @@ import { pullRequestStatusDisplay } from "@/lib/pullRequestStatusDisplay";
 import { PullRequestLifecycleBadge } from "@/shell/PullRequestLifecycleBadge";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { PullRequestReferenceScope } from "@/shell/pullRequestReferences/PullRequestReferenceScope";
+import { usePullRequestPageLinkBehavior } from "@/shell/pullRequestLinks/usePullRequestPageLinkBehavior";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -402,6 +406,8 @@ import {
   subAgentPullRequestTitle,
 } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
+import { CommentTimeLink } from "@/pullRequestComments/CommentTimeLink";
+import { AddCommentCommandScope } from "@/lib/commentBoxOpenRequests";
 
 // Upstream's pull request page imports these from the panel.
 export { refreshSessionPullRequests, useSessionHostOffline as useHostOffline };
@@ -1178,12 +1184,15 @@ function PullRequestCommentCard({
   comment,
   context,
   pullRequestUrl,
+  host,
   authorHue,
   byPullRequestAuthor,
 }: {
   comment: PullRequestComment;
   context: ReviewThreadContext;
   pullRequestUrl: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
   /** The comment's author opened the pull request. */
   byPullRequestAuthor: boolean;
@@ -1201,7 +1210,7 @@ function PullRequestCommentCard({
       onFocus={actions.claim}
     >
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-semibold text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -1215,13 +1224,14 @@ function PullRequestCommentCard({
           </Badge>
         )}
         {rel && (
-          <span
-            className="shrink-0 text-muted-foreground/70"
+          <CommentTimeLink
+            actions={actions}
+            dateTime={comment.created_at ?? undefined}
             title={absoluteTime(ts)}
-            onClick={actions.onTimeClick}
+            className="shrink-0 text-muted-foreground/70"
           >
             {rel}
-          </span>
+          </CommentTimeLink>
         )}
         <PullRequestCommentMenu
           actions={actions}
@@ -1380,7 +1390,8 @@ function PullRequestCommentsTab({
   );
   const author = pullRequestAuthor?.toLowerCase();
   // Only an http(s) link leaves the app; anything else shows no link.
-  const pullRequestHref = parseHttpUrl(pullRequestUrl)?.href;
+  const pullRequestLink = parseHttpUrl(pullRequestUrl);
+  const pullRequestHref = pullRequestLink?.href;
   const entries = [
     ...comments.map((c, i) => ({
       created_at: c.created_at,
@@ -1390,6 +1401,7 @@ function PullRequestCommentsTab({
           comment={c}
           context={commentContext}
           pullRequestUrl={pullRequestUrl}
+          host={pullRequestLink?.host}
           authorHue={authorHues.get(c.author?.toLowerCase() ?? "")}
           byPullRequestAuthor={!!author && c.author?.toLowerCase() === author}
         />
@@ -2879,19 +2891,24 @@ function PullRequestDetailsProviders({
   /** What the details already read, which references to those PRs show without a lookup. */
   references: Omit<
     React.ComponentProps<typeof PullRequestReferenceScope>,
-    "pullRequestUrl" | "children"
+    "pullRequestUrl" | "behavior" | "children"
   >;
   children: React.ReactNode;
 }) {
+  const linkBehavior = usePullRequestPageLinkBehavior(references.conversationId);
   return (
     <PullRequestChangesHereContext.Provider value={changesHere}>
       <TooltipProvider delayDuration={0}>
         {/* The accounts this PR's header names, so its pickers don't say them again. */}
         <VisibleMacAccountsProvider>
           <PullRequestAttachmentsProvider {...attachments}>
-            <PullRequestReferenceScope pullRequestUrl={pullRequestUrl} {...references}>
+            <PullRequestReferenceScope
+              pullRequestUrl={pullRequestUrl}
+              behavior={linkBehavior}
+              {...references}
+            >
               <MarkdownCompletionProvider source={completion}>
-                {children}
+                <AddCommentCommandScope>{children}</AddCommentCommandScope>
               </MarkdownCompletionProvider>
             </PullRequestReferenceScope>
           </PullRequestAttachmentsProvider>
@@ -3178,22 +3195,19 @@ export function PullRequestPanelDetails({
   );
 
   const themeType = useResolvedThemeMode();
-  // Diff layout is the app-global FileViewer preference (unified/split); seed
-  // from the persisted value and write toggles back so the choice carries over.
-  const [diffStyle, setDiffStyle] = useState<"unified" | "split">(() =>
-    !mobile && readFileViewPreferences().diffLayout === "split" ? "split" : "unified",
-  );
+  // Diff layout is the app-global FileViewer preference (unified/split), followed live so a
+  // change in any review or window shows here too; a phone starts inline whatever was saved.
+  const savedDiffStyle = useFileViewPreference("diffLayout");
+  const [mobileDiffStyle, setMobileDiffStyle] = useState<"unified" | "split">("unified");
+  const diffStyle = mobile ? mobileDiffStyle : savedDiffStyle;
   const changeDiffStyle = useCallback((next: "unified" | "split") => {
-    setDiffStyle(next);
-    writeFileViewPreferences({ ...readFileViewPreferences(), diffLayout: next });
+    setMobileDiffStyle(next);
+    writeFileViewPreference("diffLayout", next);
   }, []);
-  const toggleDiffStyle = useCallback(() => {
-    setDiffStyle((prev) => {
-      const next = prev === "split" ? "unified" : "split";
-      writeFileViewPreferences({ ...readFileViewPreferences(), diffLayout: next });
-      return next;
-    });
-  }, []);
+  const toggleDiffStyle = useCallback(
+    () => changeDiffStyle(diffStyle === "split" ? "unified" : "split"),
+    [changeDiffStyle, diffStyle],
+  );
 
   const files = useMemo<PullRequestChangedFile[]>(() => changes.data?.data ?? [], [changes.data]);
   // The sidebar groups the flat file list into a compacted folder tree (the
@@ -3875,7 +3889,13 @@ export function PullRequestPanelDetails({
                 ))}
               </ul>
             )}
-            {(recovery.kind === "repo-check-failed" || recovery.kind === "unknown") &&
+            {(recovery.kind === "read-failed" ||
+              recovery.kind === "repo-check-failed" ||
+              recovery.kind === "unknown" ||
+              ((recovery.kind === "sign-in-not-working" ||
+                recovery.kind === "read-no-answer" ||
+                recovery.kind === "rate-limited") &&
+                recovery.canPickAccount)) &&
               normalized && (
                 <GithubAccountSelector conversationId={conversationId} info={normalized} />
               )}
@@ -3904,15 +3924,20 @@ export function PullRequestPanelDetails({
       // TODO: offer a "Create PR" action here once the panel can open PRs.
       // No account selector here: the repo resolved, so the account is correct —
       // this is a genuine "no PR yet", not a misconfiguration to fix.
+      // The branch is the workspace checkout's HEAD, which agents working in
+      // other worktrees never move, so it's context rather than the title.
       return (
         <PullRequestEmptyState
           icon={GitPullRequestIcon}
-          title={
-            <>
-              No open PR for <span className="font-mono">{panelState.branch ?? "this branch"}</span>
-            </>
-          }
+          title="No PR linked to this session"
           hint="Pull requests created in this session appear here. You can also link an existing PR."
+          note={
+            panelState.branch && (
+              <span className="text-xs">
+                Workspace checkout: <span className="font-mono">{panelState.branch}</span>
+              </span>
+            )
+          }
         >
           {emptyStateAction}
         </PullRequestEmptyState>
@@ -4195,6 +4220,8 @@ export function PullRequestPanelDetails({
       provider={copy}
     />
   );
+  // Activity's Add a comment opens the pinned box, the page's one comment box.
+  const activityAddComment = canEdit && data.selected_pr_url && <PullRequestAddCommentButton />;
   // A push opens its commit on Commits, where this PR shows them.
   const openCommit = showCommitsTab
     ? (sha: string) => {
@@ -4230,6 +4257,7 @@ export function PullRequestPanelDetails({
         openCommit={openCommit}
         revealRequest={activityReveal.request}
         onRevealSettled={activityReveal.settle}
+        addComment={activityAddComment}
       />
     </>
   );
@@ -4248,6 +4276,7 @@ export function PullRequestPanelDetails({
       reviewers: pr.reviewers,
       headRef: pr.head_ref ?? data.branch,
       baseRef: pr.base_ref ?? baseRef,
+      headRepositoryUrl: pr.head_repository_url,
     },
     hostAccount: viewerLogin(data.auth),
     // Changes go through the session the PR reads through, so its host's account is the one used.
@@ -4262,7 +4291,7 @@ export function PullRequestPanelDetails({
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,
-    lineTotals: completeFiles && changedLineTotals(completeFiles),
+    lineTotals: pullRequestLineTotals(pr, () => completeFiles && changedLineTotals(completeFiles)),
     mergeStatus: pullRequestStatusDisplay(pr, mergeReadiness),
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
@@ -4282,7 +4311,7 @@ export function PullRequestPanelDetails({
       shown: shownTab,
       select: setActiveTab,
       commits: { shown: showCommitsTab, count: commits.data?.total_count },
-      changes: changedFilesTabCount(changes.data),
+      changes: changesTabCount(pr, changes.data),
     },
     sections: {
       reviewers: reviewersSection,

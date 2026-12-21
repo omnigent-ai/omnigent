@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import (
+    ensure_claude_workspace_trusted,
     prepare_bridge_dir,
     read_active_session_id,
     read_claude_session_id,
@@ -52,9 +53,8 @@ original_read = bridge._read_json_file
 paused = False
 
 
-def paused_read(path):
+def pause_after_read(path):
     global paused
-    value = original_read(path)
     if path.name == args["pause_on"] and not paused:
         paused = True
         read_done.touch()
@@ -63,6 +63,11 @@ def paused_read(path):
             if time.monotonic() > deadline:
                 raise SystemExit("resume marker never appeared")
             time.sleep(0.01)
+
+
+def paused_read(path):
+    value = original_read(path)
+    pause_after_read(path)
     return value
 
 
@@ -71,6 +76,17 @@ if args["writer"] == "record_hook_event":
     bridge.record_hook_event(bridge_dir, args["payload"])
 elif args["writer"] == "write_active_session_id":
     bridge.write_active_session_id(bridge_dir, args["session_id"])
+elif args["writer"] == "ensure_claude_workspace_trusted":
+    original_write = bridge._atomic_write_user_json
+
+    def paused_write(path, data):
+        pause_after_read(path)
+        original_write(path, data)
+
+    bridge._atomic_write_user_json = paused_write
+    bridge.ensure_claude_workspace_trusted(
+        root / "workspace", env={"HOME": str(root)}, added_dirs=(bridge_dir / "agent-skills",)
+    )
 else:
     raise SystemExit(f"unknown writer {args['writer']!r}")
 """
@@ -145,8 +161,8 @@ def start_paused_bridge_writer(
     :param bridge_dir: Bridge directory the writer targets.
     :param pause_on: JSON file name whose first read pauses the writer,
         e.g. ``"state.json"``.
-    :param writer: ``"record_hook_event"`` or ``"write_active_session_id"``.
-    :param writer_args: The writer's arguments (``payload`` or ``session_id``).
+    :param writer: Name of the bridge operation to pause.
+    :param writer_args: Additional arguments for the operation.
     :returns: Handle used to wait for the read and resume the writer.
     """
     markers = bridge_root / f"{writer}-markers"
@@ -199,6 +215,36 @@ def start_competing_writer(
         "the bridge lock is not excluding writers"
     )
     return future
+
+
+def test_concurrent_launches_keep_both_skill_directories_trusted(tmp_path: Path) -> None:
+    """Losing either overlay's trust leaves that session at an unanswered startup prompt."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    first, second = tmp_path / "one", tmp_path / "two"
+    overlays = (first / "agent-skills", second / "agent-skills")
+    for overlay in overlays:
+        overlay.mkdir(parents=True)
+    env = {"HOME": str(tmp_path)}
+    ensure_claude_workspace_trusted(workspace, env=env)
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        start_paused_bridge_writer(
+            tmp_path, first, pause_on=".claude.json", writer="ensure_claude_workspace_trusted"
+        ) as launch,
+    ):
+        launch.wait_until_read()
+        other = start_competing_writer(
+            pool, ensure_claude_workspace_trusted, workspace, env=env, added_dirs=(overlays[1],)
+        )
+        launch.resume_and_wait()
+        other.result(timeout=_WRITER_TIMEOUT_S)
+
+    projects = json.loads((tmp_path / ".claude.json").read_text())["projects"]
+    assert {key for key, value in projects.items() if value["hasTrustDialogAccepted"]} == {
+        path.resolve().as_posix() for path in (workspace, *overlays)
+    }
 
 
 def test_stop_hook_state_update_keeps_a_concurrent_session_start_identity(

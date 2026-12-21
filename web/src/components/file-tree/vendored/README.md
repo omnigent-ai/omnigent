@@ -15,7 +15,8 @@ filters rows, and `batch` grows or shrinks the tree, for example after a lazily
 listed directory loads. Directory paths end with `/`.
 
 Hosts theme the tree with the `--trees-*-override` custom properties listed at
-the top of `file-tree.css`.
+the top of `file-tree.css`. These theme tokens also apply to
+`[data-workspace-file-list]`, used by the project files list.
 
 ## Provenance
 
@@ -55,6 +56,9 @@ change their layout and type syntax, plus one renamed local variable.
   under the button keeps room for it and its hover fill.
 - `resolveFileIcon` and `useFileTreeSpriteSheet` as exports, so a file's icon can be
   drawn outside a tree, such as on a workspace tab.
+- `protobuf` and `jsonnet` icons, which upstream doesn't have, drawn in the set's
+  style: `.proto` and protobuf text files, and `.jsonnet` and `.libsonnet` with their
+  template variants.
 - Middle truncation of long names, splitting before the extension as
   upstream's `MiddleTruncate` does, with each part's ellipsis drawn by the
   browser instead of upstream's markers. `splitNameForTruncation` is exported
