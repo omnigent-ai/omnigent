@@ -134,20 +134,16 @@ and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ →
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
 Space; it never deletes it. An open board without a Home space re-reads the project's settings on
 its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
-seconds without a reload. An owner's displayed board instead keeps a settings connection to its
-project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible. The
-server admits that opt-in only for the project's live owner, and its acknowledgment lists the
-kinds it accepted, so the board counts the connection live only when that list includes `settings`
-and the settings query isn't in error. It also needs the `factory_project_settings_changes`
-capability. The connection re-reads settings on `settings_changed`: the server sends it for every
-committed settings write on this server (settings, stage edits, identity retirement, cleanup), and
-for a write on another server within the rescan interval, and the board re-reads once on each
-reconnect's acknowledgment. A project that goes missing or inactive, or whose owner's Factory is
-off, ends its subscriptions with a normal close, and deployment-wide Factory off ends every
-settings subscription the same way without reading the project. A failed ownership check closes
-with 1011, and the reconnect refreshes settings. The server's scanner reads a project only while
-its last-read owner has Factory on, in bounded passes. Other viewers never opt in. Ticket writes
-don't push a project-level frame yet. A shared project gets no Home space guidance from the Lead.
+seconds without a reload. An owner's displayed board also keeps a settings connection to its
+project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible,
+when the server advertises `factory_project_settings_changes`. The server admits that opt-in only
+for the project's live owner, and the connection sends `settings_changed` for a settings write
+made on this server (settings, stage edits, identity retirement, cleanup); the board re-reads on
+it. Writes made on another server are not pushed: the 30 s clock picks them up as before. The
+connection ends with a normal close when Factory is turned off for the deployment or for the
+owner, and a failed ownership check closes with 1011. The PR adds no background job, loop or
+recurring read. Other viewers never opt in. Ticket writes don't push a project-level frame yet. A
+shared project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

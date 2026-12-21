@@ -67,12 +67,12 @@ export function CardStatusProvider({
   canEdit?: boolean;
   /** Also re-read the project's settings on each refresh, for a change made by an agent. */
   refreshSettings?: boolean;
-  /** Owner only: push settings changes over a live connection instead of re-reading them. */
+  /** Owner only: keep the settings connection open so a pushed change re-reads settings. */
   watchSettings?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
-  const settingsPushLive = useOwnerSettingsPush(projectId, watchSettings && visible);
+  useOwnerSettingsPush(projectId, watchSettings && visible);
   const [now, setNow] = useState(Date.now);
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
@@ -94,7 +94,7 @@ export function CardStatusProvider({
           },
           { cancelRefetch: false },
         );
-        if (refreshSettings && !settingsPushLive) {
+        if (refreshSettings) {
           void client.refetchQueries(
             { queryKey: factoryKeys.settings(projectId), type: "active" },
             { cancelRefetch: false },
@@ -109,7 +109,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible, refreshSettings, settingsPushLive]);
+  }, [client, projectId, enabled, visible, refreshSettings]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],

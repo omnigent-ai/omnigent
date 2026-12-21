@@ -18,7 +18,6 @@ tickets of removed stages.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -182,17 +181,6 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     """
     settings = config.get(FACTORY_CONFIG_KEY)
     return open_factory_settings(settings) if isinstance(settings, dict) else {}
-
-
-def settings_digest(config: Mapping[str, Any]) -> str:
-    """A digest of a project's stored Factory settings, without opening the seal.
-
-    It hashes the stored block as written, so it changes exactly when a settings write
-    does, and a reader of the project row needs no key call to compare it.
-    """
-    stored = config.get(FACTORY_CONFIG_KEY)
-    encoded = json.dumps(stored, sort_keys=True, default=str).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def factory_enabled(config: Mapping[str, Any]) -> bool:

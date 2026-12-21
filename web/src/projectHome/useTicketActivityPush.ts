@@ -1,16 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
-import { factorySettingsSocket, factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   showFactoryProject,
   watchProjectSettings,
   watchTicketActivity,
 } from "@/lib/ticketActivityUpdates";
-
-const subscribeSettingsStatus = (listener: () => void) =>
-  factorySettingsSocket.subscribeStatus(listener);
 
 /** Set the board route before its ticket effects subscribe. */
 export function useFactoryUpdatesProject(projectId: string | null) {
@@ -79,41 +76,21 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
 }
 
 /**
- * An owner's displayed board keeps its settings connection open, and re-reads the
- * project's settings when the server pushes a change or acknowledges a reconnect.
- *
- * @returns Whether that push channel is live, so the board's timed re-read can stand down.
+ * An owner's displayed board keeps its settings connection open, and re-reads the project's
+ * settings when the server pushes a change made on this server. Other servers' writes are
+ * covered by the board's timed re-read.
  */
-export function useOwnerSettingsPush(projectId: string, enabled: boolean): boolean {
+export function useOwnerSettingsPush(projectId: string, enabled: boolean): void {
   const client = useQueryClient();
   const info = useServerInfo();
   const capable = info !== "loading" && info.factory_project_settings_changes === true;
   const watching = enabled && capable;
-  // A failed settings read keeps the timed re-read on until a later read succeeds.
-  const settingsFailed = useSyncExternalStore(
-    useCallback((listener: () => void) => client.getQueryCache().subscribe(listener), [client]),
-    () => client.getQueryState(factoryKeys.settings(projectId))?.status === "error",
-    () => false,
-  );
-  const live = useSyncExternalStore(
-    subscribeSettingsStatus,
-    () =>
-      watching &&
-      !settingsFailed &&
-      factorySettingsSocket.routesToProject() &&
-      factorySettingsSocket.acceptsChanges("settings"),
-    () => false,
-  );
   useEffect(() => {
     if (!watching) return;
     return watchProjectSettings((frame) => {
-      if (
-        (frame.type === "settings_changed" && frame.project_id === projectId) ||
-        frame.type === "snapshot"
-      ) {
+      if (frame.type === "settings_changed" && frame.project_id === projectId) {
         void client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       }
     });
   }, [client, projectId, watching]);
-  return live;
 }
