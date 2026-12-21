@@ -107,14 +107,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+let swipeFlagOn = true;
+
+/** Render the hook with swipe_dismiss_keyboard; set `swipeFlagOn` and rerender to flip it while mounted. */
 function renderSwipe(enabled = true) {
+  swipeFlagOn = enabled;
   const wrapper = ({ children }: { children: ReactNode }) =>
     createElement(
       CapabilitiesContext.Provider,
       {
         value: {
           ...SERVER_INFO_OFFLINE_FALLBACK,
-          features: { swipe_dismiss_keyboard: enabled },
+          features: { swipe_dismiss_keyboard: swipeFlagOn },
         },
       },
       children,
@@ -335,6 +339,30 @@ describe("useSwipeDownDismissesKeyboard in an iOS app that dismisses natively", 
     setKeyboardHeight(0);
     touch(scroller, "touchend", 0, 0, 16);
     expect(document.activeElement).not.toBe(composer);
+  });
+
+  it("turns native dismissal off when swipe_dismiss_keyboard turns off while mounted", async () => {
+    const { rerender } = renderSwipe();
+    await openKeyboard();
+    expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(844 - 300 - 400);
+
+    swipeFlagOn = false;
+    rerender();
+
+    expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(null);
+  });
+
+  it("sends no padding while a finger is down, then the latest once it lifts", async () => {
+    renderSwipe();
+    await openKeyboard();
+    setInteractiveKeyboardDismiss.mockClear();
+
+    touch(scroller, "touchstart", 200, 300, 0);
+    setKeyboardHeight(200);
+    expect(setInteractiveKeyboardDismiss).not.toHaveBeenCalled();
+
+    touch(scroller, "touchend", 0, 0, 16);
+    expect(setInteractiveKeyboardDismiss).toHaveBeenLastCalledWith(844 - 200 - 400);
   });
 
   it("turns native dismissal off when unmounted or with swipe_dismiss_keyboard off", async () => {

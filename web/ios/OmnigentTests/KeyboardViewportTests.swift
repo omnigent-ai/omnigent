@@ -129,7 +129,7 @@ final class KeyboardViewportTests: XCTestCase {
       loadFailed: { _, _ in }, loadSucceeded: {}, pushServerPicker: {},
       requestSwitchServer: { _ in }, openServerSetup: {})
     let coordinator = view.makeCoordinator()
-    let webView = WKWebView(frame: landscape)
+    let webView = AccessoryFreeWebView(frame: landscape, configuration: WKWebViewConfiguration())
     model.webView = webView
     coordinator.attach(webView)
     defer { coordinator.detach() }
@@ -144,15 +144,47 @@ final class KeyboardViewportTests: XCTestCase {
     coordinator.scrollViewDidScroll(innerScroller)
     XCTAssertEqual(innerScroller.contentOffset.y, 68.5)
 
+    // Interactive keyboard dismissal is page-controlled too: it lasts until a new document commits.
+    webView.setInteractiveKeyboardDismiss(enabled: true, padding: 120)
     coordinator.webView(webView, didStartProvisionalNavigation: nil)
     XCTAssertFalse(webView.scrollView.isScrollEnabled)
     coordinator.webView(webView, didFailProvisionalNavigation: nil, withError: URLError(.cancelled))
     XCTAssertFalse(webView.scrollView.isScrollEnabled)
+    XCTAssertEqual(webView.scrollView.keyboardDismissMode, .interactive)
     coordinator.webView(webView, didCommit: nil)
     XCTAssertTrue(webView.scrollView.isScrollEnabled)
+    XCTAssertEqual(webView.scrollView.keyboardDismissMode, .none)
+    XCTAssertEqual(webView.keyboardLayoutGuide.keyboardDismissPadding, 0)
     webView.scrollView.contentOffset = CGPoint(x: 0, y: 68.5)
     coordinator.scrollViewDidScroll(webView.scrollView)
     XCTAssertEqual(webView.scrollView.contentOffset.y, 68.5)
+  }
+
+  func testKeyboardDismissPaddingAcceptsOnlyFiniteValuesWithinTheView() {
+    XCTAssertEqual(AccessoryFreeWebView.keyboardDismissPadding(120, maxHeight: 834), 120)
+    XCTAssertEqual(AccessoryFreeWebView.keyboardDismissPadding(-5, maxHeight: 834), 0)
+    XCTAssertEqual(AccessoryFreeWebView.keyboardDismissPadding(1e300, maxHeight: 834), 834)
+    XCTAssertNil(AccessoryFreeWebView.keyboardDismissPadding(.infinity, maxHeight: 834))
+    XCTAssertNil(AccessoryFreeWebView.keyboardDismissPadding(.nan, maxHeight: 834))
+    XCTAssertNil(AccessoryFreeWebView.keyboardDismissPadding(nil, maxHeight: 834))
+  }
+
+  func testInteractiveKeyboardDismissLeavesWebKitAloneWhileOff() {
+    let webView = AccessoryFreeWebView(frame: landscape, configuration: WKWebViewConfiguration())
+    webView.scrollView.keyboardDismissMode = .onDrag
+    NotificationCenter.default.post(name: UIResponder.keyboardWillShowNotification, object: nil)
+    XCTAssertEqual(webView.scrollView.keyboardDismissMode, .onDrag)
+
+    webView.setInteractiveKeyboardDismiss(enabled: true, padding: 120)
+    XCTAssertEqual(webView.scrollView.keyboardDismissMode, .interactive)
+    XCTAssertEqual(webView.keyboardLayoutGuide.keyboardDismissPadding, 120)
+
+    // Once reset, later keyboard shows don't turn it back on.
+    webView.resetInteractiveKeyboardDismiss()
+    XCTAssertEqual(webView.scrollView.keyboardDismissMode, .none)
+    XCTAssertEqual(webView.keyboardLayoutGuide.keyboardDismissPadding, 0)
+    NotificationCenter.default.post(name: UIResponder.keyboardWillShowNotification, object: nil)
+    XCTAssertEqual(webView.scrollView.keyboardDismissMode, .none)
   }
 }
 
