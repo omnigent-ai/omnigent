@@ -1076,10 +1076,10 @@ def test_latest_message_items_query_omits_search_text(
     still carries the visible text, proving the preview reads ``data``.
     """
     from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _latest_message_items_query,
+        _latest_message_items_statement,
     )
 
-    query = _latest_message_items_query(["8af356d908005a65f872c246158c6293"], 1)
+    query = _latest_message_items_statement(1)
     columns = {c.key for c in query.selected_columns}
     assert "search_text" not in columns
     # The columns _to_item + the preview actually consume must all be present.
@@ -1290,6 +1290,61 @@ def test_list_latest_message_items_limits_each_conversation_in_sql(
         1,
     ], reads
     assert not any("row_number" in s.lower() for s in reads)
+
+
+@pytest.mark.parametrize(
+    ("per_conversation_limit", "expected_branches"),
+    [(200, [50, 50, 3]), (500, [20, 20, 20, 20, 20, 3]), (20_000, [1] * 103)],
+)
+def test_list_latest_message_items_caps_rows_per_statement(
+    conversation_store: SqlAlchemyConversationStore,
+    per_conversation_limit: int,
+    expected_branches: list[int],
+) -> None:
+    """A large per-conversation limit spreads the conversations over more
+    statements, so the branches of one statement never return more than
+    10,000 rows together, down to one conversation per statement."""
+    conversation_ids = [uuid.uuid4().hex for _ in range(103)]
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            conversation_ids, per_conversation_limit=per_conversation_limit
+        )
+
+    assert result == {cid: [] for cid in conversation_ids}
+    reads = [s for s in statements if "conversation_items" in s]
+    assert [len(re.findall(r"\bLIMIT\b", s, flags=re.IGNORECASE)) for s in reads] == (
+        expected_branches
+    )
+
+
+def test_list_latest_message_items_reads_only_the_current_workspace(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The same conversation id in two workspaces returns only the messages of
+    the workspace the caller is scoped to."""
+    from omnigent.db.db_models import workspace_scope
+
+    conversation = conversation_store.create_conversation(title="home")
+    conversation_store.append(conversation.id, [_message("home 0"), _message("home 1")])
+    with workspace_scope(17):
+        conversation_store.create_conversation(title="other", conversation_id=conversation.id)
+        conversation_store.append(conversation.id, [_message("other 0"), _reasoning()])
+
+    def _texts() -> list[str]:
+        items = conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id], per_conversation_limit=5
+        )[conversation.id]
+        texts: list[str] = []
+        for item in items:
+            assert isinstance(item.data, MessageData)
+            texts.append(item.data.content[0]["text"])
+        return texts
+
+    assert _texts() == ["home 1", "home 0"]
+    with workspace_scope(17):
+        assert _texts() == ["other 0"]
+    with workspace_scope(18):
+        assert _texts() == []
 
 
 def test_latest_message_items_read_only_the_newest_index_entries(

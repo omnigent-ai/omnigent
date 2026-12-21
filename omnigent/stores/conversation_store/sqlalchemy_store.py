@@ -1472,10 +1472,32 @@ def _remap_item_file_references(
     return changed
 
 
-# Conversations read per latest-message statement. Each one is a UNION ALL
-# branch with its own bound parameters and LIMIT, so this caps both the
-# statement's size and the rows it returns (branches × per-conversation limit).
+# Most conversations one latest-message statement reads. Each is a UNION ALL
+# branch with its own bound parameters and LIMIT.
 _LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT = 50
+# Most rows the branches of one latest-message statement may return together
+# (docs/DATABASE_BEST_PRACTICES.md: UNION ALL branch bounds sum to <= 10,001).
+_LATEST_MESSAGE_ROWS_PER_STATEMENT = 10_000
+
+
+def _latest_message_conversations_per_statement(per_conversation_limit: int) -> int:
+    """
+    How many conversations one latest-message statement reads for this limit.
+
+    Keeps ``branches × per_conversation_limit`` within
+    ``_LATEST_MESSAGE_ROWS_PER_STATEMENT``, down to one conversation per statement.
+
+    :param per_conversation_limit: Positive per-conversation message limit, e.g. ``50``.
+    :returns: Branch count per statement, e.g. ``50`` for a limit of ``50`` and
+        ``20`` for a limit of ``500``.
+    """
+    return max(
+        1,
+        min(
+            _LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT,
+            _LATEST_MESSAGE_ROWS_PER_STATEMENT // per_conversation_limit,
+        ),
+    )
 
 
 @functools.lru_cache(maxsize=_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT)
@@ -1490,9 +1512,12 @@ def _latest_message_items_statement(branch_count: int) -> Select[Any] | Compound
     ``row_number()`` window over all the conversations would instead read, sort
     and materialize every message of each before keeping ``n``. Each branch is
     wrapped in a subquery because SQLite rejects ``ORDER BY`` / ``LIMIT``
-    directly on a compound member. Built once per branch count: constructing
-    and cache-keying a fresh compound select costs more than the query itself
-    when the conversations are short.
+    directly on a compound member. Built once per branch count and executed
+    with a parameter dict: constructing a fresh compound select, or copying
+    this one with ``.params()``, costs time that grows with the branch count on
+    every call, while a reused statement hits SQLAlchemy's compiled cache.
+    Rows come in no set order across conversations. The heavy ``search_text``
+    column is omitted because the message-preview caller never reads it.
 
     :param branch_count: Number of conversations the statement reads, between 1
         and ``_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT``.
@@ -1528,32 +1553,25 @@ def _latest_message_items_statement(branch_count: int) -> Select[Any] | Compound
     return union_all(*branches)
 
 
-def _latest_message_items_query(
+def _latest_message_items_parameters(
     conversation_ids: list[str], per_conversation_limit: int
-) -> Select[Any] | CompoundSelect[Any]:
+) -> dict[str, Any]:
     """
-    Build the newest-``per_conversation_limit`` message query for several conversations.
+    Bind values for :func:`_latest_message_items_statement` over these conversations.
 
-    Reads at most ``per_conversation_limit`` index entries per conversation (see
-    :func:`_latest_message_items_statement`). Rows come in no set order across
-    conversations. The heavy ``search_text`` column is omitted because the
-    message-preview caller never reads it.
-
-    :param conversation_ids: Unique conversation ids to fetch messages for,
-        e.g. ``["conv_child1", "conv_child2"]``; at most
-        ``_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT`` of them.
+    :param conversation_ids: Unique conversation ids, one per branch, e.g.
+        ``["conv_child1", "conv_child2"]``.
     :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
-    :returns: Select of the columns :func:`_to_item` needs, in no set order.
+    :returns: Parameters for ``_latest_message_items_statement(len(conversation_ids))``.
     """
-    return _latest_message_items_statement(len(conversation_ids)).params(
-        workspace_id=current_workspace_id(),
-        message_type=encode_item_type("message"),
-        per_conversation_limit=per_conversation_limit,
-        **{
-            f"conversation_id_{index}": conversation_id
-            for index, conversation_id in enumerate(conversation_ids)
-        },
-    )
+    parameters: dict[str, Any] = {
+        f"conversation_id_{index}": conversation_id
+        for index, conversation_id in enumerate(conversation_ids)
+    }
+    parameters["workspace_id"] = current_workspace_id()
+    parameters["message_type"] = encode_item_type("message")
+    parameters["per_conversation_limit"] = per_conversation_limit
+    return parameters
 
 
 # Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
@@ -5251,10 +5269,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         Return newest message items for multiple conversations.
 
         Reads only the newest ``per_conversation_limit`` message rows of each
-        conversation, one ``UNION ALL`` branch per conversation and up to
-        ``_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT`` conversations per
-        statement, so callers asking for many long conversations don't read
-        every message of each. Payloads are decoded in one batch after the
+        conversation, one ``UNION ALL`` branch per conversation, so callers
+        asking for many long conversations don't read every message of each.
+        A statement reads up to ``_LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT``
+        conversations and ``_LATEST_MESSAGE_ROWS_PER_STATEMENT`` rows; more
+        run as further statements in the same session. Payloads are decoded in one batch after the
         session closes. This keeps child-session summary rendering to one
         query instead of an N+1 ``list_items`` fan-out.
 
@@ -5271,12 +5290,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             return result
 
         rows: list[Row[Any]] = []
+        chunk_size = _latest_message_conversations_per_statement(per_conversation_limit)
         with self._conv_session("list_latest_message_items_for_conversations") as session:
-            for start in range(0, len(unique_ids), _LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT):
-                chunk = unique_ids[start : start + _LATEST_MESSAGE_CONVERSATIONS_PER_STATEMENT]
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
                 rows.extend(
                     session.execute(
-                        _latest_message_items_query(chunk, per_conversation_limit)
+                        _latest_message_items_statement(len(chunk)),
+                        _latest_message_items_parameters(chunk, per_conversation_limit),
                     ).all()
                 )
         rows = sorted(rows, key=lambda row: row.position, reverse=True)
