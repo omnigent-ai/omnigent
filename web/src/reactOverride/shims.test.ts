@@ -10,6 +10,19 @@ const shims = import.meta.glob<string>("./shims/*.cjs", {
 
 describe("React shims without window", () => {
   it.each([
+    ["react19-internal", "__OMNIGENT_REACT_OVERRIDE"],
+    ["react19-dom-internal", "__OMNIGENT_REACT_DOM_OVERRIDE"],
+  ])("%s returns the committed global and fails loudly before setup", (file, key) => {
+    const code = shims[`./shims/${file}.cjs`];
+    const value = {};
+    const committed = { module: { exports: {} }, [key]: value };
+    runInNewContext(code, committed);
+    expect(committed.module.exports).toBe(value);
+    expect(() => runInNewContext(code, { module: { exports: {} } })).toThrow(
+      /internals loaded before override setup/,
+    );
+  });
+  it.each([
     ["react", "__OMNIGENT_REACT_OVERRIDE", "react-18"],
     ["jsx-runtime", "__OMNIGENT_JSX_RUNTIME_OVERRIDE", "react-18/jsx-runtime"],
     ["jsx-dev-runtime", "__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE", "react-18/jsx-dev-runtime"],

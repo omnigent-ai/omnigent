@@ -62,7 +62,7 @@ describe("inline loader", () => {
     expect(load).toHaveBeenCalledOnce();
     await running;
   });
-  it("evaluates the app only once when script and import use the same URL", async () => {
+  it("evaluates the app once when the script and import share a URL in one module cache", async () => {
     delete window.__OMNIGENT_REACT_VERSION;
     const counter = "__TEST_APP_ENTRY_EVALUATIONS__";
     const code = `globalThis.${counter} = (globalThis.${counter} ?? 0) + 1; export default {};`;

@@ -66,6 +66,13 @@ function createReactChunkCheck(paths: ReactPaths): Plugin {
     generateBundle(_, bundle) {
       const { chunks, app, react19 } = findEntryChunks(bundle);
       const byName = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
+      // Module info is keyed by the bundler's raw ID, which uses backslashes on Windows.
+      const rawIds = new Map(
+        chunks
+          .flatMap((chunk) => Object.keys(chunk.modules))
+          .map((id) => [normalizeModuleId(id), id]),
+      );
+      const moduleInfo = (id: string) => this.getModuleInfo(rawIds.get(id) ?? id);
       const closure = (first: string, includeDynamic: boolean) => {
         const seen = new Set<string>(),
           queue = [first];
@@ -88,7 +95,7 @@ function createReactChunkCheck(paths: ReactPaths): Plugin {
       if (!react19.exports.includes("default"))
         errors.push("React 19 entry missing setup promise export");
       for (const proxy of proxies) {
-        const info = this.getModuleInfo(proxy);
+        const info = moduleInfo(proxy);
         for (const importer of [...(info?.importers ?? []), ...(info?.dynamicImporters ?? [])])
           if (!roots19Internal.some((root) => isWithinPath(importer, root)))
             errors.push(`19 proxy imported from outside 19 packages: ${importer} -> ${proxy}`);
@@ -102,10 +109,11 @@ function createReactChunkCheck(paths: ReactPaths): Plugin {
           )
             errors.push(`19 outside isolated loader graph: ${id} in ${chunk.fileName}`);
           const root = roots18.find((packageRoot) => isWithinPath(id, packageRoot));
+          const info = root ? this.getModuleInfo(moduleId) : null;
           if (root)
             for (const importer of [
-              ...(this.getModuleInfo(id)?.importers ?? []),
-              ...(this.getModuleInfo(id)?.dynamicImporters ?? []),
+              ...(info?.importers ?? []),
+              ...(info?.dynamicImporters ?? []),
             ]) {
               if (!isWithinPath(importer, root) && !isWithinPath(importer, shimDir))
                 errors.push(`unshimmed installed React import: ${importer} -> ${id}`);

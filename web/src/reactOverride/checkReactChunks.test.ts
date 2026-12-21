@@ -194,30 +194,58 @@ describe("React bundle check", { timeout: 30_000 }, () => {
     if (!app || !inline) throw new Error("Missing generated loader elements");
     const sourceText = inline.textContent ?? "";
     expect(sourceText).toContain("url => import(url)");
-    const importModule = vi.fn(async (_url: string) => ({}));
-    const append = doc.head.append.bind(doc.head);
-    const appendSpy = vi.spyOn(doc.head, "append").mockImplementation((...nodes) => {
-      append(...nodes);
-      for (const node of nodes) {
-        if (node instanceof HTMLScriptElement)
-          queueMicrotask(() => node.dispatchEvent(new Event("load")));
+    const runGeneratedLoader = async (
+      target: Document,
+      importModule: (url: string) => Promise<{ default?: unknown }>,
+    ) => {
+      const append = target.head.append.bind(target.head);
+      const appendSpy = vi.spyOn(target.head, "append").mockImplementation((...nodes) => {
+        append(...nodes);
+        for (const node of nodes) {
+          if (node instanceof HTMLScriptElement)
+            queueMicrotask(() => node.dispatchEvent(new Event("load")));
+        }
+      });
+      try {
+        await runInNewContext(sourceText.replace("url => import(url)", "importModule"), {
+          window,
+          document: target,
+          importModule,
+          URL,
+          console,
+        });
+      } finally {
+        appendSpy.mockRestore();
       }
-    });
+    };
+
     try {
       delete window.__OMNIGENT_REACT_VERSION;
-      await runInNewContext(sourceText.replace("url => import(url)", "importModule"), {
-        window,
-        document: doc,
-        importModule,
-        URL,
-        console,
-      });
+      const importModule = vi.fn(async (_url: string) => ({}));
+      await runGeneratedLoader(doc, importModule);
       const scripts = doc.querySelectorAll<HTMLScriptElement>('script[type="module"][src]');
       expect(scripts).toHaveLength(1);
       expect(scripts[0]?.src).toBe(app.href);
       expect(importModule).toHaveBeenCalledExactlyOnceWith(app.href);
+
+      // Selected 19 loads the entry named by the <meta>, resolved against the base, before the app.
+      const doc19 = new DOMParser().parseFromString(html, "text/html");
+      const base = doc19.createElement("base");
+      base.href = "https://example.test/prefix/";
+      doc19.head.prepend(base);
+      const app19 = doc19.querySelector<HTMLLinkElement>("#omnigent-app-entry");
+      const meta19 = doc19.querySelector<HTMLMetaElement>('meta[name="omnigent-react19-entry"]');
+      if (!app19 || !meta19) throw new Error("Missing generated loader elements");
+      const react19Url = new URL(meta19.content, base.href).href;
+      const import19 = vi.fn(async (url: string) =>
+        url === react19Url ? { default: Promise.resolve() } : {},
+      );
+      window.__OMNIGENT_REACT_VERSION = 19;
+      await runGeneratedLoader(doc19, import19);
+      expect(import19.mock.calls.map(([url]) => url)).toEqual([react19Url, app19.href]);
+      expect(react19Url).toMatch(/^https:\/\/example\.test\/prefix\/assets\/.*\.js$/);
     } finally {
-      appendSpy.mockRestore();
+      delete window.__OMNIGENT_REACT_VERSION;
     }
   });
 });

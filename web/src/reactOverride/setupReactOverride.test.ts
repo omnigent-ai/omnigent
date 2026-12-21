@@ -1,4 +1,4 @@
-// Test React override setup and recovery outcomes.
+// Setup publishes React before its dependents, so a failure after commit must reload, not fall back in place.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { reloadOnReact18 } from "./reloadOnReact18";
@@ -40,6 +40,7 @@ afterEach(() => {
   delete window.__OMNIGENT_REACT_VERSION;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   sessionStorage.clear();
 });
 
@@ -49,6 +50,20 @@ describe("setupReactOverride", () => {
     const react = vi.fn();
     await setupReactOverride({ ...loaders(), react });
     expect(react).not.toHaveBeenCalled();
+  });
+  it("accepts a production jsx-dev-runtime without jsxDEV", async () => {
+    vi.stubEnv("DEV", false);
+    await setupReactOverride({ ...loaders(), jsxDev: () => ({ Fragment: fragment }) });
+    expect(names.every((name) => globals[name])).toBe(true);
+    expect(reload).not.toHaveBeenCalled();
+  });
+  it("stays on 18 without throwing in production when React loaded first", async () => {
+    vi.stubEnv("DEV", false);
+    globals.__OMNIGENT_REACT_IS_OVERRIDE = {};
+    const react = vi.fn();
+    await expect(setupReactOverride({ ...loaders(), react })).resolves.toBeUndefined();
+    expect(react).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
   });
   it("commits compatible modules in dependency order", async () => {
     await setupReactOverride(loaders());
