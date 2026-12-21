@@ -123,6 +123,21 @@ def test_apply_label_writes_persists_and_updates_cache(
     assert conv.labels == {"integrity": "0"}
 
 
+def test_apply_label_writes_refuses_the_desktop_chrome_binding(
+    engine: PolicyEngine,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Only the session's owner binds its Chrome browser to a desktop, never a policy."""
+    from omnigent.errors import OmnigentError
+    from omnigent.policy_label_guard import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+
+    with pytest.raises(OmnigentError, match="server-internal"):
+        engine.apply_label_writes({CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: "device-1"})
+    conv = conversation_store.get_conversation(engine.conversation_id)
+    assert conv is not None
+    assert CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY not in conv.labels
+
+
 def test_apply_label_writes_empty_dict_is_noop(
     engine: PolicyEngine,
     conversation_store: SqlAlchemyConversationStore,

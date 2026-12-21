@@ -32,10 +32,15 @@ from pathlib import Path
 import pytest
 
 from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+from omnigent.chrome_browser_desktop_binding import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+    FOREIGN_INPUT_LABEL_KEY,
+)
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -2343,14 +2348,14 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
     assert ancestor_ids_from_tree(tree, "a") == [], shape
 
 
+@pytest.mark.parametrize(
+    "key", [TURN_LEVEL_CAP_LABEL, CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, FOREIGN_INPUT_LABEL_KEY]
+)
 @pytest.mark.parametrize("initial", [None, "1"])
-def test_direct_specs_cannot_seed_the_session_cap(
-    conversation_store: SqlAlchemyConversationStore, initial: str | None
+def test_direct_specs_cannot_seed_server_owned_labels(
+    conversation_store: SqlAlchemyConversationStore, initial: str | None, key: str
 ) -> None:
     from omnigent.errors import OmnigentError
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
-
-    key = TURN_LEVEL_CAP_LABEL
 
     session = conversation_store.create_conversation()
     spec = AgentSpec(
