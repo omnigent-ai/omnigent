@@ -1082,6 +1082,31 @@ describe("ForkSessionDialog", () => {
     });
   });
 
+  it.each([
+    { pick: null, permissionMode: "default" },
+    { pick: "Accept edits", permissionMode: "acceptEdits" },
+  ])(
+    "sends an ACP fork's shown mode, starting on Ask (pick $pick)",
+    async ({ pick, permissionMode }) => {
+      forkSessionMock.mockResolvedValue({
+        id: "conv_fork",
+      } as unknown as Awaited<ReturnType<typeof forkSession>>);
+      setAgents(AVAILABLE_AGENTS, "antigravity-acp");
+      renderDialog();
+
+      const row = screen.getByTestId("fork-session-config-acp-permission");
+      expect(row).toHaveTextContent("Ask every time");
+      if (pick !== null) {
+        fireEvent.click(row);
+        fireEvent.click(screen.getByRole("option", { name: new RegExp(pick) }));
+      }
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({ permissionMode });
+    },
+  );
+
   describe("Codex run settings", () => {
     const models = [
       {
