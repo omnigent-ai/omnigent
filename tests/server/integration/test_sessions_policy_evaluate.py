@@ -193,6 +193,19 @@ def _ask_for_bash_and_label(event: dict[str, Any]) -> dict[str, Any]:
 _APPROVED_BASH_LABEL = "test.approved_bash"
 
 
+def _ask_for_edit(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that requires human approval (ASK) for Pi's ``edit`` tool calls.
+
+    :param event: V0 event dict.
+    :returns: ASK for ``edit`` tool calls, ALLOW otherwise.
+    """
+    data = event.get("data")
+    if event.get("type") == "tool_call" and isinstance(data, dict) and data.get("name") == "edit":
+        return {"result": "ASK", "reason": "Approve the edit?"}
+    return {"result": "ALLOW"}
+
+
 # ── Helpers ─────────────────────────────────────────────────
 
 
@@ -868,25 +881,39 @@ async def _drain_elicitation_id(session_id: str, *, timeout_s: float = 5.0) -> s
     :param timeout_s: Max seconds to wait before failing the test.
     :returns: The published ``elicitation_id``.
     """
+    return (await _drain_elicitation(session_id, timeout_s=timeout_s))["elicitation_id"]
+
+
+async def _drain_elicitation(session_id: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
+    """
+    Block on the session SSE stream until a ``response.elicitation_request`` arrives.
+
+    :param session_id: Session to subscribe to.
+    :param timeout_s: Max seconds to wait before failing the test.
+    :returns: The published event, with its ``elicitation_id`` and ``params``.
+    """
     async with asyncio.timeout(timeout_s):
         async for event in session_stream.subscribe(session_id):
             if event.get("type") == "response.elicitation_request":
                 eid = event.get("elicitation_id")
                 assert isinstance(eid, str) and eid, f"missing id: {event!r}"
-                return eid
+                return event
     raise AssertionError("subscribe loop ended without an elicitation event")
 
 
-def _patch_default_policies(monkeypatch: pytest.MonkeyPatch, fn_path: str) -> None:
+def _patch_default_policies(
+    monkeypatch: pytest.MonkeyPatch, fn_path: str, name: str = "admin__ask_bash"
+) -> None:
     """
     Install a single function policy as the runtime default_policies.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param fn_path: Dotted path to the policy callable, e.g.
         ``"<module>._ask_for_bash"``.
+    :param name: The policy's name, e.g. ``"admin__ask_bash"``.
     """
     policy = FunctionPolicySpec(
-        name="admin__ask_bash",
+        name=name,
         on=None,
         function=FunctionRef(path=fn_path),
     )
@@ -991,17 +1018,25 @@ async def test_scheduled_changes_skip_the_review_in_a_session_whose_mode_does_no
     assert response.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
+@pytest.mark.parametrize("admin_ask", [False, True], ids=["guard-only", "with-admin-ask"])
 @pytest.mark.parametrize(("action", "verdict"), [("accept", "ALLOW"), ("decline", "DENY")])
 async def test_a_pi_ask_session_asks_before_a_change_and_confirms_it_asked(
-    client: httpx.AsyncClient, action: str, verdict: str
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    verdict: str,
+    admin_ask: bool,
 ) -> None:
-    """Pi in ask mode parks an edit on a card; the approval says the server asked.
+    """Pi in ask mode parks an edit on one card; the approval says the server asked.
 
     Its extension blocks an ALLOW without ``permission_mode``, as from an older server.
-    A read and an ordinary Pi session's edit run without asking.
+    A read and an ordinary Pi session's edit run without asking. An admin ASK on the
+    same edit, which takes the full build, shares the guard's card.
     """
     from omnigent.runtime import get_conversation_store
 
+    if admin_ask:
+        _patch_default_policies(monkeypatch, f"{__name__}._ask_for_edit", "admin__ask_edit")
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
     ordinary_id = await _create_session(client, agent["id"])
@@ -1020,22 +1055,32 @@ async def test_a_pi_ask_session_asks_before_a_change_and_confirms_it_asked(
             json=_tool_call_request(tool, {"path": "a.txt"}),
         )
 
-    for target, tool in ((session_id, "read"), (ordinary_id, "edit")):
+    checks = [(session_id, "read")] if admin_ask else [(session_id, "read"), (ordinary_id, "edit")]
+    for target, tool in checks:
         # A regression that asks here would park the request; fail fast instead.
         response = await asyncio.wait_for(evaluate(target, tool), timeout=5)
-        assert response.json() == {"result": "POLICY_ACTION_ALLOW"}, (target, tool)
+        assert response.json()["result"] == "POLICY_ACTION_ALLOW", (target, tool)
 
-    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    drain = asyncio.create_task(_drain_elicitation(session_id))
     await asyncio.sleep(0.05)
     parked = asyncio.create_task(evaluate(session_id, "edit"))
     try:
-        elicitation_id = await asyncio.wait_for(drain, timeout=5)
+        elicitation = await asyncio.wait_for(drain, timeout=5)
         assert not parked.done()
+        guard_reason = "__ask_before_pi_changes: Pi wants to run edit('a.txt'). Approve?"
+        if admin_ask:
+            # One card names both policies.
+            assert elicitation["params"]["message"] == (
+                f"admin__ask_edit: Approve the edit?; {guard_reason}"
+            )
+        else:
+            assert elicitation["params"]["policy_name"] == "__ask_before_pi_changes"
         response = await client.post(
-            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            f"/v1/sessions/{session_id}/elicitations/{elicitation['elicitation_id']}/resolve",
             json={"action": action},
         )
         assert response.status_code == 202, response.text
+        # One resolution settles the call: a second card would park it again.
         body = (await asyncio.wait_for(parked, timeout=5)).json()
         assert body["result"] == f"POLICY_ACTION_{verdict}"
         assert (body.get("permission_mode") == "ask") is (verdict == "ALLOW")

@@ -17345,7 +17345,8 @@ async def test_tool_relay_runs_only_advertised_tools(
     Any process running as the session user can read the relay token, so the
     token cannot tell the MCP bridge from other callers. The relay's own
     advertised set bounds what either can run, and rewriting
-    ``tool_relay.json`` does not widen it.
+    ``tool_relay.json`` does not widen it. A relay that can't reach the server's
+    ask-only path refuses a Pi ``ask`` call, as it does an approval it doesn't know.
     """
     from omnigent.harnesses.pi_native import bridge as pi_native_bridge
 
@@ -17379,6 +17380,12 @@ async def test_tool_relay_runs_only_advertised_tools(
             advertised = await client.post(
                 "/tool", json={"name": "list_comments", "arguments": {}}
             )
+            unasked = [
+                await client.post(
+                    "/tool", json={"name": "list_comments", "arguments": {}, "approval": approval}
+                )
+                for approval in ("ask", "never")
+            ]
             refused = await client.post("/tool", json=shell_call)
             relay.update_tools(
                 [{"name": "sys_os_shell", "parameters": {"type": "object"}}], _executor
@@ -17389,6 +17396,10 @@ async def test_tool_relay_runs_only_advertised_tools(
         relay.close()
 
     assert "isError" not in advertised.json()
+    assert [json.loads(response.json()["content"][0]["text"]) for response in unasked] == [
+        {"error": f"this tool relay can't take approval {approval!r}"}
+        for approval in ("ask", "never")
+    ]
     assert refused.json()["isError"] is True
     assert json.loads(refused.json()["content"][0]["text"]) == {
         "error": "unknown tool: 'sys_os_shell'"

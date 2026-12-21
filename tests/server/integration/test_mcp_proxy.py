@@ -13,11 +13,18 @@ so the endpoint is reachable and runner-dependent methods return the
 
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.runtime import get_conversation_store
+from omnigent.server.routes import sessions as sessions_routes
+from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
 from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
@@ -211,3 +218,63 @@ async def test_mcp_nonexistent_session_returns_error(
     assert payload["id"] == 10
     assert payload["error"]["code"] == -32000
     assert "No runner bound" in payload["error"]["message"]
+
+
+# ── Tests: Pi's ask-only path ─────────────────────────────
+
+
+@pytest.mark.parametrize("ask_mode", [True, False], ids=["pi-ask", "ordinary-pi"])
+async def test_the_pi_ask_path_runs_a_bridged_tool_only_after_its_guard_asks(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, ask_mode: bool
+) -> None:
+    """Pi's ask-only path asks once before a terminal command, and runs it on approval.
+
+    It takes only a ``tools/call`` of a tool Pi's ask mode asks before, and refuses
+    one in a session whose engine holds no Pi guard, so no call runs unasked.
+    """
+    session_id = (await create_test_session(client, name="pi-ask"))["id"]
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"] if ask_mode else None,
+    )
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "launched"}})
+
+    path = f"/v1/sessions/{session_id}/mcp/pi-ask"
+    launch = {"name": "sys_terminal_launch", "arguments": {"terminal": "bash", "session": "s1"}}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        monkeypatch.setattr(
+            sessions_routes, "_get_runner_client", AsyncMock(return_value=runner_client)
+        )
+        read = {"name": "sys_terminal_read", "arguments": {}}
+        for body in (_jsonrpc("tools/list"), _jsonrpc("tools/call", params=read)):
+            refused = (await client.post(path, json=body)).json()
+            assert refused["error"]["code"] == -32601, refused
+        first = (await client.post(path, json=_jsonrpc("tools/call", params=launch))).json()
+        if not ask_mode:
+            assert "isn't in Pi's ask mode" in first["error"]["message"], first
+            assert executions == []
+            return
+        result = first["result"]
+        assert result["resultType"] == "input_required", result
+        [(elicitation_id, card)] = result["inputRequests"].items()
+        assert "Agent wants to call sys_terminal_launch" in card["params"]["message"]
+        assert executions == []
+        retry = {
+            **launch,
+            "requestState": result["requestState"],
+            "inputResponses": {elicitation_id: {"action": "accept"}},
+        }
+        try:
+            retried = (await client.post(path, json=_jsonrpc("tools/call", params=retry))).json()
+        finally:
+            _pending_policy_ask_writes.pop(elicitation_id, None)
+    assert retried["result"]["content"] == [{"type": "text", "text": "launched"}], retried
+    assert len(executions) == 1

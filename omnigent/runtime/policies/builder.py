@@ -17,6 +17,7 @@ will start instantiating them as those phases ship.
 
 from __future__ import annotations
 
+import enum
 import logging
 import time
 from collections.abc import Callable, Sequence
@@ -157,8 +158,9 @@ _ASK_BEFORE_PI_CHANGES_SPEC = FunctionPolicySpec(
     ),
 )
 # Where the server runs Omnigent's bridged tools, it asks before the ones Pi's hook skips.
+ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY = "__ask_before_pi_bridged_changes"
 _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC = FunctionPolicySpec(
-    name="__ask_before_pi_bridged_changes",
+    name=ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY,
     # Its callable allows every event but a tool call.
     on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
@@ -564,7 +566,18 @@ def _load_user_period_cost(
     return conversation_store.list_daily_cost_states(owner, start_date)
 
 
-def any_policies_apply(
+class PolicyBuild(enum.Enum):
+    """Which engine an evaluation needs, from :func:`policy_build_needed`."""
+
+    #: No policy or guard would fire; the evaluation allows without an engine.
+    NONE = "none"
+    #: Only a Pi ``ask`` guard fires; :func:`build_guard_policy_engine` suffices.
+    GUARDS = "guards"
+    #: A session, agent or admin policy, or a guarded mutation, needs the full build.
+    FULL = "full"
+
+
+def policy_build_needed(
     *,
     spec: AgentSpec,
     conversation_id: str,
@@ -574,16 +587,14 @@ def any_policies_apply(
     tool_name: str | None = None,
     conversation: Conversation | None = None,
     native_tool_hook: bool = False,
-) -> bool:
-    """Return ``True`` when this evaluation may need to run policies.
+) -> PolicyBuild:
+    """Return which engine this evaluation needs, without building one.
 
-    Cheaper than building a full :class:`PolicyEngine`: checks whether
-    policies may apply. Used as a fast-path guard in
-    ``POST /policies/evaluate`` to skip the engine build (and the associated
-    conversation-store reads for labels/state/usage) when nothing would fire.
-
-    Reads from the same caches as :func:`build_policy_engine`, so the check
-    is O(1) for warm cache hits.
+    Used as a fast-path guard in ``POST /policies/evaluate`` to skip the engine
+    build (and its conversation-store reads for labels, state, usage and the spawn
+    tree) when nothing would fire, and to skip the spawn-tree read when only a Pi
+    ``ask`` guard would. Reads from the same caches as :func:`build_policy_engine`,
+    so the check is O(1) for warm cache hits.
 
     :param spec: The agent's parsed spec.
     :param conversation_id: Conversation id, e.g. ``"conv_abc123"``.
@@ -600,8 +611,9 @@ def any_policies_apply(
         pass a row read in the current request.
     :param native_tool_hook: Whether the event is the native CLI's own tool call, as
         on ``POST /policies/evaluate``; a Pi session in ``ask`` mode asks for those.
-    :returns: ``False`` when the engine would have an empty policy list and
-        ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
+    :returns: :attr:`PolicyBuild.NONE` when the engine would have no policy that
+        fires, :attr:`PolicyBuild.GUARDS` when only the Pi ``ask`` guard would, else
+        :attr:`PolicyBuild.FULL`.
     """
     # The engine appends the approval guards (_required_approval_specs), so their
     # TOOL_CALL events must always reach it: never fast-path sys_add_policy
@@ -609,27 +621,20 @@ def any_policies_apply(
     if phase == Phase.TOOL_CALL and (
         tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
     ):
-        return True
-    if (
-        native_tool_hook
-        and phase == Phase.TOOL_CALL
-        and tool_name not in PI_NATIVE_NO_ASK_TOOLS
-        and asks_before_pi_changes(spec, conversation)
-    ):
-        return True
+        return PolicyBuild.FULL
     if spec.guardrails and spec.guardrails.policies:
-        return True
+        return PolicyBuild.FULL
     child_spec = _resolve_sub_agent_spec(spec, conversation)
     if child_spec is not None and child_spec.guardrails and child_spec.guardrails.policies:
-        return True
+        return PolicyBuild.FULL
     if default_policies:
-        return True
+        return PolicyBuild.FULL
     if _load_default_policy_specs(policy_store):
-        return True
+        return PolicyBuild.FULL
     # Session policies are LRU-cached per (workspace_id, conversation_id) —
     # this is a cache hit on any call after the first for this session.
     if _load_session_policy_specs(conversation_id, policy_store):
-        return True
+        return PolicyBuild.FULL
     # Sub-agents inherit the root session's policies. The row was read in this
     # request and its root never changes, so it names the tree the engine loads.
     if (
@@ -637,8 +642,121 @@ def any_policies_apply(
         and conversation.root_conversation_id != conversation_id
         and _load_session_policy_specs(conversation.root_conversation_id, policy_store)
     ):
-        return True
-    return False
+        return PolicyBuild.FULL
+    if (
+        native_tool_hook
+        and phase == Phase.TOOL_CALL
+        and tool_name not in PI_NATIVE_NO_ASK_TOOLS
+        and asks_before_pi_changes(spec, conversation)
+    ):
+        return PolicyBuild.GUARDS
+    return PolicyBuild.NONE
+
+
+def any_policies_apply(
+    *,
+    spec: AgentSpec,
+    conversation_id: str,
+    default_policies: list[PolicySpec] | None,
+    policy_store: PolicyStore | None,
+    phase: Phase | None = None,
+    tool_name: str | None = None,
+    conversation: Conversation | None = None,
+    native_tool_hook: bool = False,
+) -> bool:
+    """Return ``True`` when this evaluation may need to run policies.
+
+    Takes the same arguments as :func:`policy_build_needed`.
+
+    :returns: ``False`` when the engine would have an empty policy list and
+        ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
+    """
+    return (
+        policy_build_needed(
+            spec=spec,
+            conversation_id=conversation_id,
+            default_policies=default_policies,
+            policy_store=policy_store,
+            phase=phase,
+            tool_name=tool_name,
+            conversation=conversation,
+            native_tool_hook=native_tool_hook,
+        )
+        is not PolicyBuild.NONE
+    )
+
+
+def build_guard_policy_engine(
+    *,
+    spec: AgentSpec,
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    expected_agent_id: str | None = None,
+    native_tool_hook: bool = False,
+) -> PolicyEngine:
+    """
+    Build an engine holding only the approval guards, for :attr:`PolicyBuild.GUARDS`.
+
+    No session, agent or admin policy applies, so the engine needs no spawn tree,
+    usage or pricing: one fresh read of the conversation row decides the guards.
+
+    :param spec: The parsed agent spec, the root bundle's for a sub-agent.
+    :param conversation_id: The conversation being evaluated, e.g. ``"conv_abc123"``.
+    :param conversation_store: The store the row is read from and the engine writes to.
+    :param expected_agent_id: The ``agent_id`` the caller resolved *spec* from; a
+        fresh row bound to another agent fails closed, as in :func:`build_policy_engine`.
+    :param native_tool_hook: Whether the engine evaluates the native CLI's own tool calls.
+    :returns: A :class:`PolicyEngine` with the guards :func:`_required_approval_specs` picks.
+    :raises OmnigentError: ``CONFLICT`` when the row is gone or bound to another agent.
+    """
+    conv = conversation_store.get_conversation(conversation_id)
+    if conv is None:
+        raise OmnigentError(
+            f"Conversation {conversation_id!r} disappeared while building its "
+            f"policy engine; refusing to authorize from a stale snapshot.",
+            code=ErrorCode.CONFLICT,
+        )
+    if expected_agent_id is not None and conv.agent_id != expected_agent_id:
+        raise OmnigentError(
+            f"Session {conversation_id!r} no longer resolves to agent "
+            f"{expected_agent_id!r} (now {conv.agent_id!r}); the spec this "
+            f"engine would enforce is stale. Re-resolve and retry.",
+            code=ErrorCode.CONFLICT,
+        )
+    child_spec = _resolve_sub_agent_spec(spec, conv)
+    required_specs = _required_approval_specs(
+        conv, _session_harness(conv, child_spec or spec), native_tool_hook=native_tool_hook
+    )
+    return PolicyEngine(
+        policies=[
+            _instantiate_policy(s, agent_llm=spec.llm, connection_override=None)
+            for s in required_specs
+        ],
+        label_defs={},
+        ask_timeout=_engine_ask_timeout(spec, child_spec),
+        conversation_id=conversation_id,
+        conversation_title=conv.title,
+        initial_labels=dict(conv.labels),
+        initial_session_state=dict(conv.session_state),
+        conversation_store=conversation_store,
+        root_conversation_id=conv.root_conversation_id,
+    )
+
+
+def _engine_ask_timeout(spec: AgentSpec, child_spec: AgentSpec | None) -> int:
+    """
+    The seconds an engine's ASKs wait for a person.
+
+    A sub-agent's ASKs resolve under its own declared timeout; fall back to the
+    root's, then the default.
+
+    :param spec: The spec the caller resolved, the root bundle's for a sub-agent.
+    :param child_spec: The sub-agent's own spec, or ``None``.
+    :returns: The ASK timeout in seconds.
+    """
+    if child_spec is not None and child_spec.guardrails is not None:
+        return child_spec.guardrails.ask_timeout
+    return spec.guardrails.ask_timeout if spec.guardrails else DEFAULT_ASK_TIMEOUT
 
 
 def _resolve_sub_agent_spec(
@@ -1091,13 +1209,7 @@ def build_policy_engine(
             for s in all_policy_specs
         ],
         label_defs=label_defs,
-        # A sub-agent's ASKs resolve under its own declared timeout; fall
-        # back to the root's, then the default.
-        ask_timeout=(
-            child_guardrails.ask_timeout
-            if child_guardrails is not None
-            else (guardrails.ask_timeout if guardrails else DEFAULT_ASK_TIMEOUT)
-        ),
+        ask_timeout=_engine_ask_timeout(spec, child_spec),
         conversation_id=conversation_id,
         conversation_title=conv.title if conv is not None else None,
         initial_labels=initial_labels,

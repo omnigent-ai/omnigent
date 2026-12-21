@@ -558,8 +558,9 @@ def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
     args = data.get("arguments") if isinstance(data, dict) else None
     args = args if isinstance(args, dict) else {}
     if tool == _PI_SESSION_CREATE_TOOL:
-        agent = args.get("agent_id") or args.get("config_path") or ""
-        return {"result": "ASK", "reason": f"Pi wants to start a session of {agent!r}. Approve?"}
+        agent = args.get("agent_id") or args.get("config_path")
+        named = repr(agent) if agent else "the default agent"
+        return {"result": "ASK", "reason": f"Pi wants to start a session of {named}. Approve?"}
     project_id = args.get("project_id", "")
     return {
         "result": "ASK",

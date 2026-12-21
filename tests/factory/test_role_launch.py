@@ -20,6 +20,7 @@ from omnigent.stores.conversation_store import (
 )
 
 ROLE = {PROJECT_IDENTITY_LABEL_KEY: "reviewer"}
+_ROLE_MODES = {"claude-native": "default", "pi-native": "ask"}
 
 
 @pytest.mark.parametrize("mode", [None, "default", "normal"])
@@ -42,9 +43,12 @@ def test_explicit_codex_role_modes_survive_relaunch(mode: str) -> None:
     assert role_relaunch_args("codex-native", ROLE, expected) == expected
 
 
-@pytest.mark.parametrize("harness", [agent.harness for agent in NATIVE_CODING_AGENTS])
+# Pi's default is covered with the others that keep approval review.
+@pytest.mark.parametrize(
+    "harness", [agent.harness for agent in NATIVE_CODING_AGENTS if agent.harness != "pi-native"]
+)
 def test_native_default_is_explicit_or_refused(harness: str) -> None:
-    if harness in {"claude-native", "codex-native", "pi-native"}:
+    if harness in {"claude-native", "codex-native"}:
         args = role_permission_args(harness, None)
         assert args
         assert role_relaunch_args(harness, ROLE, args) == args
@@ -63,27 +67,12 @@ def test_native_default_is_explicit_or_refused(harness: str) -> None:
         ("codex-native", "read-only"),
         ("cursor-native", "ask"),
         ("devin-native", "smart"),
-        ("pi-native", "ask"),
     ],
 )
 def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:
     args = role_permission_args(harness, mode)
     assert args == PERMISSION_LAUNCH_ARGS[harness][mode]
     assert role_relaunch_args(harness, ROLE, args) == args
-
-
-def test_pi_role_args_are_refused_by_a_runner_without_the_pi_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A runner from before Pi's ask mode re-validates the stored args and doesn't know them.
-    from omnigent.factory import role_launch
-
-    args = role_permission_args("pi-native", None)
-    assert args == ["--omnigent-approval=ask"]
-    monkeypatch.delitem(PERMISSION_LAUNCH_ARGS, "pi-native")
-    monkeypatch.delitem(role_launch._DEFAULT_MODES, "pi-native")
-    with pytest.raises(OmnigentError, match="launch args"):
-        role_relaunch_args("pi-native", ROLE, args)
 
 
 @pytest.mark.parametrize(
@@ -93,8 +82,10 @@ def test_pi_role_args_are_refused_by_a_runner_without_the_pi_mode(
 def test_user_flags_are_refused_at_start_and_relaunch(flag: str, role: dict[str, str]) -> None:
     with pytest.raises(OmnigentError, match="launch args"):
         require_role_launch_flags([flag])
-    with pytest.raises(OmnigentError, match="launch args"):
-        role_relaunch_args("claude-native", role, ["--permission-mode", "default", flag])
+    for harness in ("claude-native", "pi-native"):
+        safe_args = PERMISSION_LAUNCH_ARGS[harness][_ROLE_MODES[harness]]
+        with pytest.raises(OmnigentError, match="launch args"):
+            role_relaunch_args(harness, role, [*safe_args, flag])
     assert role_relaunch_args("claude-native", {}, [flag]) == [flag]
 
 

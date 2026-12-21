@@ -62,6 +62,15 @@ const _FAIL_CLOSED_REASON =
 // PI_NATIVE_NO_ASK_TOOLS in omnigent/policies/builtins/safety.py.
 const _APPROVAL_FLAG = "omnigent-approval";
 const PI_NO_ASK_TOOLS = new Set(["read", "grep", "find", "ls", "manage_todo_list"]);
+// Bridged tools the server asks before in ask mode. They go through the runner relay
+// to the server's ask-only path, which an older server lacks, so they never run
+// unasked. Keep aligned with PI_NATIVE_ASK_BRIDGED_TOOLS in safety.py.
+const PI_ASK_BRIDGED_TOOLS = new Set([
+  "_omnigent_factory__project_ticket_file",
+  "sys_terminal_launch",
+  "sys_terminal_send",
+  "sys_session_create",
+]);
 const _UNCONFIRMED_ASK_REASON =
   "blocked: the Omnigent server didn't confirm it asked before this tool, " +
   "which this session's ask mode needs; update the Omnigent server";
@@ -633,9 +642,10 @@ function relayToolError(text) {
  * route Claude's and Codex's Omnigent MCP calls take. The runner sends it to the
  * service's own MCP path, where the server checks TOOL_CALL / TOOL_RESULT policy;
  * an ASK shows one approval card and waits on the runner. The relay answers at
- * once and writes heartbeat newlines until the one result line.
+ * once and writes heartbeat newlines until the one result line. With ``askOnly``
+ * the runner sends it to the server's ask-only path instead.
  */
-async function callRelayTool(toolName, args, signal) {
+async function callRelayTool(toolName, args, signal, { askOnly = false } = {}) {
   const relay = relayCredentials();
   if (!relay || typeof fetch !== "function") {
     return relayToolError("Omnigent tool relay is not available, so this tool can't run");
@@ -645,7 +655,11 @@ async function callRelayTool(toolName, args, signal) {
     const resp = await fetch(`${relay.url}/tool`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${relay.token}` },
-      body: JSON.stringify({ name: toolName, arguments: args || {} }),
+      body: JSON.stringify({
+        name: toolName,
+        arguments: args || {},
+        ...(askOnly ? { approval: "ask" } : {}),
+      }),
       ...(signal ? { signal } : {}),
     });
     if (!resp.ok) return relayToolError(`Omnigent tool relay call failed: HTTP ${resp.status}`);
@@ -1917,6 +1931,9 @@ module.exports = function (pi) {
           promptSnippet: description ? description.slice(0, 120) : name,
           parameters,
           async execute(_toolCallId, params, signal) {
+            if (launchedInAskMode(pi) && PI_ASK_BRIDGED_TOOLS.has(name)) {
+              return callRelayTool(name, params || {}, signal, { askOnly: true });
+            }
             return callOmnigentTool(config, name, params || {}, signal);
           },
         });

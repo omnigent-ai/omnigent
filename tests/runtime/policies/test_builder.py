@@ -41,9 +41,11 @@ from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.policies.types import EvaluationContext
 from omnigent.runtime.policies.builder import (
-    any_policies_apply,
+    PolicyBuild,
+    build_guard_policy_engine,
     build_policy_engine,
     load_verified_session_tree,
+    policy_build_needed,
 )
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import parse
@@ -278,8 +280,8 @@ def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
     assert ("__ask_before_pi_changes" in names) is asks
     assert ("__ask_before_pi_bridged_changes" in names) is (pi_asks and not native_tool_hook)
 
-    def applies(tool: str) -> bool:
-        return any_policies_apply(
+    def build_needed(tool: str) -> PolicyBuild:
+        return policy_build_needed(
             spec=spec,
             conversation_id=conv.id,
             default_policies=None,
@@ -290,9 +292,18 @@ def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
             native_tool_hook=native_tool_hook,
         )
 
-    # The fast path skips the engine only where the guard wouldn't ask.
-    assert applies("edit") is asks
-    assert applies("read") is False
+    # The fast path skips the engine where the guard wouldn't ask, and the
+    # full build where only the guard would.
+    assert build_needed("edit") is (PolicyBuild.GUARDS if asks else PolicyBuild.NONE)
+    assert build_needed("read") is PolicyBuild.NONE
+    if asks:
+        guard_engine = build_guard_policy_engine(
+            spec=spec,
+            conversation_id=conv.id,
+            conversation_store=conversation_store,
+            native_tool_hook=True,
+        )
+        assert [p.spec.name for p in guard_engine.policies] == names
 
 
 async def test_an_agent_ask_and_the_board_filing_guard_share_one_card(
@@ -1625,6 +1636,65 @@ def test_build_issues_one_read_and_one_tree_scan(
     # store split across two databases reads the usage separately, five). The
     # preload removes the conversation read's triplet.
     assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
+
+
+@pytest.mark.parametrize("agent_policy", [False, True], ids=["guards-only", "agent-policy"])
+def test_a_pi_ask_hook_call_reads_the_spawn_tree_only_with_a_policy(
+    tmp_path: Path, conversation_store: SqlAlchemyConversationStore, agent_policy: bool
+) -> None:
+    """A Pi ``ask`` hook call with no other policy builds from one row read, no tree scan."""
+    guardrails = """
+guardrails:
+  policies:
+    allow_all:
+      type: function
+      "on": [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: '{"result": "ALLOW"}'
+"""
+    body = "spec_version: 1\nname: pi-ask\n" + (guardrails if agent_policy else "")
+    spec = parse(_write_spec(tmp_path, body))
+    conv = conversation_store.create_conversation(
+        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+    )
+    build_needed = policy_build_needed(
+        spec=spec,
+        conversation_id=conv.id,
+        default_policies=None,
+        policy_store=None,
+        phase=Phase.TOOL_CALL,
+        tool_name="edit",
+        conversation=conv,
+        native_tool_hook=True,
+    )
+    assert build_needed is (PolicyBuild.FULL if agent_policy else PolicyBuild.GUARDS)
+
+    with _count_sql(conversation_store) as statements:
+        if build_needed is PolicyBuild.GUARDS:
+            engine = build_guard_policy_engine(
+                spec=spec,
+                conversation_id=conv.id,
+                conversation_store=conversation_store,
+                native_tool_hook=True,
+            )
+        else:
+            engine = build_policy_engine(
+                spec=spec,
+                conversation_id=conv.id,
+                conversation_store=conversation_store,
+                conversation=conv,
+                native_tool_hook=True,
+            )
+
+    assert "__ask_before_pi_changes" in [p.spec.name for p in engine.policies]
+    executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
+    tree_scans = [q for q in executed if "root_conversation_id = " in q]
+    assert len(tree_scans) == (1 if agent_policy else 0), executed
+    # Guards only: one primary-key read of the row, its metadata and its labels.
+    # With a policy: the preloaded build's tree scan and bulk triplet.
+    assert len(executed) == (4 if agent_policy else 3), [q[:80] for q in executed]
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(

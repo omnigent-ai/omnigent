@@ -48,8 +48,10 @@ from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import (
     ASK_BEFORE_PI_CHANGES_POLICY,
-    any_policies_apply,
+    PolicyBuild,
+    build_guard_policy_engine,
     build_policy_engine,
+    policy_build_needed,
     policy_specs_cache_age,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
@@ -1417,8 +1419,8 @@ def register_hooks_routes(
         # expires. The caches expire every 30 s and start empty after a restart,
         # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
-        if not await asyncio.to_thread(
-            any_policies_apply,
+        build_needed = await asyncio.to_thread(
+            policy_build_needed,
             spec=loaded.spec,
             conversation_id=session_id,
             default_policies=_caps.default_policies,
@@ -1430,7 +1432,8 @@ def register_hooks_routes(
             # fast-path skip a bundle whose only policies are child-declared.
             conversation=conv,
             native_tool_hook=True,
-        ):
+        )
+        if build_needed is PolicyBuild.NONE:
             return Response(
                 content=json.dumps(
                     _no_policy_allow_body(
@@ -1441,9 +1444,10 @@ def register_hooks_routes(
             )
 
         # A deployment's connection factory may fetch credentials over the network.
+        # The guards call no LLM, so only the full build needs it.
         _host_conn = (
             await asyncio.to_thread(_caps.policy_llm_connection_factory)
-            if _caps.policy_llm_connection_factory
+            if _caps.policy_llm_connection_factory and build_needed is PolicyBuild.FULL
             else None
         )
 
@@ -1463,6 +1467,15 @@ def register_hooks_routes(
             :returns: A :class:`PolicyEngine` seeded with the latest
                 persisted state for ``session_id``.
             """
+            if build_needed is PolicyBuild.GUARDS:
+                # Only the Pi ``ask`` guard applies: one fresh row read, no spawn tree.
+                return build_guard_policy_engine(
+                    spec=loaded.spec,
+                    conversation_id=session_id,
+                    conversation_store=conversation_store,
+                    expected_agent_id=agent.id,
+                    native_tool_hook=True,
+                )
             return build_policy_engine(
                 spec=loaded.spec,
                 conversation_id=session_id,

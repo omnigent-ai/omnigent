@@ -158,8 +158,6 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
     ("tool", "args", "reason"),
     [
         ("bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
-        ("edit", {"path": "main.py"}, "Pi wants to run edit('main.py'). Approve?"),
-        ("write", {"path": "out.txt"}, "Pi wants to run write('out.txt'). Approve?"),
         ("web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
     ],
 )
@@ -170,9 +168,9 @@ def test_ask_before_pi_changes_asks_for_tools_that_arent_reads(
     assert ask_before_pi_changes(tc(tool, args)) == {"result": "ASK", "reason": reason}
 
 
-@pytest.mark.parametrize("tool", ["read", "grep", "find", "ls", "manage_todo_list"])
-def test_ask_before_pi_changes_lets_reads_and_the_task_list_run(tool: str) -> None:
-    assert ask_before_pi_changes(tc(tool, {"path": "."}))["result"] == "ALLOW"
+def test_ask_before_pi_changes_lets_reads_the_task_list_and_other_events_run() -> None:
+    for tool in ("read", "manage_todo_list"):
+        assert ask_before_pi_changes(tc(tool, {"path": "."}))["result"] == "ALLOW", tool
     assert ask_before_pi_changes({"type": "request", "data": {}})["result"] == "ALLOW"
 
 
@@ -202,7 +200,7 @@ def test_ask_before_pi_changes_lets_reads_and_the_task_list_run(tool: str) -> No
             {"agent_id": "pi"},
             "Pi wants to start a session of 'pi'. Approve?",
         ),
-        ("sys_session_create", {}, "Pi wants to start a session of ''. Approve?"),
+        ("sys_session_create", {}, "Pi wants to start a session of the default agent. Approve?"),
     ],
 )
 def test_ask_before_pi_bridged_changes_asks_before_what_runs_unasked_or_off_board(

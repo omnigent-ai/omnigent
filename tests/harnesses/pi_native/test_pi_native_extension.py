@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.policies.builtins.safety import PI_NATIVE_NO_ASK_TOOLS
+from omnigent.policies.builtins.safety import (
+    PI_NATIVE_ASK_BRIDGED_TOOLS,
+    PI_NATIVE_NO_ASK_TOOLS,
+)
 
 
 def test_pi_native_extension_js_unit_suite() -> None:
@@ -1977,7 +1980,9 @@ def test_registers_omnigent_tools_and_execute_round_trips(tmp_path: Path) -> Non
     tool's ``execute`` POSTs a JSON-RPC ``tools/call`` to the Omnigent server's
     ``/v1/sessions/{id}/mcp`` proxy and returns the tool output to Pi. A Factory
     tool goes to the runner relay's ``/tool`` route instead, and fails closed
-    without calling ``/mcp`` when the relay is missing.
+    without calling ``/mcp`` when the relay is missing. In ask mode, each tool the
+    server asks before goes to the relay's ask-only path, and the relay's error, as
+    from an older server, comes back to Pi as an error.
     """
     node = shutil.which("node")
     if node is None:
@@ -2000,6 +2005,13 @@ const extensionPath = process.argv[1];
 const tmpDir = process.argv[2];
 const inboxDir = path.join(tmpDir, "inbox");
 const configPath = path.join(tmpDir, "config.json");
+
+const askTools = [
+  "_omnigent_factory__project_ticket_file",
+  "sys_terminal_launch",
+  "sys_terminal_send",
+  "sys_session_create",
+];
 
 fs.mkdirSync(inboxDir, { recursive: true });
 fs.writeFileSync(
@@ -2031,6 +2043,7 @@ fs.writeFileSync(
         description: "Run a shell command",
         parameters: { type: "object", properties: {} },
       },
+      ...askTools.map((name) => ({ name, parameters: { type: "object", properties: {} } })),
     ],
   }),
 );
@@ -2040,11 +2053,11 @@ process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
 // Capture every fetch so we can assert the execute() round-trip hits /mcp with
 // a JSON-RPC tools/call and the right auth headers.
 const fetchCalls = [];
+let toolResult = { content: [{ type: "text", text: '{"tickets": []}' }] };
 global.fetch = async (url, request) => {
   fetchCalls.push({ url, request });
   if (url.endsWith("/tool")) {
     // The relay sends heartbeat newlines, then one MCP tool-result line.
-    const toolResult = { content: [{ type: "text", text: '{"tickets": []}' }] };
     return {
       ok: true,
       status: 200,
@@ -2067,8 +2080,13 @@ global.fetch = async (url, request) => {
 global.setInterval = () => ({ fakeInterval: true });
 
 const registered = {};
+const flagValues = {};
 const pi = {
   registerCommand() {},
+  registerFlag() {},
+  getFlag(name) {
+    return flagValues[name];
+  },
   on() {},
   registerTool(spec) {
     registered[spec.name] = spec;
@@ -2132,6 +2150,33 @@ require(extensionPath)(pi);
     content: [{ type: "text", text: '{"tickets": []}' }],
     isError: false,
   });
+
+  // Outside ask mode a terminal command goes to /mcp as before.
+  fetchCalls.length = 0;
+  await registered.sys_terminal_launch.execute("call-4", { terminal: "bash" });
+  assert.equal(fetchCalls[0].url, "http://omnigent.test/v1/sessions/conv_abc/mcp");
+
+  // In ask mode, a tool the server asks before goes to the relay's ask-only path,
+  // and the relay's error, as from an older server, blocks it.
+  flagValues["omnigent-approval"] = "ask";
+  toolResult = { content: [{ type: "text", text: "wasn't run" }], isError: true };
+  for (const name of askTools) {
+    fetchCalls.length = 0;
+    const blocked = await registered[name].execute("call-ask", { terminal: "bash" });
+    assert.equal(fetchCalls.length, 1, JSON.stringify(fetchCalls));
+    assert.equal(fetchCalls[0].url, "http://127.0.0.1:4321/tool");
+    assert.deepEqual(JSON.parse(fetchCalls[0].request.body), {
+      name,
+      arguments: { terminal: "bash" },
+      approval: "ask",
+    });
+    assert.deepEqual(blocked, { content: [{ type: "text", text: "wasn't run" }], isError: true });
+  }
+  // Other bridged tools keep their route in ask mode.
+  fetchCalls.length = 0;
+  await registered.sys_os_read.execute("call-5", { path: "/etc/hosts" });
+  assert.equal(fetchCalls[0].url, "http://omnigent.test/v1/sessions/conv_abc/mcp");
+  delete flagValues["omnigent-approval"];
 
   // Without the relay, a Factory tool fails closed and never reaches /mcp.
   const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
@@ -3805,13 +3850,20 @@ def test_ask_mode_needs_the_server_to_confirm_it_asked(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_ask_mode_runs_the_same_tools_without_an_ask_as_the_server() -> None:
-    """The extension's no-ask tools match the server guard's, so neither side blocks them."""
+@pytest.mark.parametrize(
+    ("js_name", "server_tools"),
+    [
+        ("PI_NO_ASK_TOOLS", PI_NATIVE_NO_ASK_TOOLS),
+        ("PI_ASK_BRIDGED_TOOLS", PI_NATIVE_ASK_BRIDGED_TOOLS),
+    ],
+)
+def test_ask_mode_tool_sets_match_the_server(js_name: str, server_tools: frozenset[str]) -> None:
+    """The extension's ask-mode tool sets match the server guards', so both treat a tool alike."""
     match = re.search(
-        r"const PI_NO_ASK_TOOLS = new Set\(\[([^\]]*)\]\);", _extension_path().read_text()
+        rf"const {js_name} = new Set\(\[([^\]]*)\]\);", _extension_path().read_text()
     )
     assert match is not None
-    assert set(re.findall(r'"([^"]+)"', match.group(1))) == PI_NATIVE_NO_ASK_TOOLS
+    assert set(re.findall(r'"([^"]+)"', match.group(1))) == server_tools
 
 
 def test_policy_park_abort_reattaches_same_id(tmp_path: Path) -> None:
