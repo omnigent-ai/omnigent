@@ -332,14 +332,23 @@ async def test_info_reports_smart_routing_off_without_a_router(
     assert resp.json()["smart_routing_enabled"] is False
 
 
-async def test_info_advertises_nexus_auto_without_an_external_router(
+async def test_info_advertises_a_nexus_auto_local_router(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Provider-managed auto routing is a third server routing source."""
+    """A deployment whose local router is Nexus Auto names that source."""
+    from omnigent.server.routing_backend import RoutingBackends
+    from omnigent.server.smart_routing import NexusAutoRoutingClient
+
+    nexus = NexusAutoRoutingClient()
     monkeypatch.setattr(
-        "omnigent.server.nexus_routing.nexus_auto_harnesses",
-        lambda installed: ("codex-native", "pi-native"),
+        "omnigent.runtime._globals._caps",
+        SimpleNamespace(
+            routing_backends=RoutingBackends(local=nexus),
+            routing_client=nexus,
+            policy_llm_connection_factory=None,
+        ),
+        raising=False,
     )
 
     resp = await client.get("/v1/info")
@@ -349,6 +358,27 @@ async def test_info_advertises_nexus_auto_without_an_external_router(
         "external": False,
         "oss": False,
         "nexus_auto": True,
+    }
+
+
+async def test_info_does_not_advertise_nexus_auto_from_server_config(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nexus Auto is qualified on the execution host, never from server-side config."""
+    monkeypatch.setattr(
+        "omnigent.server.nexus_routing.nexus_auto_harnesses",
+        lambda installed: ("codex-native", "pi-native"),
+    )
+    monkeypatch.setattr("omnigent.runtime._globals._caps", None, raising=False)
+
+    resp = await client.get("/v1/info")
+    data = resp.json()
+    assert data["smart_routing_enabled"] is False
+    assert data["smart_routing_sources"] == {
+        "external": False,
+        "oss": False,
+        "nexus_auto": False,
     }
 
 
