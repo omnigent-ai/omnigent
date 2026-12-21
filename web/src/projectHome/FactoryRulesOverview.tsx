@@ -148,11 +148,8 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
-  const work =
-    settings.work_rules?.format === 1 || settings.work_rules?.format === 2
-      ? settings.work_rules
-      : undefined;
-  const approvals = work?.approvals ?? settings.approval_defaults;
+  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
       pathname,
@@ -236,8 +233,7 @@ export function FactoryRulesOverview({
       <div hidden={selected !== "kinds"} className="space-y-4">
         <Section title="Ticket kinds">
           <p className="text-muted-foreground">
-            Configured values only. This view does not calculate filing permissions, landing
-            decisions or the effective sign-off policy for a ticket.
+            Classify tickets and give agents optional instructions. Tickets can have no kind.
           </p>
           {!work ? (
             <p>
@@ -249,36 +245,36 @@ export function FactoryRulesOverview({
             </p>
           ) : (
             <FactoryWorkRulesEditor
-              key={projectId + String(owner)}
+              key={projectId + String(manage)}
               projectId={projectId}
               rules={work}
-              owner={owner && !settings.work_rules_error}
-              customIds={settings.custom_kind_ids}
+              canEdit={(owner || manage) && !!settings.work_rules_fingerprint}
               limitReached={settings.kind_limit_reached}
-              unified={approvals !== undefined}
-              active={active && selected === "kinds"}
+              slots={settings.kind_slots_available}
+              fingerprint={settings.work_rules_fingerprint}
             />
           )}
         </Section>
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Approvals</h3>
-        {work && approvals ? (
-          <Section title="Approval rules">
+        <Section title="Approvals">
+          {work && approvals ? (
             <FactoryApprovalRules
-              key={projectId}
+              key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
-              defaults={settings.approval_defaults ?? []}
+              template={settings.software_template}
+              limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
             />
-          </Section>
-        ) : (
-          <p className="text-muted-foreground">
-            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
-          </p>
-        )}
+          ) : (
+            <p className="text-muted-foreground">
+              Effective sign-off policy: Not available yet. Check the ticket for current
+              requirements.
+            </p>
+          )}
+        </Section>
       </div>
       <div hidden={selected !== "people"} className="space-y-4">
         <Section

@@ -119,6 +119,8 @@ interface TargetState {
   prefetch?: Need;
   refresh: boolean;
   refreshWaiters: (() => void)[];
+  /** When this tab started tracking the key, on the browser's clock. */
+  trackedAt: number;
   askedAt?: number;
   /** When this tab last asked the host to read CI, on the browser's clock. */
   ciAskedAt?: number;
@@ -196,6 +198,20 @@ function rateLimitBudgets(
       budgets.push({ resource, limit, remaining, resetAt: reset * 1000 });
   }
   return budgets;
+}
+
+/**
+ * When anything in `entry` was last read or confirmed, on the host's clock; 0 for never. A
+ * mutation's answer isn't a read of the whole entry, so it doesn't count.
+ */
+function newestReadStamp(entry: CatalogEntry): number {
+  return Math.max(
+    0,
+    ...Object.values(entry.setAt)
+      .filter((stamp) => stamp.source === "read")
+      .map((stamp) => stamp.readAt),
+    ...Object.values(entry.confirmedAt),
+  );
 }
 
 function targetKey(target: Target): string {
@@ -417,6 +433,7 @@ export class PullRequestMetadataScheduler {
         needs: new Map(),
         refresh: false,
         refreshWaiters: [],
+        trackedAt: this.now(),
         inFlight: false,
       };
       this.targets.set(key, state);
@@ -633,12 +650,12 @@ export class PullRequestMetadataScheduler {
     if (need.visibility !== "visible") return null;
     const reviewsAt = this.reviewsDueAt(state, entry, need, now);
     const interval = confirmationInterval(entry, this.activity.current());
-    const at =
-      interval === null
-        ? null
-        : state.askedAt === undefined
-          ? now
-          : roundDue(state.askedAt + interval);
+    // An entry this tab hasn't asked about, as one loaded from IndexedDB, waits its interval
+    // from its newest read: a warm load paints with no host call. That read is on the host's
+    // clock, so it's capped at when this tab started tracking the key: a host clock ahead of
+    // this browser's never delays it past one interval.
+    const last = state.askedAt ?? Math.min(newestReadStamp(entry), state.trackedAt);
+    const at = interval === null ? null : last === 0 ? now : roundDue(last + interval);
     if (reviewsAt !== null && (at === null || reviewsAt <= at))
       return { at: reviewsAt, mode: "cold_fill", priority: 2 };
     return at === null ? null : { at, mode, priority: 2 };
@@ -1013,6 +1030,11 @@ export class PullRequestMetadataScheduler {
       hostId: stamp.hostId,
       maxReadAt: Math.max(stamp.readAt, previous?.hostId === stamp.hostId ? previous.maxReadAt : 0),
     };
+  }
+
+  /** A marked answer came back unstamped: its host rolled back, so the session reads as before. */
+  hostRolledBack(sessionId: string): void {
+    this.disableHost(sessionId);
   }
 
   private disableHost(sessionId: string): void {

@@ -2816,6 +2816,7 @@ def _build_pi_native_args(
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
+    skill_dirs: Sequence[Path] = (),
 ) -> list[str]:
     """
     Build Pi CLI args for a runner-owned native TUI session.
@@ -2827,10 +2828,13 @@ def _build_pi_native_args(
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
+    :param skill_dirs: Omnigent skill directories Pi loads with ``--skill``.
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
     args = ["--extension", str(extension_path)]
+    for skill_dir in skill_dirs:
+        args.extend(["--skill", str(skill_dir)])
     # A user append suppresses Pi discovery, so retain CLI ordering in that case.
     # Otherwise the extension appends our instructions after Pi resolves trust.
     if system_prompt_mode == "replace" or "--append-system-prompt" in user_args:
@@ -2847,6 +2851,23 @@ def _build_pi_native_args(
             args.extend(["--session", external_session_id])
     args.extend(user_args)
     return args
+
+
+def _pi_native_session_skill_dirs(session_id: str, spec: AgentSpec | None) -> list[Path]:
+    """The skills the server offers *session_id* at this launch, e.g. ``setup-project``.
+
+    Read on every launch, so a relaunch drops a skill the server stopped offering.
+    Pi gets only these; it has no bundle that carries Omnigent's other framework skills.
+    """
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS, framework_skills
+
+    if spec is None:
+        return []
+    return [
+        skill.skill_dir
+        for skill in framework_skills(spec, session_skills=latest_session_skills(session_id))
+        if skill.name in SESSION_FRAMEWORK_SKILLS and skill.skill_dir is not None
+    ]
 
 
 async def _resolve_pi_resume_session(
@@ -3178,6 +3199,8 @@ async def _auto_create_pi_terminal(
     pi_env_unset = pi_native_env_unset(os.environ)
     pi_env = {
         PI_NATIVE_CONFIG_ENV_VAR: str(config),
+        # Set unconditionally so a host-inherited value can never name another conversation.
+        "OMNIGENT_SESSION_ID": session_id,
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
         "OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS": (
             str(instructions_path)
@@ -3262,6 +3285,7 @@ async def _auto_create_pi_terminal(
         system_prompt_mode=system_prompt_mode,
         session_dir=session_dir,
         external_session_id=resume_session_id,
+        skill_dirs=_pi_native_session_skill_dirs(session_id, pi_spec),
     )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
@@ -5994,10 +6018,14 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
-            # A Default resume keeps its reported model while a fresh list offers it;
-            # a stale list may still name a model retired since it was cached.
+            # A Default resume keeps its reported model while a fresh list offers it,
+            # or its unique namesake across the system.ai boundary; a stale list may
+            # still name a model retired since it was cached.
             _resumed_slug = (
-                codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                (
+                    codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                    or qualified_codex_namesake(launch_config.reported_model, _codex_catalog)
+                )
                 if launch_config.reported_model
                 and launch_config.external_session_id is not None
                 and launch_config.model_override is None

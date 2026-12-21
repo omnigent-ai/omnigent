@@ -671,6 +671,48 @@ describe("NewProjectButton project repositories", () => {
     expect(mocks.createProject).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["not a url", "Enter a repository URL like https://github.com/org/repo."],
+    [repoUrl, "Add or clear the repository URL before creating the project."],
+  ])("keeps pending URL %s when a GitHub repository is selected", async (pendingUrl, message) => {
+    mocks.serverInfo = { ...projectServerInfo, enabled_connections: ["github"] };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["github-repos"], {
+      connected: true,
+      repos: [
+        {
+          full_name: "example-org/other-repo",
+          clone_url: "https://github.com/example-org/other-repo",
+          default_branch: "main",
+          private: false,
+          pushed_at: null,
+        },
+      ],
+    });
+    renderButton([laptop], false, client);
+
+    nameProject("Garden");
+    chooseRepositorySource();
+    typeRepository(pendingUrl);
+    fireEvent.click(screen.getByRole("combobox", { name: "GitHub repository" }));
+    fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("dialog", { name: "New project" })).toBeVisible();
+    expect(screen.getByLabelText("Repository URL")).toHaveValue(pendingUrl);
+    expect(mocks.createDirectory).not.toHaveBeenCalled();
+    expect(mocks.cloneRepository).not.toHaveBeenCalled();
+    expect(mocks.createProject).not.toHaveBeenCalled();
+
+    typeRepository("");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+    expect(mocks.cloneRepository).toHaveBeenCalledWith(
+      expect.objectContaining({ url: "https://github.com/example-org/other-repo" }),
+    );
+  });
+
   it("trims the repository URL and branch once for the clone and the saved config", async () => {
     mocks.serverInfo = projectServerInfo;
     renderButton([laptop]);
@@ -787,6 +829,137 @@ describe("NewProjectButton project repositories", () => {
       { name: "Garden", config: { host_id: "host_1", workspace: "/Users/me/Garden" } },
       expect.any(Object),
     );
+  });
+
+  it.each([
+    { factory: false, enabled: false, selected: false },
+    { factory: true, enabled: false, selected: false },
+    { factory: true, enabled: true, selected: false },
+    { factory: true, enabled: true, selected: true },
+  ])(
+    "uses the catalog only with Factory on (available: $factory, enabled: $enabled, selected: $selected)",
+    async ({ factory, enabled, selected }) => {
+      const catalogUrl = "https://github.com/example-org/catalog-repo";
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory },
+        sandbox_provider_capabilities: {
+          modal: { repo_catalog: [{ name: "Catalog repo", url: catalogUrl }] },
+        },
+      };
+      renderButton([laptop]);
+      if (factory && !enabled) fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+      nameProject("Garden");
+      chooseRepositorySource();
+      typeRepository(repoUrl, "dev");
+      if (selected) fireEvent.click(screen.getByTestId("new-project-repo-add"));
+      selectRunOn("Modal Sandbox");
+      if (enabled) {
+        expect(screen.queryByLabelText("Repository URL")).toBeNull();
+        expect(screen.queryByLabelText("Branch")).toBeNull();
+        fireEvent.click(screen.getByTestId("new-project-confirm"));
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox.",
+        );
+        expect(mocks.createProject).not.toHaveBeenCalled();
+      } else {
+        expect(screen.getByLabelText("Repository URL")).toHaveValue(repoUrl);
+        expect(screen.getByLabelText("Branch")).toHaveValue("dev");
+        expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
+        fireEvent.click(screen.getByTestId("new-project-confirm"));
+        await waitFor(() =>
+          expect(mocks.createProject).toHaveBeenCalledWith(
+            {
+              name: "Garden",
+              config: {
+                host_id: "__sandbox__",
+                sandbox_provider: "modal",
+                repository: { url: repoUrl, branch: "dev" },
+              },
+            },
+            expect.any(Object),
+          ),
+        );
+        return;
+      }
+      fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Provider default",
+        repoUrl,
+        "Catalog repo",
+      ]);
+      fireEvent.click(screen.getByRole("option", { name: "Catalog repo" }));
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() =>
+        expect(mocks.createProject).toHaveBeenCalledWith(
+          {
+            name: "Garden",
+            ...(enabled ? { factoryEnabled: true } : {}),
+            config: {
+              host_id: "__sandbox__",
+              sandbox_provider: "modal",
+              repository: { url: catalogUrl },
+            },
+          },
+          expect.any(Object),
+        ),
+      );
+      expect(mocks.cloneRepository).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { selected: false, choice: "Example repo" },
+    { selected: true, choice: "Example repo" },
+    { selected: true, choice: "Provider default" },
+  ])(
+    "uses catalog choice $choice after a host switch (selected repository: $selected)",
+    async ({ selected, choice }) => {
+      mocks.serverInfo = {
+        ...projectServerInfo,
+        features: { ...projectServerInfo.features, factory: true },
+        sandbox_provider_capabilities: {
+          modal: { repo_catalog: [{ name: "Example repo", url: repoUrl }] },
+        },
+      };
+      renderButton([laptop]);
+      nameProject("Garden");
+      chooseRepositorySource();
+      typeRepository(repoUrl, "dev");
+      if (selected) fireEvent.click(screen.getByTestId("new-project-repo-add"));
+      else typeRepository("unfinished", "dev");
+      selectRunOn("Modal Sandbox");
+      if (!selected || choice === "Provider default") {
+        fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+        fireEvent.click(screen.getByRole("option", { name: choice }));
+      }
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(choice);
+      expect(screen.queryByLabelText(/Branch/)).toBeNull();
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+      expect(mocks.createProject.mock.calls[0][0].config).toEqual({
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        ...(choice === "Provider default" ? {} : { repository: { url: repoUrl } }),
+      });
+    },
+  );
+
+  it("keeps the free-form picker for local hosts and sandboxes without a catalog", () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+      sandbox_provider_capabilities: {
+        modal: { repo_catalog: [{ name: "Example repo", url: repoUrl }] },
+      },
+    };
+    renderButton([laptop]);
+    chooseRepositorySource();
+    expect(screen.getByLabelText("Repository URL")).toBeVisible();
+    selectRunOn("Daytona Sandbox");
+    expect(screen.getByLabelText("Repository URL")).toBeVisible();
+    expect(screen.getByLabelText("Branch")).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Repository" })).toBeNull();
   });
 
   it("offers no repository source when there is no host to run on", () => {

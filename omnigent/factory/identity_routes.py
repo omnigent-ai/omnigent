@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.utils import now_epoch
+from omnigent.entities import Conversation
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_sessions import start_identity_session
@@ -161,15 +162,23 @@ def _include_active_sessions(
     caller: FactoryCaller,
     conversations: ConversationStore | None,
     rows: list[dict[str, Any]],
+    loaded_sessions: dict[str, Conversation | None],
 ) -> None:
-    """Attach readable, live project sessions with one bounded bulk read."""
-    active_ids = [row["active_session_id"] for row in rows if row["active_session_id"]]
+    """Attach readable, live project sessions with at most one bounded bulk read."""
+    active_ids = [
+        row["active_session_id"]
+        for row in rows
+        if row["active_session_id"] and row["active_session_id"] not in loaded_sessions
+    ]
     sessions = (
         conversations.get_conversations(
             active_ids, label_keys=(*LIVE_IDENTITY_LABEL_KEYS, LATEST_ACTIVITY_ERROR_LABEL_KEY)
         )
         if conversations is not None and active_ids
         else {}
+    )
+    sessions.update(
+        {key: session for key, session in loaded_sessions.items() if session is not None}
     )
     now = now_epoch()
     eligible = []
@@ -178,8 +187,8 @@ def _include_active_sessions(
         if session is None or session.parent_conversation_id is not None:
             continue
         # The API shows the Lead's id as "orchestrator", but its labels hold the stored id.
-        identity_id = LEAD_IDENTITY_UUID if row["is_lead"] else row["id"]
-        if _live_for(caller.project.id, identity_id, session, now):
+        identity_id = identity_key(row["id"])
+        if identity_id is not None and _live_for(caller.project.id, identity_id, session, now):
             eligible.append(session)
     readable = _readable(access, caller.principal_id, eligible)
     for row in rows:
@@ -237,18 +246,27 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         )
         result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
+        loaded_sessions: dict[str, Conversation | None] = {}
+        label_keys: tuple[str, ...] = (
+            FACTORY_STARTED_BY_LABEL_KEY,
+            FACTORY_STOPPED_BY_LABEL_KEY,
+            PROJECT_IDENTITY_LABEL_KEY,
+            CLOSED_LABEL_KEY,
+        )
+        if include_sessions:
+            label_keys = tuple(
+                dict.fromkeys(
+                    (*label_keys, *LIVE_IDENTITY_LABEL_KEYS, LATEST_ACTIVITY_ERROR_LABEL_KEY)
+                )
+            )
         for item in result["data"]:
             if item["is_lead"] and item["active_session_id"] and conversations is not None:
                 session = await asyncio.to_thread(
                     conversations.get_conversation,
                     item["active_session_id"],
-                    label_keys=(
-                        FACTORY_STARTED_BY_LABEL_KEY,
-                        FACTORY_STOPPED_BY_LABEL_KEY,
-                        PROJECT_IDENTITY_LABEL_KEY,
-                        CLOSED_LABEL_KEY,
-                    ),
+                    label_keys=label_keys,
                 )
+                loaded_sessions[item["active_session_id"]] = session
                 if (
                     session is not None
                     and session.project_id == caller.project.id
@@ -270,7 +288,12 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                             item["session_stopped_by" if stopped else "session_started_by"] = actor
         if include_sessions:
             await asyncio.to_thread(
-                _include_active_sessions, access, caller, conversations, result["data"]
+                _include_active_sessions,
+                access,
+                caller,
+                conversations,
+                result["data"],
+                loaded_sessions,
             )
         return result
 

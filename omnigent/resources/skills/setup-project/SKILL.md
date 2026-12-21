@@ -13,7 +13,8 @@ Until the owner explicitly agrees to a short plan covering the scope, the
 first tickets you'd file and the roles you'd create, don't create tickets or
 roles, or start role sessions. You may research the workspace, project and
 team yourself or with helpers or subagents, but keep that research read-only.
-Asking the questions and proposing the mandate are fine before that OK.
+Asking the questions and proposing the mandate are fine before that OK. The
+owner's brief, below, isn't that OK, however much it asks for.
 
 - **The mandate** you only propose, with `omnigent_factory__mandate_propose`.
   It changes nothing until the owner or a Manager accepts it. If that tool is
@@ -38,6 +39,8 @@ owner's to do in person; no tool does them.
 
 Before you ask anything, learn what you can:
 
+- The owner's brief: any text after `/setup-project`, saying in their own
+  words what the project should do. Draft the goal and scope from it first.
 - `omnigent_factory__project_get`: the project's name, its current mandate,
   its stages and your own role.
 - `omnigent_factory__identity_list`: the team, with each role's id, name and
@@ -60,6 +63,9 @@ the owner can reply "looks good" or change only one answer:
 2. **Scope:** what's in, and what agents should leave alone.
 3. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
+
+With a brief, take the suggested answers from it, and ask only for what it
+leaves out, including anything it says to ask the owner for.
 
 Add one optional **Workflow** question only when the project's purpose suggests
 the default stages don't fit. Give your proposed ordered stage names, each with

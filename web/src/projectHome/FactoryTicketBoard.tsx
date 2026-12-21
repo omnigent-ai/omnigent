@@ -30,7 +30,6 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
-  AlignLeftIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
@@ -108,14 +107,15 @@ import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
+  useSetupCommandQueued,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
@@ -288,6 +288,15 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const replaceSearchParams = useReplaceSearchParams();
+  // @deprecated Old Summary links open the Board without their Summary-only parameters.
+  // Remove this redirect in 0.29.0.
+  useEffect(() => {
+    if (searchParams.get("tab") !== "summary") return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("tab");
+    next.delete("section");
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
@@ -406,17 +415,12 @@ function FactoryProjectHome({
     homeSpaceId !== null &&
     searchParams.get("tab") === "home" &&
     !composerOpen;
-  const summaryOpen =
-    sessionPanelId === null &&
-    settings.data?.beta_available === true &&
-    searchParams.get("tab") === "summary" &&
-    !composerOpen;
   const rulesOpen =
     sessionPanelId === null &&
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
@@ -470,7 +474,7 @@ function FactoryProjectHome({
   const mainAreaVisible =
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -544,7 +548,7 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
-  function viewHref(view: "home" | "board" | "summary" | "rules") {
+  function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -729,6 +733,10 @@ function FactoryProjectHome({
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
+  // Only while the sender below is mounted, so a send or a failure always ends it.
+  const setupQueued =
+    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+    setupEligible;
 
   if (settings.isPending) {
     return (
@@ -891,7 +899,6 @@ function FactoryProjectHome({
                       [
                         ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
-                        ["summary", "Summary", AlignLeftIcon],
                         ["rules", "Config", ScrollTextIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
@@ -925,7 +932,6 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              summaryOpen={summaryOpen}
               rulesOpen={rulesOpen}
               rulesView={
                 settings.data.beta_available === true ? (
@@ -941,16 +947,6 @@ function FactoryProjectHome({
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
-                  />
-                ) : null
-              }
-              summaryView={
-                settings.data.beta_available === true ? (
-                  <FactoryProjectSummary
-                    key={projectId}
-                    projectId={projectId}
-                    permissionLevel={level}
-                    active={summaryOpen && mainAreaVisible}
                   />
                 ) : null
               }
@@ -988,6 +984,7 @@ function FactoryProjectHome({
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
+            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
             onClose={closeSessionPanel}
           />
         </aside>
@@ -1028,6 +1025,7 @@ function FactoryProjectHome({
           >
             {ticketId === FACTORY_NEW_TICKET ? (
               <FactoryNewTicketPanel
+                kinds={settings.data.work_rules?.kinds ?? []}
                 projectId={projectId}
                 canEdit={canEditBoard(level)}
                 level={level}
@@ -1039,6 +1037,7 @@ function FactoryProjectHome({
             ) : (
               <FactoryTicketPanel
                 key={ticketId}
+                kinds={settings.data.work_rules?.kinds}
                 projectId={projectId}
                 ticketId={ticketId}
                 stages={stages}
@@ -1158,8 +1157,6 @@ export function FactoryTicketBoard({
   viewNavigation,
   homeOpen = false,
   homeView = null,
-  summaryOpen,
-  summaryView,
   rulesOpen,
   rulesView,
   projectId,
@@ -1198,8 +1195,6 @@ export function FactoryTicketBoard({
   viewNavigation: ReactNode;
   homeOpen?: boolean;
   homeView?: ReactNode;
-  summaryOpen: boolean;
-  summaryView: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
   searchQuery: string;
@@ -1546,7 +1541,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || summaryOpen || rulesOpen;
+  const tabOpen = homeOpen || rulesOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -1672,12 +1667,6 @@ export function FactoryTicketBoard({
       </div>
       <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {homeView}
-      </div>
-      <div
-        hidden={!summaryOpen}
-        className={summaryOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}
-      >
-        {summaryView}
       </div>
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}

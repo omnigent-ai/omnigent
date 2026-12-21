@@ -819,7 +819,10 @@ describe("useRenameProject", () => {
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
-    return { queryClient, ...renderHook(() => useRenameProject(), { wrapper }) };
+    return {
+      queryClient,
+      ...renderHook(() => useRenameProject(), { wrapper }),
+    };
   }
 
   // Regression: promoting a label-only folder must return the created id so a
@@ -830,11 +833,14 @@ describe("useRenameProject", () => {
       mockResponse({ data: [], first_id: null, last_id: null, has_more: false }), // members page
     );
 
-    const { result } = renderRenameHook();
+    const { result, queryClient } = renderRenameHook();
+    const projects = [{ id: null, name: "old" }];
+    queryClient.setQueryData(["projects"], projects);
     const id = await result.current.mutateAsync({ id: null, oldName: "old", newName: "Renamed" });
 
     expect(id).toBe("proj_new");
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
+    expect(queryClient.getQueryData(["projects"])).toEqual(projects);
   });
 
   it("returns the existing id for a first-class rename", async () => {
@@ -843,7 +849,14 @@ describe("useRenameProject", () => {
       mockResponse({ data: [], first_id: null, last_id: null, has_more: false }),
     );
 
-    const { result } = renderRenameHook();
+    const { result, queryClient } = renderRenameHook();
+    queryClient.setQueryData(
+      ["projects"],
+      [
+        { id: "proj_1", name: "old", icon: "💸", muted: true },
+        { id: "proj_2", name: "Other" },
+      ],
+    );
     const id = await result.current.mutateAsync({
       id: "proj_1",
       oldName: "old",
@@ -851,6 +864,10 @@ describe("useRenameProject", () => {
     });
 
     expect(id).toBe("proj_1");
+    expect(queryClient.getQueryData(["projects"])).toEqual([
+      { id: "proj_1", name: "Renamed", icon: "💸", muted: true },
+      { id: "proj_2", name: "Other" },
+    ]);
   });
 
   it("refetches projects when re-filing a member fails after the rename", async () => {
@@ -861,12 +878,14 @@ describe("useRenameProject", () => {
     fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 })); // re-file
 
     const { queryClient, result } = renderRenameHook();
+    queryClient.setQueryData(["projects"], [{ id: "proj_1", name: "old" }]);
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     await expect(
       result.current.mutateAsync({ id: "proj_1", oldName: "old", newName: "Renamed" }),
     ).rejects.toThrow(ProjectMembersNotMovedError);
 
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    expect(queryClient.getQueryData(["projects"])).toEqual([{ id: "proj_1", name: "Renamed" }]);
   });
 });
 

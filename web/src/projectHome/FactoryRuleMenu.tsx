@@ -25,7 +25,7 @@ export function FactoryRuleMenu({
       <DropdownMenuTrigger asChild>
         <ComposerHarnessTrigger
           label={label}
-          model={options[value]}
+          model={options[value] ?? "Unavailable"}
           disabled={disabled}
           className="min-h-9 gap-1.5 text-foreground md:min-h-9"
         />
