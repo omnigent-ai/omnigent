@@ -233,8 +233,11 @@ export function useReplaceSearchParams() {
   const navigate = useRRNavigate();
   const { hash, state } = useRRLocation();
   return useCallback(
-    (params: URLSearchParams) =>
-      navigate({ search: params.toString(), hash }, { replace: true, state }),
+    (params: URLSearchParams | string) =>
+      navigate(
+        { search: typeof params === "string" ? params : params.toString(), hash },
+        { replace: true, state },
+      ),
     [navigate, hash, state],
   );
 }

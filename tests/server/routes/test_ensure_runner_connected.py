@@ -9,6 +9,7 @@ relaunch, non-wakeable → ``None``) can't silently regress.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,7 +18,9 @@ import pytest
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import WORKSPACE_MISSING_ERROR_CODE as _WORKSPACE_MISSING_ERROR_CODE
+from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._sessions import orchestration
+from tests.budgets import budget
 
 
 def _conv(**kwargs: Any) -> Conversation:
@@ -121,6 +124,98 @@ async def test_launches_runner_on_live_host_then_connects(
     # The connect wait must target the freshly-launched runner id.
     assert waited["runner_id"] == "runner_new"
     assert client is connected
+
+
+@pytest.mark.parametrize("outcome", ["connects", "expires", "dead", "unknown", "exited"])
+@pytest.mark.asyncio
+async def test_recovery_waits_for_live_pinned_runner(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(orchestration, "_get_runner_client", _async_return(None))
+    monkeypatch.setattr(
+        orchestration, "_maybe_wake_stale_resumable_managed_sandbox", _async_return(False)
+    )
+    reports = RunnerExitReports()
+    if outcome == "exited":
+        reports.record("runner_old", "exited", owner=None)
+    host_conn = SimpleNamespace(host_id="host_1")
+    host_registry = SimpleNamespace(get=lambda _host_id: host_conn)
+    app_state = SimpleNamespace(
+        host_registry=host_registry, tunnel_registry=None, runner_exit_reports=reports
+    )
+    conv = _conv(host_id="host_1", runner_id="runner_old", workspace="/w")
+    connected = object()
+    relaunched = object()
+    waits: list[tuple[str, float]] = []
+    launches: list[float] = []
+    extended = asyncio.Event()
+    connection: asyncio.Queue[object | None] = asyncio.Queue()
+
+    async def wait(*_args: Any, runner_id: str, timeout_s: float, **_kwargs: Any) -> object | None:
+        waits.append((runner_id, timeout_s))
+        if runner_id == "runner_new":
+            return relaunched
+        if len(waits) == 1:
+            if outcome in {"dead", "unknown"}:
+                return await asyncio.Future()
+            if outcome != "exited":
+                clock.now = 10.0
+            return None
+        extended.set()
+        return await connection.get()
+
+    async def status(*_args: Any) -> str:
+        return outcome if outcome in {"dead", "unknown"} else "alive"
+
+    async def launch(*_args: Any, **_kwargs: Any) -> Any:
+        launches.append(clock.now)
+        return SimpleNamespace(runner_id="runner_new", error_code=None, error=None)
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    monkeypatch.setattr(orchestration, "_query_host_runner_status", status)
+    monkeypatch.setattr(orchestration, "_launch_runner_on_host", launch)
+    task = asyncio.create_task(
+        orchestration.ensure_runner_connected(
+            session_id="conv_1",
+            conv=conv,
+            app_state=app_state,
+            conversation_store=_Store(conv),
+            runner_router=None,
+        )
+    )
+    try:
+        async with asyncio.timeout(budget(5)):
+            if outcome in {"connects", "expires"}:
+                extension = asyncio.create_task(extended.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        (task, extension), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    assert extension in done, "recovery relaunched the live runner after the grace"
+                finally:
+                    extension.cancel()
+                    await asyncio.gather(extension, return_exceptions=True)
+                assert waits == [("runner_old", 10.0), ("runner_old", 50.0)]
+                assert launches == []
+                clock.now = 20.0 if outcome == "connects" else 60.0
+                connection.put_nowait(connected if outcome == "connects" else None)
+            client, _ = await task
+        if outcome == "connects":
+            assert client is connected
+            assert launches == []
+        else:
+            assert client is relaunched
+            assert launches == [60.0 if outcome == "expires" else 0.0]
+            assert waits == (
+                [("runner_old", 10.0), ("runner_old", 50.0), ("runner_new", 30.0)]
+                if outcome == "expires"
+                else [("runner_old", 10.0), ("runner_new", 30.0)]
+            )
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

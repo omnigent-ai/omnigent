@@ -1658,10 +1658,12 @@ class _RecordingCopier:
     def __init__(self) -> None:
         self.copies: list[tuple[str, list[str] | None]] = []
 
-    async def copy(self, session_id: str, domains: list[str] | None = None) -> Any:
+    async def copy(
+        self, session_id: str, domains: list[str] | None = None, *, all_sites: bool = False
+    ) -> Any:
         from omnigent.host.chrome_sign_in_copy import SignInCopyResult
 
-        self.copies.append((session_id, domains))
+        self.copies.append((session_id, None if all_sites else domains))
         return SignInCopyResult(
             "ok",
             copied=2,

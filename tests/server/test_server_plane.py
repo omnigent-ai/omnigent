@@ -36,6 +36,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
 FACTORY_PATH = "/v1/projects/{project_id}/factory"
@@ -290,7 +291,6 @@ def test_unknown_plane_refuses_startup(plane_app) -> None:
 async def test_project_lifespan_starts_no_application_workers(
     plane_app, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    from omnigent.factory.notifications import FactoryNotifications
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
     from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
@@ -302,9 +302,7 @@ async def test_project_lifespan_starts_no_application_workers(
         raise AssertionError("Project plane started an application worker or seeder")
 
     monkeypatch.setattr(HarnessProcessManager, "start", forbidden)
-    monkeypatch.setattr(FactoryNotifications, "start", forbidden)
     monkeypatch.setattr(FactoryRuntime, "start_beta_hooks", forbidden)
-    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", forbidden)
     monkeypatch.setattr(ManagedSandboxReaper, "start", forbidden)
     monkeypatch.setattr(app_module, "_ensure_default_agents", forbidden)
     caplog.set_level("INFO", logger=app_module.__name__)
@@ -315,11 +313,220 @@ async def test_project_lifespan_starts_no_application_workers(
             "harness_process_manager",
             "scheduled_task_scheduler",
             "managed_sandbox_reaper",
-            "factory_retention_task",
         ):
             assert getattr(app.state, name, None) is None
     assert started == []
     assert caplog.messages.count("Starting server plane: project") == 1
+
+
+def _fast_project_factory_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten every outbox poll and the retention tick so loop exits happen within a test."""
+    from omnigent.factory import notifications
+    from omnigent.factory.runtime import FactoryRuntime
+
+    for name in ("POLL_SECONDS", "DIGEST_POLL_SECONDS", "LEASE_POLL_SECONDS"):
+        monkeypatch.setattr(notifications, name, 0.01)
+    real_retention_start = FactoryRuntime.start_beta_retention
+
+    def fast_retention_start(self, **kwargs):
+        return real_retention_start(self, **{**kwargs, "interval_seconds": 0.01})
+
+    monkeypatch.setattr(FactoryRuntime, "start_beta_retention", fast_retention_start)
+
+
+@pytest.mark.asyncio
+async def test_project_lifespan_with_the_gate_closed_starts_no_factory_loops(
+    plane_app, db_uri: str
+) -> None:
+    from tests.server.test_factory_lifecycle import FACTORY_TABLES
+
+    app = plane_app("project")
+    app.state.factory_background_gate = lambda: False
+    with recorded_statements(db_uri) as statements:
+        async with app.router.lifespan_context(app):
+            # Startup alone decides: no outbox task, no retention task, and no Factory SQL.
+            assert not app.state.project_factory_notifications.running
+            assert app.state.factory_retention_task is None
+    assert not any(table in sql for sql in statements for table in FACTORY_TABLES)
+
+
+@pytest.mark.asyncio
+async def test_a_push_after_the_gate_opens_starts_the_loops_and_reaches_the_outbox(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+    from tests._helpers.polling import poll_until_async
+
+    _fast_project_factory_loops(monkeypatch)
+    passes: list[int] = []
+    real_pending = SqlAlchemyProjectTicketStore.pending_notifications
+
+    def spy_pending(self, *args, **kwargs):
+        passes.append(1)
+        return real_pending(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyProjectTicketStore, "pending_notifications", spy_pending)
+    app = plane_app("project")
+    gate_open = False
+    app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        outbox = app.state.project_factory_notifications
+        assert not outbox.running and app.state.factory_retention_task is None
+        gate_open = True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        assert outbox.running
+        assert app.state.factory_retention_task is not None
+        await poll_until_async(lambda: len(passes) >= 1)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_gate_exits_the_project_loops_and_a_push_restarts_them(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._helpers.polling import poll_until_async
+
+    _fast_project_factory_loops(monkeypatch)
+    app = plane_app("project")
+    gate_open = True
+    app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        outbox = app.state.project_factory_notifications
+        retention_task = app.state.factory_retention_task
+        await poll_until_async(lambda: outbox.running and not retention_task.done())
+        gate_open = False
+        await poll_until_async(lambda: not outbox.running and retention_task.done())
+        gate_open = True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        assert outbox.running
+        restarted = app.state.factory_retention_task
+        assert restarted is not retention_task and not restarted.done()
+
+
+@pytest.mark.asyncio
+async def test_a_push_starts_the_project_loops_in_the_startup_context(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextvars
+
+    from omnigent.factory.notifications import FactoryNotifications
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+    from tests._helpers.polling import poll_until_async
+
+    request_marker: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "request_marker", default="startup"
+    )
+    seen: list[str] = []
+    real_pending = SqlAlchemyProjectTicketStore.pending_notifications
+
+    def spy_pending(self, *args, **kwargs):
+        seen.append(request_marker.get())
+        return real_pending(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyProjectTicketStore, "pending_notifications", spy_pending)
+    # The outbox sets this during its first pass and holds it until retention has read it.
+    loop_scope: contextvars.ContextVar[str] = contextvars.ContextVar("loop_scope", default="none")
+    outbox_in_scope = asyncio.Event()
+    retention_read = asyncio.Event()
+    retention_saw: list[str] = []
+    real_run_pass = FactoryNotifications.run_pass
+    real_run_retention = FactoryRuntime.run_beta_retention
+
+    async def scoped_run_pass(self, *args, **kwargs):
+        if outbox_in_scope.is_set():
+            return await real_run_pass(self, *args, **kwargs)
+        token = loop_scope.set("outbox-scope")
+        outbox_in_scope.set()
+        try:
+            await asyncio.wait_for(retention_read.wait(), timeout=5)
+            return await real_run_pass(self, *args, **kwargs)
+        finally:
+            loop_scope.reset(token)
+
+    async def scoped_run_retention(self, **kwargs):
+        await asyncio.wait_for(outbox_in_scope.wait(), timeout=5)
+        retention_saw.append(loop_scope.get())
+        retention_read.set()
+        return await real_run_retention(self, **kwargs)
+
+    monkeypatch.setattr(FactoryNotifications, "run_pass", scoped_run_pass)
+    monkeypatch.setattr(FactoryRuntime, "run_beta_retention", scoped_run_retention)
+    app = plane_app("project")
+    gate_open = False
+    app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    # Set before startup, so the captured startup context carries it.
+    loop_scope.set("startup")
+    async with app.router.lifespan_context(app):
+        gate_open = True
+        # Set after startup, so only the push's request context carries it.
+        request_marker.set("push")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        await poll_until_async(lambda: len(seen) >= 1 and len(retention_saw) == 1)
+    assert set(seen) == {"startup"}
+    assert retention_saw == ["startup"]
+
+
+@pytest.mark.asyncio
+async def test_two_pushes_start_one_project_outbox(
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.notifications import FactoryNotifications
+
+    starts: list[int] = []
+    real_start = FactoryNotifications.start
+
+    def counting_start(self, **kwargs):
+        starts.append(1)
+        real_start(self, **kwargs)
+
+    monkeypatch.setattr(FactoryNotifications, "start", counting_start)
+    app = plane_app("project")
+    gate_open = False
+    app.state.factory_background_gate = lambda: gate_open
+    app.state.factory_project_background_gate = lambda: gate_open
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        gate_open = True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+            await _write_comment(client, project_id)
+        assert app.state.project_factory_notifications.running
+    assert len(starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_background_gate_alone_starts_no_project_loops(plane_app, db_uri: str) -> None:
+    """With the project gate absent, neither startup nor a push starts the project loops."""
+    app = plane_app("project")
+    app.state.factory_background_gate = lambda: True
+    delattr(app.state, "factory_project_background_gate")
+    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    async with app.router.lifespan_context(app):
+        assert not app.state.project_factory_notifications.running
+        assert app.state.factory_retention_task is None
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _write_comment(client, project_id)
+        assert not app.state.project_factory_notifications.running
+        assert app.state.factory_retention_task is None
 
 
 @pytest.mark.asyncio
@@ -465,13 +672,27 @@ async def test_all_plane_pushes_a_write_to_the_lead_without_the_outbox(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [True, False], ids=["receipt-only", "never-saved"])
 async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
-    plane_app, db_uri: str
+    plane_app, db_uri: str, monkeypatch: pytest.MonkeyPatch, saved: bool
 ) -> None:
-    app = plane_app("project")
+    from omnigent.entities.conversation import (
+        MessageData,
+        NewConversationItem,
+        StartupInputOptions,
+    )
+    from omnigent.factory import notifications, ticket_store
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock()))
+    app = plane_app("project", "factory,factory_digest_writes")
+    worker = app.state.factory_push
+    worker._clock = clock
     delivery = _SessionPlane(unreachable=True)
     app.state.turn_delivery = delivery
-    project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    project_id, lead = _project_with_lead_session(db_uri, app.state.factory)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -487,6 +708,59 @@ async def test_a_failed_push_leaves_the_write_and_its_event_for_the_outbox(
     assert [e.notification_state for e in comments] in (
         [NOTIFICATION_PENDING],
         [NOTIFICATION_ROUTER_PENDING],
+    )
+    [event] = comments
+    factory = app.state.factory
+    assert factory.tickets.set_notification_state(
+        event, ticket_store.NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[lead]
+    )
+    input_id = notifications.delivery_id(event, lead)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if saved:
+        conversations.append(
+            lead,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    stable_id=input_id,
+                    status="in_progress",
+                    created_by=ALICE,
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": "Saved handoff"}],
+                        startup_options=StartupInputOptions(factory_delivery=True),
+                    ),
+                )
+            ],
+        )
+        assert conversations.transition_pending_input(
+            lead, input_id, expected="in_progress", status=None
+        )
+    assert conversations.get_item(lead, input_id) is None
+    clock.now += (
+        notifications.PENDING_MAX_AGE_SECONDS + notifications.HANDOFF_SAVE_GRACE_SECONDS + 1
+    )
+    await worker.run_pass()
+    assert factory.tickets.notification_event(event).notification_state == (
+        ticket_store.NOTIFICATION_AWAITING_WORKER if saved else ticket_store.NOTIFICATION_SKIPPED
+    )
+    delivery.unreachable = False
+    later = factory.tickets.append_event(
+        project_id,
+        ticket_id,
+        kind="comment",
+        actor=ticket_store.EventActor(ALICE),
+        payload={"text": "Later work"},
+        notification_state=ticket_store.NOTIFICATION_DIGEST_PENDING,
+    )
+    assert later is not None
+    clock.now += 2 * notifications.PERSON_UPDATE_SECONDS
+    await worker.run_pass()
+    assert factory.tickets.notification_event(later).notification_state == NOTIFICATION_QUEUED
+    assert 1 in worker._lane_cursors
+    assert any(
+        session == lead and "Later work" in request.text for session, request in delivery.calls
     )
 
 

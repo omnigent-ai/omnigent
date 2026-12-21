@@ -30,7 +30,6 @@ from omnigent.factory.ticket_store import Ticket, TicketChange, TicketEvent
 from omnigent.factory.work_rules import (
     APPROVAL_NAMES,
     WorkRules,
-    default_work_rules,
     project_work_rules,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
@@ -59,8 +58,7 @@ _APPROVAL_EVENT = "ticket_approval"
 def _rules(project: Project) -> WorkRules:
     rules = project_work_rules(factory_settings(project.config))
     if not isinstance(rules, WorkRules):
-        # Match ask routing during owner repair. Invalid work rules still block landing.
-        return default_work_rules()
+        raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
     return rules
 
 
@@ -85,7 +83,7 @@ def _view(
     owner = caller.is_owner and caller.source_session_id is None and caller.level >= LEVEL_EDIT
     for rule in rules.approval_rules():
         key = rule.key
-        matches = applies(rule, values, ticket.requested_by, caller.project.user_id)
+        matches = applies(rules, rule, values, ticket.requested_by, caller.project.user_id)
         custom = key not in APPROVAL_NAMES
         recorded = key in (grants if custom else values)
         if not matches and not recorded:
@@ -115,6 +113,7 @@ def _view(
                 "key": key,
                 "name": rule.name,
                 "required": rule.required,
+                "ask_at": rule.ask_at,
                 "applies": matches,
                 "recorded": recorded,
                 "scope": "commit" if commit else "ticket",
