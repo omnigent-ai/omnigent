@@ -14,6 +14,7 @@ import logging
 import signal
 import sys
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +24,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
+from sqlalchemy import event as sa_event
 from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation
@@ -32,6 +35,7 @@ from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
 from omnigent.runtime import pending_inputs
+from omnigent.server import feature_flags
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
@@ -40,6 +44,7 @@ from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.session_read_state_store import SessionReadStateStore
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
 from tests._helpers.statements import recorded_statements
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
@@ -933,6 +938,77 @@ async def test_delete_session(
         for viewer in (None, "viewer@example.test"):
             assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
         assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
+
+
+@pytest.mark.parametrize("removal", ["delete", "archive"])
+async def test_removing_a_session_deletes_its_stored_read_state(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    removal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With durable read state on, every viewer's stored state goes with the session.
+
+    Deleting also removes its sub-agents' state; archiving leaves them. The cleanup runs
+    after the runner stop or launch settlement, so a cancellation during it skips neither.
+    """
+    from omnigent.server.routes.sessions import routes_core
+
+    app.state.feature_flags = feature_flags.resolve_feature_flags(
+        {feature_flags.FEATURES_ENV_VAR: "durable_read_state"}
+    )
+    lifecycle: list[str] = []
+    spawn_archive_stop = routes_core._spawn_archive_stop
+    finish_launch = app.state.managed_launches.finish
+
+    def recorded_archive_stop(*args: object, **kwargs: object) -> None:
+        lifecycle.append("archive stop")
+        spawn_archive_stop(*args, **kwargs)  # type: ignore[arg-type]
+
+    def recorded_finish(finished_id: str) -> None:
+        lifecycle.append("launch finish")
+        finish_launch(finished_id)
+
+    monkeypatch.setattr(routes_core, "_spawn_archive_stop", recorded_archive_stop)
+    monkeypatch.setattr(app.state.managed_launches, "finish", recorded_finish)
+    lifecycle_at_cleanup: list[list[str]] = []
+
+    def record_cleanup(_conn, _cursor, statement: str, *_args: object) -> None:
+        if statement.startswith("DELETE FROM session_read_states"):
+            lifecycle_at_cleanup.append(list(lifecycle))
+
+    child_id = (
+        SqlAlchemyConversationStore(db_uri)
+        .create_conversation(
+            kind="sub_agent", title="worker:notes", parent_conversation_id=session_id
+        )
+        .id
+    )
+    store = SessionReadStateStore(db_uri)
+    other_id = uuid.uuid4().hex
+    for viewer in (None, "viewer@example.test"):
+        for viewed in (session_id, child_id):
+            store.put(viewer, viewed, last_seen=100, unread=True, revision=1)
+    store.put(None, other_id, last_seen=200, unread=False, revision=2)
+
+    engine = get_or_create_engine(db_uri)
+    sa_event.listen(engine, "before_cursor_execute", record_cleanup)
+    try:
+        if removal == "delete":
+            resp = await client.delete(f"/v1/sessions/{session_id}")
+        else:
+            resp = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", record_cleanup)
+    assert resp.status_code == 200, resp.text
+    expected_lifecycle = ["launch finish"] if removal == "delete" else ["archive stop"]
+    assert lifecycle_at_cleanup and lifecycle_at_cleanup[0] == expected_lifecycle
+    kept = [child_id] if removal == "archive" else []
+    for viewer in (None, "viewer@example.test"):
+        assert list(store.get_many(viewer, [session_id, child_id])) == kept
+    assert list(store.get_many(None, [other_id])) == [other_id]
 
 
 async def test_delete_session_survives_blob_delete_failure(

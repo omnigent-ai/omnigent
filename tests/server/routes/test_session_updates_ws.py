@@ -25,18 +25,22 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import event as sa_event
+from sqlalchemy import exc as sa_exc
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
 import omnigent.server.session_pull_requests as server_prs
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server import feature_flags
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.session_read_state_store import SessionReadStateStore
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.test_session_read_checkout_budget import meter_engine
@@ -465,6 +469,98 @@ def test_read_state_put_pushes_changed_frame(app: FastAPI, stores, fast_rescan: 
             assert item["viewer_read_state_revision"] == int(
                 response.headers["X-Omnigent-Read-State-Revision"]
             )
+    finally:
+        sessions_routes._prune_session_read_state(s1)
+
+
+def test_read_state_is_served_by_a_replica_that_did_not_take_the_write(
+    app: FastAPI, stores, db_uri: str
+) -> None:
+    """Durable read state reaches a replica without the write in memory.
+
+    A storage failure leaves the write in memory, and turning the flag off stops all its SQL.
+    """
+    enabled = {feature_flags.Feature.DURABLE_READ_STATE}
+    feature_flags.serve_feature_flags(lambda: feature_flags.FeatureFlags(frozenset(enabled)))
+    s1 = _seed_session(stores, owner=ALICE, title="read on another device")
+    stores[2].grant(BOB, s1, LEVEL_READ)
+    client = TestClient(app)
+    alice = {"X-Forwarded-Email": ALICE}
+
+    def listed(user: str) -> tuple[object, ...]:
+        response = client.get("/v1/sessions", headers={"X-Forwarded-Email": user})
+        [item] = [item for item in response.json()["data"] if item["id"] == s1]
+        return tuple(
+            item.get(key)
+            for key in ("viewer_last_seen", "viewer_unread", "viewer_read_state_revision")
+        )
+
+    try:
+        response = client.put(
+            f"/v1/sessions/{s1}/read-state",
+            json={"last_seen": 4_999, "unread": True},
+            headers=alice,
+        )
+        assert response.status_code == 204, response.text
+        revision = int(response.headers["X-Omnigent-Read-State-Revision"])
+        sessions_routes._prune_session_read_state(s1)
+
+        assert listed(ALICE) == (4_999, True, revision)
+        assert listed(BOB) == (None, False, None)
+        with client.websocket_connect("/v1/sessions/updates", headers=alice) as ws:
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+            [item] = _recv_until(ws, {"snapshot"})["items"]  # type: ignore[misc]
+        assert (
+            item["viewer_last_seen"],
+            item["viewer_unread"],
+            item["viewer_read_state_revision"],
+        ) == (4_999, True, revision)
+
+        clock_ahead = time.time_ns() // 1_000 + 60_000_000
+        SessionReadStateStore(db_uri).put(
+            ALICE, s1, last_seen=4_999, unread=True, revision=clock_ahead
+        )
+        response = client.put(
+            f"/v1/sessions/{s1}/read-state",
+            json={"last_seen": 4_999, "unread": True},
+            headers=alice,
+        )
+        assert int(response.headers["X-Omnigent-Read-State-Revision"]) == clock_ahead + 1
+
+        failing = {"INSERT"}
+
+        def unavailable(_conn, _cursor, statement, parameters, *_args) -> None:
+            if "session_read_states" in statement and any(verb in statement for verb in failing):
+                raise sa_exc.OperationalError(statement, parameters, RuntimeError("unavailable"))
+
+        engine = get_or_create_engine(db_uri)
+        sa_event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            response = client.put(
+                f"/v1/sessions/{s1}/read-state",
+                json={"last_seen": 5_000, "unread": False},
+                headers=alice,
+            )
+            assert response.status_code == 204, response.text
+            in_memory = (5_000, False, int(response.headers["X-Omnigent-Read-State-Revision"]))
+            assert in_memory[2] > clock_ahead + 1
+            assert listed(ALICE) == in_memory
+            failing.add("SELECT")
+            assert listed(ALICE) == in_memory
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", unavailable)
+
+        enabled.clear()
+        with recorded_statements(db_uri) as statements:
+            assert listed(ALICE) == in_memory
+            response = client.put(
+                f"/v1/sessions/{s1}/read-state",
+                json={"last_seen": 6_000, "unread": False},
+                headers=alice,
+            )
+            assert response.status_code == 204, response.text
+            assert listed(ALICE)[:2] == (6_000, False)
+        assert statements and not [sql for sql in statements if "session_read_states" in sql]
     finally:
         sessions_routes._prune_session_read_state(s1)
 

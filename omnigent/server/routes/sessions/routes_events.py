@@ -232,6 +232,7 @@ from omnigent.server.routes._sessions.helpers import (
     _build_actor,
     _build_skill_slash_command_policy_body,
     _delete_session_tree_files,
+    _delete_stored_read_state,
     _dispatch_skill_slash_command_to_runner,
     _evaluate_output_policy,
     _extract_user_text_from_event,
@@ -5580,4 +5581,5 @@ def register_events_routes(
             )
         except Exception:
             pass
+        await _delete_stored_read_state(conversation_store, [session_id, *descendant_ids])
         return ConversationDeleted(id=session_id)

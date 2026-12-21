@@ -79,6 +79,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _read_state_entry,
     _session_status_from_cache,
+    _stored_read_states,
 )
 from omnigent.server.routes._sessions.orchestration import _list_status_with_starting
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -178,6 +179,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
+    SessionActivity,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.policy_store import PolicyStore
@@ -190,6 +192,7 @@ from omnigent.stores.scheduled_task_store import (
     encode_mcp_services,
     encode_task_policies,
 )
+from omnigent.stores.session_read_state_store import StoredReadState
 from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
     browser_agent_tools_creation_labels,
@@ -2715,11 +2718,14 @@ def create_scheduled_tasks_router(
         # the frontend can compute unread dots without per-row session GETs.
         # Runs without a conversation_id (skipped/failed) contribute null fields.
         conv_ids = [r.conversation_id for r in runs if r.conversation_id is not None]
-        sessions = (
-            await asyncio.to_thread(conversation_store.get_session_activity, conv_ids)
-            if conv_ids
-            else {}
-        )
+
+        def _session_reads() -> tuple[dict[str, SessionActivity], dict[str, StoredReadState]]:
+            return (
+                conversation_store.get_session_activity(conv_ids),
+                _stored_read_states(conversation_store, viewer_id, conv_ids),
+            )
+
+        sessions, read_states = await asyncio.to_thread(_session_reads) if conv_ids else ({}, {})
         live_counts = pending_elicitations.counts_for(list(sessions))
         # Only runner-bound sessions need the persisted cross-replica mirror.
         pending_counts = {
@@ -2738,7 +2744,9 @@ def create_scheduled_tasks_router(
         for r in runs:
             session = sessions.get(r.conversation_id) if r.conversation_id is not None else None
             if r.conversation_id is not None and session is not None:
-                last_seen, explicit_unread, _ = _read_state_entry(viewer_id, r.conversation_id)
+                last_seen, explicit_unread, _ = _read_state_entry(
+                    viewer_id, r.conversation_id, read_states.get(r.conversation_id)
+                )
                 pending_approvals = pending_counts[r.conversation_id]
                 live = liveness.get(r.conversation_id)
                 # A disconnected runner's persisted count can outlive its approval requests.

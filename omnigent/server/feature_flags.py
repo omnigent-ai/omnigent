@@ -118,6 +118,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    DURABLE_READ_STATE = "durable_read_state"
 
 
 class FeatureIntent(StrEnum):
@@ -855,6 +856,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.DURABLE_READ_STATE,
+        description=(
+            "Each user's session read state is stored in the database, so every server "
+            "replica and every device shows the same unread dots"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -1038,6 +1049,15 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def durable_read_state_enabled() -> bool:
+    """
+    Whether session read state is read from and written to the database, right now.
+
+    Read before each read-state query, so off issues no ``session_read_states`` SQL.
+    """
+    return _serving_feature_enabled(Feature.DURABLE_READ_STATE)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

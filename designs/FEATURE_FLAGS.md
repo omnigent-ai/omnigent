@@ -98,6 +98,7 @@ when people should be able to try it before it ramps;
 | `import_concurrent_saves` | Off | Server | 0.34.0 | Lets a local session import save up to the deployment's `import_save_concurrency` sessions at once, within an estimated memory bound (`create_app(import_save_concurrency=...)`, clamped to 1..32). Off, sessions save one at a time whatever is configured. Turning it off admits no new overlapping save while saves already running finish. Server-only; not exposed to the frontend. |
 | `import_skip_known` | Off | Server | 0.34.0 | A re-run of an interrupted local import probes the sessions it remembers against the store, at most 200 `LIMIT 1` probes, and a host that advertises `import_skip_known` leaves the ones still recorded unread. Off, the re-run reads every session and the server dedupes them, and the store is not probed for remembered ids. Server-only; not exposed to the frontend. |
 | `kms_envelope_writes` | Off | Server | 0.32.0 | Allows one `kms:GenerateDataKey` request per credential write over 4096 serialized bytes. Off rejects those writes before calling KMS. Reads do not depend on the flag. Server-only; see [rollout and rollback](#kms-envelope-writes). |
+| `durable_read_state` | Off | Server | 0.34.0 | Stores each user's session read state (`viewer_last_seen`, `viewer_unread`, `viewer_read_state_revision`) in `session_read_states`, so every replica and device reports the same values. Each read-state write adds a primary-key upsert, a revision read-back and the account check's locking read, one write at a time per viewer and session on a replica. Each session-list batch, watched-session pull and scheduled-run page adds a primary-key read per 500 sessions; archive and delete remove the session's rows in batches of 500. Off, read state stays in each replica's memory and request paths issue no `session_read_states` SQL. Server-only; see [durable read state](#durable-read-state). |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -198,6 +199,30 @@ cursors does not resolve unfinished runs or remove their retained task rows.
    and are not rollback targets once envelopes exist. Oversized OAuth refreshes
    also need writes enabled; a provider that rotates tokens may require reconnect
    if the new grant cannot be saved.
+
+## Durable read state
+
+`durable_read_state` needs the `session_read_states` migration, and is safe to
+enable while older replicas still serve:
+
+- An older replica keeps the writes it takes in memory, as before. Other replicas
+  serve the last stored value until that viewer's next write on an upgraded replica.
+- After an older replica archives or deletes a session, its rows remain. An
+  unarchived session can show its earlier read state, and a deleted session's rows
+  are never read.
+- Account deletion and re-registration remove the account's rows in batches of
+  100, with the flag on or off. Reads skip rows written before the reader's
+  registration, so an account deleted or registered on an older replica, or
+  whose cleanup failed, does not inherit them.
+- Registration times have one-second resolution. When that cleanup did not run,
+  a row the deleted account wrote in the second of the name's re-registration
+  (or later, by a replica whose clock runs ahead) is still served to the new
+  account, and other replicas can skip the new account's writes from that second.
+  Closing this needs a registration identity column on `session_read_states`.
+
+To roll back, turn the flag off; read state returns to each replica's memory and
+the rows stay. Turned on again, a replica serves the stored value for each session
+it has no newer write for, until the viewer's next write.
 
 ## Spaces rollout
 

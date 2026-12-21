@@ -2883,3 +2883,79 @@ def test_a_late_draft_or_space_session_write_is_still_cleaned_up(
     DeletedAccountSpaces(store, access).resume()
     with pytest.raises(SpaceNotFound):
         files.list_page("spaces", after=None, limit=1)
+
+
+def test_deletion_removes_read_state_only_for_user_in_workspace(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deletion removes the account's read state in bounded batches, with the flag off too."""
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.session_read_state_store import SessionReadStateStore
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    monkeypatch.setattr(accounts, "_cleanup_batch_size", 1)
+    read_states = SessionReadStateStore(db_uri)
+    session_ids = sorted(uuid.uuid4().hex for _ in range(2))
+    for workspace_id in (101, 102):
+        with workspace_scope(workspace_id):
+            for user_id in ("alice", "bob"):
+                accounts.create_user_with_password(user_id, "test-password-hash")
+                for session_id in session_ids:
+                    read_states.put(
+                        user_id,
+                        session_id,
+                        last_seen=1,
+                        unread=True,
+                        revision=time.time_ns() // 1_000,
+                    )
+
+    with workspace_scope(101):
+        assert accounts.delete_user("alice") is True
+        assert read_states.get_many("alice", session_ids) == {}
+        assert sorted(read_states.get_many("bob", session_ids)) == session_ids
+    with workspace_scope(102):
+        assert sorted(read_states.get_many("alice", session_ids)) == session_ids
+
+
+def test_a_reregistered_name_never_reads_read_state_its_deleted_account_left(
+    db_uri: str,
+) -> None:
+    """Rows an older replica's deletion left behind stay hidden from the next account."""
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlSessionReadState, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.session_read_state_store import SessionReadStateStore, StoredReadState
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    read_states = SessionReadStateStore(db_uri)
+    left_over, rewritten = uuid.uuid4().hex, uuid.uuid4().hex
+    accounts.create_user_with_password("alice", "test-password-hash")
+    assert accounts.delete_user("alice") is True
+    second = accounts.create_user_with_password("alice", "test-password-hash")
+    assert second.created_at is not None
+    registered_at_us = second.created_at * 1_000_000
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            insert(SqlSessionReadState),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "user_id": "alice",
+                    "session_id": session_id,
+                    "last_seen": 1,
+                    "unread": True,
+                    "revision": registered_at_us - 1,
+                }
+                for session_id in (left_over, rewritten)
+            ],
+        )
+
+    assert read_states.get_many("alice", [left_over, rewritten]) == {}
+    assert (
+        read_states.put("alice", rewritten, last_seen=2, unread=False, revision=registered_at_us)
+        == registered_at_us
+    )
+    assert read_states.get_many("alice", [left_over, rewritten]) == {
+        rewritten: StoredReadState(last_seen=2, unread=False, revision=registered_at_us)
+    }

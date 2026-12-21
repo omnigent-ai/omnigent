@@ -687,16 +687,14 @@ _session_error_label_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCac
 
 
 @dataclass
-class _ErrorLabelWriteLock:
-    """A session's failure-label write lock, kept while any writer holds or awaits it."""
+class _KeyedWriteLock:
+    """One key's write lock, kept while any writer holds or awaits it."""
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     writers: int = 0
 
 
-_session_error_label_locks: WorkspaceScopedCache[str, _ErrorLabelWriteLock] = (
-    WorkspaceScopedCache()
-)
+_session_error_label_locks: WorkspaceScopedCache[str, _KeyedWriteLock] = WorkspaceScopedCache()
 
 
 def running_session_ids() -> list[tuple[int, str]]:
@@ -780,6 +778,12 @@ _read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCach
 # Session -> viewer -> epoch-us revision: removing a session must not scan viewers.
 # Revisions order updates from the user's other devices.
 _read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
+
+# (viewer, session) -> lock held while durable read state is written, so the database
+# keeps the order this replica accepted the writes in.
+_read_state_write_locks: WorkspaceScopedCache[tuple[str, str], _KeyedWriteLock] = (
+    WorkspaceScopedCache()
+)
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
@@ -1413,6 +1417,7 @@ __all__ = [
     "_read_explicit_unread",
     "_read_last_seen",
     "_read_state_revision",
+    "_read_state_write_locks",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
     "_runner_status_probe_backoff",

@@ -15,19 +15,28 @@ PUT's access check short-circuits.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import event as sa_event
 from starlette.testclient import TestClient
 
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
+from omnigent.server import feature_flags
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes.sessions import create_sessions_router
+from omnigent.stores.session_read_state_store import SessionReadStateStore, StoredReadState
 
 
 class _ConversationStore:
@@ -78,7 +87,9 @@ def _make_conversation(conv_id: str = "conv_a") -> Conversation:
     )
 
 
-def _build_item(user_id: str | None, conv: Conversation) -> object:
+def _build_item(
+    user_id: str | None, conv: Conversation, read_state: StoredReadState | None = None
+) -> object:
     """Call the list-item builder the way ``GET /v1/sessions`` does."""
     return sessions_mod._build_session_list_item(
         conv,
@@ -90,6 +101,7 @@ def _build_item(user_id: str | None, conv: Conversation) -> object:
         pending_count=0,
         child_session_ids=[],
         comments_fingerprint=None,
+        read_state=read_state,
     )
 
 
@@ -157,6 +169,104 @@ def test_list_item_embeds_viewer_read_state() -> None:
     item = _build_item(None, _make_conversation("conv_a"))
     assert item.viewer_last_seen == 4_999  # type: ignore[attr-defined]
     assert item.viewer_unread is True  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("stored_revision", "expected"),
+    [(999, (4_999, True, 1_000)), (1_000, (7_000, False, 1_000))],
+)
+def test_list_item_prefers_the_newer_of_memory_and_stored_read_state(
+    monkeypatch: pytest.MonkeyPatch, stored_revision: int, expected: tuple
+) -> None:
+    """Stored state written by another replica wins unless this replica's write is newer."""
+    monkeypatch.setattr(session_helpers, "now_epoch_us", lambda: 1_000)
+    sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
+    stored = StoredReadState(last_seen=7_000, unread=False, revision=stored_revision)
+
+    item = _build_item("alice@example.com", _make_conversation("conv_a"), stored)
+    assert (
+        item.viewer_last_seen,  # type: ignore[attr-defined]
+        item.viewer_unread,  # type: ignore[attr-defined]
+        item.viewer_read_state_revision,  # type: ignore[attr-defined]
+    ) == expected
+    from_storage_only = _build_item(
+        "bob@example.com",
+        _make_conversation("conv_a"),
+        StoredReadState(last_seen=7_000, unread=True, revision=5),
+    )
+    assert from_storage_only.viewer_last_seen == 7_000  # type: ignore[attr-defined]
+    assert from_storage_only.viewer_unread is True  # type: ignore[attr-defined]
+
+
+async def test_durable_writes_land_in_the_order_they_were_accepted(db_uri: str) -> None:
+    """A write accepted second waits for the first to land, so the database keeps it."""
+    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
+    feature_flags.serve_feature_flags(lambda: flags)
+    session_id = uuid.uuid4().hex
+    first_landing, release_first = threading.Event(), threading.Event()
+
+    def hold_first_statement(*_args: object) -> None:
+        # Before the write takes any database lock, so only the route's lock can order the second.
+        if not first_landing.is_set():
+            first_landing.set()
+            assert release_first.wait(10)
+
+    conversation_store = SimpleNamespace(storage_location=db_uri)
+
+    def write(last_seen: int, unread: bool) -> asyncio.Task[int]:
+        return asyncio.create_task(
+            session_helpers._write_read_state(
+                conversation_store, "alice", session_id, last_seen=last_seen, unread=unread
+            )
+        )
+
+    engine = get_or_create_engine(db_uri)
+    sa_event.listen(engine, "before_cursor_execute", hold_first_statement)
+    writes = [write(1_000, True)]
+    try:
+        assert await asyncio.to_thread(first_landing.wait, 10)
+        writes.append(write(2_000, False))
+        done, _ = await asyncio.wait({writes[1]}, timeout=0.5)
+    finally:
+        release_first.set()
+        revisions = await asyncio.gather(*writes, return_exceptions=True)
+        sa_event.remove(engine, "before_cursor_execute", hold_first_statement)
+
+    assert not done
+    first_revision, second_revision = revisions
+    assert isinstance(first_revision, int) and isinstance(second_revision, int)
+    assert first_revision < second_revision
+    assert SessionReadStateStore(db_uri).get_many("alice", [session_id]) == {
+        session_id: StoredReadState(last_seen=2_000, unread=False, revision=second_revision)
+    }
+
+
+async def test_a_rejected_durable_write_leaves_memory_as_it_was(db_uri: str) -> None:
+    """A deleted account's write fails without changing this replica's memory."""
+    flags = feature_flags.FeatureFlags(frozenset({feature_flags.Feature.DURABLE_READ_STATE}))
+    feature_flags.serve_feature_flags(lambda: flags)
+    accounts = SqlAlchemyAccountStore(db_uri)
+    accounts.create_user_with_password("alice", "test-password-hash")
+    conversation_store = SimpleNamespace(storage_location=db_uri)
+    seen, never_written = uuid.uuid4().hex, uuid.uuid4().hex
+    await session_helpers._write_read_state(
+        conversation_store, "alice", seen, last_seen=1_000, unread=False
+    )
+    expected = {
+        seen: sessions_mod._read_state_entry("alice", seen),
+        never_written: (None, False, None),
+    }
+    assert accounts.delete_user("alice") is True
+
+    for session_id in expected:
+        with pytest.raises(OmnigentError, match="revoked"):
+            await session_helpers._write_read_state(
+                conversation_store, "alice", session_id, last_seen=2_000, unread=True
+            )
+
+    assert {
+        session_id: sessions_mod._read_state_entry("alice", session_id) for session_id in expected
+    } == expected
 
 
 def test_list_item_reports_a_booting_session_as_running() -> None:
