@@ -418,6 +418,8 @@ async def test_a_push_starts_the_project_loops_in_the_startup_context(
 ) -> None:
     import contextvars
 
+    from omnigent.factory.notifications import FactoryNotifications
+    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
     from tests._helpers.polling import poll_until_async
 
@@ -432,11 +434,40 @@ async def test_a_push_starts_the_project_loops_in_the_startup_context(
         return real_pending(self, *args, **kwargs)
 
     monkeypatch.setattr(SqlAlchemyProjectTicketStore, "pending_notifications", spy_pending)
+    # The outbox sets this during its first pass and holds it until retention has read it.
+    loop_scope: contextvars.ContextVar[str] = contextvars.ContextVar("loop_scope", default="none")
+    outbox_in_scope = asyncio.Event()
+    retention_read = asyncio.Event()
+    retention_saw: list[str] = []
+    real_run_pass = FactoryNotifications.run_pass
+    real_run_retention = FactoryRuntime.run_beta_retention
+
+    async def scoped_run_pass(self, *args, **kwargs):
+        if outbox_in_scope.is_set():
+            return await real_run_pass(self, *args, **kwargs)
+        token = loop_scope.set("outbox-scope")
+        outbox_in_scope.set()
+        try:
+            await asyncio.wait_for(retention_read.wait(), timeout=5)
+            return await real_run_pass(self, *args, **kwargs)
+        finally:
+            loop_scope.reset(token)
+
+    async def scoped_run_retention(self, **kwargs):
+        await asyncio.wait_for(outbox_in_scope.wait(), timeout=5)
+        retention_saw.append(loop_scope.get())
+        retention_read.set()
+        return await real_run_retention(self, **kwargs)
+
+    monkeypatch.setattr(FactoryNotifications, "run_pass", scoped_run_pass)
+    monkeypatch.setattr(FactoryRuntime, "run_beta_retention", scoped_run_retention)
     app = plane_app("project")
     gate_open = False
     app.state.factory_background_gate = lambda: gate_open
     app.state.factory_project_background_gate = lambda: gate_open
     project_id, _ = _project_with_lead_session(db_uri, app.state.factory)
+    # Set before startup, so the captured startup context carries it.
+    loop_scope.set("startup")
     async with app.router.lifespan_context(app):
         gate_open = True
         # Set after startup, so only the push's request context carries it.
@@ -445,8 +476,9 @@ async def test_a_push_starts_the_project_loops_in_the_startup_context(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             await _write_comment(client, project_id)
-        await poll_until_async(lambda: len(seen) >= 1)
+        await poll_until_async(lambda: len(seen) >= 1 and len(retention_saw) == 1)
     assert set(seen) == {"startup"}
+    assert retention_saw == ["startup"]
 
 
 @pytest.mark.asyncio
