@@ -3702,8 +3702,11 @@ async def test_fork_running_child_check_reads_one_newest_page(
     the route checks twice; paging through every child would read them all
     each time. A running child older than the page is the accepted miss.
     """
+    from sqlalchemy import update
+
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlConversation
 
     conv_store = SqlAlchemyConversationStore(db_uri)
     parent = conv_store.create_conversation()
@@ -3711,15 +3714,24 @@ async def test_fork_running_child_check_reads_one_newest_page(
         _seed_child(conv_store=conv_store, parent_id=parent.id, title=f"claude:worker-{index}")
         for index in range(4)
     ]
+    # Distinct creation times make "newest" well defined; same-second children
+    # would tie-break by id, not insertion order.
+    with conv_store._conv_engine.begin() as conn:
+        for index, child in enumerate(children):
+            conn.execute(
+                update(SqlConversation)
+                .where(SqlConversation.id == child.id)
+                .values(created_at=1_700_000_000 + index)
+            )
     conv_store.update_conversation(children[3].id, archived=True)
     calls: list[dict[str, Any]] = []
-    real_list = conv_store.list_conversations
+    real_page = conv_store.list_child_conversation_ids_page
 
-    def counting_list(**kwargs: Any) -> Any:
+    def counting_page(parent_conversation_id: str, **kwargs: Any) -> Any:
         calls.append(kwargs)
-        return real_list(**kwargs)
+        return real_page(parent_conversation_id, **kwargs)
 
-    monkeypatch.setattr(conv_store, "list_conversations", counting_list)
+    monkeypatch.setattr(conv_store, "list_child_conversation_ids_page", counting_page)
     monkeypatch.setattr(orchestration, "_FORK_RUNNING_CHILD_SCAN_LIMIT", 3)
     for child in children:
         sessions_module._session_status_cache[child.id] = "running"
@@ -3729,6 +3741,5 @@ async def test_fork_running_child_check_reads_one_newest_page(
         for child in children:
             sessions_module._session_status_cache.pop(child.id, None)
 
-    assert len(calls) == 1
-    assert calls[0]["include_archived"] is True
+    assert calls == [{"limit": 3}]
     assert [child.id for child in running] == [children[1].id, children[2].id]

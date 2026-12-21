@@ -36,7 +36,11 @@ import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
 import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { useDirectorySessions } from "@/hooks/useDirectorySessions";
-import { useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  useChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import {
   checkHostDirectory,
@@ -81,8 +85,8 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
 }));
 vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
 vi.mock("@/hooks/useDirectorySessions", () => ({ useDirectorySessions: vi.fn() }));
-// Keep the real query-key factory so the on-open invalidation is asserted
-// against the cache entry production actually targets.
+// Keep the real query-key factory so the test can assert that opening the
+// dialog leaves the shared child-sessions entry alone.
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   ...(await importOriginal<typeof UseChildSessionsModule>()),
   useChildSessions: vi.fn(),
@@ -1456,9 +1460,10 @@ describe("ForkSessionDialog", () => {
     const { invalidateSpy } = renderDialog({ sourceTitle: "My session" });
 
     expect(useChildSessionsMock).toHaveBeenCalledWith("conv_src");
-    // A cached list can predate a child's turn start, so opening refetches it.
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["conversation", "conv_src", "child_sessions"],
+    // The shared query is read as it is; opening the dialog forces no refetch
+    // of every child page.
+    expect(invalidateSpy).not.toHaveBeenCalledWith({
+      queryKey: childSessionsQueryKey("conv_src"),
     });
     const hint = screen.getByTestId("fork-session-subagent-hint");
     expect(hint).toHaveTextContent("1 sub-agent is still running");
@@ -1499,8 +1504,8 @@ describe("ForkSessionDialog", () => {
   });
 
   it("keeps the sub-agent check pending while a cached list refetches", () => {
-    // Reopening the dialog refetches the cached list; until that finishes, the
-    // stale list is still shown but flagged as being re-checked.
+    // While the shared query refetches, the cached list is still shown but
+    // flagged as being re-checked, so it never reads as settled.
     useChildSessionsMock.mockReturnValue(
       childSessionsResult({
         children: [childSession({ id: "conv_worker", title: "worker:long-task", busy: true })],

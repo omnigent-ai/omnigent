@@ -3099,18 +3099,17 @@ def _running_child_conversations(
     :returns: The ``running``/``waiting`` children among the newest page,
         oldest first.
     """
-    # Archived rows are skipped here, not in SQL, so the planner keeps the
-    # parent index instead of choosing the archived/updated one.
-    page = conversation_store.list_conversations(
-        limit=_FORK_RUNNING_CHILD_SCAN_LIMIT,
-        kind="sub_agent",
-        parent_conversation_id=session_id,
-        order="desc",
-        include_archived=True,
+    # Read the id window in the parent index's own order, so the database never
+    # sorts a timestamp tie group, then hydrate just that window. Archived rows
+    # are skipped here rather than in SQL.
+    newest = conversation_store.list_child_conversation_ids_page(
+        session_id, limit=_FORK_RUNNING_CHILD_SCAN_LIMIT
     )
+    by_id = conversation_store.get_conversations([child_id for child_id, _ in newest])
+    children = [by_id[child_id] for child_id, _ in newest if child_id in by_id]
     return [
         child
-        for child in reversed(page.data)
+        for child in reversed(children)
         if not child.archived
         and _session_status_cache.get(child.id, child.live_status) in _MID_TURN_STATUSES
     ]

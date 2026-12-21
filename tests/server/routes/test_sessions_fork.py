@@ -199,6 +199,46 @@ class _ConversationStore:
         if conv is not None:
             conv.labels.update(updates)
 
+    def list_child_conversation_ids_page(
+        self,
+        parent_conversation_id: str,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 128,
+    ) -> list[tuple[str, int]]:
+        """
+        Return one parent's children as ``(id, created_at)``, newest first, like the real store.
+
+        :param parent_conversation_id: Parent whose children are listed.
+        :param after: Unused by the fork route; must be ``None``.
+        :param limit: Most children to return.
+        :returns: Up to *limit* ``(id, created_at)`` pairs.
+        :raises RuntimeError: When ``fail_child_reads`` is set.
+        """
+        assert after is None, "the fork route reads a single page"
+        if self.fail_child_reads:
+            raise RuntimeError("child listing unavailable")
+        rows = [
+            conv
+            for conv in self._convs.values()
+            if conv.parent_conversation_id == parent_conversation_id
+        ]
+        rows.sort(key=lambda conv: (conv.created_at, conv.id), reverse=True)
+        return [(conv.id, conv.created_at) for conv in rows[:limit]]
+
+    def get_conversations(
+        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, Conversation]:
+        """
+        Return the stored conversations among *conversation_ids*, keyed by id.
+
+        :param conversation_ids: Ids to look up.
+        :param label_keys: Ignored by the stub.
+        :returns: The found conversations by id.
+        """
+        del label_keys
+        return {cid: self._convs[cid] for cid in conversation_ids if cid in self._convs}
+
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         """
         Return the conversation or None.

@@ -56,7 +56,7 @@ import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { partitionAgentsByKind } from "@/lib/agentGrouping";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
-import { childSessionsQueryKey, useChildSessions } from "@/hooks/useChildSessions";
+import { useChildSessions } from "@/hooks/useChildSessions";
 import type { NativeModelOption, Session } from "@/lib/types";
 import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { cursorBaseModelId } from "@/lib/cursorModelIds";
@@ -1729,11 +1729,8 @@ function SupportedForkSessionForm({
     (branchName.trim() === "" || usingSourceWorktree) && conflictingSessions.length > 0;
 
   // In-flight sub-agents stay with the source — a clone never adopts them — so
-  // warn up front. Refetch on open (the cache may predate a child's turn start)
-  // and walk every page: an old running worker can sit behind newer idle ones.
-  useEffect(() => {
-    void queryClient.invalidateQueries({ queryKey: childSessionsQueryKey(sourceSessionId) });
-  }, [queryClient, sourceSessionId]);
+  // warn up front. The shared child-sessions query, kept current by child
+  // status pushes, is read as it is: opening the dialog adds no refetch.
   const {
     children: sourceChildren,
     isLoading: sourceChildrenLoading,
