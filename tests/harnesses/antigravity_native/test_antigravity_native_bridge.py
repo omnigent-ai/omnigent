@@ -2592,6 +2592,23 @@ def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(
     assert not isinstance(raised.value, AgyMessageNotSentError)
 
 
+def test_matching_draft_on_unframed_approval_menu_is_not_submitted(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A menu replacing a matching draft gets no Enter or Alt+M."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _IDLE
+    agy_pane.reactions = {"paste-buffer": "Run `echo ok`?\n> 1. Yes\n  2. No\n"}
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="1. Yes", timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
 def test_leftover_draft_starting_with_a_number_is_quoted_as_an_earlier_draft(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
 ) -> None:
@@ -3452,7 +3469,11 @@ def _answer_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: 
 
 @pytest.mark.parametrize("seen_by", ["message_delivery", "terminal_watcher"])
 def test_trust_answered_at_agy_menu_carries_to_later_sessions(
-    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, seen_by: str
+    agy_trust_root: Path,
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    caplog: pytest.LogCaptureFixture,
+    seen_by: str,
 ) -> None:
     """
     The user's answer at a menu the bridge saw is recorded and outlives its session.
@@ -3460,6 +3481,7 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
     The terminal watcher sees the menu when the user answers in the attached TUI
     with no message waiting on agy.
     """
+    caplog.set_level(logging.INFO, logger=_mod.__name__)
     repo = tmp_path / "repo"
     repo.mkdir()
     session = prepare_bridge_dir("bridge_session")
@@ -3485,6 +3507,13 @@ def test_trust_answered_at_agy_menu_carries_to_later_sessions(
         assert _mod.native_input_ready("conv", terminal) is False
         terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
         assert _mod.native_input_ready("conv", terminal) is True
+    _mod._add_to_host_trust_record(str(repo))
+    notices = [record.getMessage() for record in caplog.records if "will remember" in record.message]
+    assert notices == [
+        "Omnigent will remember that you trusted "
+        f"{repo} for later Antigravity sessions on this host. Run `omni agy "
+        "--forget-trusted-folders` to forget it."
+    ]
     assert not (session / "trust_pending.json").exists()
     shutil.rmtree(session)
     later = prepare_bridge_dir("bridge_later")
