@@ -2196,6 +2196,13 @@ body {
   color: var(--link);
 }
 
+/* A file path clickable before its listing confirms it keeps the text colour, so it
+ * doesn't flash link-coloured while the check runs or the sandbox sleeps. */
+[data-streamdown="link"][data-unverified],
+[data-streamdown="inline-code"][role="button"][data-unverified] {
+  color: inherit;
+}
+
 /* Streamdown renders links with `wrap-anywhere` (overflow-wrap: anywhere),
  * which also shrinks the element's min-content width to a single character.
  * In an auto-layout table that lets a link-only column collapse to ~2ch, so
