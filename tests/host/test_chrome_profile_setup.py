@@ -56,6 +56,7 @@ from omnigent.runner.chrome_browser_state import (
     update_state,
 )
 from tests._helpers.polling import poll_until_async
+from tests.host.fake_chrome import RETITLED_MARKER, SWITCHED_MARKER
 from tests.host.test_chrome_browser_host import _FAKE_CHROME, _bridge, _new_host
 from tests.runner.test_chrome_browser import _FakeViewer
 
@@ -254,8 +255,9 @@ async def test_how_the_setup_window_ends_decides_the_outcome(
     [
         # Re-setup after expiry: the sign-in stays in the managed profile.
         ("2026-01-01T00:00:00+00:00", True, "sign_in_in_place", None),
-        # Not set up before, or no account there: the first profile still doesn't count.
-        (None, True, "done_in_first_profile", REASON_WINDOW_CLOSED),
+        # An earlier setup ended on this signed-in profile without finishing: it counts.
+        (None, True, "sign_in_in_place", None),
+        # No account there: the first profile still doesn't count.
         ("2026-01-01T00:00:00+00:00", False, "done_in_first_profile", REASON_WINDOW_CLOSED),
     ],
 )
@@ -288,7 +290,7 @@ async def test_a_profile_already_set_up_finishes_on_the_done_page_in_place(
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
 
 
-async def test_a_cancelled_setup_still_relaunches_on_the_profile_chrome_signed_in(
+async def test_a_cancelled_setup_keeps_its_new_profile_and_a_retry_finishes_there(
     host: ChromeBrowserHost,
 ) -> None:
     """A work sign-in moves to a new managed profile; losing it would sign the browser out."""
@@ -297,8 +299,7 @@ async def test_a_cancelled_setup_still_relaunches_on_the_profile_chrome_signed_i
     setup = _setup(host, outcomes, "switch_and_wait")
 
     await setup.start("setup-1", "session-a")
-    await poll_until_async(lambda: setup.child_pid is not None)
-    await asyncio.sleep(1.0)
+    await poll_until_async(lambda: (host.profile_dir / SWITCHED_MARKER).exists(), timeout_s=10)
     await setup.cancel()
 
     assert (await _finished(outcomes)).reason == REASON_CANCELLED
@@ -309,19 +310,31 @@ async def test_a_cancelled_setup_still_relaunches_on_the_profile_chrome_signed_i
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
     assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
 
+    # The retry opens in that profile, where the sign-in now finishes on the done page.
+    retried: list[SetupOutcome] = []
+    await _setup(host, retried, "sign_in_in_place").start("setup-2", "session-a")
+    assert await _finished(retried) == SetupOutcome("setup-2", success=True, reason=None)
+    state = read_state(host.state_file)
+    assert (state.profile_directory, state.setup_completed_at is not None) == ("Profile 1", True)
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+
 
 async def test_an_open_setup_window_waits_for_the_user_however_long_until_cancelled(
     host: ChromeBrowserHost,
 ) -> None:
     """A sign-in, MFA and the work-profile prompt can take long with no page changing."""
     update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    clock = _Clock()
     outcomes: list[SetupOutcome] = []
-    setup = _setup(host, outcomes, "idle")
+    # Its title keeps changing, which wakes the wait without the page changing.
+    setup = _setup(host, outcomes, "retitle", clock=clock)
 
     await setup.start("setup-1", "session-a")
-    await poll_until_async(lambda: setup.child_pid is not None)
+    await poll_until_async(lambda: (host.profile_dir / RETITLED_MARKER).exists(), timeout_s=10)
     window = psutil.Process(setup.child_pid)
-    await asyncio.sleep(1.5)
+    clock.offset += 3600
+    # Long enough for several title changes to wake the wait past the old 10-minute limit.
+    await asyncio.sleep(1.0)  # custom-lint: disable=sleep-then-assert -- proves nothing ends it
 
     assert outcomes == []
     assert window.is_running() and window.status() != "zombie"

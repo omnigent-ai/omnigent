@@ -615,13 +615,11 @@ class ChromeProfileSetup:
             # Before the await: a hold that fails part-way still leaves Chrome held.
             held = True
             await self._chrome.hold_for_setup()
-            # Read before the setup window runs: Chrome rewrites Local State as it exits.
-            already_set_up = (
-                previous.setup_completed_at is not None
-                and previous.profile_directory is not None
-                and await asyncio.to_thread(
-                    profile_signed_in, self._chrome.profile_dir, previous.profile_directory
-                )
+            # Read before the setup window runs: Chrome rewrites Local State as it exits. Only
+            # setup records a profile, including one it ended on without finishing, so a
+            # signed-in recorded profile counts whether or not that setup completed.
+            already_set_up = previous.profile_directory is not None and await asyncio.to_thread(
+                profile_signed_in, self._chrome.profile_dir, previous.profile_directory
             )
             reason = await self._sign_in(
                 setting,

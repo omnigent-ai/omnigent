@@ -15,7 +15,10 @@ in the ``--profile-directory`` profile, ``Default`` without one.
 - ``switch_profile``: a work-account sign-in. The first tab closes, a tab in
   ``Profile 1`` opens, then lands on :data:`DONE_URL`.
 - ``switch_without_account``: as ``switch_profile``, but no account is signed in.
-- ``switch_and_wait``: as ``switch_profile``, but the new tab stays on a sign-in page.
+- ``switch_and_wait``: as ``switch_profile``, but the new tab stays on a sign-in page,
+  then writes :data:`SWITCHED_MARKER` in the profile folder.
+- ``retitle``: the first tab's title keeps changing, with no page change; it writes
+  :data:`RETITLED_MARKER` in the profile folder at the first change.
 - ``done_in_first_profile``: the first tab lands on :data:`DONE_URL` in its
   profile, then the window closes; no account.
 - ``sign_in_in_place``: an expired sign-in redone in the first tab's profile,
@@ -47,6 +50,8 @@ from websockets.http11 import Request, Response
 DONE_URL = "https://done.example.com/home"
 SWITCH_DELAY_S = 0.3
 WINDOW_CLOSED_MARKER = "fake-window-closed"
+SWITCHED_MARKER = "fake-switched"
+RETITLED_MARKER = "fake-retitled"
 
 
 def _flag(name: str, default: str | None = None) -> str:
@@ -176,7 +181,9 @@ class _SetupWindow:
             self.close_tab(first)
             await asyncio.sleep(SWITCH_DELAY_S)
             second = self.open_tab("https://sso.example.com/consent", "Profile 1")
-            if self.script != "switch_and_wait":
+            if self.script == "switch_and_wait":
+                (self.profile / SWITCHED_MARKER).touch()
+            else:
                 await asyncio.sleep(SWITCH_DELAY_S)
                 self.navigate(second, DONE_URL)
         elif self.script == "sign_in_in_place":
@@ -194,6 +201,13 @@ class _SetupWindow:
             (self.profile / WINDOW_CLOSED_MARKER).touch()
         elif self.script == "die":
             os._exit(1)
+        elif self.script == "retitle":
+            while first in self.targets:
+                await asyncio.sleep(0.1)
+                self.targets[first]["title"] = f"Signing in {self._next}"
+                self._next += 1
+                self.event("Target.targetInfoChanged", {"targetInfo": self.targets[first]})
+                (self.profile / RETITLED_MARKER).touch()
 
     def handle(self, command: dict[str, Any]) -> None:
         method = command["method"]
