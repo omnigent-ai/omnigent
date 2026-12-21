@@ -1816,8 +1816,8 @@ async def forward_claude_transcript_to_session(
                         and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
-                        # loop, so the poll forwards hook records only; the saved
-                        # transcript cursor is left untouched for when the file is usable.
+                        # loop, so the poll forwards hook records and the model only; the
+                        # saved transcript cursor is left untouched for when the file is usable.
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -1832,6 +1832,13 @@ async def forward_claude_transcript_to_session(
                             response_id=state.current_response_id if state is not None else None,
                             diagnostic_health=diagnostic_health,
                             hooks_cutoff_byte_offset=None,
+                        )
+                        await _forward_model_from_status(
+                            client=client,
+                            session_id=current_session_id,
+                            bridge_dir=bridge_dir,
+                            dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
                         )
                     elif transcript_path is not None:
                         state = await _ensure_state_for_transcript(
@@ -5033,6 +5040,24 @@ async def _forward_available_status_events(
                             hook_recorded_at=record.recorded_at,
                         ),
                     )
+            if (
+                record.event_name == "SessionStart"
+                and record.source == "startup"
+                and record.model is not None
+                and dedupe.observed_model is None
+                and not _is_subagent_hook_record(
+                    record, parent_claude_session_ids=parent_claude_session_ids
+                )
+            ):
+                # Launch report for panes whose statusLine never runs; later
+                # statusLine or transcript observations still win.
+                await _post_model_change_if_new(
+                    client,
+                    session_id=session_id,
+                    dedupe=dedupe,
+                    model=record.model,
+                    rate_limit_gate=retry_tracker.rate_limit_gate,
+                )
             # Compaction boundary (PreCompact / SessionStart source=compact)
             # → forward as a compaction-status event so the web UI brackets
             # Claude's real terminal compaction with its spinner. Best-effort:
@@ -7691,9 +7716,8 @@ async def _forward_model_from_status(
     :param dedupe: Shared per-session model dedupe state.
     """
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    if status_state is None:
-        return
-    model = status_state.get("model")
+    # Without a statusLine, still retry a model a hook observed but failed to post.
+    model = status_state.get("model") if status_state is not None else None
     await _post_model_change_if_new(
         client,
         session_id=session_id,

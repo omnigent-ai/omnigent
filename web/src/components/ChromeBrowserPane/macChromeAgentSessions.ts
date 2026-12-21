@@ -45,7 +45,12 @@ export function onAgentUsesThisMacChrome(
   };
 }
 
-/** Forget it, as when the user stops the agent using this Mac's Chrome or another Mac took it. */
+/** The user stopped the agent using this Mac's Chrome: a tab that moved here for it moves back. */
+export function stopAgentUsesThisMacChrome(sessionId: string): void {
+  changed(sessionId, false);
+}
+
+/** Forget it without telling the tab, as when another Mac took the session. */
 export function forgetAgentUsesThisMacChrome(sessionId: string): void {
   sessions.delete(sessionId);
 }
