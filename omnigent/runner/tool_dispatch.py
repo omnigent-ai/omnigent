@@ -6091,7 +6091,7 @@ async def _execute_scheduled_task_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None = None,
-    guarded_task_update: bool = False,
+    guarded_task_change: bool = False,
 ) -> str:
     """
     Runner-local handler for the ``sys_scheduled_task_*`` family.
@@ -6121,10 +6121,12 @@ async def _execute_scheduled_task_tool(
         return await _execute_reminder_set(
             args, server_client=server_client, conversation_id=conversation_id
         )
+    # Older servers must reject guarded writes instead of silently ignoring a new header.
+    guard_suffix = "/guarded" if guarded_task_change else ""
     if tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
         action = "create" if tool_name == "sys_scheduled_task_create" else "update"
         error = scheduled_task_review_error(
-            args, action=action, require_complete=not (action == "update" and guarded_task_update)
+            args, action=action, require_complete=not (action == "update" and guarded_task_change)
         )
         if error:
             return json.dumps({"error": f"{tool_name}: {error}"})
@@ -6238,7 +6240,7 @@ async def _execute_scheduled_task_tool(
                 if default_project is not None:
                     payload["project_id"] = default_project
             resp = await server_client.post(
-                "/v1/scheduled-tasks",
+                f"/v1/scheduled-tasks{guard_suffix}",
                 json=payload,
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
@@ -6317,11 +6319,11 @@ async def _execute_scheduled_task_tool(
                             server_client, project_name, headers=mutation_headers
                         )
                 if resp is None:
-                    # An older server must refuse the write instead of ignoring a new header.
-                    if guarded_task_update:
-                        task_url += "/guarded"
                     resp = await server_client.patch(
-                        task_url, json=payload, headers=mutation_headers, timeout=30.0
+                        task_url + guard_suffix,
+                        json=payload,
+                        headers=mutation_headers,
+                        timeout=30.0,
                     )
         else:  # pragma: no cover — routing guarantees a known name
             return json.dumps({"error": f"unknown scheduled-task tool {tool_name!r}"})
@@ -9020,7 +9022,7 @@ async def execute_tool(
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     watch_approval_checked: bool = False,
-    guarded_task_update: bool = False,
+    guarded_task_change: bool = False,
     session_inboxes: Mapping[str, asyncio.Queue[_JsonObject]] | None = None,
 ) -> str:
     """
@@ -9376,7 +9378,7 @@ async def execute_tool(
             output = await _execute_scheduled_task_tool(
                 tool_name,
                 arguments,
-                guarded_task_update=guarded_task_update,
+                guarded_task_change=guarded_task_change,
                 server_client=server_client,
                 conversation_id=conversation_id,
             )

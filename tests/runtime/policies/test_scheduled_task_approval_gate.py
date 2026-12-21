@@ -88,7 +88,27 @@ async def test_scheduled_change_uses_the_callers_launch_mode(
     for tool, arguments, verdict in (
         ("sys_scheduled_task_create", _CREATE_ARGS, create_expected),
         ("sys_scheduled_task_create", {**_CREATE_ARGS, "session_mode": "continue"}, expected),
+        (
+            "sys_scheduled_task_create",
+            {
+                **_CREATE_ARGS,
+                "session_mode": "continue",
+                "session_id": "peer",
+                "reasoning_effort": "medium",
+            },
+            expected,
+        ),
         ("sys_scheduled_task_update", update, expected),
+        (
+            "sys_scheduled_task_update",
+            {
+                "scheduled_task_id": _TASK_ID,
+                "prompt": _CREATE_ARGS["prompt"],
+                "permission_mode": None,
+                "reasoning_effort": "medium",
+            },
+            expected,
+        ),
         (
             "sys_scheduled_task_update",
             {
@@ -106,7 +126,8 @@ async def test_scheduled_change_uses_the_callers_launch_mode(
                 phase=Phase.TOOL_CALL,
                 tool_name=tool,
                 content={"name": tool, "arguments": arguments},
-                guarded_task_update=tool == "sys_scheduled_task_update",
+                guarded_task_change=tool == "sys_scheduled_task_update"
+                or arguments.get("session_id") == "peer",
             )
         )
         assert result.action == verdict, (tool, arguments, result.reason)
@@ -147,16 +168,16 @@ async def test_relaxed_mode_keeps_admin_policy(
         ],
     )
     args = (
-        _CREATE_ARGS
+        {**_CREATE_ARGS, "session_mode": "continue", "session_id": "peer"}
         if tool.endswith("create")
-        else {"scheduled_task_id": _TASK_ID, "state": "paused"}
+        else {"scheduled_task_id": _TASK_ID, "reasoning_effort": "medium"}
     )
     result = await engine.evaluate(
         EvaluationContext(
             phase=Phase.TOOL_CALL,
             tool_name=tool,
             content={"name": tool, "arguments": args},
-            guarded_task_update=tool.endswith("update"),
+            guarded_task_change=True,
         )
     )
     assert result.action == action
@@ -171,14 +192,21 @@ async def test_relaxed_mode_keeps_admin_policy(
         ({"permission_mode": "full-access"}, PolicyAction.ASK),
         ({"session_id": "other", "session_mode": "continue"}, PolicyAction.ASK),
         ({"agent_id": "another"}, PolicyAction.ASK),
-        ({"execution_target": "connected_host"}, PolicyAction.ASK),
+        ({"execution_target": "managed_sandbox"}, PolicyAction.ASK),
+        ({"execution_target": "connected_host", "agent_id": "triage"}, PolicyAction.ALLOW),
+        (
+            {"max_retries": 1, "overlap_mode": "skip", "reasoning_effort": "medium"},
+            PolicyAction.ALLOW,
+        ),
+        ({"model_override": "existing-model"}, PolicyAction.ALLOW),
+        ({"max_cost_usd": 300}, PolicyAction.ASK),
         ({"prompt": ""}, PolicyAction.DENY),
         ({"permission_mode": "null"}, PolicyAction.DENY),
         ({"prompt": "Read the report."}, PolicyAction.ALLOW),
         ({"rrule": "FREQ=DAILY;BYHOUR=9"}, PolicyAction.ALLOW),
     ],
 )
-async def test_guarded_update_validates_supplied_fields(
+async def test_guarded_change_validates_supplied_fields(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
     patch: dict,
@@ -212,7 +240,7 @@ async def test_guarded_update_validates_supplied_fields(
         phase=Phase.TOOL_CALL,
         tool_name=tool,
         content={"name": tool, "arguments": args},
-        guarded_task_update=routine_task_update(task, args, conv.id),
+        guarded_task_change=routine_task_update(task, args, conv.id),
     )
     result = await engine.evaluate(ctx)
     assert result.action == expected, result.reason

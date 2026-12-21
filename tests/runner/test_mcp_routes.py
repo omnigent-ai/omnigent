@@ -447,6 +447,36 @@ async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: 
         assert h.compaction_requests == [SESSION]
 
 
+@pytest.mark.parametrize("guarded", [True, False])
+async def test_partial_scheduled_update_requires_the_guarded_envelope(guarded: bool) -> None:
+    # Record outbound writes without requiring a second server.
+    writes = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        writes.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"saved": True})
+
+    task_id = "0123456789abcdef0123456789abcdef"
+    args = {"scheduled_task_id": task_id, "reasoning_effort": "medium"}
+    params = {"guardedTaskChange": args} if guarded else {"arguments": args}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as server:
+        runner = Harness(server_client=server)
+        runner.spec_cache[SESSION] = _spec()
+        status, body = await runner.execute(_call("sys_scheduled_task_update", **params))
+    assert status == 200
+    output = json.loads(body["result"]["output"])
+    if guarded:
+        assert output == {"saved": True}
+        assert writes == [
+            ("PATCH", f"/v1/scheduled-tasks/{task_id}/guarded", {"reasoning_effort": "medium"})
+        ]
+    else:
+        assert "Missing review fields" in output["error"]
+        assert writes == []
+
+
 async def test_builtin_tool_dispatch_passes_session_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

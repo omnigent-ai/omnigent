@@ -862,26 +862,49 @@ def ask_on_scheduled_task_change_except_reminders(event: PolicyEvent) -> PolicyR
     return _scheduled_task_change_verdict(event, ask=True, ask_reminders=False)
 
 
-# Keep changes to placement, services and event subscriptions in the full review.
+# Changes to services or event subscriptions still require a full review.
 _ROUTINE_TASK_UPDATE_FIELDS = frozenset(
     {
         "scheduled_task_id",
         "prompt",
-        "permission_mode",
         "session_mode",
         "session_id",
         "name",
         "rrule",
         "timezone",
         "state",
+        "reasoning_effort",
+        "model_override",
+        "max_retries",
+        "overlap_mode",
+        "workflow_id",
+        "workflow_details",
+    }
+)
+# Clients may echo these settings. Compare them with the row at the write.
+_TASK_AUTHORITY_FIELDS = frozenset(
+    {
+        "agent_id",
+        "host_id",
+        "workspace",
+        "execution_target",
+        "base_branch",
+        "project_id",
+        "permission_mode",
+        "max_cost_usd",
     }
 )
 
 
 def _routine_task_target(
-    session_mode: object, target: object, permission_mode: object, caller: str | None
+    session_mode: object,
+    target: object,
+    permission_mode: object,
+    caller: str | None,
+    *,
+    verified_peer: bool = False,
 ) -> bool:
-    """A fresh run with approval enabled or a follow-up to the calling session."""
+    """A fresh run with approval enabled or a continuation verified by the server."""
     if permission_mode is not None and (
         not isinstance(permission_mode, str)
         or permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
@@ -889,15 +912,17 @@ def _routine_task_target(
     ):
         return False
     return (session_mode == "new" and target is None) or (
-        session_mode == "continue" and (target is None or target == caller)
+        session_mode == "continue" and (target is None or target == caller or verified_peer)
     )
 
 
-def routine_task_update(task: ScheduledTask, args: dict[str, object], caller: str) -> bool:
+def routine_task_update(
+    task: ScheduledTask, args: dict[str, object], caller: str, *, verified_peer: bool = False
+) -> bool:
     """Compare the actual task with the edit, including settings omitted from the PATCH."""
-    if not args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS:
+    if not args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS | _TASK_AUTHORITY_FIELDS:
         return False
-    if args.get("permission_mode", task.permission_mode) != task.permission_mode:
+    if any(args[key] != getattr(task, key) for key in args.keys() & _TASK_AUTHORITY_FIELDS):
         return False
     # A pause or rename adds no unattended work. Some clients must resend the
     # review fields, so compare both with the locked row before treating them as unchanged.
@@ -909,7 +934,9 @@ def routine_task_update(task: ScheduledTask, args: dict[str, object], caller: st
         return True
     session_mode = args.get("session_mode") or task.session_mode
     target = args.get("session_id", None if session_mode == "new" else task.session_id)
-    return _routine_task_target(session_mode, target, task.permission_mode, caller)
+    return _routine_task_target(
+        session_mode, target, task.permission_mode, caller, verified_peer=verified_peer
+    )
 
 
 def _scheduled_task_change_verdict(
@@ -958,14 +985,16 @@ def _scheduled_task_change_verdict(
             target,
             args["permission_mode"],
             (event.get("context") or {}).get("conversation_id"),
+            verified_peer=allow_routine_changes
+            and bool((event.get("context") or {}).get("guarded_task_change")),
         ):
             return _ALLOW
     if (
         not ask
         and allow_routine_changes
         and action == "update"
-        and (event.get("context") or {}).get("guarded_task_update")
-        and args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS
+        and (event.get("context") or {}).get("guarded_task_change")
+        and args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS | _TASK_AUTHORITY_FIELDS
     ):
         return _ALLOW
     if action == "create":

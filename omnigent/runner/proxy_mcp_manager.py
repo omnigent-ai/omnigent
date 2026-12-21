@@ -37,6 +37,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.mcp_selection import mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner import pending_approvals
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -434,6 +435,10 @@ class ProxyMcpManager:
         headers = self._turn_context.headers() if self._turn_context is not None else {}
         if managed:
             headers["X-Omnigent-Session-Id"] = self._session_id
+        elif tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
+            # A runner token alone cannot establish Manager access for a recurring rule.
+            # Send the same bound origin as the subsequent scheduled-task write.
+            headers[ORCHESTRATION_SOURCE_HEADER] = self._session_id
 
         def _record_failure(
             exc: BaseException | None,

@@ -25,12 +25,14 @@ from omnigent.server.routes._sessions.common import (
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
 from omnigent.spec import ExecutorSpec
+from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 )
+from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
 
@@ -380,6 +382,84 @@ def scheduled_task_review(
     ):
         return "check"
     return "check_updates"
+
+
+def owned_project_continuation(
+    caller_id: str,
+    target_id: object,
+    *,
+    owner: str | None,
+    project_id: object,
+    agent_id: object,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+) -> bool:
+    """Check a peer continuation using stored ownership, filing and launch settings.
+
+    A task with no permission override runs with the target's own permissions.
+    A writable mode label can veto this path, but cannot establish a safe launch.
+    """
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+    from omnigent.server.scheduled.fire import session_approval_skipping_mode
+    from omnigent.server.session_orchestration import require_owned_session
+
+    if not isinstance(target_id, str) or not owner or permissions is None:
+        return False
+    try:
+        source = require_owned_session(caller_id, owner, conversations, permissions)
+        target = require_owned_session(target_id, owner, conversations, permissions)
+    except OmnigentError:
+        return False
+    if (
+        source.parent_conversation_id is not None
+        or target.parent_conversation_id is not None
+        or not source.project_id
+        or target.project_id != source.project_id
+        or project_id not in (None, source.project_id)
+        or target.agent_id != agent_id
+    ):
+        return False
+    harness = canonicalize_harness(_resolve_harness(target))
+    if harness is None or session_approval_skipping_mode(target) is not None:
+        return False
+    mode = _launch_permission_mode(target, harness)
+    reported = target.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    return (
+        mode is not None
+        and (reported is None or reported == mode)
+        and mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+        and (
+            harness in _INHERITED_MODE_HARNESSES
+            or target.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+        )
+    )
+
+
+def owned_task_update_allowed(
+    task: ScheduledTask,
+    fields: dict[str, Any],
+    caller: str,
+    *,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+) -> bool:
+    """Use the task's saved continuation when the client sends only the changed fields."""
+    from omnigent.policies.builtins.safety import routine_task_update
+
+    mode = fields.get("session_mode") or task.session_mode
+    target = fields.get("session_id", task.session_id) if mode == "continue" else None
+    peer = target is not None and target != caller
+    if peer and not owned_project_continuation(
+        caller,
+        target,
+        owner=task.user_id,
+        project_id=task.project_id,
+        agent_id=task.agent_id,
+        conversations=conversations,
+        permissions=permissions,
+    ):
+        return False
+    return routine_task_update(task, fields, caller, verified_peer=peer)
 
 
 def creator_session_launch_options(
