@@ -58,4 +58,42 @@ function RadioGroupSwatch({
   );
 }
 
-export { RadioGroup, RadioGroupItem, RadioGroupSwatch };
+/**
+ * A segmented control: one recessed track whose picked segment lifts out of it. Radix still owns
+ * roving focus, arrow keys and ARIA; fill it with `RadioGroupSegment`s.
+ */
+function RadioGroupSegmented({
+  className,
+  ...props
+}: React.ComponentProps<typeof RadioGroupPrimitive.Root>) {
+  return (
+    <RadioGroupPrimitive.Root
+      data-slot="radio-group-segmented"
+      orientation="horizontal"
+      className={cn(
+        "flex gap-0.5 rounded-md bg-muted p-0.5 dark:bg-[var(--segmented-trough-bg)]",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+/** One segment of a `RadioGroupSegmented`: an icon and a short label, sharing the track evenly. */
+function RadioGroupSegment({
+  className,
+  ...props
+}: React.ComponentProps<typeof RadioGroupPrimitive.Item>) {
+  return (
+    <RadioGroupPrimitive.Item
+      data-slot="radio-group-segment"
+      className={cn(
+        "flex h-7 min-w-0 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[5px] px-2 whitespace-nowrap text-muted-foreground transition-[color,background-color,box-shadow] outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 data-[state=checked]:bg-background data-[state=checked]:font-medium data-[state=checked]:text-foreground data-[state=checked]:shadow-sm data-[state=checked]:ring-1 data-[state=checked]:ring-foreground/5 dark:data-[state=checked]:bg-[var(--segmented-active-bg)] data-disabled:cursor-not-allowed data-disabled:opacity-50 [&_svg]:size-3.5 [&_svg]:shrink-0",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export { RadioGroup, RadioGroupItem, RadioGroupSegment, RadioGroupSegmented, RadioGroupSwatch };

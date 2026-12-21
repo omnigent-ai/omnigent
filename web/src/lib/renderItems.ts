@@ -146,6 +146,9 @@ export type RenderItem =
       attempt: number;
       maxAttempts: number;
       delaySeconds: number;
+      toolName?: string;
+      errorCode?: string;
+      errorMessage?: string;
     }
   | {
       kind: "elicitation";
@@ -186,6 +189,20 @@ export type RenderItem =
     };
 
 /** A bubble cluster. The page maps over these. */
+/** A rate-limited send still in the transcript, and what the user can do about it. */
+export interface RateLimitedSend {
+  /** When it goes again on its own; `null` once it's due, or once it waits for Retry. */
+  resendAt: number | null;
+  /** The limit refused this send itself, not only one sent before it. */
+  refused: boolean;
+  /** It ran out of automatic tries, or failed otherwise after one: it waits for Retry. */
+  waitsForRetry: boolean;
+  /** Its last try failed for a reason other than a rate limit. */
+  failed: boolean;
+  retry: () => void;
+  remove: () => void;
+}
+
 export type Bubble =
   | {
       kind: "user";
@@ -198,6 +215,8 @@ export type Bubble =
       stillSending?: boolean;
       /** Pending input the server accepted (its send request succeeded). */
       accepted?: boolean;
+      /** Accepted input the server saved, and will deliver once the agent is ready. */
+      waiting?: boolean;
       /** Saved startup message the server never delivered (the launch failed). */
       undelivered?: boolean;
       content: MessageContentBlock[];
@@ -219,6 +238,8 @@ export type Bubble =
       stableKey?: string;
       /** Set when this send's upload failed before posting; its attachment offers Retry. */
       uploadFailure?: UploadFailure;
+      /** Set on a send a rate limit refused: it waits to go again, or for the user's Retry. */
+      rateLimited?: RateLimitedSend;
     }
   | {
       kind: "assistant";
@@ -841,10 +862,16 @@ function walkBubbles(
   liveTurnId: string | null = null,
 ): { bubbles: Bubble[]; lastBubbleStart: number; lastBubbleCount: number } {
   const bubbles: Bubble[] = [...seedBubbles];
+  // Re-announcements refresh one spinner, which may already be in the reused prefix.
+  let compactionLoadingIndex = -1;
   // Streamed bubbles already in the reused prefix keep their numbers per opener.
   const liveIndexByOpener = new Map<string, number>();
-  for (const b of seedBubbles) {
-    if (b.kind === "assistant" && b.liveOpener !== undefined) {
+  for (let j = 0; j < seedBubbles.length; j += 1) {
+    const b = seedBubbles[j]!;
+    const kind = b.kind;
+    if (kind === "compaction_loading") {
+      compactionLoadingIndex = j;
+    } else if (kind === "assistant" && b.liveOpener !== undefined) {
       liveIndexByOpener.set(b.liveOpener, (liveIndexByOpener.get(b.liveOpener) ?? 0) + 1);
     }
   }
@@ -862,6 +889,7 @@ function walkBubbles(
       crossBubbleResults.set(`${blk.ctx.responseId}:${blk.callId}`, blk);
     }
   }
+  const workBesideNotice = createNoticeWorkLookup(blocks);
   // A session/turn chip reads as the verdict on the message that triggered it,
   // so it renders below that message. Persistence order varies by harness:
   // native paths write the decision first, others write it after.
@@ -893,7 +921,7 @@ function walkBubbles(
     // A sub-agent notice joins the assistant work beside it so it folds with
     // that work. With no work after it yet it stands alone, and the run is one
     // re-walk region so all of it can join the work that arrives next.
-    if (isSubagentActivityBlock(b) && workBesideNotice(blocks, i, 1) === undefined) {
+    if (isSubagentActivityBlock(b) && workBesideNotice(i, 1) === undefined) {
       lastBubbleStart = i;
       lastBubbleCount = 0;
       for (; i < blocks.length && isNoticeTransparent(blocks[i]!); i += 1) {
@@ -961,16 +989,12 @@ function walkBubbles(
       // may already be on screen; refresh it in place — preferring the
       // server-reported start as the elapsed anchor — instead of stacking
       // another spinner that completion would then orphan.
-      let existing = -1;
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          existing = j;
-          break;
-        }
-      }
-      if (existing !== -1) {
-        const prev = bubbles[existing] as Extract<Bubble, { kind: "compaction_loading" }>;
-        bubbles[existing] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
+      if (compactionLoadingIndex !== -1) {
+        const prev = bubbles[compactionLoadingIndex] as Extract<
+          Bubble,
+          { kind: "compaction_loading" }
+        >;
+        bubbles[compactionLoadingIndex] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
         lastBubbleStart = i;
         lastBubbleCount = 0;
         i += 1;
@@ -978,6 +1002,7 @@ function walkBubbles(
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
+      compactionLoadingIndex = bubbles.length;
       bubbles.push({
         kind: "compaction_loading",
         itemId: b.ctx.itemId ?? `compaction_loading_${i}`,
@@ -988,16 +1013,10 @@ function walkBubbles(
     }
 
     if (b.type === "compaction") {
-      // Remove EVERY loading spinner for this compaction so the user sees
-      // a single transition from spinner → checkmark. The spinner may not
-      // be the immediately preceding bubble when assistant blocks (text,
-      // tool calls) were streamed during compaction, and a long compaction
-      // that re-announced progress may have left more than one — an
-      // unremoved spinner would keep counting beside the marker forever.
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          bubbles.splice(j, 1);
-        }
+      // Work can land after the spinner; remove it without rescanning settled history.
+      if (compactionLoadingIndex !== -1) {
+        bubbles.splice(compactionLoadingIndex, 1);
+        compactionLoadingIndex = -1;
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
@@ -1089,7 +1108,7 @@ function walkBubbles(
         // that has shown never reopens to show the new response streaming.
         if (
           i > groupStart &&
-          (groupOpenedOnSentinel || noticeSeparatesResponses(blocks, groupStart, i))
+          (groupOpenedOnSentinel || noticeSeparatesResponses(workBesideNotice, groupStart, i))
         ) {
           break;
         }
@@ -1568,31 +1587,54 @@ function isNoticeTransparent(b: AnyBlock): boolean {
   );
 }
 
-/**
- * The nearest assistant work beside the notice at `index`, stepping `step` and
- * never below `floor`; `undefined` when a bubble boundary (or nothing) comes
- * first. `committedOnly` skips streaming blocks to find a server item.
- */
-function workBesideNotice(
-  blocks: AnyBlock[],
+type NoticeWorkLookup = (
   index: number,
   step: 1 | -1,
-  committedOnly = false,
-  floor = 0,
-): AnyBlock | undefined {
-  for (let k = index + step; k >= floor && k < blocks.length; k += step) {
-    const b = blocks[k]!;
-    if (isNoticeTransparent(b)) continue;
-    if (
-      !isAssistantSideBlock(b) ||
-      isStandaloneSentinelBlock(b) ||
-      isUserInputElicitationBlock(b)
-    ) {
-      return undefined;
+  committedOnly?: boolean,
+  floor?: number,
+) => AnyBlock | undefined;
+
+/** Neighboring notices share skipped spans; avoid rescanning an activity burst for every notice. */
+function createNoticeWorkLookup(blocks: AnyBlock[]): NoticeWorkLookup {
+  const nextWork = new Map<number, number>();
+  const previousWork = new Map<number, number>();
+  const nextCommittedWork = new Map<number, number>();
+  const previousCommittedWork = new Map<number, number>();
+  return (index, step, committedOnly = false, floor = 0) => {
+    const cache =
+      step === 1
+        ? committedOnly
+          ? nextCommittedWork
+          : nextWork
+        : committedOnly
+          ? previousCommittedWork
+          : previousWork;
+    const skipped: number[] = [];
+    let found = -1;
+    for (let k = index + step; k >= 0 && k < blocks.length; k += step) {
+      const cached = cache.get(k);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      skipped.push(k);
+      const b = blocks[k]!;
+      if (isNoticeTransparent(b)) continue;
+      if (
+        !isAssistantSideBlock(b) ||
+        isStandaloneSentinelBlock(b) ||
+        isUserInputElicitationBlock(b)
+      ) {
+        break;
+      }
+      if (!committedOnly || isCommittedBlock(b)) {
+        found = k;
+        break;
+      }
     }
-    if (!committedOnly || isCommittedBlock(b)) return b;
-  }
-  return undefined;
+    for (const skippedIndex of skipped) cache.set(skippedIndex, found);
+    return found >= floor ? blocks[found] : undefined;
+  };
 }
 
 /**
@@ -1608,9 +1650,13 @@ function isCommittedBlock(b: AnyBlock): boolean {
  * Whether the committed work on either side of the notice at `index` belongs to
  * different responses: one stopped, and the next started after the notice.
  */
-function noticeSeparatesResponses(blocks: AnyBlock[], groupStart: number, index: number): boolean {
-  const before = workBesideNotice(blocks, index, -1, true, groupStart);
-  const after = workBesideNotice(blocks, index, 1, true);
+function noticeSeparatesResponses(
+  workBesideNotice: NoticeWorkLookup,
+  groupStart: number,
+  index: number,
+): boolean {
+  const before = workBesideNotice(index, -1, true, groupStart);
+  const after = workBesideNotice(index, 1, true);
   return (
     before !== undefined && after !== undefined && before.ctx.responseId !== after.ctx.responseId
   );
@@ -1857,6 +1903,9 @@ function buildAssistantItems(
         attempt: b.attempt,
         maxAttempts: b.maxAttempts,
         delaySeconds: b.delaySeconds,
+        ...(b.toolName ? { toolName: b.toolName } : {}),
+        ...(b.errorCode ? { errorCode: b.errorCode } : {}),
+        ...(b.errorMessage ? { errorMessage: b.errorMessage } : {}),
       });
       i += 1;
       continue;
@@ -2079,12 +2128,17 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       Boolean(a.awaitingAgent) !== Boolean(b.awaitingAgent) ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       Boolean(a.accepted) !== Boolean(b.accepted) ||
+      Boolean(a.waiting) !== Boolean(b.waiting) ||
       Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||
       a.stableKey !== b.stableKey ||
       a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
       a.uploadFailure?.message !== b.uploadFailure?.message ||
+      a.rateLimited?.resendAt !== b.rateLimited?.resendAt ||
+      a.rateLimited?.refused !== b.rateLimited?.refused ||
+      a.rateLimited?.waitsForRetry !== b.rateLimited?.waitsForRetry ||
+      a.rateLimited?.failed !== b.rateLimited?.failed ||
       a.shellCommand !== b.shellCommand ||
       a.origin !== b.origin ||
       a.content.length !== b.content.length
