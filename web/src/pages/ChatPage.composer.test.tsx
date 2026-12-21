@@ -11168,10 +11168,13 @@ describe("Composer — editing a sent message", () => {
       ["a side chat", true, { labels: { [SIDE_CHAT_LABEL_KEY]: "1" } }, LEVEL_OWNER, false, false],
       ["a collaborator who isn't the owner", true, {}, LEVEL_MANAGE, false, false],
       ["a viewer whose access is still loading", true, {}, null, true, false],
-    ])("decides whether Edit rewinds in %s", (_case, showRewind, session, level, pending, expected) => {
-      const resolved = session === null ? null : { kind: "default" as const, ...session };
-      expect(composerEditRewinds(showRewind, resolved, level, pending)).toBe(expected);
-    });
+    ])(
+      "decides whether Edit rewinds in %s",
+      (_case, showRewind, session, level, pending, expected) => {
+        const resolved = session === null ? null : { kind: "default" as const, ...session };
+        expect(composerEditRewinds(showRewind, resolved, level, pending)).toBe(expected);
+      },
+    );
   });
 });
 
