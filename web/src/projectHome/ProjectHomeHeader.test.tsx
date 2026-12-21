@@ -13,6 +13,7 @@ import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as ProjectsApiModule from "@/lib/projectsApi";
 import type * as FactoryProjectModule from "./useFactoryProject";
 import { useFactoryProject } from "./useFactoryProject";
+import { focusNewTicketTrigger } from "./FactoryProjectActions";
 import {
   ProjectBoardSearch,
   ProjectHomeHeaderActions,
@@ -107,14 +108,19 @@ function renderButton() {
 function serveProject({
   leadSession = null,
   level = 4,
-}: { leadSession?: string | null; level?: number } = {}) {
+  betaAvailable = false,
+}: { leadSession?: string | null; level?: number; betaAvailable?: boolean } = {}) {
   const state = { leadSession };
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "https://example.test");
       if (url.pathname === "/v1/projects/project-1/factory")
-        return Response.json({ permission_level: level, stages: { stages: [] } });
+        return Response.json({
+          permission_level: level,
+          beta_available: betaAvailable,
+          stages: { stages: [] },
+        });
       if (url.pathname === "/v1/projects/project-1/identities")
         return Response.json({
           data: [
@@ -164,11 +170,13 @@ describe("ProjectHomeTitle", () => {
     factoryAvailable = false,
     loading = false,
     showActions = false,
+    initialEntry = "/projects/Payments",
   }: {
     sharedLevel?: number;
     factoryAvailable?: boolean;
     loading?: boolean;
     showActions?: boolean;
+    initialEntry?: string;
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(["projects"], mocks.projects);
@@ -192,7 +200,7 @@ describe("ProjectHomeTitle", () => {
                 }
           }
         >
-          <MemoryRouter initialEntries={["/projects/Payments"]}>
+          <MemoryRouter initialEntries={[initialEntry]}>
             <TooltipProvider>
               <ProjectHomeTitle projectName="Payments" />
               {showActions && <ProjectHomeHeaderActions projectName="Payments" />}
@@ -206,20 +214,153 @@ describe("ProjectHomeTitle", () => {
     return client;
   }
 
-  it("keeps an owned Viewer’s desktop actions without a primary Lead chat", async () => {
-    serveProject({ leadSession: "session-lead", level: 1 });
+  function setHeaderViewport(width: number) {
+    mocks.isMobile = width < 1181;
+    const matchMedia = window.matchMedia;
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      ...matchMedia(query),
+      matches: query === "(max-width: 599.98px)" && width < 600,
+    }));
+  }
+
+  it("keeps only the unboxed Lead and overflow controls on phones and opens their existing actions", async () => {
+    setHeaderViewport(390);
+    serveProject({ leadSession: "session-lead", betaAvailable: true });
     mocks.factoryFeature = true;
     mocks.realFactoryProject = true;
     renderTitle({ factoryAvailable: true, showActions: true });
+    const lead = await screen.findByRole("button", { name: "Open Coordinator chat" });
+    const overflow = screen.getByRole("button", { name: "Project actions for Payments" });
+    expect(screen.getAllByRole("button")).toEqual([lead, overflow]);
+    expect(lead).toHaveAttribute("data-variant", "ghost");
+    expect(lead).toHaveClass("border-none", "shadow-none");
+    expect(overflow).toHaveAttribute("data-variant", "ghost");
+    fireEvent.click(lead);
     await waitFor(() =>
-      expect(screen.getByTestId("resolved-project")).toHaveTextContent("project-1"),
+      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
     );
-    const newSession = await screen.findByRole("button", { name: "New session" });
-    fireEvent.click(newSession);
-    expect(useProjectComposerStore.getState().open).toBe(true);
-    expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+    expect(lead).toHaveAttribute("aria-label", "Close Coordinator chat");
+
+    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+    expect(await screen.findByRole("menuitem", { name: "Connections" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Project settings" })).toBeInTheDocument();
+    act(() => useProjectComposerStore.setState({ open: true }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "New ticket" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    const ticketLocation = screen.getByTestId("location").textContent!;
+    expect(new URL(ticketLocation, "https://example.test").search).toBe("?ticket=new");
+    expect(useProjectComposerStore.getState().open).toBe(false);
+    act(() => focusNewTicketTrigger());
+    expect(overflow).toHaveFocus();
+
+    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
+    expect(mocks.actions.openSettings).toHaveBeenCalledOnce();
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Connections" }));
+    expect(await screen.findByRole("dialog", { name: "Connections" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(overflow).toHaveFocus();
   });
+
+  it("omits unavailable Connections from the owner's phone menu", async () => {
+    setHeaderViewport(390);
+    serveProject({ leadSession: "session-lead" });
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    renderTitle({ factoryAvailable: true, showActions: true });
+    await screen.findByRole("button", { name: "Open Coordinator chat" });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(await screen.findByRole("menuitem", { name: "New ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Connections" })).toBeNull();
+  });
+
+  it("keeps ticket creation and owner settings out of a shared Viewer's phone menu", async () => {
+    setHeaderViewport(390);
+    serveProject({ leadSession: "session-lead", level: 1 });
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    mocks.projects = [];
+    renderTitle({
+      factoryAvailable: true,
+      showActions: true,
+      initialEntry: "/projects/Payments?projectId=project-1",
+    });
+    await screen.findByRole("button", { name: "Open Coordinator chat" });
+    expect(screen.getAllByRole("button")).toHaveLength(2);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(await screen.findByRole("menuitem", { name: "Connections" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "New ticket" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Project settings" })).toBeNull();
+  });
+
+  it.each([820, 1440])(
+    "keeps the existing buttons and overflow without duplicates at %ipx",
+    async (width) => {
+      setHeaderViewport(width);
+      serveProject({ leadSession: "session-lead", betaAvailable: true });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      renderTitle({ factoryAvailable: true, showActions: true });
+      const newTicket = await screen.findByRole("button", { name: "New ticket" });
+      if (width >= 1181) await screen.findByRole("button", { name: "Chat with Coordinator" });
+      expect(newTicket).toHaveAttribute("data-variant", width < 1181 ? "default" : "outline");
+      expect(screen.getByRole("button", { name: "Connections" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Project settings" })).toBeInTheDocument();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      await screen.findByRole("menuitem", { name: "Rename project" });
+      for (const name of ["Connections", "New ticket", "Project settings"]) {
+        expect(screen.queryByRole("menuitem", { name })).toBeNull();
+      }
+    },
+  );
+
+  it.each([390, 1440])(
+    "keeps an owned Viewer’s session action without ticket creation at %ipx",
+    async (width) => {
+      setHeaderViewport(width);
+      serveProject({ leadSession: "session-lead", level: 1 });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      renderTitle({ factoryAvailable: true, showActions: true });
+      await waitFor(() =>
+        expect(screen.getByTestId("resolved-project")).toHaveTextContent("project-1"),
+      );
+      if (width < 600) {
+        await screen.findByRole("button", { name: "Open Coordinator chat" });
+        expect(screen.getAllByRole("button")).toHaveLength(2);
+        fireEvent.pointerDown(
+          screen.getByRole("button", { name: "Project actions for Payments" }),
+          {
+            button: 0,
+            ctrlKey: false,
+          },
+        );
+        expect(screen.queryByRole("menuitem", { name: "New ticket" })).toBeNull();
+        fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
+        expect(screen.getByTestId("location")).toHaveTextContent("/?project=Payments");
+      } else {
+        fireEvent.click(await screen.findByRole("button", { name: "New session" }));
+        expect(useProjectComposerStore.getState().open).toBe(true);
+      }
+      expect(screen.queryByRole("button", { name: "Chat with Coordinator" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New ticket" })).toBeNull();
+    },
+  );
 
   it("prioritizes the desktop Lead action only while the settled roster has a session", async () => {
     const state = serveProject({ leadSession: "session-lead" });
