@@ -1,3 +1,5 @@
+// useCreateFactoryProject: launch-setting rules, the create → opt-in → Lead sequence,
+// partial-failure recovery, and settling creates that are replaced or unmounted.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -279,12 +281,17 @@ describe("useCreateFactoryProject", () => {
     });
     expect(failure).toBeInstanceOf(FactorySetupError);
     const { project } = failure as FactorySetupError;
+    expect(project.id).toBe(PROJECT_ID);
 
     let created: CreatedFactoryProject | null = null;
     await act(async () => {
       created = await result.current.enableFactory(project);
     });
-    expect(created).toMatchObject({ factory: true, leadSessionId: LEAD_SESSION_ID });
+    expect(created).toMatchObject({
+      project: { id: PROJECT_ID },
+      factory: true,
+      leadSessionId: LEAD_SESSION_ID,
+    });
     expect(mocks.createProject).toHaveBeenCalledTimes(1);
     expect(mocks.setFactoryEnabled).toHaveBeenCalledTimes(2);
   });
