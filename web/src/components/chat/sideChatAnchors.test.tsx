@@ -212,7 +212,9 @@ describe("side chat from a response", () => {
     await waitFor(() => expect(fetchSideChats).toHaveBeenCalledTimes(1));
 
     useChatStore.getState().openSideChatWithDraft("conv_side", "", PARENT);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 50);
+    });
 
     expect(fetchSideChats).toHaveBeenCalledTimes(1);
   });
