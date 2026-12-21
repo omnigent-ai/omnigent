@@ -390,6 +390,10 @@ _AGY_SEED_FILES = (
     # which reads as "not signed in" on a headless launch (#1477).
     Path("google_accounts.json"),
     Path("antigravity-cli") / "antigravity-oauth-token",
+    # agy 1.6+ file-backed login when no OS keyring is available. agy reads it
+    # only from its --gemini_dir and ignores the token without the session flag.
+    Path("antigravity-cli") / "antigravity-oauth-token-unified",
+    Path("antigravity-cli") / "antigravity-oauth-token-unified-session",
     Path("installation_id"),
     Path("antigravity-cli") / "installation_id",
 )
