@@ -495,6 +495,12 @@ class SqlAlchemyFactorySettingsStore:
             query_name_prefix="omnigent.factory.project_settings",
         )
 
+    def _committed(self, project: Project | str | None) -> None:
+        """Hint a committed settings write to *project* (or its id); runs no query."""
+        if project is None or self._on_committed is None:
+            return
+        self._on_committed(project if isinstance(project, str) else project.id)
+
     def lead_exists(self, project_id: str) -> bool:
         """Whether the project has its Lead. Opens no Factory settings."""
         return self._identities.identity_exists(project_id, LEAD_IDENTITY_UUID)
@@ -713,8 +719,7 @@ class SqlAlchemyFactorySettingsStore:
             return project_entity(row)
 
         project = run_write_transaction(self._session, "update_factory_settings", write)
-        if project is not None and self._on_committed is not None:
-            self._on_committed(project_id)
+        self._committed(project)
         return project
 
     def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
@@ -737,7 +742,9 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             return project_entity(row)
 
-        return run_write_transaction(self._session, "disable_factory_for_cleanup", write)
+        project = run_write_transaction(self._session, "disable_factory_for_cleanup", write)
+        self._committed(project)
+        return project
 
     def set_retired(
         self,
@@ -814,7 +821,9 @@ class SqlAlchemyFactorySettingsStore:
                     row.updated_at = now_epoch()
             return project_entity(row)
 
-        return run_write_transaction(self._session, "set_factory_identity_retired", write)
+        project = run_write_transaction(self._session, "set_factory_identity_retired", write)
+        self._committed(project)
+        return project
 
     def update_stages(
         self,
@@ -937,6 +946,8 @@ class SqlAlchemyFactorySettingsStore:
 
         committed_events: list[TicketEvent] = []
         stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if stages is not None:
+            self._committed(project_id)
         if recorded is not None:
             recorded.extend(committed_events)
         if stages is not None:

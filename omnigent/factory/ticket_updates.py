@@ -920,9 +920,29 @@ class ProjectChangeScanner:
             except Exception:
                 _logger.warning("Project change scan failed; retrying next tick", exc_info=True)
 
+    def _drain_turns(self) -> None:
+        """End every member, in bounded passes, while Factory is off for the deployment."""
+        budget = SWEEP_SOCKETS_PER_PASS
+        for _ in range(min(len(self._turns), SWEEP_PROJECTS_PER_PASS)):
+            if budget <= 0 or not self._turns:
+                break
+            key = next(iter(self._turns))
+            self._turns.move_to_end(key)
+            members = self._members.get(key)
+            while members and budget > 0:
+                member = next(iter(members))
+                budget -= 1
+                self._detach(member)
+                member.end(status.WS_1000_NORMAL_CLOSURE)
+
     async def scan(self) -> None:
         runtime = getattr(self._state, "factory", None)
-        if runtime is None or not await asyncio.to_thread(runtime.may_be_enabled):
+        if runtime is None:
+            return
+        if not await asyncio.to_thread(runtime.may_be_enabled):
+            # No Factory query runs here: the subscriptions end, and a later scan that finds
+            # Factory on reads them again.
+            self._drain_turns()
             return
         taken: list[tuple[int, str]] = []
         for _ in range(min(len(self._turns), SWEEP_PROJECTS_PER_PASS)):
@@ -962,7 +982,7 @@ class ProjectChangeScanner:
     async def _fan_out(self, runtime: FactoryRuntime) -> None:
         """Walk members owed a mark or an end, at most ``SWEEP_SOCKETS_PER_PASS`` per pass."""
         budget = SWEEP_SOCKETS_PER_PASS
-        for key in list(self._evicting):
+        for key in list(islice(self._evicting, SWEEP_PROJECTS_PER_PASS)):
             if budget <= 0:
                 break
             eviction = self._evicting[key]
@@ -984,7 +1004,7 @@ class ProjectChangeScanner:
             else:
                 self._evicting.move_to_end(key)
         budget = SWEEP_SOCKETS_PER_PASS
-        for key in list(self._owed):
+        for key in list(islice(self._owed, SWEEP_PROJECTS_PER_PASS)):
             if budget <= 0:
                 break
             members = self._members.get(key)

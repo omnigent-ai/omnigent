@@ -8,7 +8,6 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { factorySettingsSocket } from "@/lib/sessionUpdatesSocket";
 import { showFactoryProject } from "@/lib/ticketActivityUpdates";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
-import { useOwnerSettingsPush } from "./useTicketActivityPush";
 
 const PROJECT = "project-one";
 const SETTINGS_PATH = `/v1/projects/${PROJECT}/factory`;
@@ -76,7 +75,6 @@ const SERVER_INFO = {
 };
 
 function OwnerBoard() {
-  useOwnerSettingsPush(PROJECT, true);
   const settings = useQuery({
     queryKey: factoryKeys.settings(PROJECT),
     queryFn: async () => {
@@ -166,12 +164,16 @@ async function connectAndAcknowledge(changes?: string[]): Promise<void> {
 }
 
 describe("owner board settings refresh", () => {
-  it("shows a setting the server changed, once the connection pushes settings_changed", async () => {
+  it("shows a pushed settings change, and skips the timed re-read while the connection is live", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     const client = new QueryClient();
     renderBoard(client, info);
     await until(() => screen.getByTestId("mandate").textContent === "first");
     await connectAndAcknowledge(["settings"]);
     expect(liveNow()).toBe(true);
+    const before = settingsReads;
+    act(() => vi.advanceTimersByTime(62_000));
+    expect(settingsReads).toBe(before);
     mandate = "second";
     act(() => latestWs().pushSettingsChanged());
     await until(() => screen.getByTestId("mandate").textContent === "second");
@@ -202,24 +204,12 @@ describe("owner board settings refresh", () => {
     await connectAndAcknowledge();
     expect(liveNow()).toBe(false);
     refetch.mockClear();
-    // The card's clock asks for the settings on its own schedule; the read itself is covered by the failure case below.
     act(() => vi.advanceTimersByTime(31_000));
+    // The rendered outcome of this decision is covered by the failed-read case below.
     expect(refetch).toHaveBeenCalledWith(
       expect.objectContaining({ queryKey: factoryKeys.settings(PROJECT) }),
       expect.anything(),
     );
-  });
-
-  it("stops the timed re-read while the acknowledged connection is live", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
-    const client = new QueryClient();
-    renderBoard(client, info);
-    await until(() => screen.getByTestId("mandate").textContent === "first");
-    await connectAndAcknowledge(["settings"]);
-    expect(liveNow()).toBe(true);
-    const before = settingsReads;
-    act(() => vi.advanceTimersByTime(62_000));
-    expect(settingsReads).toBe(before);
   });
 
   it("keeps the timed re-read until a settings read succeeds again after a failure", async () => {

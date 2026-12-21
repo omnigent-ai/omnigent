@@ -139,14 +139,15 @@ project's updates route (`changes: ["settings"]`, no ticket watch) while the boa
 server admits that opt-in only for the project's live owner, and its acknowledgment lists the
 kinds it accepted, so the board counts the connection live only when that list includes `settings`
 and the settings query isn't in error. It also needs the `factory_project_settings_changes`
-capability. The connection re-reads settings on `settings_changed`, which the server sends for a
-settings write on this server or another one (within the rescan interval), and once on each
+capability. The connection re-reads settings on `settings_changed`: the server sends it for every
+committed settings write on this server (settings, stage edits, identity retirement, cleanup), and
+for a write on another server within the rescan interval, and the board re-reads once on each
 reconnect's acknowledgment. A project that goes missing or inactive, or whose owner's Factory is
-off, ends its subscriptions with a normal close, and the owner's reconnect is refused until the
-project is live again. A failed ownership check closes with 1011, and the reconnect refreshes
-settings. The server's scanner reads a project only while its last-read owner has Factory on.
-Other viewers never opt in. Ticket writes don't push a project-level frame yet. A shared project
-gets no Home space guidance from the Lead.
+off, ends its subscriptions with a normal close, and deployment-wide Factory off ends every
+settings subscription the same way without reading the project. A failed ownership check closes
+with 1011, and the reconnect refreshes settings. The server's scanner reads a project only while
+its last-read owner has Factory on, in bounded passes. Other viewers never opt in. Ticket writes
+don't push a project-level frame yet. A shared project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 
