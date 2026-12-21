@@ -7,12 +7,12 @@ from the change on screen and that Edit lands the file's editor on the reviewed 
 from __future__ import annotations
 
 import re
-import time
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.files._diffs_review import commit_then_edit, file_header, open_diffs
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
     git_session,  # noqa: F401 — shared real-host fixture
@@ -67,14 +67,6 @@ def _stops(files: list[str]) -> list[tuple[str, int]]:
 
 def _expect_shown(review: Locator, stop: tuple[str, int]) -> None:
     expect(review.get_by_text(_changed_line(*stop), exact=True)).to_be_in_viewport(timeout=10_000)
-
-
-def _wait_for_saved(path: Path, text: str) -> None:
-    deadline = time.monotonic() + 30
-    while text not in path.read_text():
-        if time.monotonic() > deadline:
-            pytest.fail(f"{path.name} never saved {text!r}")
-        time.sleep(0.2)
 
 
 def test_n_and_p_step_through_changes_and_shift_steps_through_files(
@@ -145,7 +137,8 @@ def test_edit_opens_the_file_at_the_reviewed_change_and_show_changes_returns(
     editor.focus()
     page.keyboard.press("End")
     page.keyboard.type(" and reviewed")
-    _wait_for_saved(repository / "src/limits.py", "# changed by the agent and reviewed")
+    saved = repository / "src/limits.py"
+    poll_until(lambda: "# changed by the agent and reviewed" in saved.read_text(), interval_s=0.2)
 
     sidebar.get_by_role("button", name="Show changes").click()
     expect(
