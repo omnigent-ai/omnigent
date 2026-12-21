@@ -222,6 +222,37 @@ describe("shared composer controls", () => {
     expect(onSelect).toHaveBeenCalledWith("plan");
   });
 
+  it("greys out a permission mode that can't be picked and says why", () => {
+    const onSelect = vi.fn();
+    render(
+      <ComposerPermissionPicker
+        label="Permission mode"
+        value="Ask for approval"
+        selectedValue="ask-for-approval"
+        options={[
+          { value: "ask-for-approval", label: "Ask for approval" },
+          {
+            value: "full-access",
+            label: "Full Access",
+            disabledReason: "Your Genie admin policy doesn't allow full access",
+          },
+        ]}
+        onSelect={onSelect}
+      />,
+    );
+    fireEvent.keyDown(screen.getByRole("button", { name: "Permission mode: Ask for approval" }), {
+      key: "ArrowDown",
+    });
+    const row = screen.getByTestId("composer-permission-option-full-access");
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row).toHaveTextContent("Your Genie admin policy doesn't allow full access");
+    fireEvent.click(row);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.getByTestId("composer-permission-option-ask-for-approval")).not.toHaveAttribute(
+      "aria-disabled",
+    );
+  });
+
   it("marks the selected permission mode and leaves the rest unchecked", () => {
     render(
       <ComposerPermissionPicker

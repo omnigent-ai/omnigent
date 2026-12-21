@@ -6,6 +6,7 @@ import {
   harnessAccountKey,
   nativeDefaultPermissionMode,
   GENIE_PERMISSION_MODES,
+  genieAllowedPermissionMode,
   genieLaunchArgs,
   NEW_AUTOMATION_PERMISSION_MODES,
   nativePermissionOptions,
@@ -104,5 +105,29 @@ describe("genieLaunchArgs", () => {
     expect(genieLaunchArgs("default")).toEqual(["--genie-permission-mode", "ask-for-approval"]);
     expect(genieLaunchArgs("read-only")).toEqual(["--genie-permission-mode", "ask-for-approval"]);
     expect(genieLaunchArgs("full-access")).toEqual(["--genie-permission-mode", "full-access"]);
+  });
+});
+
+describe("genieAllowedPermissionMode", () => {
+  const fullAccess = { "full-access": "Your Genie admin policy doesn't allow full access" };
+
+  it("keeps a mode the host's policy allows", () => {
+    expect(genieAllowedPermissionMode("full-access", {})).toBe("full-access");
+    expect(genieAllowedPermissionMode("approve-for-me", fullAccess)).toBe("approve-for-me");
+  });
+
+  it("moves a forbidden mode to the first allowed one in picker order", () => {
+    expect(genieAllowedPermissionMode("full-access", fullAccess)).toBe("ask-for-approval");
+    expect(
+      genieAllowedPermissionMode("full-access", {
+        ...fullAccess,
+        "ask-for-approval": "Your Genie admin policy requires Genie's reviewer",
+      }),
+    ).toBe("approve-for-me");
+  });
+
+  it("keeps the mode when the policy forbids every one, and the runner narrows it", () => {
+    const all = Object.fromEntries(GENIE_PERMISSION_MODES.map((mode) => [mode.value, "no"]));
+    expect(genieAllowedPermissionMode("full-access", all)).toBe("full-access");
   });
 });
