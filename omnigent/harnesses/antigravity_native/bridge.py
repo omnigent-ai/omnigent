@@ -2181,6 +2181,12 @@ _UNREADABLE_AFTER_SUBMIT = (
 )
 # Why a submit key was held back from a screen without agy's input box, e.g. a tool menu.
 _NO_INPUT_BOX_BEFORE_TYPING = "agy's input box is not showing, so the message was not typed"
+# agy's idle footer with no input box above it: a screen agy did not redraw after a resize.
+_NO_INPUT_BOX_STALE_SCREEN = (
+    "agy's input box is off screen, so the message was not typed: its screen looks stale, "
+    "often after the terminal was resized. Open or resize the Terminal so agy redraws, "
+    "then resend"
+)
 _NO_INPUT_BOX_AFTER_PASTE = (
     "agy's input box is not showing after the paste, so the message was not sent; "
     "check the Terminal, clear agy's input box, then resend"
@@ -2230,10 +2236,22 @@ def _pane_before_typing(
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
+        if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
+            pane
+        ):
+            no_input_box = _NO_INPUT_BOX_STALE_SCREEN
         raise _AgyInputBoxHiddenError(
             f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
         )
     return pane
+
+
+def _agy_idle_footer_without_input_box(pane: str) -> bool:
+    """Return whether agy's idle footer shows with no rule or prompt row of its input box."""
+    lines = pane.splitlines()
+    if any(_agy_separator_line(line) for line in lines) or _agy_input_box_rows(pane):
+        return False
+    return any(_AGY_IDLE_MARKER in row for row in _agy_footer_rows(lines, None))
 
 
 def _pane_after_paste(
