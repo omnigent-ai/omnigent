@@ -216,3 +216,79 @@ async def test_tombstone_close_reaps_cluster() -> None:
         f"({patches}) -- it set no archived=true and issued no runner DELETE, "
         "so the child's harness / tmux / bridge cluster is never reaped"
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_spawn_cancels_local_forwarder_when_server_skips_runner_cleanup() -> None:
+    """A failed spawn must stop the child's local forwarder itself.
+
+    The child message POST fails because the server cannot reach this runner;
+    the server's DELETE then succeeds without runner-side cleanup.
+    """
+    from omnigent.runner.native import orchestration
+
+    deletes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        method = request.method
+        if method == "GET" and path == f"/v1/sessions/{PARENT_ID}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": PARENT_ID,
+                    "agent_id": "agent_parent",
+                    "root_conversation_id": PARENT_ID,
+                    "parent_session_id": None,
+                },
+            )
+        if method == "GET" and path == f"/v1/sessions/{PARENT_ID}/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        if method == "POST" and path == "/v1/sessions":
+            return httpx.Response(
+                201,
+                json={
+                    "id": CHILD_ID,
+                    "root_conversation_id": PARENT_ID,
+                    "parent_session_id": PARENT_ID,
+                },
+            )
+        if method == "POST" and path == f"/v1/sessions/{CHILD_ID}/events":
+            return httpx.Response(503, json={"error": "runner tunnel unavailable"})
+        if method == "DELETE" and path == f"/v1/sessions/{CHILD_ID}":
+            deletes.append(CHILD_ID)
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404, json={"error": f"unmocked {method} {path}"})
+
+    forwarder = asyncio.create_task(asyncio.Event().wait(), name="child-forwarder")
+    orchestration._register_auto_forwarder_task(CHILD_ID, forwarder)  # type: ignore[arg-type]
+    inbox: asyncio.Queue = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_ID] = inbox
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://server"
+        ) as server_client:
+            output = await execute_tool(
+                tool_name="sys_session_send",
+                arguments=json.dumps(
+                    {"agent": "researcher", "title": "task-1", "args": "do the thing"}
+                ),
+                server_client=server_client,
+                conversation_id=PARENT_ID,
+                agent_spec=SimpleNamespace(sub_agents=[SimpleNamespace(name="researcher")]),
+                session_inbox=inbox,
+            )
+        await asyncio.sleep(0)
+
+        assert output.startswith("Error: failed to send message to child: 503"), output
+        assert deletes == [CHILD_ID]
+        assert forwarder.done(), (
+            "failed spawn left the child's transcript forwarder running after the "
+            "server deleted the child without reaching this runner"
+        )
+    finally:
+        forwarder.cancel()
+        orchestration._AUTO_FORWARDER_TASKS.pop(CHILD_ID, None)
+        subagent_work._session_inboxes_ref.pop(PARENT_ID, None)
+        subagent_work.unregister_child_session(CHILD_ID)
+        subagent_work.unregister_subagent_work(CHILD_ID)

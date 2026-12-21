@@ -407,6 +407,19 @@ async def teardown_all_opencode_native_servers() -> None:
             await teardown_opencode_native_server(session_id)
 
 
+async def stop_native_session_forwarding(session_id: str) -> None:
+    """Cancel a session's transcript forwarder and close its Codex or OpenCode server."""
+    await teardown_codex_native_app_server(session_id)
+    await _cancel_auto_forwarder_task(session_id)
+    # Close any OpenCode server that no forwarder adopted.
+    await teardown_opencode_native_server(session_id)
+
+
+def sessions_with_native_forwarding() -> set[str]:
+    """Ids of sessions holding a transcript forwarder or a Codex or OpenCode server."""
+    return {*_AUTO_FORWARDER_TASKS, *_AUTO_CODEX_APP_SERVERS, *_AUTO_OPENCODE_SERVERS}
+
+
 def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -> None:
     """
     Register a session's transcript-forwarder task in the keyed registry.

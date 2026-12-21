@@ -29,6 +29,7 @@ import contextlib
 import json
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import Iterator
@@ -134,6 +135,7 @@ def rig(
         "OMNIGENT_NO_UPDATE_CHECK": "1",
         "OMNIGENT_SKIP_WEB_UI": "true",
         "OMNIGENT_CLAUDE_PATH": str(shutil.which("claude")),
+        "OMNIGENT_FEATURES": "subagent_delete_teardown",
     }
     with (
         server_runner(
@@ -457,3 +459,52 @@ def test_native_subagent_idle_not_conflated_with_completed(
         with contextlib.suppress(httpx.HTTPError):
             httpx.post(f"{mock_url}/gate/release", timeout=5)
         _stop(client, child_id, parent_id)
+
+
+def _terminal_sockets(client: httpx.Client, session_id: str) -> list[str]:
+    resp = client.get(f"/v1/sessions/{session_id}/resources", timeout=10)
+    resp.raise_for_status()
+    return [
+        str(row["metadata"]["tmux_socket"])
+        for row in resp.json().get("data", [])
+        if row.get("type") == "terminal" and (row.get("metadata") or {}).get("tmux_socket")
+    ]
+
+
+def _tmux_alive(socket: str) -> bool:
+    result = subprocess.run(
+        ["tmux", "-S", socket, "has-session"], capture_output=True, timeout=10, check=False
+    )
+    return result.returncode == 0
+
+
+def test_deleting_parent_stops_idle_native_child_terminal(
+    rig: tuple[httpx.Client, str, str],
+) -> None:
+    """Deleting a parent must tear down its finished native child's terminal too."""
+    client, runner_id, mock_url = rig
+    parent_id, child_id = _dispatch_parked_child(client, runner_id, mock_url)
+
+    def _release_and_check() -> bool:
+        if _gate_pending(mock_url):
+            with contextlib.suppress(httpx.HTTPError):
+                httpx.post(f"{mock_url}/gate/release", timeout=5)
+        return any("completed" in d for d in _inbox_deliveries(client, parent_id))
+
+    assert _wait_until(_release_and_check, timeout=120, interval=2.0), "child never finished"
+    child_sockets = _terminal_sockets(client, child_id)
+    assert child_sockets and all(_tmux_alive(socket) for socket in child_sockets)
+
+    # The web UI's Delete stops the session before deleting it.
+    _stop(client, parent_id)
+    resp = client.delete(f"/v1/sessions/{parent_id}", timeout=90)
+    assert resp.status_code == 200, f"{resp.status_code} {resp.text}"
+    assert client.get(f"/v1/sessions/{child_id}").status_code == 404
+
+    stopped = _wait_until(
+        lambda: not any(_tmux_alive(socket) for socket in child_sockets), timeout=30
+    )
+    assert stopped, (
+        f"deleted child {child_id}'s native terminal is still running "
+        f"30s after its parent was deleted: {child_sockets}"
+    )

@@ -271,6 +271,7 @@ from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
 from omnigent.util.dedicated_executor import DedicatedExecutor
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -279,6 +280,8 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
+# Sessions a reconnect looks up and tears down at once when checking for deletions it missed.
+_DELETED_SESSION_RECONCILE_CONCURRENCY = 8
 
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
@@ -4932,8 +4935,8 @@ def create_runner_app(
             },
         )
 
-    @app.delete("/v1/sessions/{session_id}")
-    async def delete_session(session_id: str) -> JSONResponse:
+    async def _teardown_session(session_id: str) -> None:
+        """Stop and forget everything this runner holds for a deleted session."""
         from omnigent.runtime import pending_elicitations
 
         await _cancel_session_compaction(session_id)
@@ -5014,10 +5017,7 @@ def create_runner_app(
         _hermes_terminal_ensure_locks.pop(session_id, None)
         _repl_terminal_ensure_locks.pop(session_id, None)
         _interrupted_sessions.discard(session_id)
-        await _native_runtime.teardown_codex_native_app_server(session_id)
-        await _cancel_auto_forwarder_task(session_id)
-        # Close any OpenCode server that no forwarder adopted.
-        await _native_runtime.teardown_opencode_native_server(session_id)
+        await _native_runtime.stop_native_session_forwarding(session_id)
 
         if process_manager is not None:
             await process_manager.forward_cancel(session_id)
@@ -5116,6 +5116,9 @@ def create_runner_app(
         for rid in stale_resp_ids:
             _resp_to_conv.pop(rid, None)
 
+    @app.delete("/v1/sessions/{session_id}")
+    async def delete_session(session_id: str) -> JSONResponse:
+        await _teardown_session(session_id)
         return JSONResponse(
             status_code=200,
             content={
@@ -11036,6 +11039,54 @@ def create_runner_app(
         memory_dispatch_spec=_memory_dispatch_spec,
     )
 
+    async def _teardown_sessions_deleted_while_offline() -> None:
+        """Tear down sessions with live terminals or forwarders that the server deleted.
+
+        A delete issued while this runner's tunnel was down never reached it. Only an
+        explicit "session not found" answer counts; any other reply keeps the session.
+        """
+        from omnigent.runner.journal_tools import is_session_not_found
+
+        terminals = resource_registry.terminal_registry
+        session_ids = _native_runtime.sessions_with_native_forwarding()
+        if terminals is not None:
+            session_ids.update(terminals.active_conversation_ids())
+        pending = iter(sorted(session_ids))
+
+        async def _reconcile_pending() -> None:
+            for session_id in pending:
+                try:
+                    resp = await wait_out_rate_limits(
+                        functools.partial(
+                            server_client.get,
+                            f"/v1/sessions/{session_id}",
+                            params=_SESSION_METADATA_PARAMS,
+                            timeout=10.0,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - an unanswered probe keeps the session
+                    continue
+                if not is_session_not_found(resp):
+                    continue
+                _logger.info(
+                    "Tearing down session %s, deleted on the server while the tunnel was down",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+                try:
+                    await _teardown_session(session_id)
+                except Exception:
+                    _logger.warning(
+                        "Teardown of deleted session %s after reconnect failed",
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+
+        await asyncio.gather(
+            *(_reconcile_pending() for _ in range(_DELETED_SESSION_RECONCILE_CONCURRENCY))
+        )
+
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
         invalidate_server_features(server_client)
@@ -11161,6 +11212,8 @@ def create_runner_app(
                     session_id,
                     exc_info=True,
                 )
+        # After the history catch-up, so messages queued for live sessions start first.
+        await _teardown_sessions_deleted_while_offline()
 
     app.state.catch_up_scan = _catch_up_scan
 

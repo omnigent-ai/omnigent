@@ -2262,7 +2262,8 @@ async def _teardown_failed_child(
     """Undo a failed named-send spawn so it leaves no phantom behind.
 
     Unregisters the runner-local child/work mappings and, when this send
-    just created the server child session, deletes it. Deleting the child
+    just created the server child session, stops its local transcript
+    forwarder and deletes it. Deleting the child
     also reclaims any files copied into it before the failure — leaving an
     empty child behind would poison a retry with the same ``(agent, title)``
     (the next send would attach to the phantom instead of spawning clean)
@@ -2276,6 +2277,7 @@ async def _teardown_failed_child(
         succeeded, otherwise a parent-visible warning string.
     """
     from omnigent.runner import subagent_work as _subagent_work
+    from omnigent.runner.native.orchestration import stop_native_session_forwarding
 
     entry = _subagent_work.get_subagent_work(child_session_id)
     _subagent_work.unregister_child_session(child_session_id)
@@ -2285,6 +2287,8 @@ async def _teardown_failed_child(
             await _record_subagent_receipt(server_client, child_session_id, entry.work_id)
         return None
 
+    # The server's delete reaches this runner only over its tunnel, which may be down.
+    await stop_native_session_forwarding(child_session_id)
     last_error = ""
     for attempt in range(2):
         try:

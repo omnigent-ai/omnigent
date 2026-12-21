@@ -14,6 +14,7 @@ import logging
 import signal
 import sys
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +24,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation
@@ -31,7 +33,11 @@ from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_inputs
+from omnigent.server import feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
@@ -1415,6 +1421,115 @@ async def test_delete_session_calls_full_runner_teardown(
     assert deleted_paths == [f"/v1/sessions/{session_id}"], (
         f"server-side delete should call full runner teardown, got: {deleted_paths}"
     )
+
+
+@pytest.mark.parametrize("teardown_enabled", [True, False])
+async def test_delete_session_tears_down_each_sub_agent_on_its_runner(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    session_id: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    teardown_enabled: bool,
+) -> None:
+    """Deleting a parent tears down each sub-agent on its own runner while the gate is on.
+
+    The parent's runner teardown never reaches a descendant, so an idle child's
+    native forwarder would otherwise keep running. An offline runner or a host on
+    another replica must not stop the others from being torn down. Off, no
+    descendant is routed or sent a runner request.
+    """
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    router = app.state.runner_router
+    remote_host = uuid.uuid4().hex
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="worker:notes", parent_conversation_id=session_id
+    )
+    grandchild = conv_store.create_conversation(
+        kind="sub_agent", title="worker:deep", parent_conversation_id=child.id
+    )
+    offline_child = conv_store.create_conversation(
+        kind="sub_agent", title="worker:review", parent_conversation_id=session_id
+    )
+    remote_child = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker:remote",
+        parent_conversation_id=session_id,
+        host_id=remote_host,
+        workspace="/workspace/remote",
+    )
+    runner_of = {
+        session_id: "runner-parent",
+        child.id: "runner-child",
+        grandchild.id: "runner-grandchild",
+        offline_child.id: "runner-gone",
+        remote_child.id: "runner-remote",
+    }
+    for conversation_id, runner_id in runner_of.items():
+        assert conv_store.set_runner_id(conversation_id, runner_id)
+    hello = HelloFrame(
+        runner_version="0.1.0-test",
+        frame_protocol_version=1,
+        harnesses=["claude-native"],
+        envs=["os_sandbox"],
+        capabilities=[],
+    )
+    received: list[tuple[str, str, str]] = []
+    runners: dict[str, httpx.AsyncClient] = {}
+    for runner_id in ("runner-parent", "runner-child", "runner-grandchild"):
+        router._registry.register(runner_id, object(), hello)
+
+        def _capture(request: httpx.Request, runner_id: str = runner_id) -> httpx.Response:
+            received.append((runner_id, request.method, request.url.path))
+            return httpx.Response(200, json={"deleted": True})
+
+        runners[runner_id] = httpx.AsyncClient(
+            transport=httpx.MockTransport(_capture), base_url=f"http://{runner_id}.example.test"
+        )
+    monkeypatch.setattr(router, "_client_for_runner", runners.__getitem__)
+    descendant_lookups: list[tuple[str, object]] = []
+    route_control = router.client_for_session_control
+
+    def _recording_route(conversation_id: str, **kwargs: Any) -> Any:
+        if conversation_id != session_id:
+            descendant_lookups.append((conversation_id, kwargs.get("label_keys")))
+        return route_control(conversation_id, **kwargs)
+
+    monkeypatch.setattr(router, "client_for_session_control", _recording_route)
+    enabled = {Feature.SUBAGENT_DELETE_TEARDOWN} if teardown_enabled else set()
+    monkeypatch.setattr(
+        feature_flags, "_serving_feature_flags", lambda: FeatureFlags(frozenset(enabled))
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.sessions"):
+            resp = await client.delete(f"/v1/sessions/{session_id}")
+        assert resp.status_code == 200, resp.text
+    finally:
+        for runner in runners.values():
+            await runner.aclose()
+
+    assert received[0] == ("runner-parent", "DELETE", f"/v1/sessions/{session_id}")
+    if teardown_enabled:
+        assert sorted(received[1:]) == sorted(
+            [
+                ("runner-child", "DELETE", f"/v1/sessions/{child.id}"),
+                ("runner-grandchild", "DELETE", f"/v1/sessions/{grandchild.id}"),
+            ]
+        )
+        assert sorted(descendant_lookups) == sorted(
+            (descendant_id, ROUTING_LABEL_KEYS)
+            for descendant_id in (child.id, grandchild.id, offline_child.id, remote_child.id)
+        )
+        assert any(
+            remote_child.id in record.getMessage() and remote_host in record.getMessage()
+            for record in caplog.records
+        ), caplog.text
+    else:
+        assert received[1:] == []
+        assert descendant_lookups == []
+    for deleted_id in runner_of:
+        assert conv_store.get_conversation(deleted_id) is None
 
 
 @pytest.mark.posix_only
