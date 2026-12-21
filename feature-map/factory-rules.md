@@ -138,7 +138,7 @@ on its existing 30 s clock (owners with Spaces on only), so the Home tab appears
 its project's updates route (`changes: ["settings"]`, no ticket watch) while the board is visible.
 It re-reads settings on `settings_changed`, which the server sends on this server or another one
 (within the rescan interval), and once on each reconnect. While that connection is not live, or
-the route fell back to the root socket, the 30 s clock runs as before. Other viewers never opt in. A shared project gets no Home space guidance from the Lead.
+the route fell back to the root socket, the 30 s clock runs as before. Other viewers never opt in. Ticket writes push no frame yet: a board-level ticket frame, with cross-server detection, comes with the Space host (PR B). A shared project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

@@ -8,8 +8,8 @@ off. One sweep per process then rereads every open socket's watched tickets abou
 once a minute, batched by project, as a safety net for a lost hint.
 
 A per-project socket may also opt in to project change frames with ``changes`` on its
-watch message. ``settings_changed`` goes only to the project's owner; ``tickets_changed``
-to any reader. A process-wide scanner finds settings writes made on other servers.
+watch message. ``settings_changed`` goes only to the project's owner. A process-wide
+scanner finds settings writes made on other servers.
 """
 
 from __future__ import annotations
@@ -62,9 +62,8 @@ SWEEP_USERS_PER_PASS = 500
 # The shortest gap between two project change frames of one kind on one socket.
 PROJECT_CHANGE_GAP_S = 1.0
 CHANGE_SETTINGS = "settings"
-CHANGE_TICKETS = "tickets"
-CHANGE_KINDS = frozenset((CHANGE_SETTINGS, CHANGE_TICKETS))
-CHANGE_FRAME_TYPES = {CHANGE_SETTINGS: "settings_changed", CHANGE_TICKETS: "tickets_changed"}
+CHANGE_KINDS = frozenset((CHANGE_SETTINGS,))
+CHANGE_FRAME_TYPES = {CHANGE_SETTINGS: "settings_changed"}
 _logger = logging.getLogger(__name__)
 
 
@@ -135,8 +134,6 @@ class SocketTickets:
     def _changed(self, hint: TicketActivityHint) -> None:
         if self._closed:
             return
-        if self._project_id == hint.project_id and CHANGE_TICKETS in self._changes:
-            self.mark_change(CHANGE_TICKETS)
         if any(
             project_id == hint.project_id
             and (hint.ticket_ids is None or ticket_id in hint.ticket_ids)
@@ -770,16 +767,14 @@ def _read_settings_state(
     return project.user_id, settings_digest(project.config)
 
 
-def _change_allowed(
-    runtime: FactoryRuntime, project_id: str, user_id: str | None, kind: str
-) -> bool:
-    """Whether *user_id* may receive a *kind* change frame for *project_id* right now.
+def _owner_may_receive(runtime: FactoryRuntime, project_id: str, user_id: str | None) -> bool:
+    """Whether *user_id* owns *project_id* right now, so may receive its settings frame.
 
-    Settings go only to the owner, rechecked here so a transfer or revocation stops them.
-    Ticket changes need read access. A denial or a missing project is no frame.
+    Rechecked at send time so a transfer or revocation stops the frame. A denial or a
+    missing project is no frame.
     """
     try:
-        project_access(runtime, project_id, user_id, owner_only=kind == CHANGE_SETTINGS)
+        project_access(runtime, project_id, user_id, owner_only=True)
     except OmnigentError:
         return False
     except Exception:
@@ -969,7 +964,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             for kind in kinds:
                 project_id = tickets.project_id
                 if project_id is None or not await asyncio.to_thread(
-                    tickets.in_context, _change_allowed, runtime, project_id, user_id, kind
+                    tickets.in_context, _owner_may_receive, runtime, project_id, user_id
                 ):
                     continue
                 await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id})

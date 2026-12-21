@@ -1,4 +1,4 @@
-"""Project change frames (settings and tickets) on the per-project updates socket."""
+"""Settings change frames on the per-project updates socket."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ board = ticket_socket_tests.board
 factory_fast_rescan = ticket_socket_tests.factory_fast_rescan
 
 SETTINGS_FRAME = "settings_changed"
-TICKETS_FRAME = "tickets_changed"
 
 
 def _quiet(socket: Any, seconds: float) -> list[dict[str, Any]]:
@@ -41,10 +40,8 @@ def _quiet(socket: Any, seconds: float) -> list[dict[str, Any]]:
             return frames
 
 
-def _watch(socket: Any, changes: list[str], tickets: list[dict[str, str]] | None = None) -> None:
+def _watch(socket: Any, changes: list[str]) -> None:
     message: dict[str, Any] = {"type": "watch", "session_ids": [], "changes": changes}
-    if tickets is not None:
-        message["tickets"] = tickets
     socket.send_json(message)
     snapshot = _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
     assert snapshot["items"] == []
@@ -78,17 +75,11 @@ def test_owner_gets_local_settings_frame_and_reader_gets_none(board: Any, db_uri
         client.websocket_connect(_path(project), headers=AS_BOB) as reader,
     ):
         _watch(owner, ["settings"])
-        _watch(reader, ["settings", "tickets"])
+        _watch(reader, ["settings"])
         _local_mandate(app, project, "Synthetic mandate")
         frame = _recv_until(owner, {SETTINGS_FRAME}, deadline=time.monotonic() + 15)
         assert frame == {"type": SETTINGS_FRAME, "project_id": project}
-        response = client.post(
-            f"/v1/projects/{project}/tickets", json={"title": "Second"}, headers=AS_ALICE
-        )
-        assert response.status_code == 200, response.text
-        received = _types(_quiet(reader, 0.5))
-        assert TICKETS_FRAME in received
-        assert SETTINGS_FRAME not in received
+        assert SETTINGS_FRAME not in _types(_quiet(reader, 0.5))
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -132,51 +123,43 @@ def test_sockets_that_did_not_opt_in_get_no_change_frames_and_no_scan_reads(
     monkeypatch.setattr(ticket_updates, "_read_settings_state", counted)
     with client.websocket_connect(_path(project, root=root), headers=AS_ALICE) as owner:
         # A root-route socket may ask, but it never gets change frames.
-        _watch(owner, ["settings", "tickets"] if root else [])
+        _watch(owner, ["settings"] if root else [])
         _local_mandate(app, project, "Not opted in")
-        assert not {SETTINGS_FRAME, TICKETS_FRAME} & set(_types(_quiet(owner, 0.5)))
+        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
     assert reads == []
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_tickets_changed_reaches_a_reader_for_unwatched_ticket_writes(
-    board: Any, db_uri: str
+def test_a_ticket_write_does_no_send_work_for_a_settings_only_socket(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _app, client, project, _ticket = board
     _shares(db_uri, project, LEVEL_READ)
+    checks: list[str] = []
+    original = ticket_updates._owner_may_receive
+
+    def counted(runtime: Any, project_id: str, user_id: str | None) -> bool:
+        checks.append(project_id)
+        return original(runtime, project_id, user_id)
+
+    monkeypatch.setattr(ticket_updates, "_owner_may_receive", counted)
     with client.websocket_connect(_path(project), headers=AS_BOB) as reader:
-        _watch(reader, ["tickets"])
+        _watch(reader, ["settings"])
         response = client.post(
             f"/v1/projects/{project}/tickets", json={"title": "Unwatched"}, headers=AS_ALICE
         )
         assert response.status_code == 200, response.text
-        frame = _recv_until(reader, {TICKETS_FRAME}, deadline=time.monotonic() + 15)
-        assert frame == {"type": TICKETS_FRAME, "project_id": project}
+        received = set(_types(_quiet(reader, 0.5)))
+        assert received <= {"heartbeat", "snapshot"}
+    assert checks == []
 
 
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_revoked_reader_gets_no_ticket_changes(board: Any, db_uri: str) -> None:
-    _app, client, project, _ticket = board
-    _shares(db_uri, project, LEVEL_READ)
-    with client.websocket_connect(_path(project), headers=AS_BOB) as reader:
-        _watch(reader, ["tickets"])
-        _shares(db_uri, project, None)
-        response = client.post(
-            f"/v1/projects/{project}/tickets", json={"title": "After revoke"}, headers=AS_ALICE
-        )
-        assert response.status_code == 200, response.text
-        assert TICKETS_FRAME not in _types(_quiet(reader, 0.5))
-
-
-def test_access_is_checked_at_send_time_for_each_kind(board: Any, db_uri: str) -> None:
+def test_owner_access_is_checked_at_send_time(board: Any, db_uri: str) -> None:
     app, _client, project, _ticket = board
     _shares(db_uri, project, LEVEL_READ)
     runtime = app.state.factory
-    assert ticket_updates._change_allowed(runtime, project, ALICE, "settings")
-    assert not ticket_updates._change_allowed(runtime, project, BOB, "settings")
-    assert ticket_updates._change_allowed(runtime, project, BOB, "tickets")
-    _shares(db_uri, project, None)
-    assert not ticket_updates._change_allowed(runtime, project, BOB, "tickets")
+    assert ticket_updates._owner_may_receive(runtime, project, ALICE)
+    assert not ticket_updates._owner_may_receive(runtime, project, BOB)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -283,3 +266,19 @@ def test_another_projects_socket_gets_no_settings_frames(board: Any, db_uri: str
         frame = _recv_until(watched, {SETTINGS_FRAME}, deadline=time.monotonic() + 15)
         assert frame == {"type": SETTINGS_FRAME, "project_id": project}
         assert SETTINGS_FRAME not in _types(_quiet(unrelated, 0.5))
+
+
+def test_unknown_change_kinds_are_ignored() -> None:
+    async def run() -> None:
+        runtime = Mock()
+        runtime.on_ticket_activity.return_value = lambda: None
+        runtime.on_settings_changed.return_value = lambda: None
+        project = "00000000000000000000000000000001"
+        tickets = ticket_updates.SocketTickets(runtime, ALICE, project_id=project)
+        tickets.set_changes(["tickets", "unknown", "settings"])
+        assert tickets.scan_key() == (tickets.workspace_id, project)
+        tickets.set_changes(["tickets"])
+        assert tickets.scan_key() is None
+        tickets.close()
+
+    asyncio.run(run())
