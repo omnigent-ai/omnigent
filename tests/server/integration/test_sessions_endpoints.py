@@ -12145,50 +12145,46 @@ async def test_retry_session_keeps_error_actionable_when_runner_is_unavailable(
     assert snapshot.json()["items"] == []
 
 
-@pytest.mark.parametrize(
-    "failure_mode",
-    [
-        # Runner unreachable: the 5s POST raises (the swallowed-HTTPError leg).
-        "transport_error",
-        # WS tunnel closed mid-POST: a BARE ConnectionError, not an httpx.HTTPError.
-        "bare_connection_error",
-        # Runner reachable but the cancel didn't land (claude-native 503 leg).
-        "runner_503",
-        # No runner client resolves at all: nothing was forwarded anywhere.
-        "no_runner_client",
-    ],
-)
-async def test_interrupt_forward_failure_lifts_stop_fence(
+def _record_interrupted_events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """
+    Record the session ids that receive a ``session.interrupted`` event.
+
+    Wraps the real publisher instead of replacing it, so the live stream still
+    behaves normally.
+    """
+    from omnigent.runtime import session_stream
+
+    interrupted: list[str] = []
+    real_publish = session_stream.publish
+
+    def _publish(conversation_id: str, event: dict[str, Any]) -> int:
+        if event.get("type") == "session.interrupted":
+            interrupted.append(conversation_id)
+        return real_publish(conversation_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", _publish)
+    return interrupted
+
+
+async def _post_interrupt_with_runner(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    failure_mode: str,
-) -> None:
+    handler: Callable[[httpx.Request], httpx.Response] | None,
+) -> tuple[str, httpx.Response]:
     """
-    A failed interrupt forward removes the fence it just installed.
+    Create a session and POST an interrupt that is forwarded to a fake runner.
 
-    The fence is installed BEFORE forwarding the interrupt to the runner.
-    If the forward fails the turn keeps running — but the fence used to
-    stay set, so the relay dropped the WHOLE remainder of the turn (text,
-    items, completed) both live and durably, with nothing left to lift it
-    until the next turn. The route must lift the fence when the interrupt
-    demonstrably did not land.
+    :param handler: Answers the runner's ``/events`` POST, or ``None`` when no
+        runner client resolves at all.
+    :returns: The session id and the server's response.
     """
     from omnigent.server.routes import sessions as sessions_module
-    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        """Fail the interrupt POST; let everything else pass through."""
-        if request.method == "POST" and request.url.path.endswith("/events"):
-            if failure_mode == "transport_error":
-                raise httpx.ConnectError("runner unreachable")
-            if failure_mode == "bare_connection_error":
-                # What WSTunnelTransport raises when the tunnel closes mid-request.
-                raise ConnectionError("tunnel closed mid-request")
-            return httpx.Response(503, json={"error": "claude_native_interrupt_failed"})
+    def _default(request: httpx.Request) -> httpx.Response:
         return httpx.Response(204)
 
     fake_runner = httpx.AsyncClient(
-        transport=httpx.MockTransport(_handler),
+        transport=httpx.MockTransport(handler or _default),
         base_url="http://runner",
     )
 
@@ -12199,33 +12195,124 @@ async def test_interrupt_forward_failure_lifts_stop_fence(
         conversation: Any = None,
         for_control: bool = False,
     ) -> httpx.AsyncClient | None:
-        """Resolve every session to the failing fake runner (or to none)."""
+        """Resolve every session to the fake runner (or to none)."""
         assert conversation is None or conversation.id == session_id
         del session_id, runner_router
-        return None if failure_mode == "no_runner_client" else fake_runner
+        return None if handler is None else fake_runner
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
-    session_id: str | None = None
     try:
         agent = await create_test_agent(client)
         session = await _create_session(client, agent["id"])
-        session_id = session["id"]
-
         resp = await client.post(
-            f"/v1/sessions/{session_id}/events",
+            f"/v1/sessions/{session['id']}/events",
             json={"type": "interrupt", "data": {}},
         )
-        # Interrupt is best-effort and still ACKs (the UI already marked the
-        # bubble interrupted); the fence removal below is the fix under test.
+        return session["id"], resp
+    finally:
+        await fake_runner.aclose()
+
+
+async def test_interrupt_confirmed_by_runner_publishes_interrupted(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner that accepts the interrupt gets ``session.interrupted`` and a 2xx."""
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    interrupted = _record_interrupted_events(monkeypatch)
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    session_id, resp = await _post_interrupt_with_runner(client, monkeypatch, _handler)
+    try:
         assert resp.status_code == 202, resp.text
+        assert [body for body in forwarded if body.get("type") == "interrupt"] == [
+            {"type": "interrupt"}
+        ]
+        assert interrupted == [session_id]
+        # The fence stays up to drop the cancelled turn's remaining output.
+        assert session_id in _interrupt_fenced_sessions
+    finally:
+        _interrupt_fenced_sessions.discard(session_id)
+
+
+async def test_interrupt_refused_by_runner_reports_error_without_interrupted(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A runner that answers it could not stop the turn is not reported as interrupted.
+
+    The turn keeps running, so the chat must not show ``session.interrupted``
+    and the fence must be lifted or the rest of the turn would be dropped.
+    """
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    interrupted = _record_interrupted_events(monkeypatch)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "native_interrupt_failed"})
+
+    session_id, resp = await _post_interrupt_with_runner(client, monkeypatch, _handler)
+    try:
+        assert resp.status_code == 503, resp.text
+        assert "Couldn't stop this turn" in resp.text
+        assert interrupted == []
+        assert session_id not in _interrupt_fenced_sessions
+    finally:
+        _interrupt_fenced_sessions.discard(session_id)
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        # Runner unreachable: the 5s POST raises (the swallowed-HTTPError leg).
+        "transport_error",
+        # WS tunnel closed mid-POST: a BARE ConnectionError, not an httpx.HTTPError.
+        "bare_connection_error",
+        # No runner client resolves at all: nothing was forwarded anywhere.
+        "no_runner_client",
+    ],
+)
+async def test_interrupt_unreachable_runner_still_interrupts_and_lifts_stop_fence(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """
+    With no reachable runner the interrupt still ACKs, publishes, and unfences.
+
+    The runner may be gone for good, so showing ``session.interrupted`` is what
+    clears a stuck UI. The fence is installed BEFORE forwarding; nothing else
+    lifts it when the forward fails, so the route must or the relay would drop
+    the rest of the turn.
+    """
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    interrupted = _record_interrupted_events(monkeypatch)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if failure_mode == "transport_error":
+            raise httpx.ConnectError("runner unreachable")
+        # What WSTunnelTransport raises when the tunnel closes mid-request.
+        raise ConnectionError("tunnel closed mid-request")
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client, monkeypatch, None if failure_mode == "no_runner_client" else _handler
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == [session_id]
         assert session_id not in _interrupt_fenced_sessions, (
             "a failed interrupt forward must remove the fence it installed — "
             "leaving it set drops the rest of the still-running turn"
         )
     finally:
-        if session_id is not None:
-            _interrupt_fenced_sessions.discard(session_id)
-        await fake_runner.aclose()
+        _interrupt_fenced_sessions.discard(session_id)
 
 
 @pytest.mark.parametrize(
@@ -12564,7 +12651,8 @@ async def test_interrupt_forward_failure_keeps_queued_native_messages_pending(
             json={"type": "interrupt", "data": {}},
         )
 
-        assert resp.status_code == 202, resp.text
+        # A refusing runner is reported to the client; an unreachable one still ACKs.
+        assert resp.status_code == (503 if failure_mode == "runner_503" else 202), resp.text
         assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
         assert pending_inputs.has_pending(session_id)
     finally:
@@ -12687,12 +12775,14 @@ def _queue_web_message(session_id: str, text: str) -> str:
     return pending_inputs.record(session_id, [{"type": "input_text", "text": text}])
 
 
-async def _press_stop(client: httpx.AsyncClient, session_id: str) -> None:
+async def _press_stop(
+    client: httpx.AsyncClient, session_id: str, *, expected_status: int = 202
+) -> None:
     """POST an interrupt, as the web client's Stop button does."""
     response = await client.post(
         f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
     )
-    assert response.status_code == 202, response.text
+    assert response.status_code == expected_status, response.text
 
 
 async def _mirror_user_message(
@@ -12767,7 +12857,7 @@ async def test_interrupted_native_message_is_not_reported_undelivered_by_a_later
         client, monkeypatch, interrupt_status=202 if delivered else 503
     ) as (session_id, published):
         cancelled = _queue_web_message(session_id, "cancel me")
-        await _press_stop(client, session_id)
+        await _press_stop(client, session_id, expected_status=202 if delivered else 503)
         # The person's next message, sent after Stop, which the agent records.
         kept = _queue_web_message(session_id, "go on")
         await _mirror_user_message(client, session_id, "go on", "codex:go-on:0")
