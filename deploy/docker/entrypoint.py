@@ -468,6 +468,15 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
     mcp_registry = build_mcp_registry_from_env(database_url)
 
+    from omnigent.server.harness_logins import build_harness_logins
+
+    _sandbox_cfg = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), dict) else {}
+    harness_logins = build_harness_logins(
+        cfg,
+        storage_location=database_url,
+        host_config=_sandbox_cfg.get("host_config"),
+    )
+
     app = create_app(
         host_session_recovery=True,
         agent_store=agent_store,
@@ -498,6 +507,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        harness_logins=harness_logins,
     )
 
     log_capabilities(sandbox_config, github_config, github_store, memory_store=memory_store)

@@ -15,10 +15,12 @@ from omnigent.onboarding.provider_config import (
     OPENAI_FAMILY,
     PI_SURFACE,
     FamilyConfig,
+    ProviderEntry,
     default_provider_for_harness,
     drop_unserved_default_scopes,
     harness_family,
     load_providers,
+    provider_entry_settings,
     provider_families,
     provider_family_for_harness,
     resolve_secret,
@@ -1122,3 +1124,299 @@ def test_resolve_model_tier_without_models_map_is_passthrough() -> None:
     """No ``models:`` map → nothing to resolve."""
     family = FamilyConfig(base_url="http://bifrost.example.com/v1")
     assert family.resolve_model_tier("gpt-5") == "gpt-5"
+
+
+@pytest.mark.parametrize(
+    "raw,expected_allowlist,expected_defaults",
+    [
+        (
+            {
+                "kind": "subscription",
+                "cli": "codex",
+                "default": True,
+                "allowed_workspace_ids": ["workspace-example", "workspace-example-2"],
+            },
+            {"allowed_workspace_ids": ("workspace-example", "workspace-example-2")},
+            frozenset({OPENAI_FAMILY}),
+        ),
+        (
+            {
+                "kind": "subscription",
+                "cli": "claude",
+                "default": True,
+                "allowed_organization_ids": ["org-example"],
+            },
+            {"allowed_organization_ids": ("org-example",)},
+            frozenset({ANTHROPIC_FAMILY}),
+        ),
+        (
+            {
+                "kind": "subscription",
+                "cli": "antigravity",
+                "default": True,
+                "allowed_domains": ["example.com"],
+                "allowed_gcp_projects": ["example-project"],
+            },
+            {
+                "allowed_domains": ("example.com",),
+                "allowed_gcp_projects": ("example-project",),
+            },
+            frozenset({GEMINI_FAMILY}),
+        ),
+        (
+            {
+                "kind": "subscription",
+                "cli": "copilot",
+                "allowed_organizations": ["example-org"],
+            },
+            {"allowed_organizations": ("example-org",)},
+            frozenset(),
+        ),
+    ],
+)
+def test_subscription_tenant_allowlist_parses_per_cli(
+    raw: dict[str, object],
+    expected_allowlist: dict[str, tuple[str, ...]],
+    expected_defaults: frozenset[str],
+) -> None:
+    """Each subscription CLI parses its own tenant-allowlist fields.
+
+    The parsed values are exposed on the entry for server-side login
+    checks, and the CLI's family default is unchanged by the allowlist
+    (antigravity defaults the gemini family; copilot defaults nothing).
+    """
+    entry = load_providers({"providers": {"subscription": raw}})["subscription"]
+    assert entry.tenant_allowlist == expected_allowlist
+    assert entry.default_families == expected_defaults
+    for field_name, values in expected_allowlist.items():
+        assert entry.allowlist_for(field_name) == values
+    assert entry.allowlist_for("allowed_domains") == expected_allowlist.get("allowed_domains")
+
+
+def test_antigravity_subscription_defaults_gemini_family_only() -> None:
+    """An antigravity subscription is the gemini default, nothing else."""
+    raw = {"kind": "subscription", "cli": "antigravity", "default": "gemini"}
+    config: dict[str, object] = {"providers": {"antigravity-subscription": raw}}
+    entry = load_providers(config)["antigravity-subscription"]
+    assert provider_families(entry) == frozenset({GEMINI_FAMILY})
+    resolved = default_provider_for_harness(config, "antigravity-native")
+    assert resolved is not None and resolved.name == "antigravity-subscription"
+    for bad_default in ("openai", "anthropic", "pi"):
+        with pytest.raises(OmnigentError):
+            load_providers(
+                {
+                    "providers": {
+                        "antigravity-subscription": {
+                            "kind": "subscription",
+                            "cli": "antigravity",
+                            "default": bad_default,
+                        }
+                    }
+                }
+            )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"kind": "subscription", "cli": "codex", "allowed_domains": ["example.com"]},
+        {"kind": "subscription", "cli": "claude", "allowed_workspace_ids": ["workspace-example"]},
+        {"kind": "subscription", "cli": "antigravity", "allowed_organizations": ["example-org"]},
+        {"kind": "subscription", "cli": "copilot", "allowed_gcp_projects": ["example-project"]},
+        {"kind": "subscription", "cli": "pi", "allowed_organizations": ["example-org"]},
+        {"kind": "subscription", "cli": "some-cli", "allowed_domains": ["example.com"]},
+        {
+            "kind": "key",
+            "openai": {"base_url": "https://example.com/v1", "api_key_ref": "env:K"},
+            "allowed_domains": ["example.com"],
+        },
+        {
+            "kind": "databricks",
+            "profile": "example-profile",
+            "allowed_organizations": ["example-org"],
+        },
+    ],
+)
+def test_tenant_allowlist_field_on_wrong_cli_or_kind_is_an_error(raw: dict[str, object]) -> None:
+    """An allowlist field that does not apply is rejected, never ignored.
+
+    Silently dropping it would leave a login restriction the operator
+    believes is enforced actually inert.
+    """
+    with pytest.raises(OmnigentError, match="allowed_"):
+        load_providers({"providers": {"provider": raw}})
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [[], "workspace-example", [123], [""], ["  "], None, {"id": "workspace-example"}],
+)
+def test_tenant_allowlist_invalid_values_are_errors(bad_value: object) -> None:
+    """Empty/non-list/non-string allowlists fail closed at parse time.
+
+    An empty list in particular must not silently mean either
+    lock-everyone-out or no restriction.
+    """
+    raw = {"kind": "subscription", "cli": "codex", "allowed_workspace_ids": bad_value}
+    with pytest.raises(OmnigentError, match="allowed_workspace_ids"):
+        load_providers({"providers": {"codex-subscription": raw}})
+
+
+def test_tenant_allowlist_values_are_stripped_and_deduplicated() -> None:
+    raw = {
+        "kind": "subscription",
+        "cli": "copilot",
+        "allowed_organizations": [" example-org ", "example-org", "other-example-org"],
+    }
+    entry = load_providers({"providers": {"copilot-subscription": raw}})["copilot-subscription"]
+    assert entry.allowlist_for("allowed_organizations") == ("example-org", "other-example-org")
+
+
+@pytest.mark.parametrize("default_value", [True, "true", "openai", ["openai"], "pi"])
+def test_copilot_subscription_cannot_be_a_family_default(default_value: object) -> None:
+    """Copilot serves no family, so any ``default:`` claim is an error."""
+    raw = {
+        "kind": "subscription",
+        "cli": "copilot",
+        "default": default_value,
+        "allowed_organizations": ["example-org"],
+    }
+    with pytest.raises(OmnigentError, match=r"copilot.*cannot be a family default"):
+        load_providers({"providers": {"copilot-subscription": raw}})
+
+
+@pytest.mark.parametrize("default_value", [False, "false", ""])
+def test_copilot_subscription_without_default_parses(default_value: object) -> None:
+    raw = {"kind": "subscription", "cli": "copilot", "default": default_value}
+    entry = load_providers({"providers": {"copilot-subscription": raw}})["copilot-subscription"]
+    assert entry.default_families == frozenset()
+    assert provider_families(entry) == frozenset()
+
+
+def test_copilot_default_rejected_by_write_paths() -> None:
+    """The menu/write helpers refuse to make copilot a default too."""
+    block: dict[str, object] = {
+        "copilot-subscription": {
+            "kind": "subscription",
+            "cli": "copilot",
+            "allowed_organizations": ["example-org"],
+        }
+    }
+    with pytest.raises(OmnigentError, match="copilot"):
+        set_default_provider(block, "copilot-subscription")
+    with pytest.raises(OmnigentError, match="copilot"):
+        set_default_provider(block, "copilot-subscription", OPENAI_FAMILY)
+    entry = {"kind": "subscription", "cli": "copilot", "allowed_organizations": ["example-org"]}
+    with pytest.raises(OmnigentError, match="copilot"):
+        provider_entry_settings("copilot-subscription", entry, make_default=True)
+    settings = provider_entry_settings("copilot-subscription", entry, make_default=False)
+    assert settings == {"providers": {"copilot-subscription": entry}}
+
+
+def test_tenant_allowlist_round_trips_through_config_shape() -> None:
+    """Parse → config fragment → re-parse preserves the allowlist exactly."""
+    raw = {
+        "kind": "subscription",
+        "cli": "antigravity",
+        "default": True,
+        "allowed_domains": ["example.com", "example.org"],
+        "allowed_gcp_projects": ["example-project"],
+    }
+    entry = load_providers({"providers": {"antigravity-subscription": raw}})[
+        "antigravity-subscription"
+    ]
+    rebuilt = {"kind": "subscription", "cli": "antigravity", "default": True}
+    rebuilt.update(entry.tenant_allowlist_config())
+    reparsed = load_providers({"providers": {"antigravity-subscription": rebuilt}})[
+        "antigravity-subscription"
+    ]
+    assert reparsed.tenant_allowlist == entry.tenant_allowlist
+    assert reparsed.default_families == entry.default_families
+
+
+def test_set_default_provider_preserves_tenant_allowlist() -> None:
+    """Rewriting defaults keeps allowlist fields; unset stays omitted."""
+    block: dict[str, object] = {
+        "antigravity-subscription": {
+            "kind": "subscription",
+            "cli": "antigravity",
+            "allowed_domains": ["example.com"],
+        },
+        "claude-subscription": {"kind": "subscription", "cli": "claude", "default": True},
+    }
+    result = set_default_provider(block, "antigravity-subscription", GEMINI_FAMILY)
+    antigravity_body = result["antigravity-subscription"]
+    assert isinstance(antigravity_body, dict)
+    assert antigravity_body["allowed_domains"] == ["example.com"]
+    assert antigravity_body["default"] is True
+    claude_body = result["claude-subscription"]
+    assert isinstance(claude_body, dict)
+    assert not any(field_name.startswith("allowed_") for field_name in claude_body)
+    reparsed = load_providers({"providers": result})
+    assert reparsed["antigravity-subscription"].allowlist_for("allowed_domains") == (
+        "example.com",
+    )
+    assert reparsed["claude-subscription"].tenant_allowlist == {}
+    assert reparsed["claude-subscription"].tenant_allowlist_config() == {}
+
+
+def test_drop_unserved_default_scopes_preserves_tenant_allowlist() -> None:
+    """Repairing a copilot entry's stray default keeps its allowlist."""
+    entry = {
+        "kind": "subscription",
+        "cli": "copilot",
+        "default": True,
+        "allowed_organizations": ["example-org"],
+    }
+    repaired = drop_unserved_default_scopes("copilot-subscription", entry)
+    assert repaired == {
+        "kind": "subscription",
+        "cli": "copilot",
+        "allowed_organizations": ["example-org"],
+    }
+
+
+@pytest.mark.parametrize(
+    "cli,default_value,expected_defaults",
+    [
+        ("claude", True, frozenset({ANTHROPIC_FAMILY})),
+        ("codex", True, frozenset({OPENAI_FAMILY})),
+        ("pi", "pi", frozenset({PI_SURFACE})),
+        ("some-cli", None, frozenset()),
+    ],
+)
+def test_existing_subscriptions_without_allowlist_still_parse(
+    cli: str, default_value: object, expected_defaults: frozenset[str]
+) -> None:
+    """Pre-existing subscription shapes are unchanged (no allowlist)."""
+    raw: dict[str, object] = {"kind": "subscription", "cli": cli}
+    if default_value is not None:
+        raw["default"] = default_value
+    entry = load_providers({"providers": {"subscription": raw}})["subscription"]
+    assert entry.default_families == expected_defaults
+    assert entry.tenant_allowlist == {}
+
+
+def test_provider_entry_direct_construction_validates_allowlist() -> None:
+    """Programmatic entries get the same fail-closed checks as parsing."""
+    entry = ProviderEntry(
+        name="copilot-subscription",
+        kind="subscription",
+        cli="copilot",
+        tenant_allowlist={"allowed_organizations": ["example-org"]},  # type: ignore[dict-item]
+    )
+    assert entry.allowlist_for("allowed_organizations") == ("example-org",)
+    with pytest.raises(OmnigentError, match="allowed_domains"):
+        ProviderEntry(
+            name="copilot-subscription",
+            kind="subscription",
+            cli="copilot",
+            tenant_allowlist={"allowed_domains": ("example.com",)},
+        )
+    with pytest.raises(OmnigentError, match="copilot"):
+        ProviderEntry(
+            name="copilot-subscription",
+            kind="subscription",
+            cli="copilot",
+            default_families=frozenset({OPENAI_FAMILY}),
+        )
