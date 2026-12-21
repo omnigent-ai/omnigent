@@ -32,6 +32,21 @@ describe("describeSendFailure", () => {
     });
   });
 
+  it("replaces a wrong_replica routing remedy with a calm notice", () => {
+    const error = new ApiError(
+      "session runner re-tunnelled to another replica; resend with header " +
+        "X-Databricks-Omnigent-Slice-Key: a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      400,
+      "wrong_replica",
+    );
+    expect(describeSendFailure(error)).toEqual({
+      message:
+        "Not sent: the host's connection is moving to another server. Try again in a few seconds.",
+      code: "wrong_replica",
+      notice: true,
+    });
+  });
+
   it("leaves other failures unthrottled", () => {
     const error = new ApiError("Session not found", 404, "not_found");
     expect(describeSendFailure(error)).toEqual({ message: "Session not found", code: "not_found" });

@@ -1,3 +1,4 @@
+import { WRONG_REPLICA_CODE } from "./apiError";
 import { formatDuration } from "./relativeTime";
 import { ApiError } from "./sessionsApi";
 
@@ -19,11 +20,15 @@ const RUNNER_UNAVAILABLE_TERSE_MESSAGE = "No runner bound for session";
  * so it is `throttled` rather than a failure: the text says it wasn't sent and
  * names the `Retry-After` wait, promising none when the limiter sent none. It is
  * short enough for a card headline in a narrow chat column.
+ *
+ * A `wrong_replica` that survived the fetch layer's re-address means the host's
+ * tunnel is moving between replicas: the session is healthy, so it is a `notice`.
  */
 export function describeSendFailure(err: unknown): {
   message: string;
   code: string;
   throttled?: true;
+  notice?: true;
 } {
   if (err instanceof ApiError && err.status === 429) {
     const retryAfterMs = err.retryAfterMs ?? 0;
@@ -33,6 +38,14 @@ export function describeSendFailure(err: unknown): {
       message: `Rate limited: not sent. Try again ${next}.`,
       code: err.code ?? "",
       throttled: true,
+    };
+  }
+  if (err instanceof ApiError && err.code === WRONG_REPLICA_CODE) {
+    return {
+      message:
+        "Not sent: the host's connection is moving to another server. Try again in a few seconds.",
+      code: WRONG_REPLICA_CODE,
+      notice: true,
     };
   }
   if (err instanceof ApiError && err.code === RUNNER_UNAVAILABLE_CODE) {

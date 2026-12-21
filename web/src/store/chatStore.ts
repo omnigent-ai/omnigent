@@ -3877,7 +3877,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const sandboxHoldExpired =
         sandboxStartDeadline !== undefined && sandboxStartDeadline <= Date.now();
       const failure = describeSendFailure(err);
-      const { code, throttled } = failure;
+      const { code, throttled, notice } = failure;
       const message =
         sandboxHoldExpired &&
         (sandboxStarting || (err instanceof ApiError && err.code === HOST_OFFLINE_CODE))
@@ -4235,8 +4235,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ? null
           : {
               ...makeClientErrorBlock(message, code),
-              // Throttling leaves the session healthy: a notice, so its row shows no error.
-              ...(throttled ? { level: "info" as const, title: message } : {}),
+              // Throttling or a moving host connection leaves the session healthy: a notice,
+              // so its row shows no error.
+              ...(throttled || notice ? { level: "info" as const, title: message } : {}),
               ...(serverRefused
                 ? {}
                 : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
