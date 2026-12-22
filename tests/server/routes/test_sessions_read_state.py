@@ -78,7 +78,9 @@ def _make_conversation(conv_id: str = "conv_a") -> Conversation:
     )
 
 
-def _build_item(user_id: str | None, conv: Conversation) -> object:
+def _build_item(
+    user_id: str | None, conv: Conversation, *, startup_input_waiting: bool = False
+) -> object:
     """Call the list-item builder the way ``GET /v1/sessions`` does."""
     return sessions_mod._build_session_list_item(
         conv,
@@ -90,6 +92,7 @@ def _build_item(user_id: str | None, conv: Conversation) -> object:
         pending_count=0,
         child_session_ids=[],
         comments_fingerprint=None,
+        startup_input_waiting=startup_input_waiting,
     )
 
 
@@ -182,26 +185,29 @@ def test_list_item_reports_a_booting_session_as_running() -> None:
 
 
 @pytest.mark.parametrize(
-    ("startup", "live_status", "expected"),
+    ("startup", "waiting", "live_status", "expected"),
     [
-        ("pending", None, "running"),
-        ("pending", "failed", "failed"),
-        ("ready", None, "idle"),
-        ("failed", None, "idle"),
-        ("withdrawn", None, "idle"),
-        ("cancelled", None, "idle"),
+        ("pending", False, None, "running"),
+        ("pending", False, "failed", "failed"),
+        ("ready", False, None, "idle"),
+        ("ready", True, None, "running"),
+        ("ready", True, "failed", "failed"),
+        ("failed", False, None, "idle"),
+        ("withdrawn", False, None, "idle"),
+        ("cancelled", False, None, "idle"),
     ],
 )
 def test_list_item_reports_a_launching_sandbox_session_as_running(
-    startup: str, live_status: str | None, expected: str
+    startup: str, waiting: bool, live_status: str | None, expected: str
 ) -> None:
-    """A startup still waiting on its sandbox reads as ``running`` without local launch state."""
+    """A startup still waiting on its sandbox or agent reads as ``running`` without local state."""
     from omnigent.server.startup_inputs import STARTUP_LABEL
 
     conv = _make_conversation("conv_launch")
     conv.labels[STARTUP_LABEL] = startup
     conv.live_status = live_status
-    assert _build_item("u1", conv).status == expected  # type: ignore[attr-defined]
+    item = _build_item("u1", conv, startup_input_waiting=waiting)
+    assert item.status == expected  # type: ignore[attr-defined]
 
 
 def test_list_item_defaults_when_user_never_saw_session() -> None:

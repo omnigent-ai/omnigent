@@ -133,7 +133,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
@@ -298,6 +298,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _run_managed_launch,
     _session_is_moving,
     _session_is_starting,
+    _sessions_awaiting_startup_input,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
     _spec_leaves_permission_mode_open,
@@ -924,6 +925,7 @@ class _SessionBatchReads:
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
+    startup_inputs_waiting: frozenset[str] = frozenset()
     # Resolved after the read scope closes: a harness lookup may fetch a bundle.
     agent_names_by_id: dict[str, str] = dataclasses.field(default_factory=dict)
     harnesses_by_id: dict[str, str | None] = dataclasses.field(default_factory=dict)
@@ -948,6 +950,7 @@ class _WatchedRowReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    startup_inputs_waiting: frozenset[str] = frozenset()
 
 
 # Request work running on after its request was cancelled.
@@ -3976,6 +3979,11 @@ def register_core_routes(
                             ),
                             comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                            startup_inputs_waiting=(
+                                _sessions_awaiting_startup_input(conversation_store, list_batch)
+                                if read_startup_inputs
+                                else frozenset()
+                            ),
                         )
                     )
             # Harness resolution may load agent bundles, so it runs after the
@@ -3993,6 +4001,9 @@ def register_core_routes(
                 batches=batches,
             )
 
+        read_startup_inputs = getattr(request.app.state, "feature_flags", FeatureFlags()).enabled(
+            Feature.SAVED_MESSAGE_DELIVERY
+        )
         reads = await asyncio.to_thread(_read_page)
         page = reads.page
         family_info = reads.family_info
@@ -4049,6 +4060,7 @@ def register_core_routes(
                         pull_request=pull_requests.get(conv.id, (None, None))[0],
                         pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
                         project_level=batch.project_levels.get(conv.id),
+                        startup_input_waiting=conv.id in batch.startup_inputs_waiting,
                     )
                     for conv in list_batch
                     if conv.agent_id is not None
@@ -4264,9 +4276,17 @@ def register_core_routes(
                     ),
                     comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                     pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                    startup_inputs_waiting=(
+                        _sessions_awaiting_startup_input(conversation_store, convs)
+                        if read_startup_inputs
+                        else frozenset()
+                    ),
                 )
                 return convs, perms_by_conv, user_is_admin, project_levels, family_info, rows
 
+        read_startup_inputs = connection is not None and getattr(
+            connection.app.state, "feature_flags", FeatureFlags()
+        ).enabled(Feature.SAVED_MESSAGE_DELIVERY)
         (
             convs,
             perms_by_conv,
@@ -4302,6 +4322,7 @@ def register_core_routes(
                 comments_fingerprint=comments_fingerprints.get(conv.id),
                 pull_request=pull_requests.get(conv.id, (None, None))[0],
                 pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                startup_input_waiting=conv.id in rows.startup_inputs_waiting,
             )
             for conv in convs
         ]

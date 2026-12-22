@@ -4816,6 +4816,31 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("sessions_with_pending_inputs") as session:
             return list(session.scalars(query))
 
+    def sessions_with_pending_inputs_bounded(self, session_ids: list[str]) -> list[str]:
+        """Find pending work for at most 100 session IDs, reading at most their full queues."""
+        if not session_ids:
+            return []
+        if len(session_ids) > 100:
+            raise ValueError("at most 100 session ids are allowed")
+        # Status is not indexed, so filtering it here keeps the LIMIT bounding the rows read.
+        cap = len(session_ids) * MAX_PENDING_INPUTS
+        query = (
+            select(SqlConversationItem.conversation_id, SqlConversationItem.status)
+            .where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id.in_(session_ids),
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            )
+            .limit(cap + 1)
+        )
+        with self._conv_session("sessions_with_pending_inputs_bounded") as session:
+            rows = session.execute(query).all()
+        if len(rows) > cap:
+            raise OmnigentError("Too many saved inputs to list", code=ErrorCode.CONFLICT)
+        undelivered = (encode_item_status("in_progress"), encode_item_status("incomplete"))
+        waiting = (row.conversation_id for row in rows if row.status in undelivered)
+        return list(dict.fromkeys(waiting))
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,
