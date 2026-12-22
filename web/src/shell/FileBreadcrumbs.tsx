@@ -2,7 +2,7 @@
 // right-click, offers its file actions, including rooting the Files tree at a folder.
 
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
-import { XIcon } from "lucide-react";
+import { FolderDotIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -149,12 +149,12 @@ export function FileBreadcrumbs({
             <li className="flex shrink-0 items-center">
               <button
                 type="button"
-                className={SEGMENT_CLASS}
+                className={cn(SEGMENT_CLASS, "flex items-center")}
                 aria-label={SHOW_ALL_FILES_LABEL}
                 title={SHOW_ALL_FILES_LABEL}
                 onClick={onShowAllFiles}
               >
-                /
+                <FolderDotIcon aria-hidden className="size-3.5" />
               </button>
             </li>
           )}

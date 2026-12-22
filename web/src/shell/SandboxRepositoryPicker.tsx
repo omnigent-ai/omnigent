@@ -20,6 +20,7 @@ import {
   isValidSandboxBranch,
   isValidSandboxRepoUrl,
   isValidSandboxWorkspaceLength,
+  repoIdentity,
 } from "@/lib/sandboxRepositories";
 
 const INVALID_BRANCH_MESSAGE = "Enter a valid branch name, or leave blank for the default branch.";
@@ -29,17 +30,6 @@ const COMBOBOX_TRIGGER_CLASS =
 
 function repoCloneUrl(repo: GithubRepo): string {
   return repo.clone_url ?? `https://github.com/${repo.full_name}.git`;
-}
-
-function repoIdentity(url: string): string {
-  const normalized = url
-    .trim()
-    .replace(/^git@([^:]+):/, "https://$1/")
-    .replace(/\/+$/, "");
-  const identity = /^https:\/\/github\.com\//i.test(normalized)
-    ? normalized.toLowerCase()
-    : normalized;
-  return identity.replace(/\.git$/, "");
 }
 
 function SandboxRepoCombobox({
