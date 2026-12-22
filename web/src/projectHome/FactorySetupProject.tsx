@@ -96,29 +96,20 @@ export function queueProjectSetup(
   store.update(projectId, { brief: brief.trim(), target: leadSessionId });
 }
 
-/**
- * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, while
- * no setup command is queued (a failed send brings it back), once no mandate proposal is known
- * to wait (the board's ⋯ badge reads the same query), and while the project still needs setup.
- * Callers pass the prompt anywhere only when this is true.
- */
+/** Whether setup is visible, hidden, or still waiting for its roster or proposal count. */
 export function useSetupPromptVisible(
   projectId: string,
   mandate: string | undefined,
   eligible: boolean,
-): boolean {
-  const { data } = useFactoryLead(projectId, eligible);
+): boolean | undefined {
+  const { data, isPending } = useFactoryLead(projectId, eligible);
   const run = useSetupRun(projectId);
   // Until the proposals are read, one may already be waiting, so the prompt holds back.
   const proposals = usePendingMandateProposalsState(projectId, eligible, eligible);
   const noProposal = proposals.known && proposals.count === 0;
-  return (
-    eligible &&
-    !run.sent &&
-    run.target === null &&
-    noProposal &&
-    projectNeedsSetup(mandate, data?.data)
-  );
+  const canShow = eligible && !run.sent && run.target === null;
+  if (canShow && (!proposals.known || (noProposal && isPending))) return undefined;
+  return canShow && noProposal && projectNeedsSetup(mandate, data?.data);
 }
 
 /**

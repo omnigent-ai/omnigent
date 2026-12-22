@@ -736,11 +736,13 @@ function FactoryProjectHome({
   // Team setup needs beta; writing a mandate does not.
   const setupEligible = settings.data?.beta_available === true && canManageMandate;
   const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const mandateEmpty =
+    typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
   const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
   const mandateNotice =
     canManageMandate &&
     mandateProposals.known &&
-    (proposalWaiting || (!setupVisible && settings.data?.mandate.trim() === ""));
+    (proposalWaiting || (setupVisible === false && mandateEmpty));
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
@@ -881,7 +883,7 @@ function FactoryProjectHome({
                     >
                       <AlertDescription className="min-w-0 flex-1">
                         {proposalWaiting
-                          ? "The Lead proposed a mandate."
+                          ? "A mandate proposal is waiting."
                           : "No mandate yet. The team has no instructions."}
                       </AlertDescription>
                       <Button size="sm" onClick={() => setRulesDialog("mandate")}>

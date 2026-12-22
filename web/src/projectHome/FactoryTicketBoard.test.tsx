@@ -4811,6 +4811,8 @@ describe("Set up my project", () => {
       "missing",
     ],
     ["a project without the beta", true, LEVEL_EDIT, false, "", [], false, "missing"],
+    ["a project without a mandate field", true, LEVEL_EDIT, false, undefined, [], false, null],
+    ["a project with a null mandate", true, LEVEL_EDIT, false, null, [], false, null],
     ["a Manager without the beta", false, LEVEL_MANAGE, false, " \n ", [], false, "missing"],
     [
       "a project with a mandate proposal waiting",
@@ -4843,10 +4845,10 @@ describe("Set up my project", () => {
         ? [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }]
         : [];
       serve({
-        mandate,
         owned,
         level,
         betaAvailable,
+        extraSettings: () => ({ mandate }),
         override: (method, path) => {
           if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
             return [200, { items: proposals, next_cursor: null }];
@@ -4867,7 +4869,7 @@ describe("Set up my project", () => {
       const banner = await screen.findByRole("note", { name: "Project mandate" });
       expect(banner).toHaveTextContent(
         notice === "proposal"
-          ? "The Lead proposed a mandate."
+          ? "A mandate proposal is waiting."
           : "No mandate yet. The team has no instructions.",
       );
       expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
@@ -5422,30 +5424,37 @@ describe("Set up my project", () => {
     expect(screen.getByRole("region", { name: "Set up this project" })).toBeVisible();
   });
 
-  it("holds the prompt back until the proposals are read", async () => {
-    let answerProposals: ((items: unknown[]) => void) | undefined;
+  it.each(["proposals", "roster"])("holds notices back until the %s are read", async (pending) => {
+    let finishRead: (() => void) | undefined;
     const roster = serveRoster();
+    const proposalsPath = `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`;
+    const rosterPath = `/v1/projects/${PROJECT_ID}/identities`;
     serve({
       mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
-      override: (method, path) =>
-        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
-          ? new Promise<Reply>((resolve) => {
-              answerProposals = (items) => resolve([200, { items, next_cursor: null }]);
-            })
-          : roster(method, path),
+      override: (method, path) => {
+        const response: Reply | undefined =
+          path === proposalsPath ? [200, { items: [], next_cursor: null }] : roster(method, path);
+        if (method === "GET" && path === (pending === "proposals" ? proposalsPath : rosterPath)) {
+          return new Promise<Reply>((resolve) => {
+            finishRead = () => resolve(response!);
+          });
+        }
+        return response;
+      },
     });
     renderHome(true);
 
-    await screen.findByRole("button", { name: "Lead chat" });
-    await waitFor(() => expect(answerProposals).toBeTypeOf("function"));
-    // A proposal may already be waiting, so there's nothing to click yet.
+    await screen.findByRole("region", { name: "Open" });
+    await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+    // Setup may still be available, so the missing-mandate notice must wait too.
     expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
     expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
-    await act(async () => answerProposals!([]));
+    await act(async () => finishRead!());
     expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
   });
 
   it("says why the Lead didn't start even after the viewer opened another view", async () => {

@@ -985,6 +985,8 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  Owners and Managers see a board notice to **Review** waiting mandate proposals.
+  Otherwise, an empty mandate gets **Write a mandate** once setup is known to be hidden.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
   **Mandate proposal** card. The card loads the text by id from the session's own
