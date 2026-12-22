@@ -29,7 +29,6 @@ import {
 } from "@/lib/factoryApi";
 import { teamAccess } from "./FactoryTeamDialog";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
-import { isReplacedProposal } from "@/lib/mandateProposals";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { relativeTime } from "@/lib/relativeTime";
 import { TextLineDiff } from "./TextLineDiff";
@@ -260,7 +259,6 @@ function MandateForm({
           {proposals.map((proposal) => {
             const hidden = countHiddenCharacters(proposal.text);
             const stale = outdated.has(proposal.id);
-            const replaced = isReplacedProposal(proposal, proposals);
             const unchanged = sameMandate(proposal.text, baseline);
             return (
               <div
@@ -283,40 +281,33 @@ function MandateForm({
                       >
                         Dismiss
                       </Button>
-                      {!replaced && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={pending || resolving || unsavedEdits || stale}
-                          onClick={() =>
-                            onResolve({ proposal, accept: true }, () => {
-                              setBaseline(proposal.text);
-                              setDraft(proposal.text);
-                              setAccepted(true);
-                              setOutdated(
-                                (current) =>
-                                  new Set([
-                                    ...current,
-                                    ...listed.current
-                                      .filter((other) => other.id !== proposal.id)
-                                      .map((other) => other.id),
-                                  ]),
-                              );
-                            })
-                          }
-                        >
-                          Accept
-                        </Button>
-                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={pending || resolving || unsavedEdits || stale}
+                        onClick={() =>
+                          onResolve({ proposal, accept: true }, () => {
+                            setBaseline(proposal.text);
+                            setDraft(proposal.text);
+                            setAccepted(true);
+                            setOutdated(
+                              (current) =>
+                                new Set([
+                                  ...current,
+                                  ...listed.current
+                                    .filter((other) => other.id !== proposal.id)
+                                    .map((other) => other.id),
+                                ]),
+                            );
+                          })
+                        }
+                      >
+                        Accept
+                      </Button>
                     </div>
                   )}
                 </div>
-                {replaced && (
-                  <p className="text-sm text-muted-foreground">
-                    Replaced by a newer proposal, so only the newer one can be accepted.
-                  </p>
-                )}
                 {stale && (
                   <p className="text-sm text-amber-700 dark:text-amber-400">
                     Proposed before the change you just accepted. Accepting it would undo that

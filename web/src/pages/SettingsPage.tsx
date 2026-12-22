@@ -172,6 +172,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
+import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
 import {
   Select,
   SelectContent,
@@ -227,7 +228,8 @@ import {
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
 import { useLocation, useNavigate } from "@/lib/routing";
-import { useSettingsRoute } from "@/shell/settingsNav";
+import { settingsSectionTitle, useSettingsRoute } from "@/shell/settingsNav";
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -493,6 +495,7 @@ export function SettingsPage() {
   // hook re-keys on pathname, so switching sections re-fires under the new id.
   // `section` is a closed SettingsSectionId union (no PII / unbounded values).
   useOmnigentPageView(`settings.${section}`);
+  useDocumentTitle(settingsSectionTitle(section));
 
   // Members / Policies are admin-only management surfaces that own their full
   // layout (their own PageScroll + admin gating), so they render directly —
@@ -555,6 +558,11 @@ export function SettingsPage() {
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}
+      {section === "managed-memory" && info !== "loading" && info.memory === true && (
+        <Section title="Manage memory">
+          <ManagedMemorySettingsGroup />
+        </Section>
+      )}
       {section === "account" && hasAuthSession && <AccountSection />}
       {section === "archived" && <ArchivedSection />}
       {section === "cli" && isElectronShell() && <LocalCliSection />}
@@ -3588,7 +3596,7 @@ function ImportSection() {
   return (
     <Section
       title="Import sessions"
-      description="Import local chats from a connected machine. Already imported sessions are skipped."
+      description="Import existing agent sessions from your machine into Omnigent. Sessions that have already been imported will be skipped."
     >
       <div className="flex flex-col gap-3">
         <h2 className="text-ui font-medium">Import from a machine</h2>

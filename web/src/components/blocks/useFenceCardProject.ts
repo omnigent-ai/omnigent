@@ -58,6 +58,8 @@ export function useFenceCardProject() {
   });
   return {
     projectId,
+    /** The shown project role's session, or `null` outside one. */
+    sessionId: projectId === null ? null : sessionId,
     settings,
     projectName: ownName ?? (shared.isError ? null : (shared.data ?? null)),
     owner: ownName !== undefined,

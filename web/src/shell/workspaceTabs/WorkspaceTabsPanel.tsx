@@ -8,7 +8,6 @@ import { isPinnedTab } from "./pinnedTabs";
 import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 import { pinnedTabsMaxWidth, TAB_GAP } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
-import { publishRailControlsWidth } from "./railControlsWidth";
 import { useWorkspaceSpaceTabs } from "./useWorkspaceSpaceTabs";
 import { SpaceFullScreenSlot } from "@/spaces/ui/SpaceRailTabs";
 import { SpaceOpenSessionButton } from "@/spaces/ui/SpaceOpenSessionButton";
@@ -39,8 +38,6 @@ import {
   ListChecksIcon,
   type LucideIcon,
   MaximizeIcon,
-  XIcon,
-  PanelRightCloseIcon,
   PanelsTopLeftIcon,
   MessageSquareIcon,
   MinimizeIcon,
@@ -80,7 +77,7 @@ import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { getPullRequestStatus } from "@/lib/pullRequestStatus";
-import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
+import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentSessionIdFromTab, subagentTabId } from "@/lib/subagentTabs";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
@@ -120,6 +117,7 @@ import {
   type WorkspaceSidebarStripEntry,
   WorkspaceSidebarTabPanel,
 } from "../workspaceSidebar/WorkspaceSidebarFrame";
+import { HIDDEN_LAYER } from "../hiddenLayer";
 import { UNSUPPORTED_TAB_TITLE, UnsupportedTabContent } from "../workspaceSidebar/unsupportedTab";
 import { useWorkspaceSidebarTabActions } from "../workspaceSidebar/useWorkspaceSidebarTabActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
@@ -168,7 +166,7 @@ import {
 } from "@/lib/terminalGroups";
 import { useWideTabsSidebar } from "../useTabsSidebar";
 import { WorkspaceRailEdgeHandle } from "../WorkspaceRailResizeHandle";
-import { WorkspaceTabTooltip } from "../WorkspacePanel";
+import { WorkspacePanelCloseButton, WorkspaceTabTooltip } from "../WorkspacePanel";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import type { NewTabSpace } from "./newTabEntries";
 import { useMountedShellKeys } from "./shellTabBudget";
@@ -197,7 +195,7 @@ import {
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
+import { usePullRequestNewPage } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
@@ -406,12 +404,6 @@ function WorkspaceTabsPanelImpl({
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
   const { session, tabs, selectedTabId } = useWorkspaceTabs(conversationId);
-  // The header keeps its toggle while this sidebar is too narrow to show its own Collapse.
-  const reportControlsWidth = useCallback(
-    (controlsWidth: number) => publishRailControlsWidth(conversationId, controlsWidth),
-    [conversationId],
-  );
-  useEffect(() => () => publishRailControlsWidth(conversationId, null), [conversationId]);
   const { store } = session;
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
@@ -722,10 +714,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
-  // A PR tab is named by its title only where the new page shows: the flag on and the session's
-  // route serving it. An empty session asks for no route while the flag is off.
-  const pullRequestPageRoute = usePullRequestPageRoute(usePullRequestsV2() ? conversationId : "");
-  const newPullRequestPage = pullRequestPageRoute !== null && pullRequestPageRoute !== "loading";
+  // A PR tab is named by its title only where the new page shows. An empty session asks for no
+  // route while the flag is off.
+  const newPullRequestPage =
+    usePullRequestNewPage(usePullRequestsV2() ? conversationId : "") === true;
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -880,7 +872,6 @@ function WorkspaceTabsPanelImpl({
   // A side chat the server created, or "Ask in side chat", announces itself here.
   const sideChatToOpen = useChatStore((state) => state.sideChatToOpen);
   const clearSideChatToOpen = useChatStore((state) => state.clearSideChatToOpen);
-  const awaitingDrafts = useRef<string[]>([]);
   useEffect(() => {
     if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
     const { childId } = sideChatToOpen;
@@ -890,7 +881,7 @@ function WorkspaceTabsPanelImpl({
     } else if (childId.startsWith("pending:")) {
       void store.open({ place: { kind: "chat" } }, { opener: "user", draftKey: childId });
     } else {
-      const awaiting = awaitingDrafts.current.shift();
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       const draft =
         awaiting === undefined
           ? undefined
@@ -935,6 +926,15 @@ function WorkspaceTabsPanelImpl({
    */
   const releaseFor = (tab: WorkspaceTab) => {
     const binding = tab.binding;
+    if (binding?.kind === "chat" && binding.id === undefined) {
+      // A draft stops waiting for its native fork, so a fork that never comes can't take a
+      // later draft's.
+      const { draftKey } = binding;
+      return async () => {
+        useChatStore.getState().dropAwaitingSideChatDraft(draftKey);
+        return true;
+      };
+    }
     if (binding?.kind !== "browser-view") return undefined;
     return async () => {
       const closed = await closeBrowserView(conversationId, binding.viewKey);
@@ -1542,7 +1542,10 @@ function WorkspaceTabsPanelImpl({
               active={active}
               keyboardTarget={ownsKeyboard}
               onNavigate={(next, navigateOptions) =>
-                void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
+                store.navigate(tab.id, next, navigateOptions).then((result) => {
+                  reportRefusal(result);
+                  return result.ok;
+                })
               }
               onOpen={(link, openOptions) => {
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
@@ -1656,7 +1659,6 @@ function WorkspaceTabsPanelImpl({
                 parentAgentId,
                 draftKey: binding.draftKey,
                 text,
-                awaitingDrafts,
                 onCreated: (createdId) => {
                   store.completeDraftChat(tab.id, createdId);
                 },
@@ -1758,7 +1760,6 @@ function WorkspaceTabsPanelImpl({
         <WorkspaceSidebarFrame
           stripWidth={stripWidth}
           tabListRef={tabListRef}
-          onControlsWidth={reportControlsWidth}
           leading={
             // A full screen space fills the bar with its own controls.
             spaceTabs.fullScreen ? null : (
@@ -1947,31 +1948,8 @@ function WorkspaceTabsPanelImpl({
                 </WorkspaceTabTooltip>
               )}
               {onHide && !spaceTabs.fullScreen && (
-                <WorkspaceTabTooltip
-                  label="Collapse right panel"
-                  shortcut={shortcutKeys("sidebar.right")}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label="Collapse right panel"
-                    aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
-                    onClick={onHide}
-                    size="icon-xs"
-                    // A narrow strip leaves room to "+" while the header's toggle beside it also closes
-                    // the sidebar. A wide window hides that toggle, so this one stays.
-                    className={cn(
-                      "flex size-6 text-muted-foreground hover:text-foreground",
-                      !wideStrip && "@max-[240px]/rail:hidden",
-                    )}
-                  >
-                    {wideStrip ? (
-                      <PanelRightCloseIcon className="size-4" />
-                    ) : (
-                      <XIcon className="size-4" />
-                    )}
-                  </Button>
-                </WorkspaceTabTooltip>
+                // A narrow strip leaves its room to "+"; the header's toggle still closes the panel.
+                <WorkspacePanelCloseButton onClose={onHide} className="@max-[240px]/rail:hidden" />
               )}
             </>
           }
@@ -2011,7 +1989,7 @@ function WorkspaceTabsPanelImpl({
                   className={cn(
                     "absolute inset-0 flex min-h-0 flex-col",
                     "bg-card",
-                    selectedShellKey === null && "invisible",
+                    selectedShellKey === null && HIDDEN_LAYER,
                   )}
                 >
                   <SidebarTerminalPanes

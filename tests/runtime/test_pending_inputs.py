@@ -1253,6 +1253,27 @@ def test_mark_interrupted_skips_held_and_unknown_entries() -> None:
     assert pending_inputs.pending_ids("conv_a") == [held, queued]
 
 
+def test_native_interrupt_cancels_only_inputs_the_agent_had_taken() -> None:
+    """A turn interrupted outside web Stop cancels the steers it held, not later sends."""
+    steered = pending_inputs.record("conv_a", [_text_block("steered")], stable_id="a" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_completed")
+    not_forwarded = pending_inputs.record("conv_a", [_text_block("not forwarded")])
+    pending_inputs.mark_delivery_stage("conv_a", not_forwarded, "forward_accepted")
+    # The runner started its turn but is still waiting to hand the input to the agent.
+    waiting = pending_inputs.record("conv_a", [_text_block("waiting")], stable_id="b" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "b" * 32, stage="native_turn_started")
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+
+    assert pending_inputs.mark_handed_off_interrupted("conv_a") == [steered]
+    assert waiting in [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")]
+    matched = pending_inputs.resolve_matching_text("conv_a", "later")
+
+    assert matched.matched is not None and matched.matched.pending_id == later
+    assert [entry.pending_id for entry in matched.uncertain] == [steered]
+    # Input still on its way to the agent is reported lost if it never arrives.
+    assert [entry.pending_id for entry in matched.skipped] == [not_forwarded, waiting]
+
+
 def test_has_pending_and_snapshot_ignore_interrupted_entries() -> None:
     """A cancelled message neither keeps the session "working" nor redraws on reload."""
     first = pending_inputs.record("conv_a", [_text_block("first")])

@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from omnigent.inner.claude_sdk_executor import _to_anthropic_content_blocks
+from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _to_anthropic_content_blocks
 from omnigent.inner.executor import (
     INTERRUPTION_MARKER_TEXT,
     ExecutorConfig,
@@ -133,6 +133,27 @@ class TestPromptExtraction(unittest.TestCase):
             executor._build_prompt(messages, resume_session=True),
             "Second question",
         )
+
+    def test_skill_invocation_args_reach_the_prompt_intact(self):
+        """A skill's slash-command args, such as a project brief, reach Claude as typed."""
+        from omnigent.spec.types import SkillSpec
+        from omnigent.tools.builtins.load_skill import format_skill_meta_text
+
+        executor = self._make_executor()
+        brief = "Triage support escalations.\nAsk me for the repos."
+        skill = SkillSpec(name="setup-project", description="Set up.", content="Draft it.")
+        meta_text = format_skill_meta_text(skill, brief)
+        self.assertIn(f"<user_request>\n{brief}\n</user_request>", meta_text)
+        # The runner gets the skill's meta text as the user message's only block.
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "user", "content": [{"type": "input_text", "text": meta_text}]},
+        ]
+        for resume_session in (False, True):
+            with self.subTest(resume_session=resume_session):
+                prompt = executor._build_prompt(messages, resume_session=resume_session)
+                self.assertEqual(prompt[-1], {"type": "text", "text": meta_text})
 
     def test_tool_history_replays_only_into_a_fresh_session(self):
         executor = self._make_executor()
@@ -9942,3 +9963,51 @@ async def test_inherited_mcp_url_consent_reaches_turn_event_and_returns(action):
     resolved = await asyncio.wait_for(queue.get(), 5)
     assert resolved.elicitation_id == event.elicitation_id
     assert resolved.action == action
+
+
+_GATED_SHELL_SWITCH = "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED"
+
+
+def _executor_with_policy(policy_evaluator: object | None) -> ClaudeSDKExecutor:
+    executor = ClaudeSDKExecutor.__new__(ClaudeSDKExecutor)
+    if policy_evaluator is not None:
+        executor._policy_evaluator = policy_evaluator  # type: ignore[attr-defined]
+    return executor
+
+
+@pytest.mark.parametrize(
+    ("switch", "has_policy", "expected"),
+    [
+        ("1", True, True),
+        ("1", False, False),
+        ("", True, False),
+        ("0", True, False),
+        (None, True, False),
+    ],
+)
+def test_gated_shell_via_os_tool_needs_the_opt_in_and_a_policy(
+    monkeypatch: pytest.MonkeyPatch, switch: str | None, has_policy: bool, expected: bool
+) -> None:
+    if switch is None:
+        monkeypatch.delenv(_GATED_SHELL_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_GATED_SHELL_SWITCH, switch)
+    executor = _executor_with_policy(object() if has_policy else None)
+    assert executor._gated_shell_via_os_tool() is expected
+
+
+def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.connect import _build_runner_env
+
+    runner_env = _build_runner_env(
+        {_GATED_SHELL_SWITCH: "1"},
+        server_url="https://example.com",
+        runner_id="runner_gated_shell",
+        binding_token="binding-token",
+        workspace="/tmp/workspace",
+        parent_pid=123,
+    )
+    monkeypatch.setattr(os, "environ", runner_env)
+    assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
