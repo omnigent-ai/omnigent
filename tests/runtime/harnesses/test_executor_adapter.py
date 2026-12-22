@@ -2790,6 +2790,48 @@ async def test_executor_adapter_builds_config_from_request() -> None:
 
 
 @pytest.mark.asyncio
+async def test_executor_adapter_forwards_conversation_id_not_session_key() -> None:
+    """The turn's server conversation id reaches the executor, not the local session key."""
+    import asyncio
+
+    from omnigent.inner.executor import (
+        CONVERSATION_ID_EXTRA_KEY,
+        Executor,
+        ExecutorConfig,
+        Message,
+        ToolSpec,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    captured: dict[str, object] = {}
+
+    class _CaptureExecutor(Executor):
+        async def run_turn(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ):
+            assert config is not None
+            captured["extra"] = dict(config.extra)
+            yield TurnComplete(response="ok")
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor(), session_key="local-key")
+    ctx = TurnContext(
+        response_id="resp_conv",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id="conv_server_id",
+    )
+    await adapter.run_turn(CreateResponseRequest(model="agent", input="hi"), ctx)
+    assert captured["extra"][CONVERSATION_ID_EXTRA_KEY] == "conv_server_id"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
 async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
     outcome: str,

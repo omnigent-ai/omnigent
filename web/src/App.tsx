@@ -75,6 +75,12 @@ const FloatingComposerPage = withPageView(
     })),
   ),
 );
+const MainSessionPage = withPageView(
+  "main_session",
+  withPaneLoading(
+    lazy(() => import("@/pages/MainSessionPage").then((m) => ({ default: m.MainSessionPage }))),
+  ),
+);
 const InboxPage = withPageView(
   "inbox",
   withPaneLoading(lazy(() => import("@/pages/InboxPage").then((m) => ({ default: m.InboxPage })))),
@@ -311,6 +317,14 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
+          <Route
+            path={`${prefix}/main`}
+            element={
+              <FeatureGatedPage feature="main_session">
+                <MainSessionPage />
+              </FeatureGatedPage>
+            }
+          />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
           <Route
             path={`${prefix}/projects/:projectId/:ticketRef`}
