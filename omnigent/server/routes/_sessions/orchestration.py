@@ -11880,7 +11880,7 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
-    # Activity-observer turn timing. Armed once by the first response.in_progress
+    # Request activity turn timing. Armed once by the first response.in_progress
     # after a terminal and reset only at the terminal emit, so a multi-response
     # turn is measured across all its responses. Native turns never arm them.
     _activity_turn_started_s: float | None = None
@@ -12242,7 +12242,7 @@ async def _relay_runner_stream_once(
                     _prior_response_id = conversation_events.response_id
                     conversation_events.observe(event)
 
-                    # Turn timing and tool-call count for the activity observer.
+                    # Turn timing and tool-call count for the turn-completed record.
                     if _activity_turn_started_s is not None:
                         if (
                             evt_type == "response.output_text.delta"
@@ -12706,6 +12706,9 @@ async def _relay_runner_stream_once(
                             duration_ms=_activity_duration_ms,
                             time_to_first_token_ms=_activity_ttft_ms,
                             tool_call_count=_activity_tool_count,
+                            response_id=(
+                                turn_response_id if isinstance(turn_response_id, str) else None
+                            ),
                         )
                         _activity_turn_started_s = None
                         _activity_first_token_s = None

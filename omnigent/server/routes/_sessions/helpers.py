@@ -157,12 +157,6 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_observer import (
-    CreateSessionActivity,
-    SetSessionModelActivity,
-    get_activity_observer,
-    stash_activity,
-)
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -198,6 +192,14 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
+)
+from omnigent.server.request_activity import (
+    SESSION_CREATED,
+    SESSION_MODEL_SET,
+    TURN_COMPLETED,
+    AttributeValue,
+    emit_request_activity,
+    request_activity_enabled,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
@@ -2734,34 +2736,40 @@ def _emit_create_session(
     cost_control_mode_override: str | None = None,
     has_host: bool = False,
 ) -> None:
-    """Best-effort CreateSession activity emit for the json, multipart and fork
-    create paths. Never raises. Conversation-derived fields come from ``conv``;
-    request-derived fields, and ``harness`` (which reads the stores), are passed
-    by the caller. On the failure path ``conv`` is ``None`` and ``session_id`` is
-    empty."""
-    if get_activity_observer() is None:
+    """Request activity record for a session create, from the json, multipart and
+    fork create paths. Never raises.
+
+    Conversation-derived attributes come from ``conv``; request-derived ones, and
+    ``harness`` (which reads the stores), are passed by the caller. On the failure
+    path ``conv`` is ``None`` and ``session_id`` is empty.
+    """
+    if not request_activity_enabled(SESSION_CREATED):
         return
-    try:
-        stash_activity(
-            CreateSessionActivity(
-                session_id=session_id,
-                agent_id=conv.agent_id if conv is not None else None,
-                is_fork=is_fork,
-                agent_source=agent_source,
-                harness=harness,
-                is_sub_agent=conv is not None and conv.kind == "sub_agent",
-                parent_session_id=conv.parent_conversation_id if conv is not None else None,
-                root_conversation_id=conv.root_conversation_id if conv is not None else None,
-                host_type=host_type,
-                has_git_workspace=has_git_workspace,
-                num_initial_items=num_initial_items,
-                cost_control_mode_override=cost_control_mode_override,
-                has_host=has_host,
-                http_status=http_status,
-            )
-        )
-    except Exception:  # noqa: BLE001 - activity logging must never break the request
-        _logger.debug("activity: on_create_session emit failed", exc_info=True)
+    emit_request_activity(
+        SESSION_CREATED,
+        {
+            "session.id": session_id or None,
+            "http.response.status_code": http_status,
+            "omnigent.agent.id": conv.agent_id if conv is not None else None,
+            "omnigent.session.is_fork": is_fork,
+            # "existing" | "bundled"
+            "omnigent.session.agent_source": agent_source,
+            # Canonical harness id, e.g. "claude-native".
+            "omnigent.session.harness": harness,
+            "omnigent.session.is_sub_agent": conv is not None and conv.kind == "sub_agent",
+            "omnigent.session.parent_id": conv.parent_conversation_id
+            if conv is not None
+            else None,
+            "omnigent.session.root_id": conv.root_conversation_id if conv is not None else None,
+            # "external" | "managed"
+            "omnigent.host.type": host_type,
+            "omnigent.session.has_host": has_host,
+            "omnigent.session.has_git_workspace": has_git_workspace,
+            "omnigent.session.initial_item_count": num_initial_items,
+            # "on" | "off"; absent when the agent's default applies.
+            "omnigent.session.cost_control_mode_override": cost_control_mode_override,
+        },
+    )
 
 
 def _emit_rewound_session(
@@ -2771,14 +2779,14 @@ def _emit_rewound_session(
     harness: str | None = None,
     host_registry: Any,
 ) -> None:
-    """CreateSession activity for a ``/rewind`` fork, which skips the fork route's emit.
+    """Session-create record for a ``/rewind`` fork, which skips the fork route's emit.
 
     The rewound session keeps its source's placement, so ``host_type`` reflects
     that host: "managed" while a server-provisioned host holds it, otherwise "external".
     ``conv`` is ``None`` when the rewound session could not be read; ``harness``
     is read with it, off the event loop. Never raises.
     """
-    if get_activity_observer() is None:
+    if not request_activity_enabled(SESSION_CREATED):
         return
     from omnigent.server.sharing_settings import host_is_managed_sandbox
 
@@ -2809,34 +2817,125 @@ def _emit_set_session_model(
     silent: bool,
     http_status: int,
 ) -> None:
-    """Best-effort SetSessionModel activity emit from the model-change PATCH.
+    """Request activity record for a model change on the session PATCH.
 
-    The caller emits only for an explicit, non-silent model change. ``prev_conv``
-    is the pre-update row: its ``model_override`` is the model switched away from.
-    Never raises.
+    The caller emits only for an explicit, non-silent model change, so
+    ``silent`` (the request's flag) is false on every record today. ``prev_conv``
+    is the pre-update row: its ``model_override`` is the model switched away
+    from, and its cost-control override says whether the session was created
+    with smart routing on. Never raises.
     """
-    if get_activity_observer() is None:
+    if not request_activity_enabled(SESSION_MODEL_SET):
         return
-    try:
-        stash_activity(
-            SetSessionModelActivity(
-                session_id=session_id,
-                root_conversation_id=(
-                    prev_conv.root_conversation_id if prev_conv is not None else None
+    emit_request_activity(
+        SESSION_MODEL_SET,
+        {
+            "session.id": session_id,
+            "http.response.status_code": http_status,
+            "omnigent.session.root_id": (
+                prev_conv.root_conversation_id if prev_conv is not None else None
+            ),
+            "omnigent.session.is_sub_agent": (
+                prev_conv is not None and prev_conv.kind == "sub_agent"
+            ),
+            # "set" | "cleared"
+            "omnigent.model.change": change,
+            # The new model override; absent on a clear.
+            "omnigent.model.id": model,
+            # The override in force before this change; absent when there was none.
+            "omnigent.model.previous_id": (
+                prev_conv.model_override if prev_conv is not None else None
+            ),
+            "omnigent.session.created_with_smart_routing": (
+                prev_conv is not None and prev_conv.cost_control_mode_override == "on"
+            ),
+            "omnigent.model.silent": silent,
+        },
+    )
+
+
+def _reported_token_count(value: object) -> int | None:
+    """``int(value)`` for a reported number, else ``None``, so an unreported
+    bucket stays unknown rather than 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _turn_completion_attributes(
+    session_id: str,
+    evt_type: str,
+    event: object,
+    conv: Conversation | None,
+    *,
+    duration_ms: int | None,
+    time_to_first_token_ms: int | None,
+    tool_call_count: int | None,
+    response_id: str | None = None,
+) -> dict[str, AttributeValue | None]:
+    """Attributes of a turn-completed record, from the terminal event and the
+    session row (``None`` when it could not be read)."""
+    response = event.get("response") if isinstance(event, dict) else None
+    response = response if isinstance(response, dict) else {}
+    error = response.get("error")
+    error_code = error.get("code") if isinstance(error, dict) else None
+    attributes: dict[str, AttributeValue | None] = {
+        "session.id": session_id,
+        # "completed" | "failed" | "incomplete" | "cancelled"
+        "omnigent.turn.final_status": evt_type.removeprefix("response."),
+        "omnigent.session.root_id": conv.root_conversation_id if conv is not None else None,
+        "omnigent.session.is_sub_agent": conv is not None and conv.kind == "sub_agent",
+        # The terminal response's id, so a consumer that also sees the turn end
+        # elsewhere can count the turn once.
+        "gen_ai.response.id": response_id or None,
+        "error.type": error_code if isinstance(error_code, str) else None,
+        # Absent when the turn did not arm the relay's timers, as a native turn doesn't.
+        "omnigent.turn.duration_ms": duration_ms,
+        "omnigent.turn.time_to_first_token_ms": time_to_first_token_ms,
+        "omnigent.turn.tool_call_count": tool_call_count,
+    }
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        # The turn's own usage, as a responses-API executor reports it.
+        model = usage.get("model")
+        attributes.update(
+            {
+                "gen_ai.response.model": model if isinstance(model, str) and model else None,
+                "gen_ai.usage.input_tokens": _reported_token_count(usage.get("input_tokens")),
+                "gen_ai.usage.output_tokens": _reported_token_count(usage.get("output_tokens")),
+                "gen_ai.usage.cache_read.input_tokens": _reported_token_count(
+                    usage.get("cache_read_input_tokens")
                 ),
-                is_sub_agent=prev_conv is not None and prev_conv.kind == "sub_agent",
-                change=change,
-                model=model,
-                previous_model=prev_conv.model_override if prev_conv is not None else None,
-                created_with_smart_routing=(
-                    prev_conv is not None and prev_conv.cost_control_mode_override == "on"
+                "gen_ai.usage.cache_creation.input_tokens": _reported_token_count(
+                    usage.get("cache_creation_input_tokens")
                 ),
-                silent=silent,
-                http_status=http_status,
-            )
+            }
         )
-    except Exception:  # noqa: BLE001 - activity logging must never break the request
-        _logger.debug("activity: on_set_session_model emit failed", exc_info=True)
+    else:
+        # No per-turn usage, as from a native harness: the session's cumulative
+        # usage so far, from which a consumer can take each turn's delta.
+        session_usage = conv.session_usage if conv is not None else None
+        session_usage = session_usage if isinstance(session_usage, dict) else {}
+        by_model = session_usage.get("by_model")
+        attributes.update(
+            {
+                "omnigent.session.usage.model": (
+                    next(iter(by_model))
+                    if isinstance(by_model, dict) and len(by_model) == 1
+                    else None
+                ),
+                "omnigent.session.usage.input_tokens": _reported_token_count(
+                    session_usage.get("input_tokens")
+                ),
+                "omnigent.session.usage.output_tokens": _reported_token_count(
+                    session_usage.get("output_tokens")
+                ),
+                "omnigent.session.usage.cache_read_input_tokens": _reported_token_count(
+                    session_usage.get("cache_read_input_tokens")
+                ),
+            }
+        )
+    return attributes
 
 
 async def _emit_turn_completion(
@@ -2848,19 +2947,25 @@ async def _emit_turn_completion(
     duration_ms: int | None = None,
     time_to_first_token_ms: int | None = None,
     tool_call_count: int | None = None,
+    response_id: str | None = None,
 ) -> None:
-    """Hand a terminal turn event to the activity observer. Never raises.
+    """Request activity record for a turn that reached a terminal state. Never raises.
 
-    Does nothing, and reads nothing, when no observer is installed. Timing comes
-    from the relay's response-stream timers; ``None`` means the turn did not arm
-    them, so the value is unknown rather than 0.
+    Does nothing, and reads nothing, when the record is off. Timing comes from the
+    relay's response-stream timers; ``None`` means the turn did not arm them, so
+    the value is unknown rather than 0. ``response_id`` is the terminal
+    response's id. A failed session read still emits the record, without the
+    session's attributes.
     """
-    observer = get_activity_observer()
-    if observer is None:
+    if not request_activity_enabled(TURN_COMPLETED):
         return
     try:
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        observer.on_turn_completion(
+    except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
+        _logger.warning("activity: turn completion session read failed: %s", type(exc).__name__)
+        conv = None
+    try:
+        attributes = _turn_completion_attributes(
             session_id,
             evt_type,
             event,
@@ -2868,14 +2973,12 @@ async def _emit_turn_completion(
             duration_ms=duration_ms,
             time_to_first_token_ms=time_to_first_token_ms,
             tool_call_count=tool_call_count,
+            response_id=response_id,
         )
-    except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
-        _logger.warning("activity: on_turn_completion emit failed: %s", type(exc).__name__)
-        # Guarded: the observer's own failure hook must not break the relay either.
-        try:
-            observer.on_activity_emit_failed("turn_completion", type(exc))
-        except Exception:  # noqa: BLE001
-            _logger.debug("activity: on_activity_emit_failed failed", exc_info=True)
+    except Exception:  # noqa: BLE001 - activity logging must never break the relay
+        _logger.warning("activity: turn completion record failed", exc_info=True)
+        return
+    emit_request_activity(TURN_COMPLETED, attributes)
 
 
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:

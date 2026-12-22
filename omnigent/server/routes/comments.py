@@ -7,7 +7,6 @@ Comments can be sent to the agent as a formatted message via the
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import asdict
 from typing import Any
 
@@ -19,8 +18,12 @@ from omnigent.entities import Comment
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
-from omnigent.server.activity_observer import CreateCommentActivity, stash_activity
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
+from omnigent.server.request_activity import (
+    COMMENT_CREATED,
+    emit_request_activity,
+    request_activity_enabled,
+)
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
     get_user_id,
@@ -35,8 +38,6 @@ from omnigent.stores.comment_store import (
     serialize_comment_anchor,
 )
 from omnigent.stores.permission_store import PermissionStore
-
-_logger = logging.getLogger(__name__)
 
 
 def _format_message(comments: list[Comment]) -> str:
@@ -270,14 +271,15 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
-        try:
-            stash_activity(
-                CreateCommentActivity(
-                    session_id=session_id, comment_id=comment.id, http_status=200
-                )
+        if request_activity_enabled(COMMENT_CREATED):
+            emit_request_activity(
+                COMMENT_CREATED,
+                {
+                    "session.id": session_id,
+                    "http.response.status_code": 200,
+                    "omnigent.comment.id": comment.id,
+                },
             )
-        except Exception:
-            _logger.debug("activity: on_create_comment emit failed", exc_info=True)
         session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)
 

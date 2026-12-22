@@ -109,7 +109,6 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_observer import get_activity_observer
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_scope,
@@ -146,6 +145,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.request_activity import SESSION_CREATED, request_activity_enabled
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -2173,13 +2173,14 @@ def register_core_routes(
             # Emitted only after the create and its owner-grant, announce and launch
             # tail succeed. A top-level bundled create is "external"; a bundled
             # sub-agent inherits its parent's host, which is not resolved here.
-            _bundled_conv, _bundled_harness = (
-                await asyncio.to_thread(
-                    _read_session_for_activity, conversation_store, result.session_id
-                )
-                if get_activity_observer() is not None
-                else (None, None)
-            )
+            _bundled_conv, _bundled_harness = None, None
+            if request_activity_enabled(SESSION_CREATED):
+                try:
+                    _bundled_conv, _bundled_harness = await asyncio.to_thread(
+                        _read_session_for_activity, conversation_store, result.session_id
+                    )
+                except Exception:
+                    _logger.debug("activity: bundled session lookup failed", exc_info=True)
             _emit_create_session(
                 session_id=result.session_id,
                 conv=_bundled_conv,
@@ -7376,6 +7377,16 @@ def register_core_routes(
             harness=fork_harness,
         )
         response.side_chat_allowed = await side_chat_allowed(user_id, new_conv.id, new_conv)
+        _emit_create_session(
+            session_id=new_conv.id,
+            conv=new_conv,
+            is_fork=True,
+            agent_source=None,
+            harness=fork_harness,
+            host_type=body.host_type,
+            has_host=body.host_type == "managed",
+            http_status=201,
+        )
         return response
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
@@ -8313,7 +8324,7 @@ def register_core_routes(
         )
         # A rewind forks without the fork route's emit, so record the new session here.
         rewound, rewound_harness = None, None
-        if get_activity_observer() is not None:
+        if request_activity_enabled(SESSION_CREATED):
             try:
                 rewound, rewound_harness = await asyncio.to_thread(
                     _read_session_for_activity, conversation_store, new_session_id

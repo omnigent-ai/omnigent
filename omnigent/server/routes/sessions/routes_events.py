@@ -106,11 +106,6 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_observer import (
-    CreateEventActivity,
-    get_activity_observer,
-    stash_activity,
-)
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_events,
@@ -139,6 +134,11 @@ from omnigent.server.failed_status_diagnostics import (
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
+from omnigent.server.request_activity import (
+    EVENT_CREATED,
+    emit_request_activity,
+    request_activity_enabled,
+)
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -2243,21 +2243,22 @@ def register_events_routes(
         add_audit_attrs(event_type=body.type)
         if body.type in _TRANSIENT_AUDIT_EVENT_TYPES:
             mark_request_audit_suppressed()
-        # Activity log of a user-driven input. Gated to user actions (a user message,
-        # or the interrupt/stop/approval/slash controls), so the runner-relayed
-        # external_* events are excluded, and skipped outright with no observer
-        # installed. Emitted at the accepted outcome, never up-front, so a request
-        # that raises cannot write a success row.
+        # Request activity record of a user-driven input. Gated to user actions (a
+        # user message, or the interrupt/stop/approval/slash controls), so the
+        # runner-relayed external_* events are excluded, and skipped outright when
+        # the record is off. Emitted at the accepted outcome, never up-front, so a
+        # request that raises cannot write a success row.
         _msg_role = body.data.get("role") if isinstance(body.data, dict) else None
-        _log_create_event = get_activity_observer() is not None and (
+        _log_create_event = (
             body.type in ("interrupt", "stop_session", "approval", "slash_command")
             or (body.type == "message" and _msg_role == "user")
-        )
+        ) and request_activity_enabled(EVENT_CREATED)
         _ce_size: int | None = None
         _ce_attachments = 0
         _ce_has_image = False
         _ce_is_sub_agent = conv.kind == "sub_agent"
-        # Policy verdict, when a success path records one. None for control kinds.
+        # The input-policy verdict on a slash command's record: "allow" once it
+        # passes; a deny passes its own. None for other kinds.
         _ce_verdict: str | None = None
         if _log_create_event:
             _ce_content = body.data.get("content") if isinstance(body.data, dict) else None
@@ -2278,27 +2279,28 @@ def register_events_routes(
         def _emit_create_event_activity(
             http_status: int, policy_verdict: str | None = None
         ) -> None:
-            """Emit the CreateEvent activity once the outcome is known. No-op for
+            """Emit the event-created record once the outcome is known. No-op for
             ungated kinds. Called only on success or handled-return paths."""
             if not _log_create_event:
                 return
-            try:
-                stash_activity(
-                    CreateEventActivity(
-                        session_id=session_id,
-                        event_kind=body.type,
-                        policy_verdict=policy_verdict,
-                        model_override_present=body.model_override is not None,
-                        client_tool_count=len(body.tools or []),
-                        input_byte_size=_ce_size,
-                        attachment_count=_ce_attachments,
-                        has_image=_ce_has_image,
-                        is_sub_agent=_ce_is_sub_agent,
-                        http_status=http_status,
-                    )
-                )
-            except Exception:
-                _logger.debug("activity: on_create_event emit failed", exc_info=True)
+            emit_request_activity(
+                EVENT_CREATED,
+                {
+                    "session.id": session_id,
+                    "http.response.status_code": http_status,
+                    # "message" | "interrupt" | "stop_session" | "approval" | "slash_command"
+                    "omnigent.event.kind": body.type,
+                    # "allow" | "deny" | "ask"; absent when no verdict was evaluated.
+                    "omnigent.policy.verdict": policy_verdict,
+                    "omnigent.event.model_override_present": body.model_override is not None,
+                    "omnigent.event.client_tool_count": len(body.tools or []),
+                    # The request's Content-Length; absent without one, as on a replay.
+                    "omnigent.event.input_bytes": _ce_size,
+                    "omnigent.event.attachment_count": _ce_attachments,
+                    "omnigent.event.has_image": _ce_has_image,
+                    "omnigent.session.is_sub_agent": _ce_is_sub_agent,
+                },
+            )
 
         # Refresh identity within the reporting window, including resumed sessions.
         if debug_sink_enabled() and body.type in _METADATA_OBSERVATION_EVENT_TYPES:
@@ -2713,7 +2715,10 @@ def register_events_routes(
                 # leading running is not).
                 _publish_input_deny_terminal(session_id, conv, reason)
                 _publish_status(session_id, "idle")
+                _emit_create_event_activity(202, _input_verdict.get("verdict"))
                 return {"queued": False, "denied": True, "reason": reason}
+            # The input policy passed: the success record carries the allow verdict.
+            _ce_verdict = "allow"
             start_fire_stage("input_validation", session_id=session_id)
         elif (
             body.type == "message"
@@ -3238,6 +3243,7 @@ def register_events_routes(
             await _apply_pending_policy_ask_writes(
                 session_id, conv, conversation_store, agent_store, body.data
             )
+            _emit_create_event_activity(202)
             return {"queued": False}
         if body.type == _MCP_ELICITATION_TYPE:
             # The runner's inline MCP elicitation callback fires when

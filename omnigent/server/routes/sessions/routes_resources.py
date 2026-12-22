@@ -67,11 +67,6 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_observer import (
-    RunShellActivity,
-    UploadFileActivity,
-    stash_activity,
-)
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -102,6 +97,12 @@ from omnigent.server.read_only_code_hosts import (
     parse_patterns,
     refuses_change,
     selected_pull_request,
+)
+from omnigent.server.request_activity import (
+    FILE_UPLOADED,
+    SHELL_RUN,
+    emit_request_activity,
+    request_activity_enabled,
 )
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -2869,19 +2870,17 @@ def register_resources_routes(
             # its resource event or release the quota lock before both are written.
             resource = await await_joined(_store_and_announce(file_store, artifact_store))
         # Initial files ride the create request, whose CreateSession activity covers them.
-        if not initial_input:
-            try:
-                stash_activity(
-                    UploadFileActivity(
-                        session_id=session_id,
-                        file_id=resource["id"],
-                        size_bytes=len(content),
-                        content_type=content_type,
-                        http_status=201,
-                    )
-                )
-            except Exception:
-                _logger.debug("activity: on_upload_file emit failed", exc_info=True)
+        if not initial_input and request_activity_enabled(FILE_UPLOADED):
+            emit_request_activity(
+                FILE_UPLOADED,
+                {
+                    "session.id": session_id,
+                    "http.response.status_code": 201,
+                    "omnigent.file.id": resource["id"],
+                    "omnigent.file.size_bytes": len(content),
+                    "omnigent.file.content_type": content_type,
+                },
+            )
         return resource
 
     async def _upload_initial_file(
@@ -4324,11 +4323,12 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        # Command text is user or agent content and is not recorded: only its size
-        # and the request outcome. The exit code is not parsed, so ``succeeded``
-        # reflects the request, not the command's exit status.
+        # Command text is user or agent content and is not recorded: only its length
+        # in characters and the request outcome. The exit code is not parsed, so
+        # ``succeeded`` reflects the request, not the command's exit status.
         command = body.get("command") if isinstance(body, dict) else None
-        command_size = len(command) if isinstance(command, str) else 0
+        _log_shell = request_activity_enabled(SHELL_RUN)
+        command_length = len(command) if _log_shell and isinstance(command, str) else 0
         try:
             shell_result = await _proxy_fs_response(
                 session_id,
@@ -4341,31 +4341,29 @@ def register_resources_routes(
                 publish_invalidation=False,
             )
         except Exception as exc:
-            try:
-                stash_activity(
-                    RunShellActivity(
-                        session_id=session_id,
-                        environment_id=environment_id,
-                        command_byte_size=command_size,
-                        succeeded=False,
-                        http_status=_activity_http_status(exc),
-                    )
+            if _log_shell:
+                emit_request_activity(
+                    SHELL_RUN,
+                    {
+                        "session.id": session_id,
+                        "http.response.status_code": _activity_http_status(exc),
+                        "omnigent.environment.id": environment_id,
+                        "omnigent.shell.command_length": command_length,
+                        "omnigent.shell.succeeded": False,
+                    },
                 )
-            except Exception:
-                _logger.debug("activity: on_run_shell emit failed", exc_info=True)
             raise
-        try:
-            stash_activity(
-                RunShellActivity(
-                    session_id=session_id,
-                    environment_id=environment_id,
-                    command_byte_size=command_size,
-                    succeeded=True,
-                    http_status=200,
-                )
+        if _log_shell:
+            emit_request_activity(
+                SHELL_RUN,
+                {
+                    "session.id": session_id,
+                    "http.response.status_code": 200,
+                    "omnigent.environment.id": environment_id,
+                    "omnigent.shell.command_length": command_length,
+                    "omnigent.shell.succeeded": True,
+                },
             )
-        except Exception:
-            _logger.debug("activity: on_run_shell emit failed", exc_info=True)
         return shell_result
 
     # ── Pull requests (stored on the server) ──────────────────────

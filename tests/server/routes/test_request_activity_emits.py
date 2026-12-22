@@ -1,17 +1,15 @@
-"""Route-level tests that pin where the sessions routes emit activity events.
+"""Route-level tests that pin where the server emits request activity records.
 
-Each test installs a recording observer, drives a real route, and asserts the
-arm fired with the expected fields. The emit sites covered here (comment create,
-file upload, shell run, permission grant and revoke) had no route test before.
-Where an emit needs a session's row or harness, the tests also check it was not
-read on the event loop.
+Each test turns the records on with an in-memory logger provider, drives a real
+route, and asserts the record's event name and attributes. Where a record needs
+a session's row or harness, the tests also check it was not read on the event
+loop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -20,22 +18,26 @@ import pytest
 import pytest_asyncio
 
 from omnigent.db.utils import generate_agent_id
-from omnigent.server.activity_observer import (
-    ActivityObserver,
-    CreateCommentActivity,
-    CreateEventActivity,
-    CreateSessionActivity,
-    RunShellActivity,
-    SetSessionPermissionActivity,
-    UploadFileActivity,
-    set_activity_observer,
-)
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.request_activity import (
+    COMMENT_CREATED,
+    EVENT_CREATED,
+    FILE_UPLOADED,
+    SESSION_CREATED,
+    SESSION_MODEL_SET,
+    SESSION_PERMISSION_SET,
+    SHELL_RUN,
+    TURN_COMPLETED,
+)
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server._request_activity_capture import CapturedRecords
+from tests.server._request_activity_capture import (
+    request_activity_records as request_activity_records,
+)
 from tests.server.helpers import create_test_agent
 from tests.server.integration._session_continuation import LiveRunner, create_placed_session
 from tests.server.integration._session_continuation import (
@@ -46,54 +48,18 @@ from tests.server.routes.test_sessions_upload_limits import (
     upload_client,  # noqa: F401
 )
 
-
-class _RecordingObserver(ActivityObserver):
-    """Keeps every emitted event, grouped by arm."""
-
-    def __init__(self) -> None:
-        self.events: list[object] = []
-        self.turn_kwargs: dict[str, object] = {}
-
-    def _record(self, event: object) -> None:
-        self.events.append(event)
-
-    def on_create_session(self, event: CreateSessionActivity) -> None:
-        self._record(event)
-
-    def on_create_event(self, event) -> None:
-        self._record(event)
-
-    def on_turn_completion(self, session_id, evt_type, event, conv, **kwargs) -> None:
-        self._record(("turn", session_id, evt_type))
-        self.turn_kwargs = kwargs
-
-    def on_create_comment(self, event: CreateCommentActivity) -> None:
-        self._record(event)
-
-    def on_upload_file(self, event: UploadFileActivity) -> None:
-        self._record(event)
-
-    def on_run_shell(self, event: RunShellActivity) -> None:
-        self._record(event)
-
-    def on_set_session_permission(self, event: SetSessionPermissionActivity) -> None:
-        self._record(event)
-
-    def on_set_session_model(self, event) -> None:
-        self._record(event)
-
-    def of_type(self, kind: type) -> list:
-        return [event for event in self.events if isinstance(event, kind)]
+_TIMING_KEYS = (
+    "omnigent.turn.duration_ms",
+    "omnigent.turn.time_to_first_token_ms",
+    "omnigent.turn.tool_call_count",
+)
 
 
 @pytest.fixture()
-def recorder() -> Iterator[_RecordingObserver]:
-    observer = _RecordingObserver()
-    set_activity_observer(observer)
-    try:
-        yield observer
-    finally:
-        set_activity_observer(None)
+def records_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Request activity records left at their default: off."""
+    monkeypatch.delenv("OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS", raising=False)
+    monkeypatch.delenv("OMNIGENT_TELEMETRY_ENABLED", raising=False)
 
 
 def _on_event_loop() -> bool:
@@ -168,73 +134,86 @@ def _comment_payload() -> dict:
     }
 
 
-async def test_comment_create_emits_create_comment(
-    client: httpx.AsyncClient, comment_session_id: str, recorder: _RecordingObserver
+async def test_comment_create_records_comment_created(
+    client: httpx.AsyncClient,
+    comment_session_id: str,
+    request_activity_records: CapturedRecords,
 ) -> None:
     resp = await client.post(
         f"/v1/sessions/{comment_session_id}/comments", json=_comment_payload()
     )
 
     assert resp.status_code == 200
-    (event,) = recorder.of_type(CreateCommentActivity)
-    assert event.session_id == comment_session_id
-    assert event.comment_id == resp.json()["id"]
-    assert event.http_status == 200
+    (attributes,) = request_activity_records.named(COMMENT_CREATED)
+    assert attributes == {
+        "session.id": comment_session_id,
+        "http.response.status_code": 200,
+        "omnigent.comment.id": resp.json()["id"],
+    }
 
 
-def test_file_upload_emits_upload_file(
+def test_file_upload_records_file_uploaded(
     upload_client,  # noqa: F811
-    recorder: _RecordingObserver,
+    request_activity_records: CapturedRecords,
 ) -> None:
     client, session_id = upload_client
 
     resp = _upload(client, session_id, "notes.txt", data=b"hello", content_type="text/plain")
 
     assert resp.status_code == 201
-    (event,) = recorder.of_type(UploadFileActivity)
-    assert event.session_id == session_id
-    assert event.file_id == resp.json()["id"]
-    assert event.size_bytes == len(b"hello")
-    assert event.content_type == "text/plain"
-    assert event.http_status == 201
+    (attributes,) = request_activity_records.named(FILE_UPLOADED)
+    assert attributes == {
+        "session.id": session_id,
+        "http.response.status_code": 201,
+        "omnigent.file.id": resp.json()["id"],
+        "omnigent.file.size_bytes": len(b"hello"),
+        "omnigent.file.content_type": "text/plain",
+    }
 
 
-def test_no_observer_leaves_upload_unchanged(upload_client) -> None:  # noqa: F811
+def test_records_off_leave_upload_unchanged(
+    upload_client,  # noqa: F811
+    records_off: None,
+) -> None:
     client, session_id = upload_client
-    set_activity_observer(None)
 
     resp = _upload(client, session_id, "notes.txt", data=b"hello", content_type="text/plain")
 
     assert resp.status_code == 201
 
 
-async def test_permission_grant_emits_set_session_permission(
+@pytest.mark.parametrize(("level", "name"), [(1, "read"), (2, "edit"), (3, "manage")])
+async def test_permission_grant_records_permission_set(
     auth_client: httpx.AsyncClient,
     owned_session_id: str,
-    recorder: _RecordingObserver,
+    request_activity_records: CapturedRecords,
     loop_reads: set[str],
+    level: int,
+    name: str,
 ) -> None:
     resp = await auth_client.put(
         f"/v1/sessions/{owned_session_id}/permissions",
-        json={"user_id": GRANTEE, "level": 2},
+        json={"user_id": GRANTEE, "level": level},
         headers={"X-Forwarded-Email": OWNER},
     )
 
     assert resp.status_code == 200, resp.text
-    (event,) = recorder.of_type(SetSessionPermissionActivity)
-    assert event.session_id == owned_session_id
-    # A top-level session is its own root.
-    assert event.root_conversation_id == owned_session_id
-    assert event.level == "edit"
-    assert event.http_status == 200
+    (attributes,) = request_activity_records.named(SESSION_PERMISSION_SET)
+    assert attributes == {
+        "session.id": owned_session_id,
+        "http.response.status_code": 200,
+        # A top-level session is its own root.
+        "omnigent.session.root_id": owned_session_id,
+        "omnigent.permission.level": name,
+    }
     assert owned_session_id not in loop_reads
 
 
 @pytest.mark.parametrize("revoker", [OWNER, GRANTEE], ids=["manager", "leave"])
-async def test_permission_revoke_emits_none_level(
+async def test_permission_revoke_records_none_level(
     auth_client: httpx.AsyncClient,
     owned_session_id: str,
-    recorder: _RecordingObserver,
+    request_activity_records: CapturedRecords,
     loop_reads: set[str],
     revoker: str,
 ) -> None:
@@ -244,7 +223,7 @@ async def test_permission_revoke_emits_none_level(
         json={"user_id": GRANTEE, "level": 1},
         headers={"X-Forwarded-Email": OWNER},
     )
-    recorder.events.clear()
+    request_activity_records.clear()
 
     resp = await auth_client.delete(
         f"/v1/sessions/{owned_session_id}/permissions/{GRANTEE}",
@@ -252,15 +231,15 @@ async def test_permission_revoke_emits_none_level(
     )
 
     assert resp.status_code == 204, resp.text
-    (event,) = recorder.of_type(SetSessionPermissionActivity)
-    assert event.root_conversation_id == owned_session_id
-    assert event.level == "none"
-    assert event.http_status == 204
+    (attributes,) = request_activity_records.named(SESSION_PERMISSION_SET)
+    assert attributes["omnigent.session.root_id"] == owned_session_id
+    assert attributes["omnigent.permission.level"] == "none"
+    assert attributes["http.response.status_code"] == 204
     assert owned_session_id not in loop_reads
 
 
-async def test_session_create_emits_create_session(
-    client: httpx.AsyncClient, recorder: _RecordingObserver, loop_reads: set[str]
+async def test_session_create_records_session_created(
+    client: httpx.AsyncClient, request_activity_records: CapturedRecords, loop_reads: set[str]
 ) -> None:
     """A bundled create and a create from its agent both record the session's harness."""
     agent = await create_test_agent(
@@ -269,27 +248,27 @@ async def test_session_create_emits_create_session(
     resp = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
 
     assert resp.status_code == 201, resp.text
-    bundled, event = recorder.of_type(CreateSessionActivity)
-    assert (bundled.agent_id, bundled.agent_source, bundled.harness) == (
-        agent["id"],
-        "bundled",
-        "codex",
-    )
-    assert bundled.http_status == 201
-    assert event.session_id == resp.json()["id"]
-    assert event.agent_id == agent["id"]
-    assert event.is_fork is False
-    assert event.agent_source == "existing"
-    assert event.harness == resp.json()["harness"] == "codex"
-    assert event.http_status == 201
-    assert {bundled.session_id, event.session_id}.isdisjoint(loop_reads)
+    bundled, created = request_activity_records.named(SESSION_CREATED)
+    assert (
+        bundled["omnigent.agent.id"],
+        bundled["omnigent.session.agent_source"],
+        bundled["omnigent.session.harness"],
+        bundled["http.response.status_code"],
+    ) == (agent["id"], "bundled", "codex", 201)
+    assert created["session.id"] == resp.json()["id"]
+    assert created["omnigent.agent.id"] == agent["id"]
+    assert created["omnigent.session.is_fork"] is False
+    assert created["omnigent.session.agent_source"] == "existing"
+    assert created["omnigent.session.harness"] == resp.json()["harness"] == "codex"
+    assert created["http.response.status_code"] == 201
+    assert {bundled["session.id"], created["session.id"]}.isdisjoint(loop_reads)
 
 
-async def test_rewind_emits_create_session_for_the_fork(
+async def test_rewind_records_session_created_for_the_fork(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
-    recorder: _RecordingObserver,
+    request_activity_records: CapturedRecords,
     loop_reads: set[str],
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
@@ -297,21 +276,101 @@ async def test_rewind_emits_create_session_for_the_fork(
         client, store, executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
     )
     second_prompt = store.list_items(source_id).data[2].id
-    recorder.events.clear()
+    request_activity_records.clear()
 
     resp = await client.post(f"/v1/sessions/{source_id}/rewind", json={"item_id": second_prompt})
 
     assert resp.status_code == 200, resp.text
-    (event,) = recorder.of_type(CreateSessionActivity)
-    assert event.session_id == resp.json()["session_id"]
-    assert (event.is_fork, event.harness, event.http_status) == (True, "claude-sdk", 200)
-    assert event.session_id not in loop_reads
+    (attributes,) = request_activity_records.named(SESSION_CREATED)
+    assert attributes["session.id"] == resp.json()["session_id"]
+    assert (
+        attributes["omnigent.session.is_fork"],
+        attributes["omnigent.session.harness"],
+        attributes["http.response.status_code"],
+    ) == (True, "claude-sdk", 200)
+    assert attributes["session.id"] not in loop_reads
 
 
-async def test_shell_failure_emits_run_shell_with_status(
+async def test_fork_records_session_created(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    request_activity_records: CapturedRecords,
+    loop_reads: set[str],
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(
+        client, store, executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
+    )
+    request_activity_records.clear()
+
+    resp = await client.post(f"/v1/sessions/{source_id}/fork", json={})
+
+    assert resp.status_code == 201, resp.text
+    (attributes,) = request_activity_records.named(SESSION_CREATED)
+    assert attributes["session.id"] == resp.json()["id"] != source_id
+    assert (
+        attributes["omnigent.session.is_fork"],
+        attributes["omnigent.session.harness"],
+        attributes["omnigent.host.type"],
+        attributes["omnigent.session.has_host"],
+        attributes["http.response.status_code"],
+    ) == (True, "claude-sdk", "external", False, 201)
+    # A fork copies a session rather than choosing an agent.
+    assert "omnigent.session.agent_source" not in attributes
+    assert attributes["session.id"] not in loop_reads
+
+
+async def test_model_change_records_model_set(
+    client: httpx.AsyncClient, db_uri: str, request_activity_records: CapturedRecords
+) -> None:
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    SqlAlchemyConversationStore(db_uri).update_conversation(
+        session_id, model_override="gpt-5.6-luna"
+    )
+    request_activity_records.clear()
+
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"model_override": "gpt-5.6-sol"})
+
+    assert resp.status_code == 200, resp.text
+    (attributes,) = request_activity_records.named(SESSION_MODEL_SET)
+    assert attributes == {
+        "session.id": session_id,
+        "http.response.status_code": 200,
+        "omnigent.session.root_id": session_id,
+        "omnigent.session.is_sub_agent": False,
+        "omnigent.model.change": "set",
+        "omnigent.model.id": "gpt-5.6-sol",
+        "omnigent.model.previous_id": "gpt-5.6-luna",
+        "omnigent.session.created_with_smart_routing": False,
+        "omnigent.model.silent": False,
+    }
+
+
+async def test_silent_model_change_records_nothing(
+    client: httpx.AsyncClient, request_activity_records: CapturedRecords
+) -> None:
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    request_activity_records.clear()
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "gpt-5.6-sol", "silent": True}
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert request_activity_records.named(SESSION_MODEL_SET) == []
+
+
+async def test_shell_failure_records_shell_run_with_status(
     client: httpx.AsyncClient,
     comment_session_id: str,
-    recorder: _RecordingObserver,
+    request_activity_records: CapturedRecords,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A runner's refusal is recorded with the status the runner answered."""
@@ -325,20 +384,25 @@ async def test_shell_failure_emits_run_shell_with_status(
         )
         resp = await client.post(
             f"/v1/sessions/{comment_session_id}/resources/environments/env_probe/shell",
-            json={"command": "echo hi"},
+            json={"command": "echo café"},
         )
 
     assert resp.status_code == 409, resp.text
-    (event,) = recorder.of_type(RunShellActivity)
-    assert event.session_id == comment_session_id
-    assert event.environment_id == "env_probe"
-    assert event.command_byte_size == len("echo hi")
-    assert event.succeeded is False
-    assert event.http_status == 409
+    (attributes,) = request_activity_records.named(SHELL_RUN)
+    assert attributes == {
+        "session.id": comment_session_id,
+        "http.response.status_code": 409,
+        "omnigent.environment.id": "env_probe",
+        # Characters, not UTF-8 bytes (which would be 10).
+        "omnigent.shell.command_length": 9,
+        "omnigent.shell.succeeded": False,
+    }
 
 
-async def test_interrupt_emits_create_event(
-    client: httpx.AsyncClient, comment_session_id: str, recorder: _RecordingObserver
+async def test_interrupt_records_event_created(
+    client: httpx.AsyncClient,
+    comment_session_id: str,
+    request_activity_records: CapturedRecords,
 ) -> None:
     resp = await client.post(
         f"/v1/sessions/{comment_session_id}/events",
@@ -346,19 +410,85 @@ async def test_interrupt_emits_create_event(
     )
 
     assert resp.status_code == 202, resp.text
-    (event,) = recorder.of_type(CreateEventActivity)
-    assert event.session_id == comment_session_id
-    assert event.event_kind == "interrupt"
+    (attributes,) = request_activity_records.named(EVENT_CREATED)
+    assert attributes["session.id"] == comment_session_id
+    assert attributes["omnigent.event.kind"] == "interrupt"
     # The size the client sent.
-    assert event.input_byte_size == len(resp.request.content)
-    assert event.http_status == 202
+    assert attributes["omnigent.event.input_bytes"] == len(resp.request.content)
+    assert attributes["http.response.status_code"] == 202
 
 
-async def test_no_observer_does_not_encode_a_user_message(
-    client: httpx.AsyncClient, comment_session_id: str, monkeypatch: pytest.MonkeyPatch
+async def test_approval_records_event_created(
+    client: httpx.AsyncClient,
+    comment_session_id: str,
+    request_activity_records: CapturedRecords,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With no observer installed, an input is not re-encoded to size an activity record."""
-    set_activity_observer(None)
+    """An approval is recorded once its verdict is delivered, with no policy verdict."""
+    resolve = AsyncMock()
+    monkeypatch.setattr(routes_events, "_resolve_elicitation", resolve)
+
+    resp = await client.post(
+        f"/v1/sessions/{comment_session_id}/events",
+        json={"type": "approval", "data": {"elicitation_id": "elicit_1", "action": "accept"}},
+    )
+
+    assert resp.status_code == 202, resp.text
+    resolve.assert_awaited_once()
+    (attributes,) = request_activity_records.named(EVENT_CREATED)
+    assert attributes["session.id"] == comment_session_id
+    assert attributes["omnigent.event.kind"] == "approval"
+    assert "omnigent.policy.verdict" not in attributes
+    assert attributes["http.response.status_code"] == 202
+
+
+@pytest.mark.parametrize(
+    ("policy_result", "verdict"),
+    [({"verdict": "deny", "reason": "test policy"}, "deny"), (None, "allow")],
+)
+async def test_slash_command_records_its_input_policy_verdict(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    request_activity_records: CapturedRecords,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_result: dict[str, str] | None,
+    verdict: str,
+) -> None:
+    """A slash command's record carries the input policy's verdict, denied or let through."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = await create_placed_session(client, store)
+    policy = AsyncMock(return_value=policy_result)
+    monkeypatch.setattr(routes_events, "_evaluate_input_policy", policy)
+    monkeypatch.setattr(routes_events, "_persist_policy_deny_sentinel", AsyncMock())
+    # The runner resolves the skill's text; stand in for that dispatch.
+    dispatch = AsyncMock(return_value="item_skill")
+    monkeypatch.setattr(routes_events, "_dispatch_skill_slash_command_to_runner", dispatch)
+    request_activity_records.clear()
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "slash_command", "data": {"kind": "skill", "name": "review"}},
+    )
+
+    assert resp.status_code == 202, resp.text
+    policy.assert_awaited_once()
+    assert resp.json().get("denied", False) is (verdict == "deny")
+    assert dispatch.await_count == (verdict == "allow")
+    (attributes,) = request_activity_records.named(EVENT_CREATED)
+    assert attributes["session.id"] == session_id
+    assert attributes["omnigent.event.kind"] == "slash_command"
+    assert attributes["omnigent.policy.verdict"] == verdict
+    assert attributes["http.response.status_code"] == 202
+
+
+async def test_records_off_do_not_encode_a_user_message(
+    client: httpx.AsyncClient,
+    comment_session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    records_off: None,
+) -> None:
+    """With records off, an input is not re-encoded to size a record."""
     encoded: list[object] = []
 
     class _RecordingJson:
@@ -382,9 +512,9 @@ async def test_no_observer_does_not_encode_a_user_message(
 
 @pytest.mark.asyncio
 async def test_relay_turn_completion_carries_timing_and_tool_count(
-    db_uri: str, recorder: _RecordingObserver
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
-    """A streamed turn reports timing and its tool-call count on turn completion."""
+    """A streamed turn records its timing and tool-call count when it completes."""
     from omnigent.runtime import session_stream
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
     from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
@@ -412,17 +542,20 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
     finally:
         session_stream.close(session.id)
 
-    turns = [e for e in recorder.events if isinstance(e, tuple) and e[0] == "turn"]
-    assert turns == [("turn", session.id, "response.completed")]
-    timing = recorder.turn_kwargs
-    assert timing["tool_call_count"] == 1
-    assert isinstance(timing["duration_ms"], int) and timing["duration_ms"] >= 0
-    assert isinstance(timing["time_to_first_token_ms"], int)
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["session.id"] == session.id
+    # The terminal response's id, so a turn seen elsewhere too can be counted once.
+    assert attributes["gen_ai.response.id"] == "turn"
+    assert attributes["omnigent.turn.final_status"] == "completed"
+    assert attributes["omnigent.turn.tool_call_count"] == 1
+    duration_ms = attributes["omnigent.turn.duration_ms"]
+    assert isinstance(duration_ms, int) and duration_ms >= 0
+    assert isinstance(attributes["omnigent.turn.time_to_first_token_ms"], int)
 
 
 @pytest.mark.asyncio
-async def test_undelivered_failure_without_response_id_emits_no_turn_completion(
-    db_uri: str, recorder: _RecordingObserver
+async def test_undelivered_failure_without_response_id_records_no_turn(
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
     """An undelivered failure for a turn that never started is not a turn end."""
     from omnigent.runtime import session_stream
@@ -449,14 +582,14 @@ async def test_undelivered_failure_without_response_id_emits_no_turn_completion(
     finally:
         session_stream.close(session.id)
 
-    assert [e for e in recorder.events if isinstance(e, tuple) and e[0] == "turn"] == []
+    assert request_activity_records.named(TURN_COMPLETED) == []
 
 
 @pytest.mark.asyncio
-async def test_native_turn_without_in_progress_reports_unknown_timing(
-    db_uri: str, recorder: _RecordingObserver
+async def test_native_turn_without_in_progress_leaves_timing_off(
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
-    """A turn that never arms the timers reports None, not 0, for its timing."""
+    """A turn that never arms the timers leaves its timing unknown, not 0."""
     from omnigent.runtime import session_stream
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
     from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
@@ -478,18 +611,16 @@ async def test_native_turn_without_in_progress_reports_unknown_timing(
     finally:
         session_stream.close(session.id)
 
-    assert recorder.turn_kwargs == {
-        "duration_ms": None,
-        "time_to_first_token_ms": None,
-        "tool_call_count": None,
-    }
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["omnigent.turn.final_status"] == "completed"
+    assert [key for key in _TIMING_KEYS if key in attributes] == []
 
 
 @pytest.mark.asyncio
 async def test_relay_turn_timing_spans_every_response_of_the_turn(
-    db_uri: str, recorder: _RecordingObserver
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
-    """A turn with two responses reports one duration, first token and tool count.
+    """A turn with two responses records one duration, first token and tool count.
 
     The timer arms on the first response.in_progress and is not re-armed by the
     second, so duration and first token are measured from the first in_progress
@@ -563,8 +694,10 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
     finally:
         session_stream.close(session.id)
 
-    timing = recorder.turn_kwargs
-    assert timing["tool_call_count"] == 3
-    assert timing["duration_ms"] >= int(pause_s * 1000)
-    assert timing["time_to_first_token_ms"] is not None
-    assert timing["time_to_first_token_ms"] < timing["duration_ms"]
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["omnigent.turn.tool_call_count"] == 3
+    assert attributes["omnigent.turn.duration_ms"] >= int(pause_s * 1000)
+    assert (
+        attributes["omnigent.turn.time_to_first_token_ms"]
+        < attributes["omnigent.turn.duration_ms"]
+    )

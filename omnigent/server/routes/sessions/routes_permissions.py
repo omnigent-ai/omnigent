@@ -29,19 +29,21 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_observer import (
-    SetSessionPermissionActivity,
-    get_activity_observer,
-    stash_activity,
-)
 from omnigent.server.auth import (
-    LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     AuthProvider,
     canonical_grantee_id,
+)
+from omnigent.server.request_activity import (
+    SESSION_PERMISSION_SET,
+    emit_request_activity,
+    request_activity_enabled,
+)
+from omnigent.server.routes._auth_helpers import (
+    _LEVEL_NAMES,
 )
 from omnigent.server.routes._auth_helpers import (
     get_session_owner_id as _get_session_owner_id,
@@ -142,13 +144,14 @@ def register_permissions_routes(
         """
         user_id = _require_user(request, auth_provider)
         # The row the check reads, kept for the activity record when one is logged.
+        _log_grant = request_activity_enabled(SESSION_PERMISSION_SET)
         _grant_conv = await _require_access(
             user_id,
             session_id,
             LEVEL_MANAGE,
             permission_store,
             conversation_store,
-            read_conversation=get_activity_observer() is not None,
+            read_conversation=_log_grant,
         )
         # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
         # the event loop in every mode: the mode callable can read a file, and
@@ -200,21 +203,20 @@ def register_permissions_routes(
         # Push the now-shared session to the GRANTEE's open tabs so it
         # appears in their sidebar without a list poll.
         _announce_session_added(grantee, session_id)
-        try:
-            stash_activity(
-                SetSessionPermissionActivity(
-                    session_id=session_id,
-                    root_conversation_id=(
+        if _log_grant:
+            emit_request_activity(
+                SESSION_PERMISSION_SET,
+                {
+                    "session.id": session_id,
+                    "http.response.status_code": 200,
+                    "omnigent.session.root_id": (
                         _grant_conv.root_conversation_id if _grant_conv is not None else None
                     ),
-                    level={LEVEL_READ: "read", LEVEL_EDIT: "edit", LEVEL_MANAGE: "manage"}.get(
-                        perm.level
-                    ),
-                    http_status=200,
-                )
+                    # The level's name, as access errors name it ("read" | "edit" |
+                    # "manage"); a revoke records "none".
+                    "omnigent.permission.level": _LEVEL_NAMES.get(perm.level),
+                },
             )
-        except Exception:
-            _logger.debug("activity: on_set_session_permission emit failed", exc_info=True)
         add_audit_attrs(target_user_id=grantee, level=perm.level)
         return PermissionObject(
             user_id=perm.user_id,
@@ -266,13 +268,14 @@ def register_permissions_routes(
         leaving_self = target_user_id == user_id
         # The row the check reads, kept for the activity record when one is logged.
         # Leaving reads it below instead.
+        _log_revoke = request_activity_enabled(SESSION_PERMISSION_SET)
         _revoke_conv = await _require_access(
             user_id,
             session_id,
             LEVEL_READ if leaving_self else LEVEL_MANAGE,
             permission_store,
             conversation_store,
-            read_conversation=get_activity_observer() is not None and not leaving_self,
+            read_conversation=_log_revoke and not leaving_self,
         )
         if permission_store is None:
             raise OmnigentError(
@@ -308,19 +311,18 @@ def register_permissions_routes(
                 code=ErrorCode.FORBIDDEN,
             )
         await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)
-        try:
-            stash_activity(
-                SetSessionPermissionActivity(
-                    session_id=session_id,
-                    root_conversation_id=(
+        if _log_revoke:
+            emit_request_activity(
+                SESSION_PERMISSION_SET,
+                {
+                    "session.id": session_id,
+                    "http.response.status_code": 204,
+                    "omnigent.session.root_id": (
                         _revoke_conv.root_conversation_id if _revoke_conv is not None else None
                     ),
-                    level="none",
-                    http_status=204,
-                )
+                    "omnigent.permission.level": "none",
+                },
             )
-        except Exception:
-            _logger.debug("activity: on_set_session_permission emit failed", exc_info=True)
         # The leaver's own tab drops the row via the client mutation's success
         # handler; their other tabs converge on the next watch-set diff, which
         # reports the now-inaccessible id as removed. No extra push needed.

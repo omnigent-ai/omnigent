@@ -294,6 +294,7 @@ All standard OpenTelemetry env vars; nothing backend-specific in code.
 | `OTEL_TRACES_SAMPLER` | `parentbased_always_on` (dev) | Always sample locally; ratio-based in prod |
 | `OMNIGENT_OTEL_FASTAPI_INSTRUMENTATION` | `true` | Server/runner HTTP spans + extract |
 | `OMNIGENT_OTEL_CAPTURE_CONTENT` | `true` (dev only) | Include payloads on spans; **off in prod** (PII) |
+| `OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS` | `true` | Server writes one OpenTelemetry log record per user operation; off by default. See [Request activity records](#request-activity-records) |
 
 Telemetry is **opt-in**: nothing is instrumented and no spans are created unless
 `OMNIGENT_TELEMETRY_ENABLED` is truthy, so a default install is never burdened with
@@ -312,6 +313,41 @@ grouping key**: it lets the backend gather every span of a session even when the
 share a `trace_id` — which raw W3C propagation alone cannot do across those decoupled
 boundaries. The host control-plane frames carry no session id by design (a daemon control
 action is not part of a user request) and rely on trace propagation to their parent span.
+
+### Request activity records
+
+With `OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS=true` (and the `OMNIGENT_TELEMETRY_ENABLED`
+master opt-in), the server writes an OpenTelemetry **log record** for each user-driven
+operation, for usage analytics that spans are the wrong shape for: spans are sampled,
+and an operation's facts (which harness a session was created with, how many attachments
+an input carried, what a turn cost) are scattered across several of them. Records go to
+the process's logger provider, the same OTLP log pipeline as above
+(`OTEL_LOGS_EXPORTER`, or `otlp` when `OTEL_EXPORTER_OTLP_ENDPOINT` is set), on the
+`omnigent.request_activity` logger:
+
+| Event name | Written when |
+|---|---|
+| `omnigent.session.created` | A session is created, including a bundled create, a fork and a rewind's fork |
+| `omnigent.event.created` | A user input, interrupt, stop, approval or slash command is submitted to a session; a slash command's record carries its input-policy verdict, including a deny |
+| `omnigent.turn.completed` | The turn a request started finishes (so it is not one record per request) |
+| `omnigent.comment.created` | A comment is created on a session |
+| `omnigent.file.uploaded` | A file is uploaded to a session |
+| `omnigent.shell.run` | A shell command is sent to a session's environment; its outcome is the request's, not the command's exit status |
+| `omnigent.session.permission.set` | A session permission is granted, changed or revoked (level `none`) |
+| `omnigent.session.model.set` | A user sets or clears a session's model (a `silent` change writes none) |
+
+Each record carries `session.id` and `http.response.status_code`, then typed
+`omnigent.*` attributes for the operation (ids, counts, sizes, flags; never message text
+or file contents). `omnigent.turn.completed` also carries the turn's duration, time to
+first token and tool-call count, the terminal response's id (`gen_ai.response.id`), and
+the turn's `gen_ai.usage.*` token counts when the harness reports them. An unknown value is left off the record rather than written as `0`
+or `""`.
+
+A record is written only when the logger provider would record it
+(`Logger.enabled()`), and call sites check that before preparing anything, so with no
+provider, or with the knob off, the cost is that one check. `Logger.enabled()` needs
+`opentelemetry-api` 1.45 or newer; on an older API the knob logs a warning once and has
+no effect. Emitting never raises into the request.
 
 ---
 
