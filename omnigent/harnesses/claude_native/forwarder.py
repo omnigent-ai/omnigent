@@ -93,7 +93,11 @@ from omnigent.native.failure_telemetry import (
     native_failure_id,
     normalize_failure_context,
 )
-from omnigent.native.image_content import IMAGE_LABEL_PREFIX, strip_image_labels
+from omnigent.native.image_content import (
+    CLAUDE_NATIVE_IMAGES_HEADER,
+    IMAGE_LABEL_PREFIX,
+    strip_image_labels,
+)
 from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -2586,6 +2590,7 @@ async def _post_external_conversation_item_batch(
         headers={"content-type": "application/json"},
     )
     response.raise_for_status()
+    _hear_server_image_flag(client, response)
     try:
         acknowledgements = response.json()
     except ValueError as exc:
@@ -6803,6 +6808,15 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     )
 
 
+def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response) -> None:
+    """Take the flag the server stamps on its reply to a mirrored item, so a flip is heard."""
+    stamped = response.headers.get(CLAUDE_NATIVE_IMAGES_HEADER)
+    if stamped in ("0", "1"):
+        from omnigent.runner.journal_tools import record_server_features
+
+        record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: stamped == "1"})
+
+
 def _image_labels(count: int) -> str:
     """Claude Code's composer labels for *count* images, e.g. ``[Image #1] [Image #2]``."""
     return " ".join(f"{IMAGE_LABEL_PREFIX}{number}]" for number in range(1, count + 1))
@@ -6952,6 +6966,7 @@ async def _post_external_conversation_item(
             json=_external_conversation_item_event(replace(item, data=item_data)),
         )
         resp.raise_for_status()
+        _hear_server_image_flag(client, resp)
 
     if (
         receipt is not None

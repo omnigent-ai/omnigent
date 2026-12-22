@@ -18,6 +18,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
     record_hook_event,
 )
+from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
 from omnigent.runner import journal_tools
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
@@ -225,6 +226,50 @@ async def test_turning_the_flag_off_stops_the_mirror_after_a_reconnect() -> None
             {"type": "input_image", "file_id": "stored-image", "filename": "image.png"},
         ],
         [{"type": "input_text", "text": "[Image #1] describe"}],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_stamped_off_stops_the_mirror_at_the_next_image_without_a_read() -> None:
+    """The server stamps its flag on each mirrored item's reply, so a flip needs no read."""
+    item = ClaudeTranscriptItem(
+        source_id="flag-stamped-off",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[Image #1] describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    )
+    stamp = "1"
+    requests: list[tuple[str, str]] = []
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202, headers={CLAUDE_NATIVE_IMAGES_HEADER: stamp})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+        stamp = "0"
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+        requests.clear()
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    # The reply to the second message carried the off flip; the third reads nothing.
+    assert requests == [("POST", "/v1/sessions/parent/events")]
+    assert delivered[-1]["data"]["item_data"]["content"] == [
+        {"type": "input_text", "text": "[Image #1] describe"}
     ]
 
 

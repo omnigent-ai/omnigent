@@ -9,6 +9,10 @@ from typing import Any
 
 from omnigent.util.json_types import JsonObject
 
+# Response header carrying the server's current ``claude_native_images`` value ("1" or "0")
+# on its replies to mirrored transcript items, so a forwarder hears a flip with no read.
+CLAUDE_NATIVE_IMAGES_HEADER = "X-Omnigent-Claude-Native-Images"
+
 
 @dataclass(frozen=True)
 class NativeUserInput:

@@ -15,8 +15,11 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
+from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
 from omnigent.runtime import pending_inputs
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -243,3 +246,32 @@ def test_client_cannot_smuggle_a_stable_id() -> None:
         },
     )
     assert _build_new_item(body, "resp").stable_id is None
+
+
+@pytest.mark.parametrize("flag", [True, False], ids=["on", "off"])
+async def test_mirrored_item_replies_carry_the_live_image_flag(
+    app: FastAPI, client: httpx.AsyncClient, flag: bool
+) -> None:
+    """A transcript forwarder hears ``claude_native_images`` flip on its next reply."""
+    session_id = await _create_session(client, f"image-flag-{flag}")
+    for value in (flag, not flag):
+        app.state.feature_flags = FeatureFlags(
+            frozenset({Feature.CLAUDE_NATIVE_IMAGES}) if value else frozenset()
+        )
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": f"flag {value}"}],
+                    },
+                    "response_id": "resp_claude_echo",
+                    "source_id": f"rec-flag-{value}:0:message",
+                },
+            },
+        )
+        assert resp.status_code in (200, 201, 202), resp.text
+        assert resp.headers[CLAUDE_NATIVE_IMAGES_HEADER] == ("1" if value else "0")

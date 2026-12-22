@@ -21,6 +21,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
@@ -1524,6 +1525,7 @@ def register_events_routes(
     )
     async def post_event(
         request: Request,
+        response: Response,
         session_id: str,
         body: SessionEventInput | list[SessionEventInput],
     ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
@@ -1570,6 +1572,16 @@ def register_events_routes(
         await require_session_events(
             request, session_id, body if isinstance(body, list) else [body]
         )
+        if any(
+            event.type == "external_conversation_item"
+            for event in (body if isinstance(body, list) else [body])
+        ):
+            # A transcript forwarder reads the flag once per connection; this keeps it live.
+            from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
+
+            flags = getattr(request.app.state, "feature_flags", None)
+            images_on = flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
+            response.headers[CLAUDE_NATIVE_IMAGES_HEADER] = "1" if images_on else "0"
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 # A sub-agent transcript arrives as one array of up to 100 items with a
@@ -5177,7 +5189,7 @@ def register_events_routes(
             if route_only:
                 return {}
             return await post_event(
-                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
+                request, Response(), session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )
 
         register_session_interrupt(interrupt_session)
