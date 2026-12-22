@@ -576,6 +576,7 @@ describe("Factory Home Space", () => {
       expect(confirmation.getByRole("button", { name: "Cancel" })).toBeDisabled();
       expect(removeButton).toBeDisabled();
     });
+    expect(confirmation.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Remove Home space?" }), {
       key: "Escape",
     });
@@ -722,7 +723,34 @@ describe("Factory Home Space", () => {
       path: `${PROJECT}/factory/settings`,
       body: { home_space_id: null },
     });
-    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const removeButton = confirmation.getByRole("button", { name: "Remove Home space" });
+    fireEvent.click(removeButton);
+    await waitFor(() => {
+      expect(patchRequests()).toHaveLength(4);
+      expect(confirmation.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(removeButton).toBeDisabled();
+    });
+    expect(confirmation.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Remove Home space?" }), {
+      key: "Escape",
+    });
+    expect(screen.getByRole("dialog", { name: "Remove Home space?" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Home space" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Your spaces" })).not.toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(removeButton);
+    });
+    expect(patchRequests()).toHaveLength(4);
+    expect(patchRequests()[3]).toEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: null },
+    });
+    releaseSave();
     await waitFor(() => {
       expect(onSaved).toHaveBeenCalledWith(null);
     });
