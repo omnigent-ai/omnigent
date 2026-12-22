@@ -52,6 +52,10 @@ import {
 // How many pins the list shows at first and adds with each Show more, as a project folder does.
 const PINNED_SPACES_PAGE_SIZE = 5;
 
+/** The Spaces row's route and icon, shared with the sidebar's More menu and Edit sidebar. */
+export const SPACES_PATH = "/space";
+export const SPACES_ICON = PanelsTopLeftIcon;
+
 export const PINNED_SPACES_COLLAPSED_STORAGE_KEY = "omnigent:sidebar-pinned-spaces-collapsed";
 
 // Per device, like the sidebar's other folded sections.
@@ -347,9 +351,10 @@ function SpacesNavRow({
   return (
     <div className="relative">
       <PrimaryNavLink
-        to="/space"
+        navItemId="spaces"
+        to={SPACES_PATH}
         label="Spaces"
-        icon={PanelsTopLeftIcon}
+        icon={SPACES_ICON}
         active={active}
         onClick={onNavigate}
         componentId="sidebar.spaces"
@@ -372,10 +377,13 @@ function SpacesNavRow({
 export function SpaceSidebarNav({
   active,
   onNavigate,
+  hidden = false,
 }: {
   /** Whether a Space page is open. */
   active: boolean;
   onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  /** The user hid Spaces from the sidebar: its row and pins don't render, but syncing goes on. */
+  hidden?: boolean;
 }) {
   const enabled = useSpacesEnabled();
   const shelf = useSpaceShelf();
@@ -400,7 +408,7 @@ export function SpaceSidebarNav({
     collapsedPreference.write(!collapsed);
   };
   const { open: openInPlace, openingId } = useOpenSpaceInPlace();
-  if (!enabled) return null;
+  if (!enabled || hidden) return null;
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
     rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;

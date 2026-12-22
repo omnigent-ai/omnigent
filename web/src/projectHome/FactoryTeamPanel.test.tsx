@@ -161,6 +161,8 @@ it("follows a listed role session through its states without any request", () =>
   setSession({ status: "running" });
   renderTeam();
   expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
+  expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
   expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
@@ -168,6 +170,7 @@ it("follows a listed role session through its states without any request", () =>
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
   expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
@@ -175,6 +178,12 @@ it("follows a listed role session through its states without any request", () =>
   expect(reviewer()).toHaveAccessibleDescription("Running in background");
   act(() => setSession({ status: "failed" }));
   expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
+  expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
+  expect(screen.getByText("Failed")).toHaveClass("shrink-0");
+  act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
+  expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );

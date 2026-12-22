@@ -6,7 +6,8 @@ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSkills } from "@/hooks/useSkills";
 import type { ProjectIdentity } from "@/lib/factoryApi";
-import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
+import { nativeSkillCommand } from "@/lib/harnessSetup";
+import { isNativeTerminalSession, nativeCodingAgentForSession } from "@/lib/nativeCodingAgents";
 import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
@@ -66,6 +67,18 @@ function useSetupRun(projectId: string): SetupRun {
   return useSetupRuns((state) => state.runs[projectId] ?? IDLE_RUN);
 }
 
+/** What the Lead's empty chat shows while a setup command waits for it to start. */
+export const LEAD_STARTING_STATUS = "Starting your project’s Lead…";
+
+/**
+ * Whether a setup command is queued for *sessionId* and hasn't gone out. Sending adds it to that
+ * chat at once, and a failed send drops it, so either ends this.
+ */
+export function useSetupCommandQueued(projectId: string, sessionId: string | null): boolean {
+  const target = useSetupRuns((state) => state.runs[projectId]?.target ?? null);
+  return sessionId !== null && target === sessionId;
+}
+
 /**
  * Queues `/setup-project <brief>` for *projectId*, as if its owner had clicked "Set up my
  * project" and typed *brief* after the command. The project page's sender sends it to
@@ -84,9 +97,10 @@ export function queueProjectSetup(
 }
 
 /**
- * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, once
- * no mandate proposal is known to wait (the board's ⋯ badge reads the same query), and while
- * the project still needs setup. Callers pass the prompt anywhere only when this is true.
+ * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, while
+ * no setup command is queued (a failed send brings it back), once no mandate proposal is known
+ * to wait (the board's ⋯ badge reads the same query), and while the project still needs setup.
+ * Callers pass the prompt anywhere only when this is true.
  */
 export function useSetupPromptVisible(
   projectId: string,
@@ -98,7 +112,13 @@ export function useSetupPromptVisible(
   // Until the proposals are read, one may already be waiting, so the prompt holds back.
   const proposals = usePendingMandateProposalsState(projectId, eligible, eligible);
   const noProposal = proposals.known && proposals.count === 0;
-  return eligible && !run.sent && noProposal && projectNeedsSetup(mandate, data?.data);
+  return (
+    eligible &&
+    !run.sent &&
+    run.target === null &&
+    noProposal &&
+    projectNeedsSetup(mandate, data?.data)
+  );
 }
 
 /**
@@ -210,7 +230,6 @@ export function FactorySetupProject({
 }) {
   const leadSession = useFactoryLeadSession();
   const starting = useFactoryLeadStart(projectId).starting;
-  const run = useSetupRun(projectId);
   const update = useSetupRuns((state) => state.update);
   const navigate = useNavigate();
   const [search] = useSearchParams();
@@ -228,7 +247,6 @@ export function FactorySetupProject({
     }
   }
 
-  const busy = starting || run.target !== null;
   return (
     <section
       aria-label="Set up this project"
@@ -240,7 +258,8 @@ export function FactorySetupProject({
       <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
         The Lead can draft this project’s goals and scope, and set up its team, with you.
       </p>
-      <Button size="sm" loading={busy} onClick={() => void setUp()}>
+      {/* Spins until the command is queued, when `useSetupPromptVisible` hides this. */}
+      <Button size="sm" loading={starting} onClick={() => void setUp()}>
         Set up my project
       </Button>
     </section>
@@ -268,8 +287,8 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
 /**
  * Sends `/setup-project`, followed by *brief* when there is one, to *sessionId* the way its
  * chat's composer sends typed text: a skill invocation when the session offers the skill,
- * otherwise the text itself, which a native terminal reads as its own command. A session or
- * catalog that can't be read fails.
+ * otherwise the text itself, in the skill syntax of the session's native terminal, which runs
+ * it as its own command. A session or catalog that can't be read fails.
  */
 function SetupCommand({
   sessionId,
@@ -306,6 +325,10 @@ function SetupCommand({
   const dispatched = useRef(false);
   const agentId = session?.agentId || null;
   const offered = skills.some((skill) => skill.name === SETUP_PROJECT_SKILL);
+  const skillCommand = nativeSkillCommand(
+    nativeCodingAgentForSession(session)?.harness,
+    SETUP_PROJECT_SKILL,
+  );
   const unreadable =
     error !== null || (session !== null && agentId === null) || skillsStatus === "error";
   useEffect(() => {
@@ -327,12 +350,22 @@ function SetupCommand({
     dispatched.current = true;
     const chat = useChatStore.getState();
     const options = { pinnedConversationId: sessionId };
-    const command = brief ? `/${SETUP_PROJECT_SKILL} ${brief}` : `/${SETUP_PROJECT_SKILL}`;
+    const command = brief ? `${skillCommand} ${brief}` : skillCommand;
     void (offered
       ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agentId, options)
       : // Not the composer's own message, so its retry state and restored draft stay as they are.
         chat.send(command, agentId, undefined, { ...options, external: true }));
     onSent();
-  }, [agentId, brief, offered, onFailed, onSent, sessionId, skillsStatus, unreadable]);
+  }, [
+    agentId,
+    brief,
+    offered,
+    onFailed,
+    onSent,
+    sessionId,
+    skillCommand,
+    skillsStatus,
+    unreadable,
+  ]);
   return null;
 }

@@ -149,7 +149,7 @@ describe("usePaletteSessionSearch", () => {
     const filed = {
       ...conv("title", "Planning"),
       project_id: "p",
-      labels: { omni_project: "Old" },
+      labels: {},
     };
     const unfiled = { ...conv("unfiled", "Planning later"), project_id: null };
     const message = { ...conv("message", "Notes"), project_id: "p", search_snippet: "Planning" };
@@ -168,15 +168,15 @@ describe("usePaletteSessionSearch", () => {
       [...result.current.visibleSessions, ...result.current.contentSessions].map(
         (row) => row.project,
       );
-    expect(names()).toEqual(["Old", null, null]);
+    expect(names()).toEqual([null, null, null]);
     for (const name of ["Roadmap", "Release"]) {
       useProjects.mockReturnValue({ data: [{ id: "p", name }] });
       rerender(props);
       expect(names()).toEqual([name, null, name]);
     }
-    useProjects.mockReturnValue({ data: [{ id: null, name: "Legacy" }] });
+    useProjects.mockReturnValue({ data: [{ id: "Legacy", name: "Legacy" }] });
     rerender(props);
-    expect(names()).toEqual(["Old", null, null]);
+    expect(names()).toEqual([null, null, null]);
   });
 
   it.each([false, true])(

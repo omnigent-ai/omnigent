@@ -55,6 +55,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -121,9 +122,13 @@ function ScheduledTaskRowContent({
   // (active tasks only — a paused task has null nextRunAt). We only format the
   // delta from the server value against the ticking `now`; we never recompute
   // WHICH instant is next on the client.
+  // An event trigger runs on events; its rule is one the server keeps for older servers.
   const scheduleSummary = useMemo(
-    () => describeSchedule(task.rrule, task.timezone),
-    [task.rrule, task.timezone],
+    () =>
+      task.triggerConfig
+        ? describeOmnigentEventTrigger(task.triggerConfig)
+        : describeSchedule(task.rrule, task.timezone),
+    [task.triggerConfig, task.rrule, task.timezone],
   );
   const nextRun = useMemo(() => formatNextRunAt(task.nextRunAt, now), [task.nextRunAt, now]);
 
@@ -168,8 +173,8 @@ function ScheduledTaskRowContent({
             {" · "}
           </>
         )}
-        {triggerMode ? "Runs when new items match" : scheduleSummary}
-        {!triggerMode && nextRun && (
+        {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+        {!triggerMode && !task.triggerConfig && nextRun && (
           <>
             {" · "}
             <span data-testid="task-next-run">Next run {nextRun}</span>
