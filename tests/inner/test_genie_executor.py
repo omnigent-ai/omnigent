@@ -864,6 +864,11 @@ class TestModeFollowsTheAdminPolicy:
         assert params == {"sandbox": "danger-full-access", "approvalPolicy": "never"}
 
 
+async def _no_reviewer_served(*_args: Any) -> dict[str, Any]:
+    """The reviewer check's answer when the workspace doesn't serve Genie's reviewer model."""
+    return {"result": {"autoReviewAvailable": False}}
+
+
 class TestUnattendedApproveForMe:
     """An automation's Approve for me refuses what no reviewer can review, so it never waits."""
 
@@ -883,16 +888,89 @@ class TestUnattendedApproveForMe:
         assert params["approvalPolicy"] == "never"
         assert "approvalsReviewer" not in params
 
-    async def test_a_policy_that_forbids_never_still_leaves_approvals_to_genie(self) -> None:
-        # Nothing can stop it asking then: the policy requires approvals and no reviewer runs.
-        params, _ = await TestPermissionModeThreadStart._thread_start_params(
-            "approve-for-me",
-            reviewer_check={"result": {"autoReviewAvailable": False}},
-            requirements=_FORCES_APPROVAL,
-            unattended=True,
+    @pytest.mark.parametrize(
+        ("contained", "requirements", "expected"),
+        [
+            # Without the inner sandbox, never would run every command unreviewed.
+            pytest.param(True, None, {"approvalPolicy": "untrusted"}, id="contained"),
+            pytest.param(
+                True,
+                {"allowedApprovalPolicies": ["on-request", "never"]},
+                {"approvalPolicy": "on-request"},
+                id="contained-without-untrusted",
+            ),
+            # The policy rules out never, so the policy's own approvals stand.
+            pytest.param(False, _FORCES_APPROVAL, {"approvalPolicy": None}, id="forbids-never"),
+        ],
+    )
+    async def test_without_a_reviewer_genie_asks_and_every_approval_is_declined(
+        self, contained: bool, requirements: object, expected: dict[str, object]
+    ) -> None:
+        ex = _genie_executor(permission_mode="approve-for-me", unattended=True)
+        session = TestAutoReviewCache._session_whose_check(
+            _no_reviewer_served, requirements=requirements
         )
-        assert params["approvalPolicy"] is None
+        session._containment_confirmed = contained
+        shown: list[str] = []
+
+        async def _ui(elicitation_id: str, _params: ElicitationRequestParams) -> ElicitationResult:
+            shown.append(elicitation_id)
+            return ElicitationResult(action="accept")
+
+        ex._form_elicitation_handler = _ui
+
+        params = await ex._thread_start_permissions(session)
+        result = await ex._relay_approval(
+            "elicitation-1",
+            ElicitationRequestParams(
+                mode="form",
+                message="Codex needs approval",
+                requestedSchema=None,
+                url=None,
+                policy_name="codex_native_command_approval",
+            ),
+        )
+
+        assert {key: params.get(key) for key in expected} == expected
         assert params.get("approvalsReviewer") is None
+        assert result.action == "decline"
+        assert not shown, "an approval nobody can answer was shown to wait for a person"
+
+    async def test_a_session_that_can_neither_refuse_nor_ask_does_not_start(self) -> None:
+        ex = _genie_executor(permission_mode="approve-for-me", unattended=True)
+        session = TestAutoReviewCache._session_whose_check(
+            _no_reviewer_served,
+            requirements={"allowedApprovalPolicies": ["never"]},
+        )
+        session._containment_confirmed = True
+
+        with pytest.raises(RuntimeError, match="can't refuse unreviewed commands"):
+            await ex._thread_start_permissions(session)
+
+    async def test_an_attended_session_still_shows_its_approvals(self) -> None:
+        ex = _genie_executor(permission_mode="approve-for-me")
+        session = TestAutoReviewCache._session_whose_check(_no_reviewer_served)
+        shown: list[str] = []
+
+        async def _ui(elicitation_id: str, _params: ElicitationRequestParams) -> ElicitationResult:
+            shown.append(elicitation_id)
+            return ElicitationResult(action="accept")
+
+        ex._form_elicitation_handler = _ui
+        await ex._thread_start_permissions(session)
+        result = await ex._relay_approval(
+            "elicitation-1",
+            ElicitationRequestParams(
+                mode="form",
+                message="Codex needs approval",
+                requestedSchema=None,
+                url=None,
+                policy_name="codex_native_command_approval",
+            ),
+        )
+
+        assert result.action == "accept"
+        assert shown == ["elicitation-1"]
 
     async def test_ask_for_approval_still_asks(self) -> None:
         params, _ = await TestPermissionModeThreadStart._thread_start_params(

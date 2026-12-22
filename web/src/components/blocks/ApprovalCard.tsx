@@ -1246,7 +1246,6 @@ export function ApprovalCard({
           )
         ) : isCodexCommandApproval ? (
           <>
-            {/* One text node, so the sentence renders exactly as the plain Codex string did. */}
             <span>{`${nativePolicyDisplayName(policyName) ?? "Codex"} wants to run this command.`}</span>
             {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
             <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">

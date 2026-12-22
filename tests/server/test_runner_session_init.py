@@ -511,39 +511,70 @@ async def test_initializer_checks_retained_files_before_posting_to_runner(
         assert not client.calls
 
 
+_ASKS = ["--genie-permission-mode", "ask-for-approval"]
+
+
+def _genie_mode_initializer(capabilities: list[str]) -> tuple[RunnerSessionInitializer, _Client]:
+    """An initializer over a runner advertising *capabilities*."""
+    registry, client = _Registry(), _Client()
+    registry.connection = _AdvertisedRunner(capabilities)
+    initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
+    client.release.set()
+    return initializer, client
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "launch_args,capabilities,allowed",
     [
         ([], [], True),
         (["--genie-permission-mode", "full-access"], [], True),
-        (["--genie-permission-mode", "ask-for-approval"], [], False),
+        (_ASKS, [], False),
         (["--genie-permission-mode", "approve-for-me"], [], False),
-        (["--genie-permission-mode", "ask-for-approval"], [CAP_GENIE_PERMISSION_MODES], True),
+        (_ASKS, [CAP_GENIE_PERMISSION_MODES], True),
     ],
 )
+@pytest.mark.parametrize("path", ["initialize", "record"])
 async def test_initializer_refuses_a_genie_mode_an_older_runner_would_ignore(
-    launch_args: list[str], capabilities: list[str], allowed: bool
+    launch_args: list[str], capabilities: list[str], allowed: bool, path: str
 ) -> None:
     """An older runner runs every Genie session with full access, whatever its mode says.
 
     Starting a session that asks there would leave the server trusting a mode nobody
-    enforces, so whoever started it (a person, an agent, an automation) gets the error.
+    enforces, so whoever started it gets the error. ``record`` is how an agent-created
+    session is set up, so it checks before sending as well.
     """
-    registry, client = _Registry(), _Client()
-    registry.connection = _AdvertisedRunner(capabilities)
-    initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
+    initializer, client = _genie_mode_initializer(capabilities)
     conversation = replace(_conversation(), terminal_launch_args=launch_args)
-    client.release.set()
+
+    def start() -> Any:
+        if path == "initialize":
+            return initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+        send = client.post("/v1/sessions", json={})
+        return initializer.record(conversation, client, send)  # type: ignore[arg-type]
+
     if allowed:
-        response = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
-        assert response.status_code == 201
+        assert (await start()).status_code == 201
         assert len(client.calls) == 1
     else:
         with pytest.raises(OmnigentError, match="Update Omnigent") as error:
-            await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
-        assert error.value.code == ErrorCode.CONFLICT
+            await start()
+        assert error.value.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
         assert not client.calls
+
+
+@pytest.mark.asyncio
+async def test_a_session_edited_to_ask_is_refused_before_its_cached_setup_is_reused() -> None:
+    """A session set up on an older runner can't keep that setup once its mode asks."""
+    initializer, client = _genie_mode_initializer([])
+    conversation = replace(_conversation(), terminal_launch_args=[])
+    assert (await initializer.initialize(conversation, client, timeout=10)).status_code == 201  # type: ignore[arg-type]
+
+    with pytest.raises(OmnigentError, match="Update Omnigent"):
+        await initializer.initialize(  # type: ignore[arg-type]
+            replace(conversation, terminal_launch_args=_ASKS), client, timeout=10
+        )
+    assert len(client.calls) == 1
 
 
 @pytest.mark.asyncio

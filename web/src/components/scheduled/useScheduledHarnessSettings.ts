@@ -121,9 +121,12 @@ export function useScheduledHarnessSettings(
   const effortsForModel = (picked: string) =>
     nativeEffortOptions(effortHarness, models, picked) ?? [];
   const efforts = effortsForModel(model);
+  // An older server rejects Genie's modes, so without them the automation sends none.
   const supportsHarnessPermissions =
     harness === "claude-native" ||
-    (info !== "loading" && info.scheduled_task_harness_settings === true);
+    (info !== "loading" &&
+      info.scheduled_task_harness_settings === true &&
+      (harness !== "genie" || info.genie_permission_modes === true));
   const approvalSkippingAccepted = acceptsApprovalSkippingModes(info);
   const permissions = supportsHarnessPermissions
     ? nativePermissionOptions(harness).filter(

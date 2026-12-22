@@ -143,9 +143,16 @@ implements them separately, so a fix for one harness does not reach the others.
   automation refuses instead of waiting. Sessions an agent or an automation
   starts ask, except that an automation with no saved mode uses Approve for me.
   The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
-  the mode at session start. A runner older than the modes would ignore them,
-  so a session that asks doesn't start there and the error says to update the
-  host. Genie's command, file-change and question cards name Genie, not Codex.
+  the mode at session start. A host or runner older than the modes would ignore
+  them, so a session that asks isn't launched, set up or sent a turn there, and
+  the error says to update the host. Without `genie_permission_modes` on the
+  server, the automation dialog offers no Genie mode. Genie's command,
+  file-change and question cards name Genie, not Codex.
+  Coverage: `tests/inner/test_genie_executor.py` (thread settings, admin policy,
+  reviewer fallback), `tests/server/integration/test_tcp_egress_compatibility.py`
+  (older runners), `tests/server/scheduled/test_fire.py` (automation defaults),
+  and `web/src/shell/NewChatDialog.test.tsx` (the picker). Drive it live in a
+  lane with Genie 0.6.0 against the mock workspace.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness. Shared relay calls exclude their own human
   approval waits from the five-minute execution budget. A pending approval

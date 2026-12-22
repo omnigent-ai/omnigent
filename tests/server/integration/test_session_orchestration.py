@@ -9,6 +9,7 @@ import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.host.frames import CAP_GENIE_PERMISSION_MODES
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
@@ -3061,6 +3062,8 @@ async def test_an_agent_created_genie_session_never_starts_unflagged(
     creator = created.json()
     host_id = uuid4().hex
     _register_online_host(auth_app, host_id, "alice")
+    # A current host, which runs Genie in the mode the session names.
+    auth_app.state.host_registry.get(host_id).hello.capabilities.append(CAP_GENIE_PERMISSION_MODES)
     auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", "alice")
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(creator["session_id"], host_id, workspace="/tmp")

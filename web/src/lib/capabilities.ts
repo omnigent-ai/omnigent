@@ -538,6 +538,8 @@ export interface ServerInfo {
   proactive_agent_available?: boolean;
   /** Scheduled permissions support native harnesses beyond Claude Code. */
   scheduled_task_harness_settings?: boolean;
+  /** Automations accept Genie's permission modes; older servers reject them. */
+  genie_permission_modes?: boolean;
   /** Automations accept modes that skip approval; older servers may reject them. */
   scheduled_task_approval_skipping_modes?: boolean;
   /** Operator branding, or null when the built-in identity should be used. */
@@ -1037,6 +1039,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
           : [],
         proactive_agent_available: data.proactive_agent_available === true,
         scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
+        genie_permission_modes: data.genie_permission_modes === true,
         scheduled_task_approval_skipping_modes:
           data.scheduled_task_approval_skipping_modes === true,
         branding: parseBranding(data.branding),

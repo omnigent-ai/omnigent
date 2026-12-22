@@ -92,10 +92,11 @@ MCP independent creation.
   modes that skip approval are refused, and on a server that doesn't advertise
   `session_create_permission_modes` the tool refuses the call before creating anything.
   Without one, an independent session that runs its creator's harness, Claude
-  Code or Codex, starts in the mode the creator is in, so a workflow run's
+  Code, Codex or Genie, starts in the mode the creator is in, so a workflow run's
   nested agents work as unattended as the run; a mode that skips approval comes
   only from the creator's launch settings and carries over only onto its own
-  host. An automation that sets a mode gives it to its run's workers first (see
+  host. Genie's Full Access never carries over: a Genie session an agent starts
+  asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.
   A child (`parent_session_id`, also one created by `POST /v1/sessions`) of a

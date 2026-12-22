@@ -284,6 +284,9 @@ class GenieExecutor(CodexExecutor):
             )
         self._permission_settings = dict(_GENIE_THREAD_START_SETTINGS[permission_mode])
         self._unattended = unattended
+        # Set at each thread start: an unattended Approve for me with no reviewer declines
+        # every approval Genie asks for, since nobody would answer it.
+        self._declines_approvals = False
 
     async def _ensure_app_session(self, *args: Any, **kwargs: Any) -> Any:
         app_session = await super()._ensure_app_session(*args, **kwargs)
@@ -304,10 +307,15 @@ class GenieExecutor(CodexExecutor):
         the inner sandbox can't run, so the sandbox is ``danger-full-access`` and "on
         request" becomes ``untrusted``, which still asks for every command. "Approve for
         me" falls back to the user when Genie's reviewer model isn't served or the admin
-        policy disallows the reviewer; in an unattended (automation) session nobody would
-        answer, so it refuses instead (``never``), as ``genie exec`` does. What Genie's
+        policy disallows the reviewer. In an unattended (automation) session nobody would
+        answer, so it refuses instead, as ``genie exec`` does: ``never`` where the sandbox
+        enforces it, and otherwise every approval Genie asks for is declined. What Genie's
         admin policy disallows is narrowed or left to Genie (:func:`_within_admin_policy`).
+
+        :raises RuntimeError: When an unattended session can neither use ``never`` nor have
+            Genie ask, so nothing would stop an unreviewed command.
         """
+        self._declines_approvals = False
         settings = dict(self._permission_settings)
         policy_sandbox = session.policy_sandbox
         if policy_sandbox is not None and policy_sandbox in _UNCONTAINED_POLICY_SANDBOXES:
@@ -335,6 +343,20 @@ class GenieExecutor(CodexExecutor):
             if sandboxes is None or "danger-full-access" in sandboxes:
                 permitted["sandbox"] = "danger-full-access"
             policies = allowed.get("approvalPolicy")
+            if self._declines_approvals and permitted.get("approvalPolicy") == "never":
+                # Without the inner sandbox, never would run every command unreviewed.
+                # Genie asks instead, and the relay declines.
+                asking = [
+                    policy
+                    for policy in ("untrusted", "on-request")
+                    if policies is None or policy in policies
+                ]
+                if not asking:
+                    raise RuntimeError(
+                        "Genie can't refuse unreviewed commands in this automation: no reviewer "
+                        "is available and the admin policy doesn't let Genie ask"
+                    )
+                permitted["approvalPolicy"] = asking[0]
             if permitted.get("approvalPolicy") == "on-request" and (
                 policies is None or "untrusted" in policies
             ):
@@ -347,6 +369,9 @@ class GenieExecutor(CodexExecutor):
             logger.warning("genie: %s in an unattended session; approvals are refused", why)
             settings["approvalPolicy"] = "never"
             settings.pop("approvalsReviewer", None)
+            # Containment or the admin policy can rule out never; then Genie asks and the
+            # relay declines.
+            self._declines_approvals = True
         else:
             logger.warning("genie: %s; approvals go to the user", why)
             settings["approvalsReviewer"] = "user"
@@ -357,9 +382,12 @@ class GenieExecutor(CodexExecutor):
     async def _relay_approval(
         self, elicitation_id: str, params: ElicitationRequestParams
     ) -> ElicitationResult:
-        """Show one genie approval request in the web UI; decline when no UI is attached."""
+        """Show one genie approval request in the web UI; decline when nobody can answer it."""
         handler = self._form_elicitation_handler
         if handler is None:
+            return ElicitationResult(action="decline")
+        if self._declines_approvals:
+            logger.info("genie: declined an approval in an unattended session with no reviewer")
             return ElicitationResult(action="decline")
         return await handler(elicitation_id, _genie_provenance(params))
 

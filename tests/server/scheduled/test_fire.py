@@ -7221,14 +7221,20 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
 def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
     launch_args: list[str] | None, harness_override: str | None, refused: bool
 ) -> None:
+    task = _task(permission_mode="ask-for-approval")
+    # Where the automation pins it, so only the mode can refuse it.
     conv = _FakeConversation(
         id="conv-genie",
         agent_id="ag_1",
         terminal_launch_args=launch_args,
         harness_override=harness_override,
+        host_id=task.host_id,
+        workspace=task.workspace,
     )
-    task = _task(permission_mode="ask-for-approval")
 
     problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
 
-    assert (problem is not None and problem[1] == "permission_mode_not_allowed") is refused
+    if refused:
+        assert problem is not None and problem[1] == "permission_mode_not_allowed"
+    else:
+        assert problem is None

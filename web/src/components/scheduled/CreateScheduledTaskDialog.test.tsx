@@ -489,6 +489,7 @@ function render(
           ...SERVER_INFO_OFFLINE_FALLBACK,
           features: { automations_v2: true },
           scheduled_task_harness_settings: true,
+          genie_permission_modes: true,
           scheduled_task_approval_skipping_modes: true,
           scheduled_task_worktrees: true,
           scheduled_task_trigger_headers: true,
@@ -7176,6 +7177,19 @@ describe("automation harness settings", () => {
       expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
     },
   );
+
+  it("sends no Genie mode to a server older than Genie's modes, which would refuse it", async () => {
+    mockHarness("genie");
+    render(
+      <CapabilitiesProvider info={{ ...REFUSES_APPROVAL_SKIPPING, genie_permission_modes: false }}>
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByTestId("task-permission-trigger")).toBeNull();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("permissionMode");
+  });
 
   it("saves no Codex override when the user picks Default", async () => {
     mockHarness("codex-native");

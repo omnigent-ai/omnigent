@@ -77,38 +77,6 @@ def runner_response_error_body(response: httpx.Response) -> str:
     return response.text[:_BODY_SNIPPET_MAX]
 
 
-def require_genie_permission_mode_runtime(
-    conversation: Conversation, *, runner_id: str, tunnel_registry: TunnelRegistry | None
-) -> None:
-    """Refuse to start a Genie session in a mode that asks on a runner that ignores it.
-
-    A runner older than Genie's modes runs every Genie session with full access, while
-    the server's approval checks would trust the stored mode. A session with no mode, or
-    in Full Access, gets what it asked for there, so only a mode that asks is refused.
-
-    :param conversation: The session the runner is about to start.
-    :param runner_id: The runner's id, e.g. ``"runner_abc"``.
-    :param tunnel_registry: Live runner connections; a runner not in it isn't checked.
-    :raises OmnigentError: ``CONFLICT`` when the runner doesn't advertise the modes.
-    """
-    from omnigent.host.frames import CAP_GENIE_PERMISSION_MODES
-    from omnigent.native.permission_modes import (
-        GENIE_UNFLAGGED_PERMISSION_MODE,
-        genie_permission_mode_from_launch_args,
-    )
-
-    mode = genie_permission_mode_from_launch_args(conversation.terminal_launch_args)
-    if mode in (None, GENIE_UNFLAGGED_PERMISSION_MODE):
-        return
-    runner = tunnel_registry.get(runner_id) if tunnel_registry is not None else None
-    if runner is not None and CAP_GENIE_PERMISSION_MODES not in runner.hello.capabilities:
-        raise OmnigentError(
-            "Update Omnigent on this host and restart it to run Genie in a permission "
-            "mode. This host would run Genie with full access.",
-            code=ErrorCode.CONFLICT,
-        )
-
-
 # The runner's refusal names the requested sub-agent and the parent searched.
 _SUB_AGENT_UNRESOLVED_DETAIL_MAX = 500
 
@@ -316,6 +284,19 @@ class RunnerSessionInitializer:
         runner_id, agent_id = conversation.runner_id, conversation.agent_id
         if runner_id is None or agent_id is None:
             return await send
+        connection = self._registry.get(runner_id)
+        from omnigent.server.runtime_compatibility import (
+            genie_mode_asks,
+            require_genie_permission_mode_support,
+        )
+
+        if connection is not None and genie_mode_asks(conversation):
+            try:
+                # An agent-created session is set up here, not through initialize.
+                require_genie_permission_mode_support(conversation, connection.hello.capabilities)
+            except OmnigentError:
+                send.close()
+                raise
         key = (
             runner_id,
             self.generation_for(runner_id, runner_client),
@@ -390,6 +371,14 @@ class RunnerSessionInitializer:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
         connection = self._registry.get(runner_id)
+        from omnigent.server.runtime_compatibility import (
+            genie_mode_asks,
+            require_genie_permission_mode_support,
+        )
+
+        if connection is not None and genie_mode_asks(conversation):
+            # Before any reuse: a session set up in one mode may have been edited to ask.
+            require_genie_permission_mode_support(conversation, connection.hello.capabilities)
         if (
             connection is not None
             and self._agent_store is not None
@@ -468,9 +457,6 @@ class RunnerSessionInitializer:
                     )
                     if agent is not None
                     else None,
-                )
-                require_genie_permission_mode_runtime(
-                    conversation, runner_id=runner_id, tunnel_registry=self._registry
                 )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
