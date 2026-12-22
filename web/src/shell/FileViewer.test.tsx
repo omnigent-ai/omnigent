@@ -789,10 +789,16 @@ describe("FileViewer comments panel open/close semantics", () => {
       vi.mocked(toast.error).mockClear();
       useCommentsMock.mockReturnValue(makeCommentsQuery([]));
       mockFile().mockReturnValue(loaded("hello world"));
-      renderViewer({
+      const { unmount } = renderViewer({
         open: true,
         initialSelection: { start_index: 0, end_index: 5, anchor_content: "bye" },
       });
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/selected text has changed/));
+      unmount();
+      // Nor are words past its end, as a link's offsets could ask for.
+      vi.mocked(toast.error).mockClear();
+      renderViewer({ open: true, initialSelection: { start_index: 6, end_index: 99 } });
       expect(screen.queryByTestId("comments-panel")).toBeNull();
       expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/selected text has changed/));
     });

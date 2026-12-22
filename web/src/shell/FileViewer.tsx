@@ -1640,7 +1640,7 @@ function FileViewerBody({
   // over a comment being written, whose text a new selection would clear.
   const appliedSelectionRef = useRef<string | undefined>(undefined);
   const selectionKey =
-    initialSelection && `${initialSelection.start_index}-${initialSelection.end_index}`;
+    initialSelection && `${path}:${initialSelection.start_index}-${initialSelection.end_index}`;
   useEffect(() => {
     if (!initialSelection || appliedSelectionRef.current === selectionKey) return;
     if (!open || !fileQuery.data || fileQuery.isFetching || commentsQuery.isPending) return;
@@ -1651,7 +1651,10 @@ function FileViewerBody({
       return;
     }
     const { start_index, end_index } = initialSelection;
-    const anchor = initialSelection.anchor_content ?? fileContent.slice(start_index, end_index);
+    // Words a link's offsets don't reach aren't there to comment on.
+    const anchor =
+      initialSelection.anchor_content ??
+      (end_index <= fileContent.length ? fileContent.slice(start_index, end_index) : "");
     const request = { id: "", path, start_index, end_index, anchor_content: anchor, text: "" };
     const outcome = resolveCommentSelection(request, fileContent);
     if (outcome.kind === "moved") {
