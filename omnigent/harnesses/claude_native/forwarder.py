@@ -6249,9 +6249,12 @@ async def _forward_available_items(
             await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         mirrored = item
         if item.source_id in dedupe.images_left_out:
-            # Marked as the off path marks it, so a server whose flag turned off since skips it.
+            # Marked as the off path marks it, so a server whose flag turned off since skips it,
+            # unless a queued chat image was pasted, whose message then waits to be settled.
             mirrored = replace(
-                _with_images_left_out(item), native_images_only=_is_images_only(item)
+                _with_images_left_out(item),
+                native_images_only=_is_images_only(item)
+                and not _native_paste_for_item(client, bridge_dir, item.source_id),
             )
         try:
             await _post_external_conversation_item(
@@ -6862,6 +6865,24 @@ def _native_paste_since_last_image(client: httpx.AsyncClient, bridge_dir: Path |
     return previous is not None and bool(token) and token != previous
 
 
+# Per client, whether each recent image message came with a native paste, by source id, so a
+# retry, or the fallback after its image requests failed, reuses the first decision.
+_paste_decisions: WeakKeyDictionary[httpx.AsyncClient, dict[str, bool]] = WeakKeyDictionary()
+_PASTE_DECISIONS_KEPT = 256
+
+
+def _native_paste_for_item(
+    client: httpx.AsyncClient, bridge_dir: Path | None, source_id: str
+) -> bool:
+    """:func:`_native_paste_since_last_image`, decided once per transcript item."""
+    decided = _paste_decisions.setdefault(client, {})
+    if source_id not in decided:
+        decided[source_id] = _native_paste_since_last_image(client, bridge_dir)
+        while len(decided) > _PASTE_DECISIONS_KEPT:
+            del decided[next(iter(decided))]
+    return decided[source_id]
+
+
 def _image_labels(count: int) -> str:
     """Claude Code's composer labels for *count* images, e.g. ``[Image #1] [Image #2]``."""
     return " ".join(f"{IMAGE_LABEL_PREFIX}{number}]" for number in range(1, count + 1))
@@ -6943,7 +6964,7 @@ async def _reference_user_images(
     content = _user_image_content(item)
     if content is None:
         return item
-    pasted = _native_paste_since_last_image(client, bridge_dir)
+    pasted = _native_paste_for_item(client, bridge_dir, item.source_id)
     labelled = _labelled_content(item, content)
     images_on = await _server_attaches_claude_images(client)
     # A paste proves the flag was on when the image was uploaded, not that it is on now, so

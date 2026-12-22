@@ -107,7 +107,9 @@ from omnigent.native.image_content import (
     IMAGE_LABEL_PREFIX,
     NativeUserInput,
     input_image_from_base64,
+    native_images_delivery_token,
     record_native_images_delivered,
+    restore_native_images_delivered,
     strip_leading_image_labels,
 )
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
@@ -6028,12 +6030,18 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
+    replaced_token = native_images_delivery_token(bridge_dir) if image_paths else None
     if image_paths:
         # Only recorded native images are pasted, so the forwarder hears the flag is on.
         # Noted just before the submit Enter: after every check that can stop delivery, and
         # before Claude Code can write the echo the forwarder reads it for.
         record_native_images_delivered(bridge_dir)
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    try:
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    except BaseException:
+        if replaced_token is not None:
+            restore_native_images_delivered(bridge_dir, replaced_token)
+        raise
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")

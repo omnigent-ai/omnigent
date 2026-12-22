@@ -553,6 +553,56 @@ async def test_an_image_delivered_after_an_off_stamp_starts_no_image_requests(
     assert delivered[-1]["data"]["native_image_count"] == 1
 
 
+@pytest.mark.asyncio
+async def test_a_retried_image_alone_keeps_its_native_paste_decision(tmp_path: Path) -> None:
+    """A retry after a failed post reuses the first attempt's paste decision, so the echo of
+    a queued chat image still goes unmarked for the server to settle."""
+    image_alone = ClaudeTranscriptItem(
+        source_id="queued-image",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}],
+        },
+    )
+    text = ClaudeTranscriptItem(
+        source_id="text",
+        item_type="message",
+        response_id="turn",
+        data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    )
+    delivered: list[dict[str, Any]] = []
+    fail_next = {"value": False}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return _server_info(False)
+        assert request.method == "POST" and request.url.path.endswith("/events")
+        if fail_next["value"]:
+            fail_next["value"] = False
+            return httpx.Response(503)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202, headers={CLAUDE_NATIVE_IMAGES_HEADER: "0"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        post = forwarder._post_external_conversation_item
+        # A stamped off answer and a first image message set the paste baseline.
+        await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
+        await post(client, session_id="parent", item=_image_message("first"), bridge_dir=tmp_path)
+        record_native_images_delivered(tmp_path)
+        fail_next["value"] = True
+        with pytest.raises(httpx.HTTPStatusError):
+            await post(client, session_id="parent", item=image_alone, bridge_dir=tmp_path)
+        await post(client, session_id="parent", item=image_alone, bridge_dir=tmp_path)
+
+    assert delivered[-1]["data"]["source_id"] == "queued-image"
+    assert "native_images_only" not in delivered[-1]["data"]
+    assert delivered[-1]["data"]["native_image_count"] == 1
+
+
 def _two_image_item() -> ClaudeTranscriptItem:
     return ClaudeTranscriptItem(
         source_id="two-images",

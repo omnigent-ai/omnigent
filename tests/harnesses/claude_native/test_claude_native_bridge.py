@@ -6531,9 +6531,13 @@ def test_a_skill_command_with_images_splits_after_them_and_repastes_them_on_fall
     )
 
 
-@pytest.mark.parametrize("refused", [False, True], ids=["submitted", "prompt-before-enter"])
+@pytest.mark.parametrize(
+    ("refused", "enter_fails"),
+    [(False, False), (True, False), (False, True)],
+    ids=["submitted", "prompt-before-enter", "enter-fails"],
+)
 def test_a_native_paste_is_noted_before_enter_and_not_when_the_submit_is_refused(
-    refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    refused: bool, enter_fails: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     The paste token is written just before the submit Enter, so the forwarder sees it before
@@ -6557,6 +6561,8 @@ def test_a_native_paste_is_noted_before_enter_and_not_when_the_submit_is_refused
     def run_tmux(*args: object, **kwargs: object) -> None:
         if args[-1] == "Enter":
             token_at_enter.append(native_images_delivery_token(tmp_path))
+            if enter_fails:
+                raise RuntimeError("tmux command failed (rc=1)")
 
     def paste_images(socket_path: str, target: str, images: tuple[str, ...]) -> None:
         pane["text"] = _composer_pane("[Image #1]")
@@ -6568,7 +6574,14 @@ def test_a_native_paste_is_noted_before_enter_and_not_when_the_submit_is_refused
         "_paste_and_await_draft",
         lambda *a, **k: (True, _composer_pane("[Image #1] look"), 1, 0, 0.0),
     )
-    with pytest.raises(bridge.ClaudeUserPromptPending) if refused else nullcontext():
+    expected = (
+        pytest.raises(bridge.ClaudeUserPromptPending)
+        if refused
+        else pytest.raises(RuntimeError, match="tmux")
+        if enter_fails
+        else nullcontext()
+    )
+    with expected:
         bridge._paste_and_submit(
             tmp_path,
             "/tmp/tmux.sock",
@@ -6579,9 +6592,10 @@ def test_a_native_paste_is_noted_before_enter_and_not_when_the_submit_is_refused
         )
     if refused:
         assert token_at_enter == []
-        assert native_images_delivery_token(tmp_path) == ""
     else:
         assert len(token_at_enter) == 1 and token_at_enter[0]
+    # A submit that never went out leaves the token it found, here none.
+    assert (native_images_delivery_token(tmp_path) == "") is (refused or enter_fails)
 
 
 @pytest.mark.parametrize("draft", ["[Image #1] [Image\n  #2]", "[Image #1] [Ima\n  ge #2]"])

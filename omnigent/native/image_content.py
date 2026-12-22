@@ -45,6 +45,16 @@ def record_native_images_delivered(bridge_dir: Path) -> None:
         staged.unlink(missing_ok=True)
 
 
+def restore_native_images_delivered(bridge_dir: Path, token: str) -> None:
+    """Put back the token a paste replaced, e.g. ``""`` for none, when its submit failed."""
+    marker = bridge_dir / _NATIVE_IMAGES_DELIVERED
+    with contextlib.suppress(OSError):
+        if token:
+            marker.write_text(token, encoding="utf-8")
+        else:
+            marker.unlink(missing_ok=True)
+
+
 def native_images_delivery_token(bridge_dir: Path) -> str:
     """The token of the last native-image paste, or ``""`` when none was recorded."""
     try:
