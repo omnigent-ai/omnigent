@@ -732,6 +732,8 @@ class AntigravityNativeExecutor(Executor):
                     inject_user_message_via_tui, self._bridge_dir, content=text, stop=stop
                 )
             )
+            # A shield abandoned by a second cancel drops its retrieval hook, so settle here.
+            typing.add_done_callback(_settle_typing_outcome)
             try:
                 await asyncio.shield(typing)
             except asyncio.CancelledError:
@@ -755,6 +757,21 @@ class AntigravityNativeExecutor(Executor):
                 state.session_id,
             )
             return None
+
+
+def _settle_typing_outcome(typing: asyncio.Future[None]) -> None:
+    """
+    Retrieve a finished delivery's exception so asyncio never logs it as unretrieved.
+
+    A Stop that fences a delivery makes it raise a stopped error by design; that is logged
+    as the expected "left unsent" outcome. Other errors are returned to the awaiting caller
+    and are only marked retrieved here.
+    """
+    if typing.cancelled():
+        return
+    exc = typing.exception()
+    if isinstance(exc, AgyDeliveryStoppedError | AgyDeliveryStoppedAfterSubmitError):
+        _logger.info("antigravity native delivery stopped by an interrupt: %s", exc)
 
 
 def _bridge_dir_from_env() -> Path:

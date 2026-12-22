@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import threading
 import time
 from collections.abc import Callable
@@ -2058,3 +2059,52 @@ def test_content_to_text_handles_string_blocks_none_and_other(tmp_path: Path) ->
     assert _content_to_text(None, tmp_path) == ""
     # Defensive fallback for an unexpected shape: encoded, not crashed.
     assert _content_to_text(123, tmp_path) == "123"
+
+
+def test_fenced_delivery_exception_is_retrieved_and_logged_as_unsent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    A Stop that fences a delivery mid-paste leaves no "never retrieved" task error.
+
+    The turn is cancelled twice while the delivery thread is still typing, which drops the
+    shield's own retrieval of the thread's stopped error. The error is still retrieved and
+    logged as the expected "left unsent" outcome.
+    """
+    _seed_state(tmp_path)
+    typing_started = threading.Event()
+
+    def _inject(bridge_dir: Path, *, content: str, **kw: object) -> None:
+        stop = kw.get("stop")
+        assert isinstance(stop, threading.Event)
+        typing_started.set()
+        stop.wait(timeout=5)
+        time.sleep(0.2)
+        raise executor_mod.AgyDeliveryStoppedWithDraftError("left in the input box")
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+    unretrieved: list[dict[str, object]] = []
+
+    async def _drive() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: unretrieved.append(context)
+        )
+        delivery = asyncio.create_task(executor._deliver("hello", stop=threading.Event()))
+        assert await asyncio.to_thread(typing_started.wait, 5)
+        delivery.cancel()
+        await asyncio.sleep(0.05)
+        delivery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await delivery
+        await asyncio.sleep(0.5)
+
+    with caplog.at_level("INFO", logger=executor_mod._logger.name):
+        asyncio.run(_drive())
+        gc.collect()
+    assert unretrieved == []
+    assert any(
+        "delivery stopped by an interrupt" in record.getMessage()
+        and "left in the input box" in record.getMessage()
+        for record in caplog.records
+    )
