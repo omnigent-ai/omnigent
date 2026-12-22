@@ -28,9 +28,16 @@ def _shown_reason(kind: PushKind, reason: str | None) -> str | None:
 
 
 def format_notification(
-    kind: PushKind, title: str, reason: str | None = None, preview: str | None = None
+    kind: PushKind,
+    title: str,
+    reason: str | None = None,
+    preview: str | None = None,
+    *,
+    conversation_id: str | None = None,
 ) -> tuple[str, str]:
-    display_title = (title_without_closed_marker(title) or "").strip() or "New session"
+    display_title = (
+        title_without_closed_marker(title, conversation_id=conversation_id) or ""
+    ).strip() or "New session"
     body = _BODIES[kind]
     if shown_reason := _shown_reason(kind, reason):
         body = f"Agent stopped with an error: {shown_reason}"
@@ -49,7 +56,9 @@ def message_payload(
     reason: str | None = None,
     preview: str | None = None,
 ) -> dict[str, Any]:
-    display_title, body = format_notification(kind, title, reason, preview)
+    display_title, body = format_notification(
+        kind, title, reason, preview, conversation_id=session_id
+    )
     data = {"kind": kind, "session_id": session_id, "title": display_title}
     if shown_reason := _shown_reason(kind, reason):
         data["reason"] = shown_reason

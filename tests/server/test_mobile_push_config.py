@@ -158,7 +158,9 @@ def test_only_reviewed_error_codes_are_rendered():
         "My session",
         "Agent stopped with an error.",
     )
-    assert format_notification("failed", "My session:closed:conv_old", reason=None) == (
+    assert format_notification(
+        "failed", "My session:closed:conv_old", reason=None, conversation_id="conv_old"
+    ) == (
         "My session",
         "Agent stopped with an error.",
     )
