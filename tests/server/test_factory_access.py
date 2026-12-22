@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omnigent.db.db_models import SqlConversationMetadata
+from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
@@ -38,6 +38,7 @@ from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
@@ -514,29 +515,10 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("project_owner", "cleanup_members", "cleanup_case"),
-    [
-        (True, False, "normal"),
-        (False, True, "normal"),
-        (True, True, "normal"),
-        (True, True, "capped"),
-        (True, True, "split-family"),
-    ],
-    ids=[
-        "project-owner",
-        "session-owner-project-manager",
-        "factory-off-explicit-cleanup",
-        "bounded-cleanup-retry",
-        "split-family-repair",
-    ],
+    "cleanup_case", ["live", "manager", "off", "capped-orphan", "split-family"]
 )
-async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    project_owner: bool,
-    cleanup_members: bool,
-    cleanup_case: str,
+async def test_factory_project_session_cleanup_and_delete(
+    runtime_init: None, db_uri: str, tmp_path: Path, cleanup_case: str
 ) -> None:
     enabled_users = {ALICE, BOB}
 
@@ -547,183 +529,128 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
     app, _ = _app(db_uri, tmp_path, LiveFlags())
     sessions = SqlAlchemyConversationStore(db_uri)
     projects = SqlAlchemyProjectStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
     try:
         async with _client(app) as client:
             session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
-            headers = AS_ALICE if project_owner else AS_BOB
-            if not project_owner:
-                permissions = SqlAlchemyPermissionStore(db_uri)
-                assert permissions.revoke(ALICE, session_id)
+            cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
+            delete_url = f"/v1/projects/{project_id}"
+            if cleanup_case == "manager":
+                permissions.revoke(ALICE, session_id)
                 permissions.grant(BOB, session_id, LEVEL_OWNER)
-            sessions.set_labels(session_id, {"omni_project": "Board"})
-            before = sessions.get_conversation(session_id)
-            assert before is not None and before.runner_id is None and not before.archived
-            shown = await client.get(f"/v1/sessions/{session_id}", headers=headers)
-            assert shown.status_code == 200 and shown.json()["permission_level"] == LEVEL_OWNER
-            ordinary_move = await client.patch(
-                f"/v1/sessions/{session_id}", json={"project_id": ""}, headers=headers
-            )
-            assert ordinary_move.status_code == 403, ordinary_move.text
-            assert "Sessions cannot move" in ordinary_move.text
-            assert sessions.get_conversation(session_id) == before
-
-            if project_owner:
-                summaries = (await client.get("/v1/sessions/projects", headers=headers)).json()
-                assert summaries[0]["factory_enabled"] is True
-                assert summaries[0]["delete_cleans_up_members"] is True
-                members = await client.get("/v1/sessions?project=Board", headers=headers)
-                assert members.status_code == 200, members.text
-                assert [row["id"] for row in members.json()["data"]] == [session_id]
-            preview = await client.post(
-                f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true", headers=headers
-            )
-            assert preview.status_code == 200 and preview.json()["remaining"] == 0
-            archived = await client.patch(
-                f"/v1/sessions/{session_id}",
-                json={"archived": True, "project_id": "", "labels": {"omni_project": ""}},
-                headers=headers,
-            )
-            assert archived.status_code == 403, archived.text
-            assert "Sessions cannot move" in archived.text
-            assert sessions.get_conversation(session_id) == before
-            if not project_owner:
-                refused = await client.delete(
-                    f"/v1/projects/{project_id}",
-                    params={"cleanup_members": "true"},
-                    headers=headers,
-                )
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    refused = await client.post(cleanup_url, headers=AS_BOB)
                 assert refused.status_code == 404, refused.text
+                assert not any(map(is_write_statement, statements))
+                assert (await client.delete(delete_url, headers=AS_BOB)).status_code == 404
                 assert projects.get(project_id, user_id=ALICE) is not None
                 return
-            # Cross the member-page boundary, including a family, a child,
-            # a side chat and an already archived member. Project ownership
-            # authorizes cleanup even without individual session grants.
+            summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+            assert summaries[0]["factory_enabled"] and summaries[0]["project_sessions_cleanup"]
+            unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
+            before = sessions.get_conversation(session_id)
+            refused = await client.patch(
+                f"/v1/sessions/{session_id}", json=unfile, headers=AS_ALICE
+            )
+            assert refused.status_code == 403, refused.text
+            assert sessions.get_conversation(session_id) == before
             member_ids = [session_id]
-            if cleanup_case == "capped":
-                additional_members = (
-                    _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST + 1
-                )
-            elif cleanup_case == "split-family":
-                additional_members = 1
-            else:
-                additional_members = 130
-            for index in range(additional_members):
+            additional = 130 if cleanup_case == "live" else 1
+            if cleanup_case == "capped-orphan":
+                additional = _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST + 1
+            for index in range(additional):
                 member = sessions.create_conversation(
                     agent_id=AGENT_ID,
-                    conversation_id=f"{index + 1:032x}" if cleanup_case == "capped" else None,
                     project_id=project_id,
+                    conversation_id=f"{index + 1:032x}"
+                    if cleanup_case == "capped-orphan"
+                    else None,
                     parent_conversation_id=session_id if index == 1 else None,
                     side_chat_parent_id=session_id if index == 2 else None,
                     labels={"omni_project": "Board"},
                 )
                 member_ids.append(member.id)
-                if index == 3:
-                    sessions.update_conversation(member.id, archived=True)
-            if cleanup_case == "capped":
-                # The family's root falls outside the page containing its peer.
-                assert session_id > max(member_ids[1:])
             sessions.add_new_sibling(session_id, member_ids[1], user_id=ALICE, move_existing=True)
             sessions.update_conversation(session_id, archived=True)
+            orphan_id = None
+            if cleanup_case == "capped-orphan":
+                assert session_id > max(member_ids[1:])
+                orphan_id = member_ids[10]
+                with get_or_create_engine(db_uri).begin() as connection:
+                    connection.execute(
+                        sa.delete(SqlConversation).where(SqlConversation.id == orphan_id)
+                    )
+                assert sessions.get_session_family(orphan_id) == []
+            if cleanup_case == "off":
+                permissions.grant(BOB, member_ids[1], LEVEL_OWNER)
+                permissions.grant(ALICE, member_ids[1], LEVEL_EDIT)
+                enabled_users.clear()
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    refused = await client.post(cleanup_url, headers=AS_ALICE)
+                assert refused.status_code == 409, refused.text
+                assert refused.json()["error"]["cleanup_code"] == "factory_off"
+                assert not any(map(is_write_statement, statements))
+                refused = await client.patch(
+                    f"/v1/sessions/{member_ids[1]}", json=unfile, headers=AS_ALICE
+                )
+                assert refused.status_code == 403, refused.text
+                assert not sessions.get_conversation(member_ids[1]).archived
+                assert projects.get(project_id, user_id=ALICE) is not None
+                return
             if cleanup_case == "split-family":
-                other = await client.post("/v1/projects", json={"name": "Other"}, headers=headers)
-                assert other.status_code == 200, other.text
-                other_id = other.json()["id"]
-                # Simulate legacy metadata that split a family across projects.
+                other = (
+                    await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
+                ).json()
                 with get_or_create_engine(db_uri).begin() as connection:
                     connection.execute(
                         sa.update(SqlConversationMetadata)
                         .where(SqlConversationMetadata.id == member_ids[1])
-                        .values(project_id=other_id)
+                        .values(project_id=other["id"])
                     )
-                family_before = {sid: sessions.get_conversation(sid) for sid in member_ids}
-                refused = await client.delete(
-                    f"/v1/projects/{project_id}",
-                    params={"cleanup_members": "true"},
-                    headers=headers,
-                )
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    refused = await client.post(cleanup_url, headers=AS_ALICE)
                 assert refused.status_code == 409, refused.text
-                assert refused.json()["error"]["code"] == "conflict"
-                assert "cleanup_code" not in refused.json()["error"]
-                assert {sid: sessions.get_conversation(sid) for sid in member_ids} == family_before
+                error = refused.json()["error"]
+                assert error["cleanup_code"] == "family_spans_projects"
+                assert "owner" in error["message"] and "representative" in error["message"]
+                assert not any(map(is_write_statement, statements))
                 assert projects.get(project_id, user_id=ALICE) is not None
-                disabled = await client.post(
-                    f"/v1/projects/{project_id}/tickets:delete-all", headers=headers
-                )
-                assert disabled.status_code == 200, disabled.text
-                assert disabled.json()["remaining"] == 0
-                project = projects.get(project_id, user_id=ALICE)
-                assert project is not None and project.config["factory"]["enabled"] is False
-                SqlAlchemyPermissionStore(db_uri).grant(ALICE, member_ids[1], LEVEL_OWNER)
-                repaired = await client.patch(
-                    f"/v1/sessions/{member_ids[1]}",
-                    json={"project_id": project_id},
-                    headers=headers,
-                )
-                assert repaired.status_code == 200, repaired.text
-                assert {m.project_id for m in sessions.get_session_family(session_id)} == {
-                    project_id
-                }
-                assert projects.get(other_id, user_id=ALICE) is not None
-            elif cleanup_members:
-                enabled_users.clear()
-            with _statements(db_uri) as statements:
-                deleted = await client.delete(
-                    f"/v1/projects/{project_id}",
-                    params={"cleanup_members": "true"} if cleanup_members else None,
-                    headers=headers,
-                )
-                if cleanup_case == "capped":
-                    assert deleted.status_code == 409, deleted.text
-                    error = deleted.json()["error"]
-                    assert (
-                        error["code"] == "conflict"
-                        and error["cleanup_code"] == "members_remaining"
-                    )
-                    assert error["retryable"] is True and "retry" in error["message"]
-                    assert projects.get(project_id, user_id=ALICE) is not None
-                    completed = [
-                        sid
-                        for sid in member_ids
-                        if sessions.get_conversation(sid).project_id is None
-                    ]
-                    assert (
-                        0
-                        < len(completed)
-                        <= _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST
-                    )
-                    assert len(completed) < len(member_ids)
-                    deleted = await client.delete(
-                        f"/v1/projects/{project_id}",
-                        params={"cleanup_members": "true"},
-                        headers=headers,
-                    )
+                return
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                refused = await client.delete(delete_url, headers=AS_ALICE)
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["error"]["cleanup_code"] == "members_remaining"
+            assert not any(map(is_write_statement, statements))
+            cleaned = await client.post(cleanup_url, headers=AS_ALICE)
+            assert cleaned.status_code == 200, cleaned.text
+            if cleanup_case == "capped-orphan":
+                assert cleaned.json() == {"remaining": True}
+                still_filed = sessions.list_project_conversation_ids_page(project_id)
+                assert 0 < len(member_ids) - len(still_filed) <= 256
+                cleaned = await client.post(cleanup_url, headers=AS_ALICE)
+                assert cleaned.status_code == 200, cleaned.text
+            assert cleaned.json() == {"remaining": False}
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                repeated = await client.post(cleanup_url, headers=AS_ALICE)
+            assert repeated.status_code == 200 and repeated.json() == {"remaining": False}
+            assert not any(map(is_write_statement, statements))
+            deleted = await client.delete(delete_url, headers=AS_ALICE)
             assert deleted.status_code == 200, deleted.text
-            pages = [
-                sql
-                for name, sql in statements
-                if name
-                and name.endswith(".list_project_conversation_ids_page")
-                and sql.lstrip().upper().startswith("SELECT")
-            ]
-            assert deleted.json() == {
-                "id": project_id,
-                "object": "project.deleted",
-                "deleted": True,
-            }
             assert projects.get(project_id, user_id=ALICE) is None
-            assert (
-                await client.get(f"/v1/projects/{project_id}", headers=headers)
-            ).status_code == 404
             for member_id in member_ids:
                 kept = sessions.get_conversation(member_id)
-                assert kept is not None and kept.archived and kept.project_id is None
-                assert "omni_project" not in kept.labels
-            expected_pages = 2 if cleanup_case == "split-family" else 3
-            if cleanup_case == "capped":
-                assert len(pages) >= 4, pages
-            else:
-                assert len(pages) == expected_pages, pages
-            assert all("LIMIT" in sql.upper() for sql in pages), pages
+                if member_id == orphan_id:
+                    assert kept is None
+                    with get_or_create_engine(db_uri).connect() as connection:
+                        row = connection.execute(
+                            sa.select(SqlConversationMetadata.project_id).where(
+                                SqlConversationMetadata.id == member_id
+                            )
+                        ).one()
+                        assert row.project_id is None
+                else:
+                    assert kept is not None and kept.archived and kept.project_id is None
+                    assert "omni_project" not in kept.labels
     finally:
         app.state.factory.close()
 

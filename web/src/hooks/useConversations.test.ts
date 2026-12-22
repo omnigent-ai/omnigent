@@ -5412,49 +5412,64 @@ describe("useDeleteProject", () => {
   }
 
   it.each([
-    [true, undefined, 0],
-    [true, false, 0],
-    [true, true, 0],
-    [false, true, 0],
-    [false, undefined, 0],
-    [true, true, 1],
+    [false, true, undefined, 0],
+    [true, undefined, undefined, 0],
+    [true, true, undefined, 0],
+    [true, true, "not_found", 0],
+    [true, true, "factory_off", 0],
+    [true, true, undefined, 1],
+    [true, true, "family_spans_projects", 0],
+    [true, true, undefined, 2],
   ] as const)(
-    "archives and unfiles through the advertised authority (factory_enabled=%s, cleanup=%s, conflicts=%s)",
-    async (factoryEnabled, deleteCleansUpMembers, cleanupConflicts) => {
-      // The cleanup capability is independent of the project's live Factory setting.
+    "uses separate cleanup safely (factory=%s, capability=%s, cleanup error=%s, delete races=%s)",
+    async (factoryEnabled, capability, cleanupError, deleteRaces) => {
       fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
             { id: "conv_a", object: "conversation", title: "A", created_at: 0, updated_at: 1 },
             { id: "conv_b", object: "conversation", title: "B", created_at: 0, updated_at: 2 },
           ],
-          first_id: "conv_a",
-          last_id: "conv_b",
           has_more: false,
         }),
       );
-      if (!deleteCleansUpMembers) {
+      const serverCleanup = factoryEnabled && capability === true;
+      const fallback =
+        !serverCleanup || cleanupError === "not_found" || cleanupError === "factory_off";
+      const conflict = (cleanupCode: string) =>
+        mockResponse(
+          {
+            error: {
+              code: "conflict",
+              cleanup_code: cleanupCode,
+              message: "An owner must move the family's representative.",
+            },
+          },
+          { ok: false, status: 409 },
+        );
+      if (serverCleanup) {
+        fetchMock.mockResolvedValueOnce(
+          cleanupError === "not_found"
+            ? mockResponse({}, { ok: false, status: 404 })
+            : cleanupError
+              ? conflict(cleanupError)
+              : mockResponse({ remaining: false }),
+        );
+      }
+      if (fallback) {
         fetchMock.mockResolvedValueOnce(archivedConv("conv_a"));
         fetchMock.mockResolvedValueOnce(archivedConv("conv_b"));
       }
-      for (let request = 0; request < cleanupConflicts; request++) {
+      if (deleteRaces > 0) {
+        fetchMock.mockResolvedValueOnce(conflict("members_remaining"));
+        fetchMock.mockResolvedValueOnce(mockResponse({ remaining: false }));
+      }
+      if (cleanupError !== "family_spans_projects") {
         fetchMock.mockResolvedValueOnce(
-          mockResponse(
-            {
-              error: {
-                code: "conflict",
-                cleanup_code: "members_remaining",
-                message: "Retry deletion.",
-              },
-            },
-            { ok: false, status: 409 },
-          ),
+          deleteRaces === 2
+            ? conflict("members_remaining")
+            : mockResponse({ id: "p_1", object: "project.deleted", deleted: true }),
         );
       }
-      fetchMock.mockResolvedValueOnce(
-        mockResponse({ id: "p_1", object: "project.deleted", deleted: true }),
-      );
-
       const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
       queryClient.setQueryData(
         ["projects"],
@@ -5463,7 +5478,7 @@ describe("useDeleteProject", () => {
             id: "p_1",
             name: "Sprint 42",
             factory_enabled: factoryEnabled,
-            delete_cleans_up_members: deleteCleansUpMembers,
+            ...(capability === undefined ? {} : { project_sessions_cleanup: capability }),
           },
         ],
       );
@@ -5471,50 +5486,45 @@ describe("useDeleteProject", () => {
       const wrapper = ({ children }: { children: ReactNode }) =>
         createElement(QueryClientProvider, { client: queryClient }, children);
       const { result } = renderHook(() => useDeleteProject(), { wrapper });
-
       result.current.mutate({ id: "p_1", name: "Sprint 42" });
-      await waitFor(() => expect(result.current.isSuccess).toBe(true));
-
-      // The list fetch is filtered by project and includes archived members.
+      const failed = cleanupError === "family_spans_projects" || deleteRaces === 2;
+      await waitFor(() =>
+        expect(failed ? result.current.isError : result.current.isSuccess).toBe(true),
+      );
+      if (failed) {
+        expect(result.current.error?.message).toBe(
+          "An owner must move the family's representative.",
+        );
+      } else {
+        expect(result.current.data).toEqual({
+          status: "deleted",
+          succeeded: ["conv_a", "conv_b"],
+          failed: [],
+        });
+      }
       const listUrl = fetchMock.mock.calls[0][0] as string;
       expect(listUrl).toContain("project=Sprint+42");
       expect(listUrl).toContain("include_archived=true");
       expect(listUrl).toContain("visibility=all");
-
-      // Older servers retain the per-session archive and unfile flow.
-      const patches = (
-        fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH") as [
-          string,
-          RequestInit,
-        ][]
-      ).map(([url, init]) => ({ url, init }));
-      expect(patches.map((p) => p.url).sort()).toEqual(
-        deleteCleansUpMembers ? [] : ["/v1/sessions/conv_a", "/v1/sessions/conv_b"],
+      const patches = fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH");
+      expect(patches.map(([url]) => url).sort()).toEqual(
+        fallback ? ["/v1/sessions/conv_a", "/v1/sessions/conv_b"] : [],
       );
-      expect(result.current.data).toEqual({
-        status: "deleted",
-        succeeded: ["conv_a", "conv_b"],
-        failed: [],
-      });
-      for (const { init } of patches) {
-        expect(init.method).toBe("PATCH");
-        expect(JSON.parse(init.body as string)).toEqual({
+      for (const [, init] of patches)
+        expect(JSON.parse(init!.body as string)).toEqual({
           archived: true,
           project_id: "",
           labels: { omni_project: "" },
         });
-      }
-
-      // Finally the first-class container is removed.
-      const [delUrl, delInit] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
-      expect(delUrl).toBe(
-        deleteCleansUpMembers ? "/v1/projects/p_1?cleanup_members=true" : "/v1/projects/p_1",
-      );
-      expect(delInit.method).toBe("DELETE");
+      const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+      expect(posts).toHaveLength(serverCleanup ? 1 + (deleteRaces > 0 ? 1 : 0) : 0);
+      for (const [url] of posts) expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
       const deletes = fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE");
-      expect(deletes).toHaveLength(1 + cleanupConflicts);
-      for (const [url] of deletes) expect(url).toBe(delUrl);
-
+      expect(deletes).toHaveLength(
+        cleanupError === "family_spans_projects" ? 0 : deleteRaces > 0 ? 2 : 1,
+      );
+      for (const [url] of deletes) expect(url).toBe("/v1/projects/p_1");
+      if (fallback) expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe("DELETE");
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
     },

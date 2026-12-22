@@ -3862,20 +3862,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
 
         source = self.get_conversation(conversation_id)
-        if source is None:
+        if source is None and project_id is not None:
             return False
-        if source.family_id is None:
+        if source is None or source.family_id is None:
 
             def move_standalone(session: Session) -> bool:
-                result = session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                        SqlConversationMetadata.family_id.is_(None),
-                    )
-                    .values(project_id=project_id)
+                statement = update(SqlConversationMetadata).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
                 )
+                if source is not None:
+                    statement = statement.where(SqlConversationMetadata.family_id.is_(None))
+                result = session.execute(statement.values(project_id=project_id))
                 if not cast(_RowCountResult, result).rowcount:
                     if (
                         session.get(
@@ -3887,7 +3885,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                 return True
 
-            return run_write_transaction(self._session_immediate, "move_session", move_standalone)
+            operation = "unfile_orphan_project_session" if source is None else "move_session"
+            return run_write_transaction(self._session_immediate, operation, move_standalone)
         family_id = source.family_id
 
         def family_members(session: Session) -> list[str]:

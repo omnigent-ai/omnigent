@@ -198,32 +198,52 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
   return (await res.json()) as Project;
 }
 
-/** Delete the container, optionally archiving and unfiling its members first. */
-export async function deleteProject(
-  id: string,
-  { cleanupMembers = false }: { cleanupMembers?: boolean } = {},
-): Promise<void> {
-  const query = cleanupMembers ? "?cleanup_members=true" : "";
+/** Delete a project container after its members have been handled. */
+export async function deleteProject(id: string): Promise<void> {
+  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    retryRateLimited: true,
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+/** Clean up Factory sessions; false asks the caller to use session PATCHes. */
+export async function cleanupProjectSessions(id: string): Promise<boolean> {
   for (let request = 0; request < CLEANUP_REQUESTS_PER_CLICK; request++) {
-    // Each retry resumes the previous request's committed cleanup.
+    // Every batch must commit before another request can resume it.
     // oxlint-disable-next-line no-await-in-loop
-    const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}${query}`, {
-      method: "DELETE",
-      retryRateLimited: true,
-    });
-    if (res.ok) return;
+    const res = await authenticatedFetch(
+      `/v1/projects/${encodeURIComponent(id)}/sessions:cleanup`,
+      {
+        method: "POST",
+        retryRateLimited: true,
+      },
+    );
+    if (!res.ok) {
+      // oxlint-disable-next-line no-await-in-loop
+      const error = await apiErrorFromResponse(res);
+      if (
+        error.status === 404 ||
+        (error.status === 409 &&
+          error.code === "conflict" &&
+          error.errorFields.cleanup_code === "factory_off")
+      )
+        return false;
+      throw error;
+    }
     // oxlint-disable-next-line no-await-in-loop
-    const error = await apiErrorFromResponse(res);
-    if (
-      cleanupMembers &&
-      error.status === 409 &&
-      error.code === "conflict" &&
-      error.errorFields.cleanup_code === "members_remaining" &&
-      request + 1 < CLEANUP_REQUESTS_PER_CLICK
-    )
-      continue;
-    throw error;
+    const progress = (await res.json()) as { remaining?: unknown };
+    if (typeof progress.remaining !== "boolean")
+      throw new Error("Invalid session cleanup response.");
+    if (!progress.remaining) return true;
+    if (request + 1 < CLEANUP_REQUESTS_PER_CLICK) {
+      // oxlint-disable-next-line no-await-in-loop
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 250 * (request + 1));
+      });
+    }
   }
+  throw new Error("Session cleanup is incomplete. Retry deleting the project to continue.");
 }
 
 export interface TicketDeletionProgress {

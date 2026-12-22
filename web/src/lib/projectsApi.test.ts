@@ -9,6 +9,7 @@ import {
   projectAfterCreateConflict,
   deleteProjectTickets,
   clearProjectTickets,
+  cleanupProjectSessions,
   deleteProject,
   getProject,
   listProjects,
@@ -197,44 +198,70 @@ describe("renameProject", () => {
 });
 
 describe("deleteProject", () => {
-  it.each([undefined, false, true])(
-    "DELETE requests member cleanup only when asked (%s)",
-    async (cleanupMembers) => {
-      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
-      await deleteProject("p_1", cleanupMembers === undefined ? undefined : { cleanupMembers });
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-      expect(url).toBe(
-        cleanupMembers ? "/v1/projects/p_1?cleanup_members=true" : "/v1/projects/p_1",
-      );
-      expect(init.method).toBe("DELETE");
-    },
-  );
+  it("only DELETEs the container", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
+    await deleteProject("p_1");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("DELETE");
+  });
 
-  it.each([
-    [404, "not_found", undefined, true, 1],
-    [409, "conflict", undefined, true, 1],
-    [409, "conflict", "members_remaining", false, 1],
-    [500, "conflict", "members_remaining", true, 1],
-    [409, "conflict", "members_remaining", true, 10],
-  ] as const)(
-    "surfaces failures after bounded cleanup retries (%s, %s, %s, cleanup=%s)",
-    async (status, code, cleanupCode, cleanupMembers, requests) => {
-      fetchMock.mockResolvedValue(
-        mockResponse(
-          {
-            error: { code, cleanup_code: cleanupCode, message: "Retry deletion." },
+  it("surfaces a member conflict without retrying DELETE", async () => {
+    fetchMock.mockResolvedValue(
+      mockResponse(
+        {
+          error: {
+            code: "conflict",
+            cleanup_code: "members_remaining",
+            message: "Clean up members first.",
           },
-          { ok: false, status },
-        ),
-      );
-      await expect(deleteProject("p_1", { cleanupMembers })).rejects.toMatchObject({
-        status,
-        code,
-        message: "Retry deletion.",
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+    await expect(deleteProject("p_1")).rejects.toMatchObject({
+      status: 409,
+      message: "Clean up members first.",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("session cleanup", () => {
+  it.each([false, true])("bounds POST batches and backs off (exhausted=%s)", async (exhausted) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      const callTimes: number[] = [];
+      fetchMock.mockImplementation(async () => {
+        callTimes.push(Date.now());
+        return mockResponse({ remaining: exhausted || callTimes.length < 3 });
       });
-      expect(fetchMock).toHaveBeenCalledTimes(requests);
-    },
-  );
+      const outcome = cleanupProjectSessions("p_1").then(
+        (value) => ({ value, error: undefined }),
+        (error: Error) => ({ value: undefined, error }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callTimes).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(249);
+      expect(callTimes).toEqual([0]);
+      await vi.runAllTimersAsync();
+      const settled = await outcome;
+      if (exhausted) {
+        expect(settled.error?.message).toContain("Retry deleting");
+        expect(callTimes).toEqual([0, 250, 750, 1500, 2500, 3750, 5250, 7000, 9000, 11250]);
+      } else {
+        expect(settled.value).toBe(true);
+        expect(callTimes).toEqual([0, 250, 750]);
+      }
+      for (const [url, init] of fetchMock.mock.calls) {
+        expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
+        expect(init.method).toBe("POST");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("ticket cleanup", () => {

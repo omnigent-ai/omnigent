@@ -87,6 +87,7 @@ import {
   deleteProject as apiDeleteProject,
   deleteProjectTickets,
   clearProjectTickets,
+  cleanupProjectSessions,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   type ProjectConfig,
@@ -2778,8 +2779,8 @@ export interface ProjectSummary {
   name: string;
   /** Whether the project's config enables Factory; absent from older servers. */
   factory_enabled?: boolean;
-  /** Whether DELETE supports explicitly requested member cleanup; absent on older servers. */
-  delete_cleans_up_members?: boolean;
+  /** Whether Factory session cleanup is available; absent on older servers. */
+  project_sessions_cleanup?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
@@ -3348,7 +3349,7 @@ export type DeleteProjectResult =
   | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /** Archive and unfile every member before deleting its project container.
- * Servers advertising member cleanup handle it through DELETE; others use per-session PATCHes.
+ * Factory servers with session cleanup handle members first; others use per-session PATCHes.
  * Running agents and Factory tickets require confirmation before any writes. */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
@@ -3374,16 +3375,38 @@ export function useDeleteProject() {
         return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
-      const serverCleansUpMembers = queryClient
+      const factoryCleanup = queryClient
         .getQueryData<ProjectSummary[]>(["projects"])
-        ?.some((project) => project.id === id && project.delete_cleans_up_members === true);
-      if (serverCleansUpMembers) {
+        ?.some(
+          (project) =>
+            project.id === id &&
+            project.factory_enabled === true &&
+            project.project_sessions_cleanup === true,
+        );
+      let ticketsCleared = false;
+      if (factoryCleanup && (await cleanupProjectSessions(id))) {
         if (deleteTickets && preview?.remaining !== "unknown") {
           await clearProjectTickets(id, onTicketProgress);
+          ticketsCleared = true;
         }
-        await apiDeleteProject(id, { cleanupMembers: true });
-        for (const member of members) markConversationSeen(member.id, member.updated_at);
-        return { status: "deleted", succeeded: ids, failed: [] };
+        let cleaned = true;
+        try {
+          await apiDeleteProject(id);
+        } catch (error) {
+          if (
+            !(error instanceof ApiError) ||
+            error.status !== 409 ||
+            error.code !== "conflict" ||
+            error.errorFields.cleanup_code !== "members_remaining"
+          )
+            throw error;
+          cleaned = await cleanupProjectSessions(id);
+          if (cleaned) await apiDeleteProject(id);
+        }
+        if (cleaned) {
+          for (const member of members) markConversationSeen(member.id, member.updated_at);
+          return { status: "deleted", succeeded: ids, failed: [] };
+        }
       }
       const representatives = new Map(
         members
@@ -3424,7 +3447,7 @@ export function useDeleteProject() {
           total: ids.length,
         });
       }
-      if (deleteTickets && preview.remaining !== "unknown") {
+      if (deleteTickets && !ticketsCleared && preview.remaining !== "unknown") {
         await clearProjectTickets(id, onTicketProgress);
       }
       await apiDeleteProject(id);

@@ -3622,7 +3622,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=project_uses_factory(proj),
-                            delete_cleans_up_members=True,
+                            project_sessions_cleanup=True,
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -5145,23 +5145,34 @@ def register_core_routes(
         user_id: str | None,
         session_id: str,
         *,
-        deleting_project: Project | None = None,
+        cleanup_project: Project | None = None,
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
     ) -> bool:
-        """Archive under session ownership or the DELETE route's verified project ownership."""
-        if deleting_project is None:
+        """Archive under session ownership or verified Factory project ownership."""
+        if cleanup_project is None:
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
         else:
+            current_project = (
+                await asyncio.to_thread(project_store.get, cleanup_project.id, user_id=user_id)
+                if project_store is not None
+                else None
+            )
+            if current_project is None or not project_uses_factory(current_project):
+                raise OmnigentError(
+                    "Factory is off; archive and unfile sessions individually.",
+                    code=ErrorCode.CONFLICT,
+                    fields={"cleanup_code": "factory_off"},
+                )
             member = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if (
-                deleting_project.user_id != user_id
+                cleanup_project.user_id != user_id
                 or member is None
-                or member.project_id != deleting_project.id
+                or member.project_id != cleanup_project.id
             ):
                 raise OmnigentError("Project member changed", code=ErrorCode.CONFLICT)
         await _require_archive_teardown_replica(request, session_id, conversation_store)
