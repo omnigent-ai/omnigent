@@ -10,7 +10,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { wireListRow, WIRE_STREAMED_ROW } from "@/test/sessionListWire";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -298,7 +298,7 @@ function renderSharedProjects(
 }
 
 it.each(["shared", "owned"] as const)(
-  "updates off-window %s role summaries through the existing session watch",
+  "updates off-window %s role summaries, including failed ones, through the existing session watch",
   async (scope) => {
     vi.stubGlobal("WebSocket", SidebarSocket);
     const { other, namesake, mine, sharing } = renderSharedProjects("all", true, true);
@@ -411,6 +411,46 @@ it.each(["shared", "owned"] as const)(
     expect(client.getQueryState(rosterKey)?.dataUpdatedAt).toBe(1);
     expect(rosterPatches).toBe(2);
     unsubscribe();
+    // A failed role stays listed through later snapshot frames, then hides once it recovers.
+    const failedRow = { ...row, status: "failed" };
+    act(() => socket.emit({ type: "changed", items: [failedRow] }));
+    const failed = await within(folder).findByText(row.title);
+    expect(
+      within(failed.closest("li")!).getByLabelText("Latest message is an error"),
+    ).toBeVisible();
+    act(() => {
+      for (const watch of socket.sent) {
+        socket.emit({
+          type: "snapshot",
+          items: watch.session_ids.includes(row.id) ? [failedRow] : [],
+        });
+      }
+    });
+    expect(within(folder).getByText(row.title)).toBeVisible();
+    act(() => socket.emit({ type: "changed", items: [row] }));
+    await waitFor(() => expect(within(folder).queryByText(row.title)).toBeNull());
+    expect(socket.sent).toHaveLength(watchMessageCount);
+    // A disconnected session also reports a failed status, but it isn't listed as a failure.
+    act(() =>
+      socket.emit({
+        type: "changed",
+        items: [{ ...failedRow, labels: { "omnigent.latest_activity_error": "disconnected" } }],
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        client
+          .getQueryData<{ data: ProjectIdentity[] }>(rosterKey)
+          ?.data.find((role) => role.active_session?.id === row.id)?.active_session?.state,
+      ).toBe("failed"),
+    );
+    await act(async () => {});
+    expect(within(folder).queryByText(row.title)).toBeNull();
+    const summary = () => client.getQueryData<IdentityPage>(rosterKey)?.data[0].active_session;
+    act(() => socket.emit({ type: "removed", ids: ["unrelated-session"] }));
+    expect(summary()?.id).toBe(row.id);
+    act(() => socket.emit({ type: "removed", ids: [row.id] }));
+    expect(summary()).toBeNull();
     expect(sharing.requests.some((path) => path.startsWith(`/v1/sessions/${row.id}`))).toBe(false);
     expect(
       sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
@@ -424,6 +464,71 @@ it.each(["shared", "owned"] as const)(
     expect(SidebarSocket.instances).toHaveLength(1);
   },
 );
+
+it("reserves roster watches across two folders within the shared 500-id cap", async () => {
+  vi.stubGlobal("WebSocket", SidebarSocket);
+  const { other, namesake, mine, sharing } = renderSharedProjects("all", true, true);
+  const role = (id: string) => ({
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    active_session_id: id,
+    active_session: {
+      id,
+      title: id,
+      state: "idle",
+      pending_elicitations_count: 0,
+      blocked_on: null,
+      updated_at: 1,
+    },
+  });
+  sharing.identities = [role("shared-roster")];
+  sharing.ownedIdentities = [role("owned-roster")];
+  sharing.ownedFactory = true;
+  sharing.loadedOwnedSessions = Array.from({ length: 300 }, (_, index) =>
+    wireListRow(`owned-${index}`, {
+      owner: mine.owner,
+      project_id: namesake.id,
+      labels: index === 0 ? { "omnigent.project_identity_id": "engineer" } : {},
+      parent_session_id: index === 1 ? "owned-roster" : null,
+    }),
+  );
+  sharing.ownedProjectSessions = sharing.loadedOwnedSessions;
+  sharing.loadedSharedSessions = Array.from({ length: 300 }, (_, index) =>
+    wireListRow(`shared-${index}`, { owner: other.owner_id, project_id: other.id }),
+  );
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+  fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+  const ownedHeader = screen.getByRole("button", { name: namesake.name });
+  fireEvent.click(ownedHeader.querySelector("[data-section-toggle]")!);
+  await waitFor(() => expect(SidebarSocket.instances).toHaveLength(1));
+  const socket = SidebarSocket.instances[0];
+  act(() => socket.open());
+  await waitFor(() => {
+    expect(socket.sent.at(-1)?.session_ids).toContain("shared-roster");
+    expect(socket.sent.at(-1)?.session_ids).toContain("owned-roster");
+  });
+  expect(socket.sent.at(-1)?.session_ids).toHaveLength(500);
+  for (const message of socket.sent) expect(message.session_ids.length).toBeLessThanOrEqual(500);
+  const sharedKey = factoryKeys.identities(other.id);
+  const ownedKey = factoryKeys.identities(namesake.id);
+  const sharedRoster = client.getQueryData<IdentityPage>(sharedKey);
+  act(() =>
+    socket.emit({ type: "changed", items: [{ id: "owned-roster", title: "Updated lead" }] }),
+  );
+  expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session?.title).toBe(
+    "Updated lead",
+  );
+  expect(client.getQueryData(sharedKey)).toBe(sharedRoster);
+  act(() => socket.emit({ type: "removed", ids: ["shared-roster"] }));
+  expect(client.getQueryData<IdentityPage>(sharedKey)?.data[0].active_session).toBeNull();
+  expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session?.id).toBe(
+    "owned-roster",
+  );
+  act(() => socket.emit({ type: "removed", ids: ["owned-roster"] }));
+  expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session).toBeNull();
+});
 
 it.each([false, true])(
   "does not probe ordinary owned folders after expansion, Expand all or a cold remount (factory: %s)",
