@@ -38,6 +38,13 @@ def test_local_server_url_if_healthy_returns_url_when_alive_and_healthy(
     pid_file.write_text("4242\n8123\n")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(local_server, "_pid_alive", lambda pid: pid == 4242)
+    # No real listener backs the faked /health; the owner check is covered by
+    # tests/host/test_local_server_reuse_owner.py.
+    monkeypatch.setattr(
+        local_server,
+        "_reused_server_listener_is_ours",
+        lambda port, pid: (port, pid) == (8123, 4242),
+    )
 
     health_targets: list[tuple[str, bool]] = []
 
@@ -133,6 +140,8 @@ def test_local_server_still_serves_trusts_only_this_data_dirs_record(
         pid_file.write_text(pidfile)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(local_server, "_pid_alive", lambda pid: alive and pid == 4242)
+    # The listener owner check has its own tests; this one covers the pidfile record.
+    monkeypatch.setattr(local_server, "_reused_server_listener_is_ours", lambda port, pid: True)
 
     def _must_not_probe(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("a foreign server's /health would look identical")
@@ -230,6 +239,12 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
 
     monkeypatch.setattr(subprocess, "Popen", must_not_spawn)
     monkeypatch.setattr(os, "kill", must_not_stop)
+    # No real listener backs the faked server.
+    monkeypatch.setattr(
+        local_server,
+        "_reused_server_listener_is_ours",
+        lambda port, pid: (port, pid) == (8123, os.getpid()),
+    )
     # HTTP and signals are outside boundaries; configuration and adoption remain real.
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
     with httpx.Client(transport=transport) as client:
@@ -813,6 +828,12 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
         monkeypatch.setattr(os, "kill", no_stop)
     # Ownership probe confirms our own child holds the port (no contention).
     monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: _Proc.pid)
+    # No real listener backs the faked server.
+    monkeypatch.setattr(
+        local_server,
+        "_reused_server_listener_is_ours",
+        lambda port, pid: (port, pid) == (8765, _Proc.pid),
+    )
 
     result = local_server.ensure_local_omnigent_server(two_process=two_process)
     if two_process:
@@ -1836,6 +1857,10 @@ def _patch_spawn_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :param tmp_path: The test's tmp dir standing in for ``$HOME``.
     """
     monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    # Keep the parent from binding real loopback ports: with the listener handoff
+    # on, the spawn binds the port it was given, so the fake ports these tests
+    # assert on (6767, 9111) would be replaced by whatever the OS hands out.
+    monkeypatch.setattr(local_server, "listen_fd_handoff_enabled", lambda: False)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "local_server.sig")
     monkeypatch.setattr(
