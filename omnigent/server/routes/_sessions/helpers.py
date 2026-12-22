@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -4018,10 +4019,23 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
+# switch for attributing deferred runner wakes to
+# the responsible actor. On unless OMNIGENT_DEFERRED_WAKE_ACTOR is "0" (the runner reads the
+# same variable); "0" restores the owner attribution and drops the forwarded resolver.
+_DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enforced() -> bool:
+    """Whether deferred runner wakes are attributed to the actor responsible for them."""
+    return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4042,6 +4056,8 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param resolved_by: Authenticated user who resolved it, sent beside ``data``
+        (which the client supplies) rather than inside it.
     """
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
@@ -4052,7 +4068,15 @@ async def _forward_approval_to_runner(
     try:
         await runner_client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
+            json={
+                "type": _APPROVAL_TYPE,
+                "data": data,
+                **(
+                    {"resolved_by": resolved_by}
+                    if resolved_by and deferred_wake_actor_enforced()
+                    else {}
+                ),
+            },
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError):
@@ -9132,6 +9156,54 @@ async def _persist_native_policy_notice(
             ),
         )
         _publish_error_event(session_id, error)
+
+
+_DEFERRED_WAKE_NOT_RUN_CODE = "deferred_wake_not_run"
+_DEFERRED_WAKE_NOT_RUN_MESSAGE = (
+    "A wake-up set earlier in this session (a timer, background task, sub-agent result or "
+    "workflow answer) was not run, because the user it would run as can no longer edit this "
+    "session. Any results it would have announced are still in the session's inbox."
+)
+
+
+async def _persist_deferred_wake_not_run_notice(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist + publish the advisory recorded in place of a deferred wake that was not run.
+
+    Like :func:`_persist_native_policy_notice` it consumes no queued input and fails no
+    turn; it renders as a neutral notice (``level="info"``). It names no one, so other
+    readers of the session don't learn who lost access. Repeats collapse until the next
+    user message (see :func:`_relay_persist_error_once`).
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used for the durable append.
+    :returns: None.
+    """
+    error = ErrorData(
+        source="execution",
+        code=_DEFERRED_WAKE_NOT_RUN_CODE,
+        message=_DEFERRED_WAKE_NOT_RUN_MESSAGE,
+        # A notice, not a failure: no error card or sidebar error badge.
+        level="info",
+    )
+    persisted = await _relay_persist_error_once(
+        conversation_store,
+        session_id,
+        NewConversationItem(type="error", response_id=generate_task_id(), data=error),
+    )
+    if persisted != "persisted":
+        return
+    # Published as the stored item, like the workspace-recreated notice, so live clients
+    # render it at its info level rather than as a turn error.
+    latest = await asyncio.to_thread(
+        conversation_store.list_items, session_id, limit=1, order="desc"
+    )
+    for item in latest.data:
+        if isinstance(item.data, ErrorData) and item.data.code == _DEFERRED_WAKE_NOT_RUN_CODE:
+            _publish_external_conversation_item(session_id, item)
 
 
 def _extract_claude_native_runner_failure(resp: httpx.Response) -> str | None:
