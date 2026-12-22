@@ -807,17 +807,17 @@ def test_changed_line_numbers_with_a_pointer_offer_actions_for_the_lines_dragged
     tmp_path: Path,
 ) -> None:
     """The current version's line numbers look clickable, and dragging across three offers
-    both actions for those lines; the deleted lines' numbers, which take neither, don't."""
+    both actions, attaching exactly those lines; the deleted lines' numbers, which take
+    neither, don't."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _VALUES)
     _sidebar, review = open_diffs(page, base_url, session_id)
     numbers = review.locator("[data-column-number][data-line-type='change-addition']")
     deleted = review.locator("[data-column-number][data-line-type='change-deletion']")
     expect(numbers).to_have_count(3, timeout=30_000)
-    cursor = "element => getComputedStyle(element).cursor"
     # Hovering waits for the highlighted rows to settle before the drag measures them.
     numbers.first.hover()
-    assert numbers.first.evaluate(cursor) == "pointer"
+    expect(numbers.first).to_have_css("cursor", "pointer")
     page.mouse.down()
     page.mouse.move(*_center(numbers.last.bounding_box()), steps=8)
     page.mouse.up()
@@ -825,5 +825,9 @@ def test_changed_line_numbers_with_a_pointer_offer_actions_for_the_lines_dragged
     expect(actions.get_by_role("button", name="Add comment", exact=True)).to_be_visible(
         timeout=5_000
     )
-    expect(actions.get_by_role("button", name="Attach to agent", exact=True)).to_be_visible()
-    assert deleted.first.evaluate(cursor) != "pointer"
+    attach = actions.get_by_role("button", name="Attach to agent", exact=True)
+    expect(attach).to_be_visible()
+    expect(deleted.first).not_to_have_css("cursor", "pointer")
+    attach.click()
+    composer = page.get_by_role("textbox", name="Message the agent")
+    expect(composer).to_contain_text("src/values.py:5-7", timeout=5_000)
