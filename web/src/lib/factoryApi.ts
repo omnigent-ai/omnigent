@@ -1253,6 +1253,11 @@ export interface FactoryShare {
   factory_enabled: boolean;
 }
 
+export interface FactorySharesPage extends Page<FactoryShare> {
+  /** Live deployment policy; older servers omit this and offer all three levels. */
+  grantable_levels?: FactoryShareLevel[];
+}
+
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
 export function canManageShares(level: number): boolean {
   return level >= LEVEL_MANAGE;
@@ -1275,7 +1280,7 @@ function sharePath(projectId: string, userId?: string): string {
 export function listFactoryShares(
   projectId: string,
   after: string | null,
-): Promise<Page<FactoryShare>> {
+): Promise<FactorySharesPage> {
   return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
 }
 

@@ -1,4 +1,4 @@
-"""Factory routes guard rollout, settings permissions and Factory-only new board readers."""
+"""Factory routes guard rollout, settings permissions and owner-scoped reader validation."""
 
 from __future__ import annotations
 
@@ -921,7 +921,7 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
 async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
     server: Any, db_uri: str
 ) -> None:
-    """Only newly added readable projects must have Factory enabled."""
+    """Only newly added projects owned by the caller must have Factory enabled."""
     client, _, app = await server("factory")
     project = await _project(client, db_uri)
     reader = await _project(client, db_uri, opted_in=False)
@@ -945,6 +945,12 @@ async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
     summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
     markers = {item["id"]: item["factory_enabled"] for item in summaries}
     assert markers[project] is True and markers[reader] is False
+    other = await client.post("/v1/projects", json={"name": "Other reader"}, headers=AS_BOB)
+    assert other.status_code == 200, other.text
+    readers = [reader, other.json()["id"]]
+    accepted = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["board_readers"] == readers
 
 
 @pytest.mark.asyncio

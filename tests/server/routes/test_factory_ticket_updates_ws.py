@@ -119,7 +119,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
-    assert app.state.factory._activity_listeners == []
+    assert app.state.factory._activity_by_project == {}
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")

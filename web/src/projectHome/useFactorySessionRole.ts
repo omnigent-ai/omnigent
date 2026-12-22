@@ -24,7 +24,12 @@ import { rowSessionState } from "@/hooks/useSessionState";
 import { joinTitle } from "@/lib/documentTitle";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import type { Session } from "@/lib/types";
-import { factoryKeys, type ProjectIdentity, type IdentityPage } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  LEAD_IDENTITY_ID,
+  type ProjectIdentity,
+  type IdentityPage,
+} from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
@@ -41,6 +46,15 @@ export function useFactorySessionProjectFixed() {
       featureOn && isFactoryRoleSession(session),
     [featureOn],
   );
+}
+
+/** Whether *session* is its Factory project's Lead, by its role label, while Factory is on. */
+export function useIsFactoryLeadSession(
+  session: Parameters<typeof isFactoryRoleSession>[0],
+): boolean {
+  const featureOn = useFactoryFeature();
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
+  return featureOn && !!identityId && apiRoleId(identityId) === LEAD_IDENTITY_ID;
 }
 
 function roleSettings(projectId: string) {

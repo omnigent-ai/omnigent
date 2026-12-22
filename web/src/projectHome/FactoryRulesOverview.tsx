@@ -20,6 +20,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { FactoryAccessRow } from "./FactoryAccessRow";
 import { FactoryApprovalRules } from "./FactoryApprovalRules";
 import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
@@ -357,14 +358,15 @@ export function FactoryRulesOverview({
                   className="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-lg border border-border/60 p-3"
                 >
                   {sharedPeople.map((share) => (
-                    <li
-                      key={share.user_id}
-                      className="flex items-center justify-between gap-2 text-sm"
-                    >
-                      <span className="truncate">{share.user_id}</span>
-                      <span className="shrink-0 text-muted-foreground">
-                        {FACTORY_SHARE_LEVEL_LABELS[share.level]}
-                      </span>
+                    <li key={share.user_id}>
+                      <FactoryAccessRow
+                        id={share.user_id}
+                        trailing={
+                          <span className="shrink-0 text-muted-foreground">
+                            {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                          </span>
+                        }
+                      />
                     </li>
                   ))}
                 </ul>
@@ -420,7 +422,7 @@ export function FactoryRulesOverview({
             </div>
             {onSettings && (
               <Button variant="outline" size="sm" onClick={onSettings}>
-                Session defaults…
+                Session defaults
               </Button>
             )}
           </div>
