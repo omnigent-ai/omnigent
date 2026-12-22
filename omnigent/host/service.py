@@ -341,7 +341,13 @@ def enable_user_host_service(
     *,
     environment: Mapping[str, str],
 ) -> HostService:
-    """Install, enable, and start the current user's host service."""
+    """Install, enable, and start the current user's host service.
+
+    The persisted environment is copied into the service file and read only at
+    service start. After changing a variable such as ``OMNIGENT_FRAME_ANCESTORS``,
+    reinstall this service so its definition is rewritten with the new
+    environment, then restart it. The local server then respawns with the value.
+    """
     service = _service_for_current_platform()
     clean_environment = _clean_environment(environment)
     command = _service_command(server_url, clean_environment)

@@ -61,6 +61,24 @@ class LabelChange:
 
 
 @dataclass(frozen=True)
+class ConversationPlacement:
+    """Where a session sits, without its metadata or session state.
+
+    :param id: The session's canonical id, e.g. ``"conv_abc123"``.
+    :param root_conversation_id: Its top-level session; its own id for a root.
+    :param parent_conversation_id: The session that spawned it, or ``None``.
+    :param archived: Whether it is archived.
+    :param side_chat: Whether it is a side chat, which the sidebar lists under its source.
+    """
+
+    id: str
+    root_conversation_id: str
+    parent_conversation_id: str | None
+    archived: bool
+    side_chat: bool = False
+
+
+@dataclass(frozen=True)
 class DeliveryClaim:
     """Validate a pinned receipt and optionally complete it with its destination input."""
 
@@ -221,6 +239,12 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
+
+# The parent response a side chat was forked from: the fork's ``up_to_response_id``
+# when it has one, else the last response in the parent's transcript at fork time.
+# Lets the parent's transcript show a link under that response. Absent on side chats
+# created before it existed and on parents without a response yet.
+SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
@@ -497,6 +521,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # The human who started the source's current turn; a fork's own turns stamp their actor.
@@ -725,7 +750,32 @@ def _is_addable_usage_increment(value: Any) -> bool:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    # Ints are always finite; math.isfinite raises OverflowError on a huge int.
+    if isinstance(value, int):
+        return value >= 0
     return math.isfinite(value) and value >= 0
+
+
+def _add_usage_increment(bucket: dict[str, Any], key: str, value: Any) -> None:
+    """
+    Add one usage increment to *bucket*, keeping the previous total when unsafe.
+
+    A non-addable increment is dropped, and so is one whose sum would be
+    non-finite (e.g. two near-max costs overflowing to ``inf``). The stored
+    total is then unchanged, so no single event can lower or poison it.
+
+    :param bucket: Flat ``session_usage`` dict or one ``by_model`` bucket (mutated in place).
+    :param key: Usage key being incremented, e.g. ``"total_cost_usd"``.
+    :param value: The increment from the delta.
+    """
+    if not _is_addable_usage_increment(value):
+        _logger.warning("dropped invalid session usage increment for %s", key)
+        return
+    total = bucket.get(key, 0) + value
+    if not _is_addable_usage_increment(total):
+        _logger.warning("dropped session usage increment for %s: total is not finite", key)
+        return
+    bucket[key] = total
 
 
 def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) -> None:
@@ -738,9 +788,10 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
     keep the merge logic in one place.
 
     Negative and non-finite increments are dropped (see
-    :func:`_is_addable_usage_increment`): they can only come from a forged
-    runner usage frame and would corrupt the cumulative totals the relay
-    cost-budget gate enforces on.
+    :func:`_is_addable_usage_increment`), and so is any increment whose sum
+    would be non-finite (see :func:`_add_usage_increment`). Totals therefore
+    never decrease and never become ``NaN`` or ``inf``, which keeps the relay
+    cost-budget gate reading a usable total.
 
     :param current: Existing ``session_usage`` dict (mutated in place).
     :param delta: Increments to apply (same layout as ``session_usage``).
@@ -751,11 +802,9 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
             for model_id, model_delta in value.items():
                 bucket = by_model.setdefault(model_id, {})
                 for sub_key, sub_value in model_delta.items():
-                    if not _is_addable_usage_increment(sub_value):
-                        continue
-                    bucket[sub_key] = bucket.get(sub_key, 0) + sub_value
-        elif _is_addable_usage_increment(value):
-            current[key] = current.get(key, 0) + value
+                    _add_usage_increment(bucket, sub_key, sub_value)
+        else:
+            _add_usage_increment(current, key, value)
 
 
 @dataclass(frozen=True)
@@ -1117,6 +1166,25 @@ class ConversationStore(ABC):
             ``None``.
         """
         ...
+
+    def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
+        """Return where the session sits, or ``None`` if it does not exist.
+
+        Stores that can should read only these fields; this default reads the
+        whole conversation.
+
+        :param conversation_id: Unique conversation identifier, e.g. ``"conv_abc123"``.
+        """
+        conversation = self.get_conversation(conversation_id, label_keys=())
+        if conversation is None:
+            return None
+        return ConversationPlacement(
+            id=conversation.id,
+            root_conversation_id=conversation.root_conversation_id,
+            parent_conversation_id=conversation.parent_conversation_id,
+            archived=conversation.archived,
+            side_chat=conversation.side_chat_parent_id is not None,
+        )
 
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
         """Refresh the authorized parent's inference snapshot with its agent when available."""

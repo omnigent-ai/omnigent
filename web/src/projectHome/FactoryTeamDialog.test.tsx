@@ -563,7 +563,7 @@ describe("a role's session settings", () => {
         recorded.find(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
-      ).toBe(`${PROJECT}/identities?limit=100`);
+      ).toBe(`${PROJECT}/identities?limit=100&include_sessions=true`);
       if (legacyAgent) {
         expect(dialog).toHaveTextContent("Set by owner: Agent, Permission mode, Workspace.");
       } else {

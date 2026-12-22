@@ -51,8 +51,6 @@ dependencies = [
     # bytes; pin below 15 until upstream fixes the regression (see issue #1514).
     "websockets>=10.4,<15",
     "httpx>=0.27,<1",
-    # HTTP/2 framing for egress L7 inspection (omnigent/inner/egress/http2.py).
-    "h2>=4.0,<5",
     "ftfy>=6.0",
     # Portable zombie-aware PID liveness checks for the host daemon
     # lifecycle (omnigent/host/local_server.py).
@@ -165,6 +163,7 @@ cockroachdb = [
 # CI / dev workflows still exercise.
 all = [
     "databricks-sdk[sandbox]>=0.153,<1",
+    "h2>=4.0,<5",
     "opentelemetry-sdk>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
@@ -185,6 +184,11 @@ kms = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 # lazily, so only users of this backend need the extra.
 s3 = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 vertex = ["google-auth>=2.0,<3"]
+# The local linux_bwrap and darwin_seatbelt sandboxes. h2 lets their egress proxy
+# inspect HTTP/2, including gRPC rules (omnigent/inner/egress/http2.py); without it the
+# proxy offers HTTP/1.1 and refuses HTTP/2.
+linux-bwrap = ["h2>=4.0,<5"]
+darwin-seatbelt = ["h2>=4.0,<5"]
 # Modal sandbox launcher (`omnigent sandbox --provider modal`). The
 # launcher module ships in the base package and imports the SDK lazily,
 # so only users of the provider need this extra.
