@@ -85,6 +85,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.tools import FactoryTools
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
@@ -141,6 +142,7 @@ from omnigent.server.feature_flags import (
     FeatureFlags,
     deployment_gate_enabled,
     factory_enabled,
+    factory_ticket_activity_forward_enabled,
     harness_install_enabled,
     resolve_feature_flags,
     serve_feature_flags,
@@ -278,7 +280,13 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import RoleSessions, SessionEvents, TicketWrites, TurnDelivery
+    from omnigent.planes.api import (
+        RoleSessions,
+        SessionEvents,
+        TicketActivityPeer,
+        TicketWrites,
+        TurnDelivery,
+    )
 
 _logger = logging.getLogger(__name__)
 
@@ -2637,6 +2645,18 @@ def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -
     return None
 
 
+def _forward_ticket_activity(app_inst: FastAPI) -> Callable[[], None] | None:
+    """Forward this server's ticket activity to its wired peer; returns the remover, if any."""
+    peer = app_inst.state.ticket_activity_peer
+    if peer is None or app_inst.state.factory is None:
+        return None
+    return app_inst.state.factory.forward_ticket_activity(
+        TicketActivityForwarder(
+            peer, enabled=lambda: app_inst.state.factory_ticket_activity_forward_gate()
+        )
+    )
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -2706,6 +2726,7 @@ def create_app(
     factory_board_scan_delivery: BoardScanDelivery | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
+    ticket_activity_peer: "TicketActivityPeer | None" = None,
     role_sessions: "RoleSessions | None" = None,
     ticket_writes: "TicketWrites | None" = None,
     ticket_writes_enabled: DeploymentGate = False,
@@ -2968,6 +2989,8 @@ def create_app(
         root deployment.
     :param plane: Route and worker ownership: all (default), session or project.
     :param session_events: Optional receiver for batches sent by the session plane.
+    :param ticket_activity_peer: Optional peer that receives this server's ticket activity
+        hints while the forwarding gate is open. ``None`` forwards nothing.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
         for a live host whose tunnel is on another replica returns 400
@@ -3349,12 +3372,15 @@ def create_app(
             app_inst.state.factory_retention_task = None
             # The loops outlive the request that may start them, so they keep this context.
             app_inst.state.project_loop_context = contextvars.copy_context()
+            remove_ticket_activity_forwarder = _forward_ticket_activity(app_inst)
             try:
                 if await asyncio.to_thread(project_background_open):
                     ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
             finally:
+                if remove_ticket_activity_forwarder is not None:
+                    await asyncio.to_thread(remove_ticket_activity_forwarder)
                 session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -3717,10 +3743,16 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        # The session plane serves no ticket writes, so it has nothing to forward.
+        remove_ticket_activity_forwarder = (
+            _forward_ticket_activity(app) if plane != "session" else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if remove_ticket_activity_forwarder is not None:
+                await asyncio.to_thread(remove_ticket_activity_forwarder)
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
@@ -6154,6 +6186,10 @@ def create_app(
     app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
     # The project plane's loops follow this gate. Absent or closed, it starts none.
     app.state.factory_project_background_gate = lambda: False
+    # Whether local ticket activity hints go to the ticket_activity_peer, read per hint.
+    app.state.factory_ticket_activity_forward_gate = factory_ticket_activity_forward_enabled
+    # Set by the deployment's plane wiring (see planes/listeners.py), or injected by tests.
+    app.state.ticket_activity_peer = ticket_activity_peer
     # Whether beta storage is ready, asked by every beta path on top of the caller's flag
     # and the project's opt-in. Always, by default; deployments can replace it, for
     # example while their beta tables roll out.

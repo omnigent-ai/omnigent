@@ -150,6 +150,36 @@ class SessionEventsUnsupported(RuntimeError):
     """The receiver definitively cannot apply this batch; local dispatch is safe."""
 
 
+MAX_TICKET_ACTIVITY_IDS = 100
+
+
+class TicketActivityRequest(BaseModel):
+    """One post-commit ticket activity hint for a project; ``None`` names every ticket."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    ticket_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(
+        default=None, max_length=MAX_TICKET_ACTIVITY_IDS
+    )
+
+
+class TicketActivityPeer(Protocol):
+    """Deliver a hint to the server holding a project's open board sockets."""
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        """Accept the hint, or raise if it was lost."""
+        ...
+
+
+class TicketActivityUnsupported(RuntimeError):
+    """The peer has no ticket activity route; stop sending to it for a while."""
+
+
+class TicketActivityProjectUnavailable(RuntimeError):
+    """The peer does not serve this project now; drop its hints, other projects still send."""
+
+
 class RoleSessionAuthority(BaseModel):
     """The account generation captured when the caller authenticated."""
 
