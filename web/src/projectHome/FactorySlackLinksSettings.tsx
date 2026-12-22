@@ -243,6 +243,7 @@ function EnabledSlackLinksSettings({
     lead_not_started: "Lead not started",
   };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
+  const canLink = canManage && links.isSuccess && currentLinks.length === 0;
   const channelId = draft.channel_id.trim();
   const submit = () => {
     if (!channelId || link.isPending) return;
@@ -268,7 +269,7 @@ function EnabledSlackLinksSettings({
         </h3>
         <p className="text-muted-foreground text-sm">
           {canManage
-            ? "Link channels that should belong to this project. A channel can belong to only one project. Linking sets up a private Slack watcher; unlinking stops it. Changes save immediately."
+            ? "Each project can link one Slack channel, and each channel can belong to one project. Unlink the current channel to switch. Linking sets up a private Slack watcher; unlinking stops it. Changes save immediately."
             : "Channels linked to this project are answered by its Lead. Your project role has read-only access to these connection details."}
         </p>
       </div>
@@ -419,7 +420,7 @@ function EnabledSlackLinksSettings({
         </p>
       )}
 
-      {canManage && (
+      {canLink && (
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-sm">
             <span>Channel link or ID</span>
@@ -469,12 +470,12 @@ function EnabledSlackLinksSettings({
           </label>
         </div>
       )}
-      {canManage && link.isError && (
+      {canLink && link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
           <LinkErrorMessage error={link.error} />
         </p>
       )}
-      {canManage && (
+      {canLink && (
         <>
           <Alert id={linkNoticeId} role="note" className="bg-muted/50">
             <InfoIcon />
