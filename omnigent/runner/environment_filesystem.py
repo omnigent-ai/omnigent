@@ -36,7 +36,11 @@ from omnigent.entities.environment_filesystem import (
     WriteFileResult,
 )
 from omnigent.entities.pagination import PagedList
-from omnigent.inner._cwd_scan import _DEFAULT_DEPRIORITIZED_DIRS
+from omnigent.inner._cwd_scan import (
+    _DEFAULT_DEPRIORITIZED_DIRS,
+    _is_within,
+    merge_scan_roots,
+)
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.inner.os_env import (
     _edit_impl,
@@ -44,12 +48,15 @@ from omnigent.inner.os_env import (
     _write_impl,
 )
 from omnigent.inner.sandbox import (
+    _SPAWN_WRAP_BACKENDS,
+    DEFAULT_CWD_ALLOW_HIDDEN,
     ReachableRoot,
     contained_realpath,
     containment_prefix,
     is_unconfined,
     reachable_roots,
 )
+from omnigent.inner.seatbelt_sandbox import _sensitive_home_subpath_denials
 
 if TYPE_CHECKING:
     from omnigent.inner.os_env import OpResult, OSEnvironment
@@ -206,6 +213,54 @@ _BENEATH_SUPPORTED = (
     and hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
 )
+
+
+def _inode_identity(path: Path) -> tuple[int, int] | None:
+    """The ``(st_dev, st_ino)`` of *path*, following symlinks, or ``None`` when it is missing.
+
+    :param path: Absolute path to identify.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _hidden_under_scan_root(
+    resolved: Path, root: Path, allow_hidden: set[str], *, recursive: bool
+) -> bool:
+    """Whether the dotfile scan of *root* masks *resolved*.
+
+    A path under *root* is masked when a component below *root* is dot-named
+    and not on *allow_hidden*; only the first component counts unless the
+    scan is *recursive*. The scan compares on-disk names, so an allowed name
+    whose on-disk spelling differs (a case variant on a case-insensitive
+    volume) counts as masked, as does a directory that cannot be listed.
+
+    :param resolved: The download's resolved absolute path.
+    :param root: A root the backend walks, as granted or resolved.
+    :param allow_hidden: Dot-named basenames the scan leaves visible.
+    :param recursive: Whether the scan walks below the first level.
+    :returns: ``True`` when the scan of *root* masks the path.
+    """
+    for base in dict.fromkeys((root, root.resolve(strict=False))):
+        try:
+            parts = resolved.relative_to(base).parts
+        except ValueError:
+            continue
+        scanned = parts if recursive else parts[:1]
+        for index, part in enumerate(scanned):
+            if not part.startswith("."):
+                continue
+            if part not in allow_hidden:
+                return True
+            try:
+                if part not in os.listdir(base.joinpath(*parts[:index])):
+                    return True
+            except OSError:
+                return True
+    return False
 
 
 def lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
@@ -1504,7 +1559,9 @@ print(json.dumps({'r': results, 't': truncated}))
         character device on another inode, a Seatbelt mask stats fine but
         fails the read, and a path swapped between the two steps no longer
         matches. A path admitted only because the environment is unconfined
-        has no sandbox to consult.
+        has no sandbox to consult. A path the sandbox policy itself masks is
+        refused first, whatever the helper replies (see
+        :meth:`_sandbox_masks`).
 
         :param path: Relative path within the environment, or an absolute
             path elsewhere on the filesystem.
@@ -1517,6 +1574,9 @@ print(json.dumps({'r': results, 't': truncated}))
         resolved = self._resolve(path)
         if resolved.is_dir():
             raise InvalidPath(f"Path {path!r} is a directory")
+        if self._sandbox_masks(resolved):
+            _logger.warning("Refused download of %s: the sandbox policy masks it", resolved)
+            raise FilesystemPathNotFound(f"Path {path!r} not found")
         try:
             fd = self._open_download_fd(resolved)
         except OSError as exc:
@@ -1543,6 +1603,83 @@ print(json.dumps({'r': results, 't': truncated}))
             os.close(fd)
             raise
         return os.fdopen(fd, "rb"), resolved, st.st_size
+
+    def _sandbox_masks(self, resolved: Path) -> bool:
+        """Whether the spawn-wrapped sandbox hides *resolved*, decided from its policy alone.
+
+        The helper's probe reply is a line written from inside the sandbox, so
+        it cannot be the only thing keeping a masked file out of a download.
+        This mirrors the mask set bwrap and Seatbelt both derive from the
+        policy (``scan_cwd_mask_entries`` plus ``mask_paths``) without walking
+        the tree: a path at or under a declared mask, or one whose component
+        under a scanned root is dot-named and not on ``cwd_allow_hidden``
+        (only the first component unless the scan is recursive). The scanned
+        roots are the workspace root plus the read and write grants that
+        ``merge_scan_roots`` keeps, as in the backends. Paths under the
+        root are symlink-free after ``_resolve``, so the walker's
+        escaping-symlink masks do not arise. Unlike the backends it also
+        refuses a dotfile past the scan's entry cap or created after the
+        helper launched, which they leave visible; it never admits one they
+        mask. The masks also include ``credential_source_paths`` and, on
+        Seatbelt, the ``$HOME/Library`` denial from
+        ``_sensitive_home_subpath_denials``. A mask also matches by inode, so
+        a case variant of a masked name on a case-insensitive volume is
+        refused. ``OMNIGENT_DOWNLOAD_MASK_CHECK=0`` disables it.
+
+        :param resolved: The download's resolved absolute path.
+        :returns: ``True`` when the active policy masks the path.
+        """
+        policy = getattr(self._os_env, "sandbox", None)
+        if (
+            policy is None
+            or not policy.active
+            or policy.backend_type not in _SPAWN_WRAP_BACKENDS
+            or os.environ.get("OMNIGENT_DOWNLOAD_MASK_CHECK") == "0"
+        ):
+            return False
+        masks = [*(policy.mask_paths or []), *(policy.credential_source_paths or [])]
+        if policy.backend_type == "darwin_seatbelt":
+            masks += _sensitive_home_subpath_denials(policy)
+        # The backends resolve masks when building the policy; resolving again
+        # also covers a mask that became a symlink.
+        mask_paths = [mask if mask.is_absolute() else self._root / mask for mask in masks]
+        for mask_path in mask_paths:
+            if resolved.is_relative_to(mask_path) or _is_within(resolved, mask_path):
+                return True
+        # Spelling misses a case variant of a masked name on a case-insensitive
+        # volume (APFS under darwin_seatbelt), where the variant is the same inode.
+        mask_inodes = {
+            ident for path in mask_paths if (ident := _inode_identity(path)) is not None
+        }
+        if mask_inodes and any(
+            _inode_identity(path) in mask_inodes for path in (resolved, *resolved.parents)
+        ):
+            return True
+        # ``None`` means the backend default, as in the backends themselves.
+        allow_hidden = set(
+            DEFAULT_CWD_ALLOW_HIDDEN
+            if policy.cwd_allow_hidden is None
+            else policy.cwd_allow_hidden
+        )
+        if "*" in allow_hidden:
+            return False
+        recursive = policy.cwd_hidden_scan_recursive
+        # The backends walk the root and every read or write grant that
+        # ``merge_scan_roots`` keeps, with the same allowlist and depth.
+        scan_roots = [
+            self._root,
+            *merge_scan_roots(
+                self._root,
+                policy.read_roots,
+                policy.write_roots,
+                recursive=recursive,
+                skip_roots=policy.mask_scan_skip_roots,
+            ),
+        ]
+        return any(
+            _hidden_under_scan_root(resolved, root, allow_hidden, recursive=recursive)
+            for root in scan_roots
+        )
 
     def _open_download_fd(self, resolved: Path) -> int:
         """Open a download without following components beneath the workspace root.

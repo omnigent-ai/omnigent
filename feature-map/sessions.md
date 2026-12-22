@@ -37,7 +37,8 @@ the header menu), and each place is a separate entry point.
   button reads **Try again**, which names that same session instead of starting
   another. A viewer has one: archiving or deleting it, alone,
   in bulk or with its project, brings setup back, and unarchiving it before
-  another is made restores it.
+  another is made restores it. In the Main session, a message sent while it works
+  goes in at once even with Always steer off; Mod+Enter still queues it.
 
 - `session-grid`: with `grid_sessions_display_ui` (on by default), drag sidebar sessions into a
   conversation to split left/right or top/bottom with a hover preview. Up to four
