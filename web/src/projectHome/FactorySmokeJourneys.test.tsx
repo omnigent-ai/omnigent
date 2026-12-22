@@ -177,6 +177,7 @@ function serve({
     missingLinks: false,
     connectionsError: null as "unsupported" | "resource" | null,
     refuseSettings: false,
+    refuseProjectConfig: false,
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
@@ -290,6 +291,8 @@ function serve({
       return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
     if (path === PROJECT) {
+      if (method === "GET" && state.refuseProjectConfig)
+        return json({ detail: "Project settings unavailable" }, 503);
       if (method === "PATCH") projectConfig = body.config;
       return json({
         id: PROJECT_ID,
@@ -712,6 +715,71 @@ it("saves the draft host and working directory before enabling Factory in Projec
       body: { config: { host_id: "intake-host", workspace: "/work", factory: { enabled: false } } },
     }),
     expect.objectContaining({ method: "PUT", path: `${PROJECT}/factory`, body: { enabled: true } }),
+  ]);
+});
+
+it("enables Factory without rewriting unchanged Project settings", async () => {
+  const server = serve({
+    enabled: false,
+    config: { host_id: "intake-host", workspace: "/work/repo" },
+  });
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent("/work/repo");
+  expect(
+    screen.getByText(
+      "Factory turns on or off right away; turning it on also saves the settings above.",
+    ),
+  ).toBeVisible();
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(server.enabled).toBe(true);
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+    expect.objectContaining({ path: `${PROJECT}/factory`, body: { enabled: true } }),
+  ]);
+});
+
+it("disables Factory in Project settings when its config fails to load", async () => {
+  const server = serve();
+  server.refuseProjectConfig = true;
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  await screen.findByTestId("project-settings-load-error");
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).toBeChecked();
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  await waitFor(() => expect(toggle).toBeDisabled());
+  expect(server.enabled).toBe(false);
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+    expect.objectContaining({ path: `${PROJECT}/factory`, body: { enabled: false } }),
   ]);
 });
 
@@ -2415,13 +2483,13 @@ it.each(["", "login"])(
   },
 );
 
-it("preserves settings drafts while saving Factory off and on from the header", async () => {
+it("keeps the settings form mounted while toggling Factory from the header", async () => {
   const server = serve({ headerControls: true });
   await resolveIdentity();
   mountBoard();
   const header = within(screen.getByRole("banner", { name: "Project header" }));
   await header.findByRole("button", { name: "New ticket" });
-  // A saved Factory toggle must not remount the real header's unsaved settings form.
+  // Keep the real header's settings form mounted while the toggle saves.
   fireEvent.click(header.getByRole("button", { name: "Project settings" }));
   const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
   const settingsFields = within(settingsDialog);

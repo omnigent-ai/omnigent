@@ -138,7 +138,7 @@ function OwnerFactorySwitch({
         const config = await prepareEnable();
         if (!config) return null;
         const issue = factoryRuntimeConfigIssue(config);
-        if (issue) throw new Error(ENABLE_RUNTIME_GUIDANCE[issue.code]);
+        if (issue) throw new Error(issue.message);
       }
       const confirmed = await setFactoryEnabled(projectId, enabled);
       // Factory stays enabled even when the Lead can't start. The board handles recovery.
@@ -211,7 +211,7 @@ function OwnerFactorySwitch({
       />
       {prepareEnable && (
         <p className="text-muted-foreground">
-          Turning on Factory also saves the project settings above.
+          Factory turns on or off right away; turning it on also saves the settings above.
         </p>
       )}
       {settings.isError && (

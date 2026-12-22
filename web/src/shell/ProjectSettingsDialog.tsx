@@ -2,7 +2,7 @@
 // composer prefills (host, workspace, agent, worktree and base branch, and a model
 // and effort for native harnesses), shown with the project's last start applied.
 
-import { useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -387,6 +387,8 @@ export function ProjectSettingsDialog({
     }
     setRuntimeIssue(issue);
     if (issue) return;
+
+    if (enablingFactory && stored && replaceEqualDeep(stored, config) === stored) return stored;
 
     const project = await updateConfig.mutateAsync({ id: projectId, name: projectName, config });
     if (modeEdited)
@@ -1010,7 +1012,7 @@ export function ProjectSettingsDialog({
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
               prepareEnable={() => saveSettings(true)}
-              disabled={isLoading || loadFailed || updateConfig.isPending}
+              disabled={updateConfig.isPending || (!factoryEnabled && (isLoading || loadFailed))}
             />
           )}
 
