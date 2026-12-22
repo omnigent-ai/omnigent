@@ -49,7 +49,7 @@ vi.mock("@/hooks/useComments", () => ({
   useComments: (_sessionId: string, path?: string) => ({
     data: sessionComments.data?.filter((comment) => comment.path === path),
   }),
-  useAddComment: () => ({ mutate: commentMutations.add }),
+  useAddComment: () => ({ mutateAsync: commentMutations.add }),
   useUpdateComment: () => ({ mutate: vi.fn() }),
   useDeleteComment: () => ({ mutate: vi.fn() }),
   useSendCommentsToAgent: () => ({ mutate: vi.fn(), isPending: false }),
@@ -451,7 +451,9 @@ describe("FilesPageViewer", () => {
   });
 
   it("starts a comment on a new selection beside the editor, and posts it", async () => {
+    vi.mocked(toast.error).mockClear();
     commentMutations.add.mockReset();
+    commentMutations.add.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({});
     renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
     const editor = screen.getByTestId("editor");
     expect(captured.editor!.commentOptions!.canComment).toBe(true);
@@ -464,16 +466,23 @@ describe("FilesPageViewer", () => {
     expect(within(panel).getByText("const")).toBeInTheDocument();
     await userEvent.type(within(panel).getByPlaceholderText("Add a comment…"), "Rename it");
     await userEvent.click(within(panel).getByRole("button", { name: "Add Comment" }));
-    expect(commentMutations.add).toHaveBeenCalledWith(
-      { path: "src/app.ts", body: "Rename it", ...selection },
-      expect.anything(),
+    expect(commentMutations.add).toHaveBeenCalledWith({
+      path: "src/app.ts",
+      body: "Rename it",
+      ...selection,
+    });
+    // A failed save keeps the text and the selection, to try again.
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/Couldn't add/)),
     );
-    act(() => commentMutations.add.mock.calls[0][1].onSuccess());
-    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(within(panel).getByPlaceholderText("Add a comment…")).toHaveValue("Rename it");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    await userEvent.click(within(panel).getByRole("button", { name: "Add Comment" }));
+    await waitFor(() => expect(captured.editor!.commentOptions!.activeSelection).toBeNull());
     expect(screen.getByTestId("editor")).toBe(editor);
   });
 
-  it("keeps a comment being typed from a mark or list click, until the comments hide", async () => {
+  it("keeps a comment being typed through mark and list clicks, a new selection and hiding", async () => {
     sessionComments.data = [
       {
         id: "open",
@@ -507,11 +516,18 @@ describe("FilesPageViewer", () => {
       }),
     );
     await userEvent.click(within(screen.getByTestId("comments-panel")).getByText("Rename"));
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 8,
+        end_index: 9,
+        anchor_content: "=",
+      }),
+    );
     expect(onOpenComment).not.toHaveBeenCalled();
-    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
-    // Hiding the comments drops the draft, so a mark opens its thread again.
+    expect(captured.editor!.commentOptions!.activeSelection?.anchor_content).toBe("const");
+    // Hidden, the draft stays; a click that would drop it shows it again.
     await userEvent.click(screen.getByRole("button", { name: "Hide comments" }));
-    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.getByTestId("comments-panel")).not.toBeVisible();
     act(() =>
       captured.editor!.commentOptions!.onSetActiveSelection({
         start_index: 6,
@@ -519,7 +535,9 @@ describe("FilesPageViewer", () => {
         anchor_content: "a",
       }),
     );
-    expect(onOpenComment).toHaveBeenCalledWith("open");
+    expect(onOpenComment).not.toHaveBeenCalled();
+    expect(screen.getByTestId("comments-panel")).toBeVisible();
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
   });
 
   it("moves a new comment's selection with saved edits, or drops it when its words go", () => {
@@ -560,7 +578,7 @@ describe("FilesPageViewer", () => {
     await userEvent.click(screen.getByRole("button", { name: "Show comments" }));
     expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Hide comments" }));
-    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(screen.getByTestId("comments-panel")).not.toBeVisible();
     expect(screen.getByTestId("editor")).toBe(editor);
   });
 
@@ -580,6 +598,8 @@ describe("FilesPageViewer", () => {
       { commentSelection: request },
     );
     expect(screen.queryByTestId("comments-panel")).toBeNull();
+    // Unsaved edits hold it too, until they save.
+    act(() => captured.editor!.onDirtyChange!(true));
     vi.mocked(useFileContent).mockReturnValue({
       isFetching: false,
       data: file("src/app.ts", "// header\nconst a = 1;\n"),
@@ -594,6 +614,8 @@ describe("FilesPageViewer", () => {
       />
     );
     rerender(page);
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    act(() => captured.editor!.onDirtyChange!(false));
     // Taken against the settled text, where the selected words moved down a line.
     expect(captured.editor!.commentOptions!.activeSelection).toEqual({
       start_index: 10,

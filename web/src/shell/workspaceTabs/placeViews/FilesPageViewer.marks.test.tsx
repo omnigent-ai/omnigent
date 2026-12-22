@@ -52,7 +52,7 @@ const ANCHOR = '"hello " + name';
 const comments = vi.hoisted(() => ({ list: [] as Comment[] }));
 vi.mock("@/hooks/useComments", () => ({
   useComments: () => ({ data: comments.list }),
-  useAddComment: () => ({ mutate: vi.fn() }),
+  useAddComment: () => ({ mutateAsync: vi.fn() }),
   useUpdateComment: () => ({ mutate: vi.fn() }),
   useDeleteComment: () => ({ mutate: vi.fn() }),
   useSendCommentsToAgent: () => ({ mutate: vi.fn(), isPending: false }),

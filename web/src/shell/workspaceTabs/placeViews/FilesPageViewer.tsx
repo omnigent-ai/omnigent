@@ -381,14 +381,29 @@ function TextFile({
   // The text a new comment is on, which the comment box beside the editor takes.
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
   const pendingBodyRef = useRef("");
+  // A comment being written stays until it's posted or cleared: what would replace or leave it
+  // shows it instead.
+  const keepsDraft = useCallback(() => {
+    if (!pendingBodyRef.current.trim()) return false;
+    onCommentsOpenChange(true);
+    toast.error(FINISH_COMMENT_FIRST);
+    return true;
+  }, [onCommentsOpenChange]);
   const startComment = useCallback(
     (next: ActiveSelection) => {
+      if (keepsDraft()) return;
       setSelection(next);
       onCommentsOpenChange(true);
     },
-    [onCommentsOpenChange],
+    [keepsDraft, onCommentsOpenChange],
   );
-  useCommentSelectionRequest(commentSelection, path, settled ? content : null, startComment);
+  // Another view's selection waits for unsaved edits to save, so it's checked against them.
+  useCommentSelectionRequest(
+    commentSelection,
+    path,
+    settled && !dirty ? content : null,
+    startComment,
+  );
   // Saved edits can move the words a new comment is on: it follows them, or is dropped.
   const selectionText = useRef(content);
   useEffect(() => {
@@ -405,12 +420,9 @@ function TextFile({
       setSelection(null);
     }
   }, [content, path, selection]);
-  // Hiding the comments drops the one being written, and the selection it was on.
-  useEffect(() => {
-    if (commentsOpen) return;
-    pendingBodyRef.current = "";
-    setSelection(null);
-  }, [commentsOpen]);
+  // Once shown, the comments stay mounted while hidden, so a comment being written survives.
+  const [commentsMounted, setCommentsMounted] = useState(commentsOpen);
+  if (commentsOpen && !commentsMounted) setCommentsMounted(true);
   const commentOptions = useMemo(
     () => ({
       comments,
@@ -428,11 +440,11 @@ function TextFile({
         );
         if (!clicked) startComment(next);
         // Its thread opens in the app's viewer, which would drop a comment being typed here.
-        else if (!pendingBodyRef.current.trim()) onOpenComment?.(clicked.id);
+        else if (!keepsDraft()) onOpenComment?.(clicked.id);
       },
       canComment: true,
     }),
-    [comments, selection, startComment, onOpenComment],
+    [comments, selection, startComment, keepsDraft, onOpenComment],
   );
   const stickyScroll = useStickyScroll();
   const leave = useUnsavedChangesQuestion();
@@ -462,18 +474,20 @@ function TextFile({
             commentOptions={commentOptions}
           />
         </div>
-        {commentsOpen && (
+        {commentsMounted && (
           <TextFileComments
+            hidden={!commentsOpen}
             conversationId={conversationId}
             path={path}
             comments={fileComments.open}
             addressedComments={fileComments.addressed}
             commentsLoaded={fileComments.loaded}
             selection={selection}
-            onCommentAdded={() => setSelection(null)}
+            onCommentAdded={(submitted) =>
+              setSelection((current) => (current === submitted ? null : current))
+            }
             onOpenComment={(id) => {
-              // As with a mark, leaving for a thread would drop a comment being typed.
-              if (!pendingBodyRef.current.trim()) onOpenComment?.(id);
+              if (!keepsDraft()) onOpenComment?.(id);
             }}
             pendingBodyRef={pendingBodyRef}
             canEdit={canEdit}
@@ -485,14 +499,19 @@ function TextFile({
   );
 }
 
+const FINISH_COMMENT_FIRST = "Post or clear the comment you're writing first.";
+const COMMENT_NOT_ADDED = "Couldn't add the comment. Try again.";
+
 interface TextFileCommentsProps {
+  hidden: boolean;
   conversationId: string;
   path: string;
   comments: Comment[];
   addressedComments: Comment[];
   commentsLoaded: boolean;
   selection: ActiveSelection | null;
-  onCommentAdded: () => void;
+  /** The comment on `submitted` was saved. */
+  onCommentAdded: (submitted: ActiveSelection) => void;
   pendingBodyRef: RefObject<string>;
   onOpenComment?: (commentId: string) => void;
   canEdit: boolean;
@@ -510,6 +529,7 @@ function TextFileComments(props: TextFileCommentsProps) {
 }
 
 function TextFileCommentsPanel({
+  hidden,
   conversationId,
   path,
   comments,
@@ -528,16 +548,25 @@ function TextFileCommentsPanel({
   const addressable = useAddressableComments(conversationId, path, comments, commentsLoaded);
   return (
     <CommentsPanel
+      hidden={hidden}
       comments={comments}
       addressedComments={addressedComments}
       activeSelection={selection}
       pendingBodyRef={pendingBodyRef}
+      // A promise keeps the typed text until the comment saves, so a failed save can be retried.
       onAddComment={(body) => {
-        if (!selection) return;
-        const { start_index, end_index, anchor_content } = selection;
-        addComment.mutate(
-          { path, body, start_index, end_index, anchor_content },
-          { onSuccess: onCommentAdded },
+        if (!selection) return undefined;
+        const submitted = selection;
+        const { start_index, end_index, anchor_content } = submitted;
+        return addComment.mutateAsync({ path, body, start_index, end_index, anchor_content }).then(
+          () => {
+            onCommentAdded(submitted);
+            return true;
+          },
+          () => {
+            toast.error(COMMENT_NOT_ADDED);
+            return false;
+          },
         );
       }}
       canAddress={canEdit && sender !== null}
