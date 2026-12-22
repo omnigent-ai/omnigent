@@ -266,19 +266,22 @@ the header menu), and each place is a separate entry point.
   Factory off hides the menu. Source automation capabilities gate only source reads;
   the owner can manage Slack links whenever Factory and beta storage are available.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
-  Lead and the active roles. Selecting any member with an active session opens
-  its chat beside the board; the row remains a normal full-session link for new-tab
-  and modified-click actions. Pinned roles appear first under **Pinned**, with the
-  remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
-  Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
-  focus; desktop rows reserve no column or extra width while it is hidden. On touch it stays
-  at the right edge, with padding keeping it clear of the status, including **No session**.
-  Its tooltip says **Pin to sidebar**
-  or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
-  including for Viewers; toggling a pin does not open the session. The Lead is pinned
-  by default, and unpinning it is remembered. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. On desktop the
-  rail and its open tool run the window's full height, beside the project header.
+  Lead and the active roles. Selecting a role row opens that role in the editor,
+  including roles that already have a session. Viewers and Editors can inspect it
+  without editing. Each role with an active session has a separate **Open {role} chat**
+  action beside its **Pin** toggle. It opens the chat beside the board and remains
+  a normal full-session link for new-tab and modified-click actions.
+  Pinned roles appear first under **Pinned**, with the remaining roles under
+  **Other roles**. With nothing pinned, the list has no section headings.
+  Chat and pin actions overlay the row's right edge on hover or keyboard focus;
+  desktop rows reserve no column or extra width while they are hidden. On touch,
+  the actions stay visible with room to keep the status and chevron clear. A role
+  without a session says **No session**, opens the same role editor, and has only
+  the pin action. The pin's tooltip says **Pin to sidebar** or **Unpin from sidebar**.
+  Pins belong to the viewer and project in this browser, including for Viewers;
+  toggling a pin does not open the editor or chat. The Lead is pinned by default,
+  and unpinning it is remembered. On desktop the rail and its open tool run the
+  window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
   **New team member** (Managers and the owner), the Lead, the roles, a
@@ -356,9 +359,13 @@ the header menu), and each place is a separate entry point.
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
-  When the panel moves from one team chat to another, its header gets **Back to
-  {name}**, which returns to the earlier chat as the browser's Back does.
-  It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
+  A chat opened from the Team panel offers **Back to Team** in its header,
+  returning to that panel. Opening a chat from the Lead button, a direct link,
+  or a restored panel does not add this action. When the panel moves from one
+  team chat to another, its header gets **Back to {name}**, which returns to
+  the earlier chat as the browser's Back does.
+  The Lead chat toggle is hidden without an active Lead session. On desktop,
+  **Chat with {Lead name}**
   in the board header opens the same panel for Editors and above; clicking it again
   focuses the open chat. **New ticket** stays beside it as a secondary action.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and

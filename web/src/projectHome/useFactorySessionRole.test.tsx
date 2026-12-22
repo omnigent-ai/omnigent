@@ -333,7 +333,7 @@ describe("useFactoryRoleTabTitle", () => {
   }
 
   it.each([
-    ["the Lead, by its project", roleSession("orchestrator"), "Payments migration"],
+    ["the Lead, by its project", roleSession("orchestrator"), "Payments migration · Lead"],
     ["another role, with its project", roleSession("reviewer"), "Reviewer · Payments migration"],
     ["no title for a role's sub-agent", roleSession("reviewer", "reviewer-session"), null],
   ])("names %s", (_case, session, expected) => {
@@ -344,7 +344,7 @@ describe("useFactoryRoleTabTitle", () => {
 
   it("names a shared project the viewer's list doesn't have", () => {
     expect(renderTitle(roleSession("orchestrator"), { roster: true, shared: true }).title).toBe(
-      "Shared payments",
+      "Shared payments · Lead",
     );
   });
 

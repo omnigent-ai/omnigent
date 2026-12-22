@@ -145,6 +145,7 @@ function setSession(fields: Partial<Conversation>, id = "reviewer-1") {
 }
 
 function TeamFrame({ onClick }: { onClick?: MouseEventHandler<HTMLDivElement> }) {
+  const [editor, setEditor] = useState<string>();
   const [session, setOpenSession] = useState<ProjectIdentity | null>(null);
   return (
     <div onClick={onClick}>
@@ -153,9 +154,10 @@ function TeamFrame({ onClick }: { onClick?: MouseEventHandler<HTMLDivElement> })
         reviewerSetupNeeded={false}
         focusOnOpen={false}
         onClose={() => {}}
-        onEditTeam={() => {}}
+        onEditTeam={setEditor}
         onOpenSession={setOpenSession}
       />
+      {editor && <h1>Editing {editor}</h1>}
       {session && (
         <aside aria-label="Role session">
           <h1>Session chat</h1>
@@ -185,7 +187,7 @@ function renderTeam(factoryOn = false, onClick?: MouseEventHandler<HTMLDivElemen
   );
 }
 
-const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
+const reviewer = () => screen.getByRole("button", { name: "Reviewer" });
 
 it("shows no pin controls or pin preference reads while Factory is off", async () => {
   const reads = vi.spyOn(Storage.prototype, "getItem");
@@ -198,6 +200,7 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   expect(getCurrentUserId()).toBe("viewer@example.test");
   expect(reviewer()).toBeVisible();
   expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
+  expect(reviewer()).not.toHaveClass("pointer-coarse:pr-16");
   expect(screen.getByText("No session").closest("button")).not.toHaveClass("pointer-coarse:pr-9");
   expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
   expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
@@ -206,32 +209,55 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   reads.mockRestore();
 });
 
-it("reserves pin width only on coarse pointers for rows with and without sessions", async () => {
+it("reserves touch space for chat and pin overlays without reserving desktop width", async () => {
   setMembers([LEAD, REVIEWER, WRITER]);
   setSession({ status: "idle" });
   renderTeam(true);
   const pin = screen.getByRole("button", { name: "Pin Reviewer" });
   await waitFor(() => expect(pin).toBeEnabled());
   const leadPin = screen.getByRole("button", { name: "Pin Lead" });
-  const noSessionRow = within(leadPin.closest("li")!).getByText("No session").closest("button")!;
-  for (const row of [reviewer(), noSessionRow]) {
-    expect(row).toHaveClass("w-full", "px-2", "pointer-coarse:pr-9");
-    expect(row).not.toHaveClass("pr-9");
+  const pinnedHeading = screen.getByRole("heading", { name: "Pinned" }).closest("li")!;
+  expect(pinnedHeading.nextElementSibling).toContainElement(leadPin);
+  expect(
+    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
+  ).toContainElement(pin);
+  const chat = screen.getByRole("link", { name: "Open Reviewer chat" });
+  for (const action of [chat, pin]) {
+    expect(action).toHaveClass(
+      "absolute",
+      "top-1/2",
+      "-translate-y-1/2",
+      "opacity-0",
+      "pointer-events-none",
+      "group-hover/team-member:opacity-100",
+      "group-hover/team-member:pointer-events-auto",
+      "group-has-[:focus-visible]/team-member:opacity-100",
+      "group-has-[:focus-visible]/team-member:pointer-events-auto",
+      "focus-visible:opacity-100",
+      "pointer-coarse:opacity-100",
+      "pointer-coarse:pointer-events-auto",
+    );
+    expect(action.closest("li")).toBe(reviewer().closest("li"));
   }
-  expect(pin).toHaveClass(
-    "absolute",
-    "right-1",
-    "opacity-0",
-    "pointer-events-none",
-    "group-hover/team-member:opacity-100",
-    "group-has-[:focus-visible]/team-member:opacity-100",
-    "focus-visible:opacity-100",
-    "pointer-coarse:opacity-100",
-    "pointer-coarse:pointer-events-auto",
-  );
+  expect(chat).toHaveClass("right-8");
+  expect(chat).toHaveAttribute("href", "/c/reviewer-1");
+  expect(pin).toHaveClass("right-1");
   expect(pin.closest("li")).toHaveClass("relative");
   expect(pin.closest("li")).not.toHaveClass("flex");
-  expect(reviewer()).toHaveClass("w-full");
+  const leadRow = within(leadPin.closest("li")!).getByRole("button", { name: "Lead" });
+  expect(reviewer()).toHaveClass("w-full", "px-2", "pointer-coarse:pr-16");
+  expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
+  expect(leadRow).toHaveClass("w-full", "px-2", "pointer-coarse:pr-9");
+  for (const row of [reviewer(), leadRow]) {
+    expect(row).not.toHaveClass("pr-9");
+    expect(row).not.toHaveClass("pr-16");
+  }
+  expect(leadRow).toHaveAttribute("title", "Open role");
+  expect(leadRow).toHaveAccessibleDescription("No session");
+  expect(screen.queryByRole("link", { name: "Open Lead chat" })).toBeNull();
+  await userEvent.click(leadRow);
+  expect(screen.getByRole("heading", { name: "Editing orchestrator" })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
   expect(pin.querySelector("svg")).not.toHaveClass("fill-current");
   expect(leadPin).toHaveClass("absolute", "opacity-0");
   expect(pin).toHaveAttribute("aria-pressed", "false");
@@ -263,7 +289,10 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   expect(
     screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
   ).toContainElement(pin);
+  const chat = screen.getByRole("link", { name: "Open Reviewer chat" });
   act(() => reviewer().focus());
+  await userEvent.tab();
+  expect(chat).toHaveFocus();
   await userEvent.tab();
   expect(pin).toHaveFocus();
   await userEvent.keyboard("{Enter}");
@@ -297,10 +326,8 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
   act(() => reviewer().focus());
   await userEvent.keyboard("{Enter}");
-  expect(screen.getByRole("complementary", { name: "Role session" })).toHaveTextContent(
-    "reviewer-1",
-  );
-  expect(screen.getByRole("list", { name: "Team members" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Editing reviewer" })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
 });
 
 it("follows a listed role session through its states without any request", () => {
@@ -309,7 +336,7 @@ it("follows a listed role session through its states without any request", () =>
   expect(reviewer()).toHaveAccessibleDescription("Running");
   expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
-  expect(reviewer()).toHaveAttribute("title", "Open session");
+  expect(reviewer()).toHaveAttribute("title", "Open role");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
@@ -354,7 +381,7 @@ it("reads global and pinned session caches for different team roles", () => {
   watch(["conversations", "", false, null]);
   watch(["pinned-conversations"]);
   renderTeam();
-  expect(screen.getByRole("link", { name: "Lead" })).toHaveAccessibleDescription("Running");
+  expect(screen.getByRole("button", { name: "Lead" })).toHaveAccessibleDescription("Running");
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(sessionReads).toEqual([]);
 });
@@ -451,10 +478,19 @@ it("rebinds the status and session link when a role gets a replacement session, 
   renderTeam();
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
   act(() => setMembers([{ ...REVIEWER, active_session_id: "reviewer-2" }]));
-  await waitFor(() => expect(reviewer()).toHaveAttribute("href", "/c/reviewer-2"));
+  await waitFor(() =>
+    expect(screen.getByRole("link", { name: "Open Reviewer chat" })).toHaveAttribute(
+      "href",
+      "/c/reviewer-2",
+    ),
+  );
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
   expect(sessionReads).toEqual(["reviewer-2"]);
   reviewer().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(screen.getByRole("heading", { name: "Editing reviewer" })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
+  screen.getByRole("link", { name: "Open Reviewer chat" }).focus();
   await userEvent.keyboard("{Enter}");
   expect(screen.getByRole("complementary", { name: "Role session" })).toHaveTextContent(
     "reviewer-2",

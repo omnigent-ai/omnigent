@@ -1025,7 +1025,12 @@ function FactoryProjectHome({
                       void navigate(-1);
                     },
                   }
-                : undefined
+                : teamOpenedSession.current === sessionPanelId
+                  ? {
+                      label: "Back to Team",
+                      onBack: () => selectTool("team"),
+                    }
+                  : undefined
             }
             onClose={closeSessionPanel}
           />

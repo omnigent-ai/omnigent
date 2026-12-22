@@ -1,6 +1,5 @@
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
-// A Factory project's team beside its board: the Lead and the active roles, each opening
-// its session. Editing the team opens the full editor, which keeps its own permissions.
+// A Factory project's team beside its board, with role editing and secondary chat links.
 
 import {
   useCallback,
@@ -13,7 +12,14 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  MessageSquareIcon,
+  PinIcon,
+  PinOffIcon,
+  UserPlusIcon,
+  XIcon,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -38,6 +44,8 @@ import { cn } from "@/lib/utils";
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
   "cursor-pointer hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
+const ROW_OVERLAY_ACTION_CLASS =
+  "pointer-events-none absolute top-1/2 -translate-y-1/2 bg-background text-muted-foreground opacity-0 transition-opacity group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100";
 
 // Unchanged pages keep their index across stream deltas and across Team surfaces.
 const pageIndexes = new WeakMap<Conversation[], Map<string, Conversation>>();
@@ -335,10 +343,10 @@ export function FactoryTeamPanel({
                 <li key={`member:${identity.id}`} className="group/team-member relative">
                   <TeamMemberRow
                     identity={identity}
-                    hasPinButton={featureOn}
                     listed={
                       identity.active_session_id ? rows.get(identity.active_session_id) : undefined
                     }
+                    hasPinAction={featureOn}
                     onOpenInTeam={() => onEditTeam(identity.id)}
                     onOpenSession={() => onOpenSession(identity)}
                   />
@@ -352,7 +360,7 @@ export function FactoryTeamPanel({
                           disabled={viewerId === null}
                           aria-label={`Pin ${identity.name}`}
                           aria-pressed={isPinned(projectId, identity)}
-                          className="pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 bg-background text-muted-foreground opacity-0 transition-opacity group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+                          className={`${ROW_OVERLAY_ACTION_CLASS} right-1`}
                           onClick={(event) => {
                             const button = event.currentTarget;
                             // Moving a focused row can blur its button.
@@ -384,14 +392,14 @@ export function FactoryTeamPanel({
 
 function TeamMemberRow({
   identity,
-  hasPinButton,
   listed,
+  hasPinAction,
   onOpenInTeam,
   onOpenSession,
 }: {
   identity: ProjectIdentity;
-  hasPinButton: boolean;
   listed: Conversation | null | undefined;
+  hasPinAction: boolean;
   onOpenInTeam: () => void;
   onOpenSession: () => void;
 }) {
@@ -402,7 +410,7 @@ function TeamMemberRow({
     ROW_CLASS,
     ROW_ACTION_CLASS,
     "min-w-0 w-full",
-    hasPinButton && "pointer-coarse:pr-9",
+    hasPinAction && (sessionId ? "pointer-coarse:pr-16" : "pointer-coarse:pr-9"),
   );
   const name = (
     <>
@@ -410,15 +418,6 @@ function TeamMemberRow({
       <span className="min-w-0 flex-1 truncate">{identity.name}</span>
     </>
   );
-  // With no session to open, the row opens the member in the full editor, where it starts.
-  if (!sessionId) {
-    return (
-      <button type="button" className={`${rowClassName} text-left`} onClick={onOpenInTeam}>
-        {name}
-        <span className="shrink-0 text-xs text-muted-foreground">No session</span>
-      </button>
-    );
-  }
   function openBesideBoard(event: MouseEvent<HTMLAnchorElement>) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
       return;
@@ -426,32 +425,50 @@ function TeamMemberRow({
     onOpenSession();
   }
   return (
-    <Link
-      to={`/c/${encodeURIComponent(sessionId)}`}
-      className={rowClassName}
-      aria-label={identity.name}
-      aria-describedby={statusId}
-      title="Open session"
-      onClick={openBesideBoard}
-    >
-      {name}
-      {status === "Needs response" ? (
-        <Badge
-          id={statusId}
-          className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
+    <>
+      <button
+        type="button"
+        className={`${rowClassName} text-left`}
+        aria-label={identity.name}
+        aria-describedby={statusId}
+        title="Open role"
+        onClick={onOpenInTeam}
+      >
+        {name}
+        {status === "Needs response" ? (
+          <Badge
+            id={statusId}
+            className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
+          >
+            {status}
+          </Badge>
+        ) : status === "Failed" ? (
+          <Badge id={statusId} variant="destructive" className="shrink-0">
+            {status}
+          </Badge>
+        ) : (
+          <span id={statusId} className="shrink-0 text-xs text-muted-foreground">
+            {sessionId ? status : "No session"}
+          </span>
+        )}
+        <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      </button>
+      {sessionId && (
+        <Button
+          asChild
+          size="icon-sm"
+          variant="ghost"
+          className={`${ROW_OVERLAY_ACTION_CLASS} ${hasPinAction ? "right-8" : "right-1"}`}
         >
-          {status}
-        </Badge>
-      ) : status === "Failed" ? (
-        <Badge id={statusId} variant="destructive" className="shrink-0">
-          {status}
-        </Badge>
-      ) : (
-        <span id={statusId} className="shrink-0 text-xs text-muted-foreground">
-          {status}
-        </span>
+          <Link
+            to={`/c/${encodeURIComponent(sessionId)}`}
+            aria-label={`Open ${identity.name} chat`}
+            onClick={openBesideBoard}
+          >
+            <MessageSquareIcon aria-hidden />
+          </Link>
+        </Button>
       )}
-      <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-    </Link>
+    </>
   );
 }

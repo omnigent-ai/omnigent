@@ -21,7 +21,7 @@ export function ProjectSessionPanel({
 }: {
   sessionId: string;
   panelTitle?: string;
-  /** Returns to the chat the panel showed before this one, named in *label*. */
+  /** Returns to the previous surface, named in *label*. */
   back?: { label: string; onBack: () => void };
   /** Shown under the header, above the transcript, such as a prompt to set up the project. */
   notice?: ReactNode;

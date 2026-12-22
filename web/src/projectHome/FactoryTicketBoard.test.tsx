@@ -5484,6 +5484,7 @@ describe("Factory team session panel", () => {
     renderHome(true, "/projects/Payments?lead=open");
 
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Back to Team" })).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(
       /^\/projects\/Payments\?session=lead-1$/,
     );
@@ -5917,8 +5918,8 @@ describe("Factory team session panel", () => {
       renderHome(true, "/projects/Payments?session=designer-1");
       const history = within(screen.getByTestId("history-controls"));
       let panel = await screen.findByRole("complementary", { name: "Designer chat" });
-      // The panel opened on this chat, so there's no earlier one to go back to.
-      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+      // A chat opened from its URL has no Team origin.
+      expect(within(panel).queryByRole("button", { name: "Back to Team" })).toBeNull();
 
       fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
       panel = await screen.findByRole("complementary", { name: "Lead chat" });
@@ -5931,7 +5932,7 @@ describe("Factory team session panel", () => {
       panel = await screen.findByRole("complementary", { name: "Designer chat" });
       expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
       expect(panel).toHaveFocus();
-      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+      expect(within(panel).queryByRole("button", { name: "Back to Team" })).toBeNull();
 
       // Forward keeps the way back, and the browser's Back takes it too.
       fireEvent.click(history.getByRole("button", { name: "Forward once" }));
@@ -5954,7 +5955,7 @@ describe("Factory team session panel", () => {
       ],
     });
     const panel = await screen.findByRole("complementary", { name: "Lead chat" });
-    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Back to Team" })).toBeNull();
   });
 
   it("offers Config's Back only while the chat's role is live on that session", async () => {
@@ -6091,7 +6092,7 @@ describe("Factory team session panel", () => {
         openProjectMenu();
         fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
         const team = await screen.findByRole("tabpanel", { name: "Team" });
-        fireEvent.click(within(team).getByRole("link", { name: "Designer" }));
+        fireEvent.click(within(team).getByRole("link", { name: "Open Designer chat" }));
         return screen.findByRole("complementary", { name: "Designer chat" });
       }
 
@@ -6860,14 +6861,15 @@ describe("Factory project tools", () => {
     // A page loaded with Team open leaves focus where it was.
     expect(within(panel).getByRole("heading", { name: "Team" })).not.toHaveFocus();
     expect(within(members).getAllByRole("listitem")).toHaveLength(3);
-    expect(within(members).getByRole("link", { name: "Lead" })).toHaveAttribute(
+    expect(within(members).getByRole("link", { name: "Open Lead chat" })).toHaveAttribute(
       "href",
       "/c/lead-1",
     );
     // Team origin belongs to this opening only. Toggling Team's Lead closed while its
     // rail trigger keeps focus must not redirect a later rail opening back to Team.
-    fireEvent.click(within(members).getByRole("link", { name: "Lead" }));
-    await screen.findByRole("complementary", { name: "Lead chat" });
+    fireEvent.click(within(members).getByRole("link", { name: "Open Lead chat" }));
+    const teamLead = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(within(teamLead).getByRole("button", { name: "Back to Team" })).toBeVisible();
     const railLead = screen.getByRole("button", { name: "Lead chat" });
     railLead.focus();
     fireEvent.click(railLead);
@@ -6875,13 +6877,14 @@ describe("Factory project tools", () => {
     expect(railLead).toHaveFocus();
     fireEvent.click(railLead);
     const leadComposer = await screen.findByRole("textbox", { name: "Message" });
+    expect(screen.queryByRole("button", { name: "Back to Team" })).toBeNull();
     fireEvent.keyDown(leadComposer, { key: "Escape" });
     await waitFor(() => expect(railLead).toHaveFocus());
 
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });
     members = within(panel).getByRole("list", { name: "Team members" });
-    const designer = within(members).getByRole("link", { name: "Designer" });
+    const designer = within(members).getByRole("link", { name: "Open Designer chat" });
     expect(designer).toHaveAttribute("href", "/c/designer-1");
     expect(within(members).getByText("Reviewer").closest("li")).toHaveTextContent("No session");
     expect(within(members).queryByText("Archivist")).toBeNull();
@@ -6898,17 +6901,15 @@ describe("Factory project tools", () => {
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Designer");
     expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
     expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
-    // Back restores the Team surface that opened the session.
-    fireEvent.click(
-      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
-    );
+    // The header returns to Team without requiring browser history controls.
+    fireEvent.click(within(designerPanel).getByRole("button", { name: "Back to Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });
     expect(screen.queryByRole("complementary", { name: "Designer chat" })).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent("?tool=team");
     await waitFor(() => expect(within(panel).getByRole("heading", { name: "Team" })).toHaveFocus());
     // Closing directly returns to the Team tab when there is no Team panel to focus.
     members = within(panel).getByRole("list", { name: "Team members" });
-    fireEvent.click(within(members).getByRole("link", { name: "Designer" }));
+    fireEvent.click(within(members).getByRole("link", { name: "Open Designer chat" }));
     const session = await screen.findByRole("complementary", { name: "Designer chat" });
     fireEvent.click(within(session).getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
@@ -6918,8 +6919,20 @@ describe("Factory project tools", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });
     members = within(panel).getByRole("list", { name: "Team members" });
+    // A role with a session opens its editor when the row itself is clicked.
+    fireEvent.click(within(members).getByRole("button", { name: "Designer" }));
+    const designerEditor = await screen.findByTestId("factory-team-editor");
+    expect(await within(designerEditor).findByRole("textbox", { name: "Name" })).toHaveValue(
+      "Designer",
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent("team_member=designer");
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
+    members = within(panel).getByRole("list", { name: "Team members" });
     // A member with no session opens at that member in Rules → Agent teams.
-    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    fireEvent.click(within(members).getByRole("button", { name: "Reviewer" }));
     const reviewer = await screen.findByTestId("factory-team-editor");
     expect(screen.getByRole("heading", { name: "Agent teams" })).toHaveFocus();
     expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
@@ -6981,7 +6994,7 @@ describe("Factory project tools", () => {
     });
     renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
     const team = await screen.findByRole("tabpanel", { name: "Team" });
-    const designer = await within(team).findByRole("link", { name: "Designer" });
+    const designer = await within(team).findByRole("link", { name: "Open Designer chat" });
     await within(screen.getByTestId("factory-ticket-board")).findByRole("link", {
       name: /Fix the login redirect/,
     });
@@ -7098,7 +7111,7 @@ describe("Factory project tools", () => {
     expect(dot()).toBeVisible();
     act(() => update(1, 0));
     fireEvent.click(team);
-    expect(await screen.findByRole("link", { name: "Lead" })).toHaveAccessibleDescription(
+    expect(await screen.findByRole("button", { name: "Lead" })).toHaveAccessibleDescription(
       "Needs response",
     );
     expect(dot()).toBeVisible();

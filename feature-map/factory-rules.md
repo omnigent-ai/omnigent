@@ -37,8 +37,8 @@ Only project owners can edit **Approvals**.
 - `team`: Roles, router and ordered reviewers use identities pages of at most 100,
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
-- `role-placement`: In Team → Edit team (or a role's No session entry) →
-  Agent & model, Team shows the effective harness and permission mode when
+- `role-placement`: In Team → Edit team (or any role row) → Agent & model,
+  Team shows the effective harness and permission mode when
   available. The owner can pick a supported mode, inherit the default, or
   remove an unsupported mode with **Remove permission_mode**.
   On pi-native, this picker and Project settings' **Default permission mode**
@@ -55,7 +55,12 @@ Only project owners can edit **Approvals**.
   inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
-  No session entry. See the Team entry points in [Sessions](sessions.md).
+  role row. Every row opens its role in the editor, including roles with a session;
+  Viewers and Editors get a read-only editor. The separate chat action beside the
+  pin opens the role's chat. Both actions overlay the row on desktop hover or
+  keyboard focus, and stay visible with room beside the status on touch. A chat
+  opened from Team offers **Back to Team** in its header; chats opened from other
+  entry points do not. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
