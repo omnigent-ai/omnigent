@@ -263,6 +263,14 @@ describe("CodeMirrorFileEditor saving", () => {
       available: false,
       reason: TRUNCATED_READ_ONLY_REASON,
     });
+    truncated.unmount();
+
+    const locked = renderEditor({ lockedReason: "A comment is being written." });
+    expect(locked.view().contentDOM).toHaveAttribute("aria-readonly", "true");
+    expect(deleteLines()?.availability).toEqual({
+      available: false,
+      reason: "A comment is being written.",
+    });
     await advance(3000);
     expect(mutateAsync).not.toHaveBeenCalled();
   });

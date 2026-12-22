@@ -877,6 +877,35 @@ describe("FilesPageViewer", () => {
       return { registerLeaveGuard, unregister, guard: () => guard!, ...view };
     }
 
+    it("locks the file while a new comment is open, and asks before leaving a typed one", async () => {
+      const { guard, unregister } = renderDirty();
+      act(() =>
+        captured.editor!.commentOptions!.onSetActiveSelection({
+          start_index: 0,
+          end_index: 1,
+          anchor_content: "x",
+        }),
+      );
+      // Its offsets hold only while the file stays as they found it.
+      expect(captured.editor!.lockedReason).toMatch(/comment you're writing/);
+      let answer: Promise<string>;
+      act(() => {
+        answer = guard()();
+      });
+      await expect(answer!).resolves.toBe("leave");
+      await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
+      act(() => {
+        answer = guard()();
+      });
+      await userEvent.click(await screen.findByRole("button", { name: "Keep writing" }));
+      await expect(answer!).resolves.toBe("cancel");
+      expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+      await userEvent.click(screen.getByRole("button", { name: "Discard comment" }));
+      expect(captured.editor!.lockedReason).toBeUndefined();
+      expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+      expect(unregister).toHaveBeenCalled();
+    });
+
     it("asks before leaving only while the file has unsaved edits", () => {
       const { registerLeaveGuard, unregister } = renderDirty();
       expect(registerLeaveGuard).not.toHaveBeenCalled();

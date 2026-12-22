@@ -464,16 +464,37 @@ function TextFile({
     [comments, selection, startComment, keepsDraft, onOpenComment],
   );
   const stickyScroll = useStickyScroll();
-  const leave = useUnsavedChangesQuestion();
+  const leave = useLeaveQuestion(UNSAVED_EDITS);
+  const leaveComment = useLeaveQuestion(UNSENT_COMMENT);
+  const askToLeaveComment = leaveComment.ask;
+  // The file stays as the new comment's offsets found it, so they hold until it's posted.
+  const composing = selection !== null;
   useEffect(() => {
-    if (!dirty || !registerLeaveGuard) return undefined;
-    return registerLeaveGuard(leave.ask);
-  }, [dirty, registerLeaveGuard, leave.ask]);
+    if (!registerLeaveGuard) return undefined;
+    if (dirty) return registerLeaveGuard(leave.ask);
+    if (!composing) return undefined;
+    return registerLeaveGuard(() =>
+      pendingBodyRef.current.trim() ? askToLeaveComment() : Promise.resolve("leave"),
+    );
+  }, [dirty, composing, registerLeaveGuard, leave.ask, askToLeaveComment]);
+  const discardComment = () => {
+    pendingBodyRef.current = "";
+    setSelection(null);
+  };
   return (
     <>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {composing && (
+            <div className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/50 px-3 py-1.5 text-sm text-muted-foreground">
+              <span className="min-w-0 flex-1">{COMMENT_LOCKS_FILE}</span>
+              <Button type="button" variant="ghost" size="xs" onClick={discardComment}>
+                Discard comment
+              </Button>
+            </div>
+          )}
           <CodeMirrorFileEditor
+            lockedReason={composing ? COMMENT_LOCKS_FILE : undefined}
             conversationId={conversationId}
             path={path}
             content={content}
@@ -512,10 +533,12 @@ function TextFile({
         )}
       </div>
       {leave.dialog}
+      {leaveComment.dialog}
     </>
   );
 }
 
+const COMMENT_LOCKS_FILE = "Post or discard the comment you're writing to edit the file.";
 const COMMENT_NOT_ADDED = "Couldn't add the comment. Try again.";
 
 interface TextFileCommentsProps {
@@ -619,8 +642,21 @@ function useFileComments(conversationId: string, path: string, content: string) 
   return { open, addressed, loaded: commentsQuery.data !== undefined };
 }
 
-/** The Unsaved changes question, as a promise the tab's leave guard awaits. */
-function useUnsavedChangesQuestion() {
+const UNSAVED_EDITS = {
+  title: "Unsaved changes",
+  description: "Your edits will be lost if you leave without saving.",
+  keep: "Keep editing",
+  discard: "Discard changes",
+};
+const UNSENT_COMMENT = {
+  title: "Unsent comment",
+  description: "The comment you're writing will be lost if you leave.",
+  keep: "Keep writing",
+  discard: "Discard comment",
+};
+
+/** A question about losing work, as a promise the tab's leave guard awaits. */
+function useLeaveQuestion(text: typeof UNSAVED_EDITS) {
   const [open, setOpen] = useState(false);
   const answer = useRef<((choice: "leave" | "cancel") => void) | null>(null);
   const settle = (choice: "leave" | "cancel") => {
@@ -643,17 +679,15 @@ function useUnsavedChangesQuestion() {
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && settle("cancel")}>
       <DialogContent showCloseButton={false}>
         <DialogHeader>
-          <DialogTitle>Unsaved changes</DialogTitle>
-          <DialogDescription>
-            Your edits will be lost if you leave without saving.
-          </DialogDescription>
+          <DialogTitle>{text.title}</DialogTitle>
+          <DialogDescription>{text.description}</DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" onClick={() => settle("cancel")}>
-            Keep editing
+            {text.keep}
           </Button>
           <Button variant="destructive" onClick={() => settle("leave")}>
-            Discard changes
+            {text.discard}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -24,6 +24,8 @@ export interface CodeMirrorFileEditorProps extends Omit<
   onDirtyChange?: (isDirty: boolean) => void;
   /** Reports the auto-save lifecycle to the toolbar's status chip. */
   onSaveStatusChange?: (status: SaveStatus) => void;
+  /** Why the file can't be edited for now, such as while a comment on its text is written. */
+  lockedReason?: string;
 }
 
 export function CodeMirrorFileEditor({
@@ -77,16 +79,17 @@ function CodeMirrorFileEditorSession({
   setContentRef,
   onSaveStatusChange,
   commentOptions,
+  lockedReason,
   ...props
 }: SessionProps) {
   const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck } = sync;
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
-  const canEdit = hasEditAccess && !truncated;
+  const canEdit = hasEditAccess && !truncated && !lockedReason;
   const readOnlyReason = truncated
     ? TRUNCATED_READ_ONLY_REASON
     : hasEditAccess
-      ? undefined
+      ? lockedReason
       : NO_EDIT_ACCESS_REASON;
   const editorRef = useRef<CodeMirrorEditorHandle | null>(null);
   // Saves keep the file's usual line break, so an unedited CRLF file writes back unchanged.
