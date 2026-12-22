@@ -659,9 +659,11 @@ def _raise_runtime_error() -> float:
         (lambda: "7", 7.0),
         (lambda: 0, 30.0),
         (lambda: math.nan, 30.0),
+        # Finite, but its three-interval silence window would overflow.
+        (lambda: 1e308, 30.0),
         (_raise_runtime_error, 30.0),
     ],
-    ids=["unset", "numeric-string", "zero", "nan", "raises"],
+    ids=["unset", "numeric-string", "zero", "nan", "too-large-to-sum", "raises"],
 )
 def test_host_ping_interval_hook_falls_back_on_invalid_values(
     hook: Callable[[], Any] | None, expected: float

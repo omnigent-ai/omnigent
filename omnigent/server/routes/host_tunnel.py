@@ -145,21 +145,22 @@ def host_ping_interval_s(app_state: object) -> float:
 
     A deployment may set ``app.state.host_ping_interval_s`` to a callable returning
     seconds. It is called from the event loop before every ping to every host, so it
-    must be cheap and must not block. A change applies without a restart. A hook
-    that raises, or returns a value that is not a positive finite number, falls back
-    to ``PING_INTERVAL_S``: a zero or negative interval would close healthy tunnels,
-    and an infinite or NaN one would stop the ping timeout. A host is declared dead
-    once it has answered none of its last ``PING_MISS_THRESHOLD`` pings, so the ping
-    timeout and the duplicate-host check allow the sum of those pings' intervals: at
-    a steady cadence that is ``PING_MISS_THRESHOLD`` intervals, and a change phases
-    in over that many pings. When the interval is longer than the heartbeat writer's
-    gap (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on its
-    own, so a connected host's row stays younger than ``HOST_LIVENESS_TTL_S`` at any
-    cadence and every liveness check keeps reading the host as live. The
-    managed-host wake and an import's silent-host check wait out the connection's
-    ping gap (``HostConnection.ping_gap_s``), so they follow a change when the
-    pings do. A shorter interval adds no database writes: the writer still
-    persists at most once per ``PING_INTERVAL_S`` (:class:`_HeartbeatWriteCap`).
+    must be cheap and must not block. A change applies without a restart. A hook that
+    raises, or returns a value that is not positive or whose ``PING_MISS_THRESHOLD``
+    multiple is not finite, falls back to ``PING_INTERVAL_S``: a zero or negative
+    interval would close healthy tunnels, an infinite or NaN one would stop the ping
+    timeout, and one too large would overflow its sum. A host is declared dead once it
+    has answered none of its last ``PING_MISS_THRESHOLD`` pings, so the ping timeout and
+    the duplicate-host check allow the sum of those pings' intervals: at a steady
+    cadence that is ``PING_MISS_THRESHOLD`` intervals, and a change phases in over that
+    many pings. When the interval is longer than the heartbeat writer's gap
+    (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on its own,
+    so a connected host's row stays younger than ``HOST_LIVENESS_TTL_S`` at any cadence
+    and every liveness check keeps reading the host as live. The managed-host wake and
+    an import's silent-host check wait out the connection's ping gap
+    (``HostConnection.ping_gap_s``), so they follow a change when the pings do. A
+    shorter interval adds no database writes: the writer still persists at most once per
+    ``PING_INTERVAL_S`` (:class:`_HeartbeatWriteCap`).
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The interval in seconds, e.g. ``30.0``.
@@ -172,7 +173,8 @@ def host_ping_interval_s(app_state: object) -> float:
     except Exception:  # A deployment hook must not stop the ping loop.
         _logger.warning("host_ping_interval_s raised; using the default", exc_info=True)
         return PING_INTERVAL_S
-    if not math.isfinite(interval_s) or interval_s <= 0:
+    # The ping timeout sums PING_MISS_THRESHOLD intervals, so that sum must be finite too.
+    if not math.isfinite(interval_s * PING_MISS_THRESHOLD) or interval_s <= 0:
         _logger.warning("host_ping_interval_s returned %r; using the default", interval_s)
         return PING_INTERVAL_S
     return interval_s
