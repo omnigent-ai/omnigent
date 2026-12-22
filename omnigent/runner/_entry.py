@@ -64,6 +64,9 @@ _RUNNER_VERSION = VERSION
 _RUNNER_CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
 _DEFAULT_RUNNER_IDLE_TIMEOUT_S = 60 * 60
 _RUNNER_IDLE_MONITOR_MAX_POLL_INTERVAL_S = 60.0
+# Once a required terminal exits and the runner holds no other terminal or harness
+# session, it waits only this long for a follow-up; the host relaunches on demand.
+_RELEASED_RUNTIME_IDLE_TIMEOUT_S = 5 * 60
 _AUTH_DISCOVERY_RETRY_INTERVAL_S = 5.0
 # The runner offloads short native-CLI/IPC ops via asyncio.to_thread. Python's
 # default executor sizes to min(32, cpu+4) threads, which on a many-core host
@@ -513,6 +516,7 @@ async def _run_inactivity_monitor(
     get_last_activity: Callable[[], float],
     has_active_work: Callable[[], bool],
     request_shutdown: Callable[[], None],
+    runtime_released_at: Callable[[], float | None] | None = None,
     poll_interval_s: float | None = None,
 ) -> None:
     """Request runner shutdown after the configured idle window expires.
@@ -520,7 +524,9 @@ async def _run_inactivity_monitor(
     The monitor only shuts down when there has been no real runner work for
     ``idle_timeout_s`` and no agent work is active. If the timeout expires
     while an agent turn is running, the monitor keeps waiting and exits soon
-    after the active work clears unless new activity resets the timer.
+    after the active work clears unless new activity resets the timer. A
+    runner whose required terminal exited and that holds nothing else uses the
+    shorter ``_RELEASED_RUNTIME_IDLE_TIMEOUT_S`` window instead.
 
     :param idle_timeout_s: Idle window in seconds, e.g. ``3600.0``. ``0``
         disables the monitor.
@@ -529,6 +535,9 @@ async def _run_inactivity_monitor(
     :param has_active_work: Callback returning whether delivery-critical
         work is outstanding (turns, live async tools, timers, approvals).
     :param request_shutdown: Callback that requests graceful runner shutdown.
+    :param runtime_released_at: Optional callback returning when the runner's
+        last required terminal exited (event-loop monotonic clock), or ``None``
+        while the runner still holds a terminal or harness session.
     :param poll_interval_s: Optional test override for the monitor cadence,
         e.g. ``0.01``. ``None`` derives a bounded production cadence from
         ``idle_timeout_s``.
@@ -543,19 +552,32 @@ async def _run_inactivity_monitor(
             max(1.0, idle_timeout_s / 30.0),
         )
     while True:
-        elapsed_s = loop.time() - get_last_activity()
-        if elapsed_s >= idle_timeout_s:
+        timeout_s, idle_since = idle_timeout_s, get_last_activity()
+        released_at = runtime_released_at() if runtime_released_at is not None else None
+        if released_at is not None and idle_timeout_s > _RELEASED_RUNTIME_IDLE_TIMEOUT_S:
+            timeout_s = _RELEASED_RUNTIME_IDLE_TIMEOUT_S
+            idle_since = max(idle_since, released_at)
+        elapsed_s = loop.time() - idle_since
+        if elapsed_s >= timeout_s:
             if has_active_work():
                 await asyncio.sleep(poll_interval_s)
                 continue
-            _logger.info(
-                "runner idle timeout reached after %.1fs with no active work; shutting down",
-                elapsed_s,
-                extra={"session_id": runner_primary_session_id()},
-            )
+            if timeout_s < idle_timeout_s:
+                _logger.info(
+                    "runner idle for %.1fs after its required terminal exited, with no "
+                    "terminal or harness session left; shutting down",
+                    elapsed_s,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+            else:
+                _logger.info(
+                    "runner idle timeout reached after %.1fs with no active work; shutting down",
+                    elapsed_s,
+                    extra={"session_id": runner_primary_session_id()},
+                )
             request_shutdown()
             return
-        await asyncio.sleep(min(poll_interval_s, idle_timeout_s - elapsed_s))
+        await asyncio.sleep(min(poll_interval_s, timeout_s - elapsed_s))
 
 
 class RunnerAuthRateLimitedError(httpx.RequestError):
@@ -2747,6 +2769,7 @@ async def _run_tunnel_from_env() -> None:
                 get_last_activity=_last_activity,
                 has_active_work=_has_active_work,
                 request_shutdown=_request_idle_shutdown,
+                runtime_released_at=getattr(app.state, "runtime_released_at", None),
             ),
             name=f"runner-idle-monitor:{runner_id}",
         )

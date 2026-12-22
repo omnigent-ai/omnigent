@@ -3016,6 +3016,59 @@ async def test_inactivity_monitor_honors_activity_reset() -> None:
     assert shutdowns == ["shutdown"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("idle_timeout_s", "released", "active", "fresh_activity", "expect_shutdown"),
+    [
+        pytest.param(60.0, True, False, False, True, id="released-runtime-shuts-down"),
+        pytest.param(60.0, False, False, False, False, id="held-runtime-keeps-idle-timeout"),
+        pytest.param(60.0, True, True, False, False, id="active-work-holds-released-runtime"),
+        pytest.param(60.0, True, False, True, True, id="activity-restarts-released-window"),
+        pytest.param(0.05, True, False, False, True, id="shorter-idle-timeout-wins"),
+    ],
+)
+async def test_inactivity_monitor_released_runtime_window(
+    monkeypatch: pytest.MonkeyPatch,
+    idle_timeout_s: float,
+    released: bool,
+    active: bool,
+    fresh_activity: bool,
+    expect_shutdown: bool,
+) -> None:
+    """A runner whose required terminal left it empty exits after the short window.
+
+    :returns: None.
+    """
+    import omnigent.runner._entry as entry_mod
+
+    released_window_s = 0.1 if idle_timeout_s > 0.1 else 60.0
+    monkeypatch.setattr(entry_mod, "_RELEASED_RUNTIME_IDLE_TIMEOUT_S", released_window_s)
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    last_activity = started_at if fresh_activity else started_at - 10.0
+    shutdowns: list[float] = []
+
+    task = asyncio.create_task(
+        _run_inactivity_monitor(
+            idle_timeout_s=idle_timeout_s,
+            get_last_activity=lambda: last_activity,
+            has_active_work=lambda: active,
+            request_shutdown=lambda: shutdowns.append(loop.time() - started_at),
+            runtime_released_at=lambda: started_at - 5.0 if released else None,
+            poll_interval_s=0.005,
+        )
+    )
+    try:
+        await asyncio.wait({task}, timeout=0.5)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert bool(shutdowns) is expect_shutdown
+    if fresh_activity:
+        assert shutdowns[0] >= released_window_s
+
+
 def test_runner_last_activity_picks_the_newest_clock() -> None:
     """The combined reader returns the latest non-``None`` activity stamp.
 
