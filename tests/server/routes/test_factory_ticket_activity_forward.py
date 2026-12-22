@@ -22,6 +22,7 @@ from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.planes.listeners import wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
+from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.polling import poll_until
 from tests.server.routes.test_factory_ticket_updates_ws import _next_ticket, _watching
@@ -33,6 +34,12 @@ from tests.server.routes.test_session_updates_ws import fast_rescan as fast_resc
 from tests.server.test_factory_access import AS_ALICE, _app, _shares
 
 PLANE_TOKEN = "test-plane-token"
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_zygote_fd(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An inherited fd number would wrap an unrelated socket and block an event loop.
+    monkeypatch.delenv(ZYGOTE_HARNESS_FD_ENV_VAR, raising=False)
 
 
 def _comment(client: TestClient, project: str, ticket: str, text: str) -> httpx.Response:
