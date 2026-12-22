@@ -33,7 +33,7 @@ from omnigent.runtime import inflight_text, session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import presence
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -3493,6 +3493,38 @@ async def test_bob_cannot_clean_up_alice_worktree_via_delete(
     # Alice's session still exists (Bob's delete didn't go through).
     assert conv_store.get_conversation(conv.id) is not None, (
         "Bob's rejected delete must not have removed Alice's session."
+    )
+
+
+async def test_comment_grant_cannot_delete_the_session(
+    host_perm_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A Comment grant is refused the owner-only session delete with 403.
+
+    Comment is stored as 5, above Owner's 4, so an ordered check such as
+    ``level < LEVEL_OWNER`` would let a commenter delete the session. The
+    gate must match ``LEVEL_OWNER`` exactly. The session survives the attempt.
+    """
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv = conv_store.create_conversation(agent_id=None)
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("alice@example.com")
+    perm.ensure_user("bob@example.com")
+    perm.grant("alice@example.com", conv.id, LEVEL_OWNER)
+    perm.grant("bob@example.com", conv.id, LEVEL_COMMENT)
+
+    resp = await host_perm_client.delete(
+        f"/v1/sessions/{conv.id}",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+    )
+
+    assert resp.status_code == 403, (
+        f"A Comment grant deleting the session should be 403, got {resp.status_code}: {resp.text}"
+    )
+    assert conv_store.get_conversation(conv.id) is not None, (
+        "A refused delete must leave the session in place."
     )
 
 
