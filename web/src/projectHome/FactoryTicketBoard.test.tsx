@@ -4825,6 +4825,7 @@ describe("Set up my project", () => {
       "proposal",
     ],
     ["a Manager with a proposal", false, LEVEL_MANAGE, true, "", [], false, "proposal"],
+    ["a Manager with two proposals", false, LEVEL_MANAGE, true, "", [], false, "proposal"],
     [
       "a Manager with a mandate and proposal",
       false,
@@ -4841,9 +4842,17 @@ describe("Set up my project", () => {
     "shows setup or a mandate notice to %s according to access and project state",
     async (_case, owned, level, betaAvailable, mandate, roles, shown, notice) => {
       const roster = serveRoster(...roles);
-      const proposals = _case.includes("proposal")
-        ? [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }]
-        : [];
+      const proposal = {
+        id: "p1",
+        text: "Ship daily.",
+        source_session_id: "lead-1",
+        updated_at: 1,
+      };
+      const proposals = _case.includes("two proposals")
+        ? [proposal, { id: "p2", text: "Ship weekly.", source_session_id: "lead-2", updated_at: 2 }]
+        : _case.includes("proposal")
+          ? [proposal]
+          : [];
       serve({
         owned,
         level,
@@ -4869,7 +4878,9 @@ describe("Set up my project", () => {
       const banner = await screen.findByRole("note", { name: "Project mandate" });
       expect(banner).toHaveTextContent(
         notice === "proposal"
-          ? "A mandate proposal is waiting."
+          ? proposals.length === 2
+            ? "2 mandate proposals are waiting."
+            : "A mandate proposal is waiting."
           : "No mandate yet. The team has no instructions.",
       );
       expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
@@ -4881,9 +4892,9 @@ describe("Set up my project", () => {
       const dialog = await screen.findByRole("dialog", { name: "Mandate" });
       expect(await within(dialog).findByRole("textbox", { name: "Mandate" })).toBeEnabled();
       if (notice === "proposal") {
-        const proposal = await within(dialog).findByRole("group", { name: "Proposed mandate" });
-        expect(proposal).toHaveTextContent("Ship daily.");
-        expect(within(proposal).getByRole("button", { name: "Accept" })).toBeEnabled();
+        const [listed] = await within(dialog).findAllByRole("group", { name: "Proposed mandate" });
+        expect(listed).toHaveTextContent(/Ship (daily|weekly)\./);
+        expect(within(listed).getByRole("button", { name: "Accept" })).toBeEnabled();
       }
     },
   );
