@@ -1253,7 +1253,8 @@ class FactoryRuntime:
         """Call *listener* with a hint after each committed settings write on this server.
 
         It runs on the writer's thread, so it must be quick. Writes on other servers are
-        not reported; the board's timed re-read covers them.
+        not reported; the board's timed re-read covers them only while no Home space is
+        linked, and otherwise they show on its next settings read.
         """
         with self._lock:
             self._settings_listeners.append(listener)
