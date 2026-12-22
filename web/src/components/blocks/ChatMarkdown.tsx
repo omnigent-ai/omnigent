@@ -288,6 +288,9 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
  * it may call hooks: the existence query re-renders this span when it settles,
  * independent of whether `MessageResponse` re-renders its parent.
  */
+// Inline code that is a link's text leaves the right-click to the link's own menu.
+const InsideMarkdownLinkContext = createContext(false);
+
 function WorkspacePathInlineCode({
   children: codeChildren,
   className,
@@ -299,6 +302,7 @@ function WorkspacePathInlineCode({
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
   const { open: openWorkspaceFile, copyPath, verified } = useWorkspaceFileOpener(text);
+  const insideLink = useContext(InsideMarkdownLinkContext);
 
   const shortLabel = openWorkspaceFile ? shortFileCitationLabel(text) : null;
   const code = openWorkspaceFile ? (
@@ -342,7 +346,7 @@ function WorkspacePathInlineCode({
     </code>
   );
   // The output classifier also covers root-level names a lookup skips, such as `README.md:3`.
-  const pathShaped = openWorkspaceFile || isOutputFilePath(text);
+  const pathShaped = !insideLink && (openWorkspaceFile || isOutputFilePath(text));
   return pathShaped ? <FilePathContextMenu copyPath={copyPath}>{code}</FilePathContextMenu> : code;
 }
 
@@ -1042,6 +1046,14 @@ function FileMentionPill({
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  return (
+    <InsideMarkdownLinkContext.Provider value={true}>
+      <MarkdownLinkContent {...props} />
+    </InsideMarkdownLinkContext.Provider>
+  );
+}
+
+function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;

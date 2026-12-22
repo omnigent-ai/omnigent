@@ -1208,6 +1208,25 @@ describe("copying a file link's path", () => {
 describe("a file link's menu with the tabs sidebar", () => {
   const menuItems = () => screen.getAllByRole("menuitem").map((item) => item.textContent);
 
+  it("keeps a link's menu when its text is inline code", async () => {
+    renderMarkdown(
+      "[`docs/handoff.md`](docs/handoff.md:21) and [`src/a.ts`](https://example.test/x)",
+      ["docs/handoff.md"],
+      FILE_VIEWER,
+      TABS_SIDEBAR_SERVER,
+    );
+    // The code span shows the file's short label inside the link.
+    fireEvent.contextMenu(screen.getByText("handoff.md"));
+    await screen.findByRole("menuitem", { name: "Open file" });
+    expect(menuItems()).toEqual(["Open file", "Copy path", "Copy relative path"]);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    // An external link's code text keeps the browser's own link menu.
+    expect(fireEvent.contextMenu(screen.getByText("src/a.ts"))).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("opens the cited line, and copies the full and the workspace path", async () => {
     renderMarkdown(
       "[Handoff](docs/handoff.md:21)",
