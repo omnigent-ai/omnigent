@@ -8,6 +8,106 @@ export interface AutoLoadBudget {
   count: number;
 }
 
+/** A field of a TanStack Query page result, when the fetch settled with one. */
+function resultField(result: unknown, field: "isError" | "hasNextPage"): unknown {
+  return typeof result === "object" && result !== null && field in result
+    ? (result as Record<string, unknown>)[field]
+    : undefined;
+}
+
+/**
+ * Loads the next page when the returned sentinel comes within 200 px of view, and again after
+ * each load while it stays there. `load(false)` loads on request, outside the automatic budget.
+ */
+export function useLoadMoreWhenVisible<Element extends HTMLElement>({
+  hasMore,
+  isFetching,
+  fetchMore,
+  scrollRoot,
+  budget: suppliedBudget,
+  limit = Number.POSITIVE_INFINITY,
+  scopeKey,
+  paused = false,
+  pauseAfterError = true,
+}: {
+  hasMore: boolean;
+  isFetching: boolean;
+  fetchMore: () => unknown;
+  /** The scroll box to watch; a null ref watches the viewport. */
+  scrollRoot: RefObject<HTMLElement | null>;
+  budget?: RefObject<AutoLoadBudget>;
+  limit?: number;
+  scopeKey?: string;
+  /** Stops automatic loads while set. */
+  paused?: boolean;
+  /** After a failed page, wait for a manual `load(false)` rather than trying again on its own. */
+  pauseAfterError?: boolean;
+}) {
+  const [revision, setRevision] = useState(0);
+  const sentinelRef = useRef<Element>(null);
+  const inFlight = useRef(false);
+  // Read from the fetch's own outcome, since the error can render after the next observer check.
+  const lastLoadFailed = useRef(false);
+  const localBudget = useRef<AutoLoadBudget>({ scope: scopeKey ?? "", count: 0 });
+  if (localBudget.current.scope !== (scopeKey ?? "")) {
+    localBudget.current = { scope: scopeKey ?? "", count: 0 };
+  }
+  const budget = suppliedBudget ?? localBudget;
+  useEffect(() => {
+    if (!paused) lastLoadFailed.current = false;
+  }, [paused]);
+  const autoLoadsLeft = useCallback(() => budget.current.count < limit, [budget, limit]);
+  const load = useCallback(
+    (automatic: boolean) => {
+      if (!hasMore || isFetching || inFlight.current) return;
+      if (automatic && (!autoLoadsLeft() || lastLoadFailed.current)) return;
+      if (!automatic) lastLoadFailed.current = false;
+      if (automatic) budget.current.count += 1;
+      inFlight.current = true;
+      let pending: unknown;
+      try {
+        pending = fetchMore();
+      } catch {
+        if (pauseAfterError) lastLoadFailed.current = true;
+        pending = undefined;
+      }
+      // Look again after each page, unless it was the last; the render that drops `hasMore`
+      // can come after the next observer check.
+      let lastPage = false;
+      void Promise.resolve(pending)
+        .then((result) => {
+          if (pauseAfterError && resultField(result, "isError") === true) {
+            lastLoadFailed.current = true;
+          }
+          lastPage = resultField(result, "hasNextPage") === false;
+        })
+        .catch(() => {
+          if (pauseAfterError) lastLoadFailed.current = true;
+        })
+        .finally(() => {
+          inFlight.current = false;
+          if (!lastPage) setRevision((value) => value + 1);
+        });
+    },
+    [hasMore, isFetching, fetchMore, budget, autoLoadsLeft, pauseAfterError],
+  );
+  useEffect(() => {
+    const element = sentinelRef.current;
+    if (!element || !hasMore || paused || !autoLoadsLeft()) return;
+    // Without an observer, pages still load on request through `load(false)`.
+    if (typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) load(true);
+      },
+      { root: scrollRoot.current, rootMargin: "200px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [hasMore, paused, autoLoadsLeft, load, scrollRoot, revision, scopeKey]);
+  return { sentinelRef, load };
+}
+
 export function InfiniteScrollSentinel({
   hasMore,
   isFetching,
@@ -32,46 +132,20 @@ export function InfiniteScrollSentinel({
   const localBudget = useRef<AutoLoadBudget>({ scope: scopeKey, count: 0 });
   const budget = budgetRef ?? localBudget;
   if (budget.current.scope !== scopeKey) budget.current = { scope: scopeKey, count: 0 };
-  const [revision, setRevision] = useState(0);
-  const ref = useRef<HTMLButtonElement>(null);
-  const inFlight = useRef(false);
-  const load = useCallback(
-    (automatic: boolean) => {
-      if (!hasMore || isFetching || inFlight.current) return;
-      if (automatic && budget.current.count >= limit) return;
-      if (automatic) budget.current.count += 1;
-      inFlight.current = true;
-      let pending: unknown;
-      try {
-        pending = fetchMore();
-      } catch {
-        pending = undefined;
-      }
-      void Promise.resolve(pending)
-        .catch(() => {})
-        .finally(() => {
-          inFlight.current = false;
-          setRevision((value) => value + 1);
-        });
-    },
-    [hasMore, isFetching, fetchMore, budget, limit],
-  );
-  useEffect(() => {
-    const element = ref.current;
-    if (!element || !hasMore || budget.current.count >= limit) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) load(true);
-      },
-      { root: scrollRoot.current, rootMargin: "200px" },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [hasMore, budget, limit, load, scrollRoot, revision, scopeKey]);
+  const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLButtonElement>({
+    hasMore,
+    isFetching,
+    fetchMore,
+    scrollRoot,
+    budget,
+    limit,
+    scopeKey,
+    pauseAfterError: false,
+  });
   if (!hasMore) return null;
   return (
     <button
-      ref={ref}
+      ref={sentinelRef}
       type="button"
       disabled={isFetching}
       onClick={() => load(false)}

@@ -109,9 +109,9 @@ export interface HtmlPreviewFrameProps {
   onLoad: () => void;
 }
 
-/** Props of a host-provided gadget frame (see `OmnigentHostConfig.gadgetFrame`). */
-export interface GadgetFrameHostProps {
-  /** The gadget's document: a CSP meta tag, the SDK bootstrap script, then the gadget's HTML. */
+/** Props of a host-provided space frame (see `OmnigentHostConfig.spaceFrame`). */
+export interface SpaceFrameHostProps {
+  /** The space's document: a CSP meta tag, the SDK bootstrap script, then the space's HTML. */
   htmlContent: string;
   /** The same policy as the meta tag, for hosts that also send it as a response header. */
   contentSecurityPolicy: string;
@@ -123,12 +123,12 @@ export interface GadgetFrameHostProps {
    */
   frameId: string;
   /**
-   * Call with each message the gadget document posts to its parent window. Pass only messages
+   * Call with each message the space document posts to its parent window. Pass only messages
    * whose source is that document's window; the SDK greets its host this way.
    */
   onMessage: (data: unknown) => void;
   /**
-   * Call with the gadget document's window once it has loaded, and again after each later load;
+   * Call with the space document's window once it has loaded, and again after each later load;
    * the SDK's connect message and port are posted to that window.
    */
   onLoad: (frameWindow: Window) => void;
@@ -141,16 +141,25 @@ export interface OmnigentHostConfig {
    */
   htmlPreviewFrame?: ComponentType<HtmlPreviewFrameProps>;
   /**
-   * Runs a gadget's published HTML, for hosts that serve gadgets from an isolated origin.
+   * Runs a space's published HTML, for hosts that serve spaces from an isolated origin.
    * Without it the web app runs the HTML in a sandboxed `srcdoc` iframe with an opaque origin.
    * Install before the app mounts and keep the component identity stable for that mount.
    */
-  gadgetFrame?: ComponentType<GadgetFrameHostProps>;
+  spaceFrame?: ComponentType<SpaceFrameHostProps>;
   /**
    * Stable server/workspace identity for browser storage and goal ownership.
    * Embedded hosts must change this when switching backends.
    */
   serverIdentity?: string;
+  /**
+   * Whether the sidebar keeps a copy of the viewer's session list in browser
+   * storage, shown after a reload while the list can't be loaded. Saved and
+   * read only when `serverIdentity` (or the standalone origin) and the viewer
+   * are known. The viewer comes from `GET /v1/me`, so the copy covers a failing
+   * session list, not a server that can't answer that request either.
+   * Only an explicit `false` disables it, which also removes any saved copy.
+   */
+  persistSessionList?: boolean;
   /**
    * Maps an web API path (always starting with `/v1`, `/health`, or
    * `/api/...`) to a `Response`. The host implementation is responsible for
@@ -207,6 +216,16 @@ export interface OmnigentHostConfig {
    */
   cliServerUrlSuffix?: string;
   /**
+   * Optional embed-only command prefix for the "connect a host" snippet (e.g.
+   * `"mycli omni"`). Some deployments hand users a wrapper CLI that already
+   * targets their server and runs first-use login itself, so the generic
+   * `omnigent host --server <url>` snippet would point them at an entry point
+   * they don't have. The UI appends `--server <url>` to this prefix. When
+   * omitted (standalone/OSS, or a workspace with no wrapper), the UI builds
+   * `omnigent host --server <url>` from {@link getCliServerUrl} itself.
+   */
+  connectHostCommand?: string;
+  /**
    * Optional URL to the host's appearance settings, linked beside the browser
    * embed's automatic theme option. Omitted standalone and hidden in Electron.
    */
@@ -228,6 +247,28 @@ export interface OmnigentHostConfig {
      */
     databricksGitCredentials?: ReactNode;
   };
+  /**
+   * Optional embed-only overrides (in seconds) for the SPA's fixed-cadence
+   * polls. An embedding host can inject them so the cadences can be tuned
+   * (e.g. to relieve read-quota pressure on its backend) without a host
+   * release. When omitted (standalone, or a field left unset), each poll keeps
+   * its built-in default. Any non-positive/absent value is ignored by
+   * the consumer in favor of that default.
+   */
+  pollIntervals?: {
+    /** Execution-logs panel `GET /v1/sessions/{id}/items` refetch cadence. */
+    items?: number;
+    /** Subagents-panel `GET /v1/sessions/{id}/child_sessions` refetch cadence. */
+    childSessions?: number;
+    /** Host picker / chat-header badge `GET /v1/hosts` refetch cadence. */
+    hosts?: number;
+    /** Canvas `GET /v1/sessions` refresh cadence. */
+    canvasSessions?: number;
+    /** Canvas pull-request lookup refresh cadence. */
+    canvasPullRequests?: number;
+    /** Canvas failed pull-request lookup retry cadence. */
+    canvasPullRequestRetry?: number;
+  };
 }
 
 let hostConfig: OmnigentHostConfig = {};
@@ -239,8 +280,8 @@ export function getOmnigentHtmlPreviewFrame(): OmnigentHostConfig["htmlPreviewFr
   return hostConfig.htmlPreviewFrame;
 }
 
-export function getOmnigentGadgetFrame(): OmnigentHostConfig["gadgetFrame"] {
-  return hostConfig.gadgetFrame;
+export function getOmnigentSpaceFrame(): OmnigentHostConfig["spaceFrame"] {
+  return hostConfig.spaceFrame;
 }
 
 export function getOmnigentServerIdentity(): string | null {
@@ -249,6 +290,11 @@ export function getOmnigentServerIdentity(): string | null {
   // backends behind one origin and must provide an explicit stable identity.
   if (hostConfig.fetcher) return null;
   return typeof window === "undefined" ? "server" : window.location.origin;
+}
+
+/** Whether the session list may be saved in browser storage (see `persistSessionList`). */
+export function getOmnigentPersistSessionList(): boolean {
+  return hostConfig.persistSessionList !== false;
 }
 
 export function setOmnigentHostConfig(config: OmnigentHostConfig): void {
@@ -293,6 +339,23 @@ export function isHostRoutingEnabled(): boolean {
  */
 export function getOmnigentUserSearch(): OmnigentHostConfig["searchUsers"] {
   return hostConfig.searchUsers;
+}
+
+/**
+ * The host-provided poll-interval overrides (seconds), or `undefined` when none
+ * are configured (standalone). Consumers apply an individual value only
+ * when it's a positive number, else keep their built-in default.
+ */
+export function getOmnigentPollIntervals(): OmnigentHostConfig["pollIntervals"] {
+  return hostConfig.pollIntervals;
+}
+
+/**
+ * The host-provided connect-a-host command, or `undefined` when none is
+ * configured. Absence means the UI builds `omnigent host --server <url>` itself.
+ */
+export function getOmnigentConnectHostCommand(): OmnigentHostConfig["connectHostCommand"] {
+  return hostConfig.connectHostCommand;
 }
 
 /**

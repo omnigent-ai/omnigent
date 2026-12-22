@@ -46,8 +46,11 @@ export interface PullRequestHeaderAccount {
 }
 
 /**
- * The header's account for `prUrl`: through the session its reads go through, the linking session
- * in a session-free view, never that view's scope; none where no session reads it.
+ * The header's account for `prUrl`, the PR its read was made for: through the session its reads go
+ * through, the linking session in a session-free view, never that view's scope. None where no PR
+ * was read or no session reads it, since a session's own read names its workspace's account.
+ *
+ * @param standIn - The session's read shows while the PR's own loads: its account isn't the PR's.
  */
 export function headerAccountFor({
   conversationId,
@@ -55,18 +58,28 @@ export function headerAccountFor({
   prUrl,
   repository,
   info,
+  standIn = false,
 }: {
   conversationId: string;
   sessionFree: SessionFreePullRequestScope | null;
-  prUrl: string;
+  prUrl: string | undefined;
   repository: string;
   info: PullRequestHeaderAccount["info"];
+  standIn?: boolean;
 }): PullRequestHeaderAccount | undefined {
+  if (!prUrl) return undefined;
   const changeSession = pullRequestReadSessionOf({ conversationId, prUrl, sessionFree });
-  return changeSession ? { changeSession, prUrl, repository, info } : undefined;
+  if (!changeSession) return undefined;
+  // A stand-in names no account and offers none to switch to, until the PR's own read answers.
+  const shown = standIn
+    ? { ...info, auth: { ...info.auth, selected_account: null, accounts: null } }
+    : info;
+  return { changeSession, prUrl, repository, info: shown };
 }
 
 export const ACCOUNT_UNKNOWN = "Account unknown";
+// True in a sandbox too, whose host offers its one identity, so it names no sign-in step.
+const ONLY_ACCOUNT_OFFERED = "The only GitHub account this session's host offers";
 /** A repository name longer than this is cut in the menu's heading. */
 const REPOSITORY_SHOWN_LENGTH = 80;
 
@@ -138,10 +151,18 @@ export function PullRequestAccountTrigger({
   const switchable = accountSwitchingOffered(info, served) && accounts.length > 1;
   const name = login ? `Changes as @${login}` : `Changes as an account not known yet`;
   if (!switchable) {
+    // Says why there's no menu where the host could switch but lists only the account shown.
+    const onlyAccount =
+      served &&
+      !!info.capabilities.account_switching &&
+      accounts.length === 1 &&
+      accounts[0]?.login === login;
+    const why = onlyAccount ? ONLY_ACCOUNT_OFFERED : undefined;
     return (
       <span
-        title={name}
+        title={why ? `${name}. ${why}` : name}
         aria-label={name}
+        aria-description={why}
         className={cn(ACCOUNT_TRIGGER_CLASS, "text-muted-foreground")}
       >
         <AccountTriggerFace login={login} fit={fit} menu={false} />

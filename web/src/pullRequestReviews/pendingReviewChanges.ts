@@ -498,7 +498,7 @@ export function settleHold(hold: PendingHold, evidence: HoldEvidence): HoldCheck
 }
 
 /**
- * Check Again for `holdId`: reads, as the login and scope it was sent as under that login's
+ * Check again for `holdId`: reads, as the login and scope it was sent as under that login's
  * sign-in now, the pending review, or for a discard the review by its id. The hold goes only
  * when that settles it; a read that fails or proves nothing keeps it, and nothing is resent.
  */
@@ -509,7 +509,7 @@ export async function checkPendingHold(holdId: string): Promise<HoldCheckOutcome
 }
 
 /**
- * Check Again for a hold sent through the session's host: one read of the pending review along
+ * Check again for a hold sent through the session's host: one read of the pending review along
  * the route it was sent on. The host can't read a review by its id, so a discard settles only
  * while the review is still pending; otherwise it stays held for a look on GitHub.
  */

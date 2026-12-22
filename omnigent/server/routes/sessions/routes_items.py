@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from fastapi import (
     APIRouter,
     Query,
     Request,
+    Response,
 )
+from pydantic import TypeAdapter
 
-from omnigent.entities import Conversation
+from omnigent.db.utils import shared_read_scope
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
+from omnigent.entities.pagination import PagedList
 from omnigent.errors import StaleCursorError
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -23,12 +30,19 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import (
+    SESSION_SCOPE_LABEL_KEYS,
+    agent_scope_enabled,
+    visible_sessions,
+)
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
 )
+from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
+from omnigent.server.routes._auth_helpers import SessionAccess, require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -42,12 +56,13 @@ from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._json_response import json_model_response
 from omnigent.server.routes._sessions.common import (
     _session_status_cache,
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness
+from omnigent.server.routes._sessions.helpers import SessionLiveness, _resolve_harness
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -62,7 +77,11 @@ from omnigent.server.schemas import (
     SideChatSummary,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+    SPAWN_TREE_READ_CAP,
+    runner_seen_is_fresh,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
@@ -74,6 +93,7 @@ _MAX_DESCENDANT_DEPTH = 10
 _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
+_ITEM_PAGE_ADAPTER = TypeAdapter(PaginatedList)
 
 
 def _is_settle_candidate(conv: Conversation) -> bool:
@@ -99,6 +119,7 @@ def register_items_routes(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the items routes on router."""
 
@@ -165,6 +186,7 @@ def register_items_routes(
         await _settle_orphaned_running_rows(
             rows,
             conversation_store=conversation_store,
+            request=request,
             liveness_lookup=liveness_lookup,
             host_store=getattr(request.app.state, "host_store", None),
             host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
@@ -184,7 +206,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List items in a session with cursor-based pagination.
 
@@ -207,29 +229,66 @@ def register_items_routes(
             :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        if access.conversation is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is None:
-                raise _session_not_found()
-        page = await asyncio.to_thread(
-            conversation_store.list_items,
-            session_id,
-            limit=limit,
-            after=after,
-            before=before,
-            order=order,
-            type=type,
-        )
+
+        def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
+            # Keep the access check and page on one checkout. Sender context
+            # uses project and harness metadata, not the session's labels.
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    label_keys=(),
+                )
+                conv = access.conversation or conversation_store.get_conversation(
+                    session_id, label_keys=()
+                )
+                if conv is None:
+                    raise _session_not_found()
+                return conv, conversation_store.list_items(
+                    session_id,
+                    limit=limit,
+                    after=after,
+                    before=before,
+                    order=order,
+                    type=type,
+                )
+
+        conv, page = await asyncio.to_thread(_read_page)
         data = [m.to_api_dict() for m in page.data]
-        return PaginatedList(
+        if await session_sender_context(request.app, conv):
+            harness = canonicalize_harness(
+                await asyncio.to_thread(
+                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                )
+            )
+            # Only SDK replay reads this; native transcripts replay what was typed.
+            if harness not in {None, "auto"} and not is_native_harness(harness):
+                for item in data:
+                    content = item.get("content", [])
+                    if item.get("type") != "message" or item.get("role") != "user":
+                        continue
+                    # The same rendering as live delivery: the sender beside the text.
+                    rendered = runner_message_content(content, item.get("created_by"), harness)
+                    if rendered != content:
+                        item["agent_content"] = rendered
+        payload = PaginatedList(
             data=data,
             first_id=page.first_id,
             last_id=page.last_id,
             has_more=page.has_more,
+        )
+        # Keep Pydantic's UTF-8 bytes: model_dump_json would decode the entire page
+        # to a string only for Starlette to encode it again on the event loop.
+        return Response(
+            content=_ITEM_PAGE_ADAPTER.dump_json(payload, by_alias=True),
+            media_type="application/json",
         )
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
@@ -283,7 +342,26 @@ def register_items_routes(
                 raise StaleCursorError(after)
             # Subtree totals need the whole tree, so an oversized one reports none.
             return AgentCostList()
-        costs = _agent_costs(tree.data, conv.id)
+        rows = tree.data
+        visible_ids: set[str] | None = None
+        if agent_scope_enabled(request):
+            conversations = await asyncio.to_thread(
+                conversation_store.get_conversations,
+                [row.id for row in rows],
+                label_keys=SESSION_SCOPE_LABEL_KEYS,
+            )
+            visible_ids = {
+                row.id for row in await visible_sessions(request, list(conversations.values()))
+            }
+            # Keep ancestry for visible grandchildren, but exclude hidden usage from totals.
+            rows = [
+                row if row.id in visible_ids else replace(row, session_usage={}) for row in rows
+            ]
+        costs = [
+            cost
+            for cost in _agent_costs(rows, conv.id)
+            if visible_ids is None or cost.id in visible_ids
+        ]
         start = 0
         if after is not None:
             position = next((i for i, cost in enumerate(costs) if cost.id == after), None)
@@ -316,7 +394,7 @@ def register_items_routes(
         session_name: str | None = Query(default=None),
         descendants: bool = Query(default=False),
         max_depth: int = Query(default=_DEFAULT_DESCENDANT_DEPTH, ge=1, le=_MAX_DESCENDANT_DEPTH),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List sub-agent (child) sessions under a parent session.
 
@@ -367,54 +445,73 @@ def register_items_routes(
         :raises OmnigentError: 403 if the caller lacks READ on
             ``session_id``; 404 if no session exists there.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         user_id = _get_user_id(request, auth_provider)
-        # Require READ on the parent before listing its children (no cross-user enumeration).
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        parent = access.conversation
-        if parent is None:
-            parent = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if parent is None:
-            raise _session_not_found()
+        title_filter = f"{tool}:{session_name}" if tool and session_name else None
+
+        def _read_children() -> PagedList[Conversation]:
+            return conversation_store.list_conversations(
+                limit=limit,
+                after=after,
+                before=before,
+                kind="sub_agent",
+                parent_conversation_id=session_id,
+                order=order,
+                sort_by="created_at",
+                title=title_filter,
+            )
+
+        def _read_listing() -> tuple[SessionAccess, Conversation, PagedList[Conversation]]:
+            # One worker hop and one pool checkout: READ on the parent (no
+            # cross-user enumeration), the parent row and the listing.
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                parent = access.conversation or conversation_store.get_conversation(session_id)
+                if parent is None:
+                    raise _session_not_found()
+                if not descendants:
+                    return access, parent, _read_children()
+                tree = conversation_store.list_spawn_tree(
+                    parent.root_conversation_id or parent.id,
+                    # The tree's root row plus up to the cap of sub-agents.
+                    limit=_SPAWN_TREE_READ_CAP + 1,
+                )
+                return access, parent, tree
+
+        access, parent, page = await asyncio.to_thread(_read_listing)
         may_settle = _owner_check(user_id, parent, access.level)
         if descendants:
             subtree = await _list_descendant_sessions(
-                request, parent, may_settle, limit=limit, after=after, max_depth=max_depth
+                request, parent, may_settle, page, limit=limit, after=after, max_depth=max_depth
             )
             if subtree is not None:
-                return subtree
-        title_filter: str | None = None
-        if tool and session_name:
-            title_filter = f"{tool}:{session_name}"
-        page = await asyncio.to_thread(
-            conversation_store.list_conversations,
-            limit=limit,
-            after=after,
-            before=before,
-            kind="sub_agent",
-            parent_conversation_id=session_id,
-            order=order,
-            sort_by="created_at",
-            title=title_filter,
-        )
-        await _settle_children(request, page.data, may_settle)
+                return json_model_response(subtree)
+            page = await asyncio.to_thread(_read_children)
+        visible = await visible_sessions(request, page.data)
+        await _settle_children(request, visible, may_settle)
         data = await _child_session_summaries_from_conversations(
-            page.data,
+            visible,
             session_id,
             conversation_store,
         )
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        return json_model_response(
+            PaginatedList(
+                data=data,
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            )
         )
 
     async def _list_descendant_sessions(
         request: Request,
         parent: Conversation,
         may_settle: Callable[[], Awaitable[bool]],
+        page: PagedList[Conversation],
         *,
         limit: int,
         after: str | None,
@@ -428,6 +525,7 @@ def register_items_routes(
         its descendants: a sub-agent's access is its parent chain's.
 
         :param parent: The session the caller was authorized on.
+        :param page: That bounded read of *parent*'s spawn tree.
         :param limit: Maximum rows in the page.
         :param after: Id of the last row of the previous page, or ``None``.
         :param max_depth: Levels below *parent* to include.
@@ -437,12 +535,6 @@ def register_items_routes(
         :raises StaleCursorError: If *after* is not a row of the subtree, or
             the tree outgrew one read since the page it came from.
         """
-        page = await asyncio.to_thread(
-            conversation_store.list_spawn_tree,
-            parent.root_conversation_id or parent.id,
-            # The tree's root row plus up to the cap of sub-agents.
-            limit=_SPAWN_TREE_READ_CAP + 1,
-        )
         if page.has_more:
             if after is not None:
                 # The tree outgrew one read since the first page: this cursor
@@ -482,15 +574,16 @@ def register_items_routes(
                 raise StaleCursorError(after)
             start = position + 1
         window = ordered[start : start + limit]
-        await _settle_children(request, window, may_settle)
+        visible = await visible_sessions(request, window)
+        await _settle_children(request, visible, may_settle)
         summaries = await _child_session_summaries_from_conversations(
-            window, parent.id, conversation_store, parent_ids=parent_ids
+            visible, parent.id, conversation_store, parent_ids=parent_ids
         )
         data = [s.model_copy(update={"depth": depths[s.id]}) for s in summaries]
         return PaginatedList(
             data=data,
-            first_id=data[0].id if data else None,
-            last_id=data[-1].id if data else None,
+            first_id=window[0].id if window else None,
+            last_id=window[-1].id if window else None,
             has_more=start + limit < len(ordered),
         )
 
@@ -522,6 +615,8 @@ def register_items_routes(
         :raises OmnigentError: 403 if the caller lacks READ on
             ``session_id``; 404 if no session exists there.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
@@ -552,6 +647,9 @@ def register_items_routes(
                     id=side_id,
                     created_at=rows[side_id].created_at,
                     title=rows[side_id].title,
+                    source_response_id=(rows[side_id].labels or {}).get(
+                        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY
+                    ),
                 )
                 for side_id in ids
                 if side_id in rows

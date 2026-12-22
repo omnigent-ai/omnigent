@@ -53,6 +53,7 @@ from tests.e2e_ui.conftest import (
     _server_state,
 )
 from tests.e2e_ui.sessions._sidebar_helpers import (
+    mark_other_sessions_read,
     patch_session,
     session_archived,
     sidebar_row,
@@ -204,11 +205,28 @@ def test_quick_pick_on_an_open_session(
     expect(switcher).to_have_count(0)
     expect(composer).to_be_focused()
 
-    # The open session's actions run from ⌘K: Rename opens its dialog, focused on the name.
+    # The open session's actions run from ⌘K: Rename opens its dialog, focused on the name,
+    # and Enter saves what was typed.
     run_palette_command(page, "rename session", "Rename session")
     rename = page.get_by_role("dialog", name="Rename session")
     expect(rename).to_be_visible(timeout=10_000)
-    expect(rename.get_by_role("textbox", name="Session name")).to_be_focused()
+    name_field = rename.get_by_role("textbox", name="Session name")
+    expect(name_field).to_be_focused()
+    page.keyboard.type("Parser work")
+    page.keyboard.press("Enter")
+    expect(rename).to_have_count(0)
+    # Once it has a name, Rename opens with it selected, after the palette has closed, so
+    # typing replaces it and → moves to its end to append; Escape closes it unchanged.
+    selected = "(field) => [field.selectionStart, field.selectionEnd, field.value]"
+    run_palette_command(page, "rename session", "Rename session")
+    expect(name_field).to_be_focused(timeout=10_000)
+    expect(name_field).to_have_value("Parser work", timeout=10_000)
+    poll_until(lambda: name_field.evaluate(selected) == [0, 11, "Parser work"], timeout_s=5.0)
+    page.keyboard.press("ArrowRight")
+    page.keyboard.type(" 2")
+    expect(name_field).to_have_value("Parser work 2")
+    page.keyboard.press("Escape")
+    expect(rename).to_have_count(0)
 
 
 def test_quick_pick_sets_the_open_sessions_reasoning_effort(
@@ -334,7 +352,7 @@ def _viewer_unread(base_url: str, session_id: str) -> bool:
 
 
 def test_quick_pick_marks_all_read_and_filters_the_inbox(
-    request: pytest.FixtureRequest, seeded_session: tuple[str, str]
+    request: pytest.FixtureRequest, pytestconfig: pytest.Config, seeded_session: tuple[str, str]
 ) -> None:
     """Mark all as read clears an unread dot and tells the server; the Inbox filter picks a tab."""
     base_url, session_id = seeded_session
@@ -361,6 +379,8 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
         page.get_by_test_id("mark-unread-conversation").click()
     expect(unread_dot(row)).to_be_visible()
 
+    # The shared server may hold other tests' sessions; only this one should count as unread.
+    mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
     # From the Inbox no session is open, and the sidebar row keeps its dot.
     page.goto(f"{base_url}/inbox")
     row = sidebar_row(page, session_id)
@@ -387,14 +407,16 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
     run_palette_command(page, "inbox filter", "Inbox filter")
     heading = page.locator('[data-slot="quick-pick-heading"]')
     expect(heading).to_have_text("Inbox filter")
-    page.get_by_role("dialog").get_by_role("combobox").fill("unread")
-    expect(page.get_by_role("dialog").get_by_role("option").first).to_contain_text("Unread")
+    page.get_by_role("dialog").get_by_role("combobox").fill("awaiting")
+    expect(page.get_by_role("dialog").get_by_role("option").first).to_contain_text(
+        "Awaiting response"
+    )
     page.keyboard.press("Enter")
     # Choosing a value returns to the command list; close it to see the page.
     expect(heading).to_have_count(0)
     page.keyboard.press("Escape")
     expect(page.get_by_role("combobox", name="Command palette")).to_have_count(0)
-    expect(page.get_by_role("tab", name="Unread")).to_have_attribute(
+    expect(page.get_by_role("tab", name="Awaiting response")).to_have_attribute(
         "aria-selected", "true", timeout=10_000
     )
 
@@ -536,7 +558,7 @@ def test_quick_pick_deletes_the_project_a_new_session_starts_in(
 def test_quick_pick_switches_the_session_lists_display(
     request: pytest.FixtureRequest, seeded_session_pair: tuple[str, str, str]
 ) -> None:
-    """⌘K's Session List: Display lists archived sessions, as the filter menu's choice does."""
+    """⌘K's Session List: Archived lists archived sessions, as the filter menu's choice does."""
     base_url, open_id, archived_id = seeded_session_pair
     patch_session(base_url, archived_id, title="Heron archive", archived=True)
     page: Page = request.getfixturevalue("page")
@@ -548,8 +570,8 @@ def test_quick_pick_switches_the_session_lists_display(
     )
     expect(archived_row).to_have_count(0)
 
-    run_palette_command(page, "session list display", "Session List: Display")
-    page.get_by_role("dialog").get_by_role("option", name="Archived sessions").click()
+    run_palette_command(page, "session list archived", "Session List: Archived")
+    page.get_by_role("dialog").get_by_role("option", name="On", exact=True).click()
     expect(archived_row.first).to_be_visible(timeout=10_000)
 
 
