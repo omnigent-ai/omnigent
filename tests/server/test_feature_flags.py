@@ -30,6 +30,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         {
             Feature.AUTOMATIONS,
             Feature.AUTOMATIONS_V2,
+            Feature.CANCEL_ABANDONED_READS,
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.COMPARISON_PATCH_DIFFS,
@@ -107,6 +108,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
     assert flags.enabled_names() == (
         "automations",
         "automations_v2",
+        "cancel_abandoned_reads",
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
@@ -144,6 +146,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
     [
         "automations",
         "automations_v2",
+        "cancel_abandoned_reads",
         "claude_osc_status",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
@@ -169,6 +172,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
     assert set(flags.enabled_names()) == {
         "automations",
         "automations_v2",
+        "cancel_abandoned_reads",
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
@@ -199,6 +203,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     assert flags.enabled_names() == (
         "automations",
         "automations_v2",
+        "cancel_abandoned_reads",
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
@@ -270,6 +275,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
     assert flags.enabled_names() == (
         "automations",
         "automations_v2",
+        "cancel_abandoned_reads",
         "canvas",
         "claude_osc_status",
         "codex_plan_at_launch",

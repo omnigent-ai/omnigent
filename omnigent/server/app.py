@@ -170,6 +170,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.request_cancellation import ClientDisconnectCancellationMiddleware
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -4597,6 +4598,13 @@ def create_app(
     managed_host_keepalive.configure(conversation_store, host_store, sandbox_config)
     pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
 
+    # A read whose client has gone stops before its queued thread hops run.
+    # Inside the metrics middleware, which books and answers it as a 499 like
+    # any other request that ends without a response.
+    app.add_middleware(
+        ClientDisconnectCancellationMiddleware,
+        enabled=lambda: app.state.feature_flags.enabled(Feature.CANCEL_ABANDONED_READS),
+    )
     # Pure ASGI, so a streamed response's chunks go straight to the client
     # (see ``_HttpMetricsMiddleware``). ``add_middleware`` at this same position
     # keeps the middleware-stack ordering the former decorator had.
