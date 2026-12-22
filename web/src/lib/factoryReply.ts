@@ -44,8 +44,8 @@ const isPastReplyEnd = (block: AnyBlock) =>
 const NO_FENCES: ReplyFactoryFences = { fences: [], trailing: null };
 // Each block's parse, so a reply with many texts parses each once.
 const parsedBlocks = new WeakMap<TextDone, ReplyFactoryFences>();
-// Parsed texts by content, so a re-created block reuses its parse. Only text with a Factory
-// block is kept, so a few entries cover every open chat's newest reply.
+// Parsed texts by content, so a re-created block reuses its parse. Only text that mentions a
+// Factory block's info string is kept, so a few entries cover every open chat's newest reply.
 const parsedTexts = new Map<string, ReplyFactoryFences>();
 const PARSED_TEXTS_MAX = 16;
 
