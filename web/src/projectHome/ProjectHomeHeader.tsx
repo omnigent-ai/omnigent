@@ -773,10 +773,17 @@ function ProjectHomeActionsMenu({
             }${teamNeeds ? `, Team: ${teamNeeds}` : ""}`}
             data-testid="project-home-actions"
             {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
-            className={cn(buttonClass, menuMarked && "relative")}
+            className={buttonClass}
           >
-            <MoreHorizontalIcon className={iconClass} />
-            {menuMarked && <AttentionDot corner />}
+            <span
+              className={cn(
+                "contents",
+                isMobile && "relative flex size-9 items-center justify-center",
+              )}
+            >
+              <MoreHorizontalIcon className={iconClass} />
+              {menuMarked && <AttentionDot corner />}
+            </span>
           </MobileHeaderButton>
         </DropdownMenuTrigger>
         <DropdownMenuContent
