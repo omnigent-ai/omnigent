@@ -907,7 +907,9 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
         await client.post("/v1/inbox/items/mark-read", json={"agent_id": "not-an-id"})
     ).status_code == 422
     assert (await client.post("/v1/inbox/items/mark-read", json={"after": "x"})).status_code == 400
-    assert (await client.get("/v1/info")).json()["inbox_mark_all_read"] is True
+    info = (await client.get("/v1/info")).json()
+    assert info["inbox_mark_all_read"] is True
+    assert info["inbox_dismiss_all"] is True
 
 
 async def test_mark_read_dismisses_open_items_only_when_asked(
@@ -975,14 +977,6 @@ async def test_mark_read_dismisses_open_items_only_when_asked(
     assert plain["marked_ids"] == [again]
     [persisted] = (await client.get("/v1/inbox/items", params={"status": "read"})).json()["data"]
     assert persisted["id"] == again
-
-
-async def test_inbox_info_advertises_batch_dismiss(
-    client: httpx.AsyncClient,
-) -> None:
-    info = (await client.get("/v1/info")).json()
-    assert info["inbox_mark_all_read"] is True
-    assert info["inbox_dismiss_all"] is True
 
 
 async def test_telemetry_failure_does_not_change_successful_writes(

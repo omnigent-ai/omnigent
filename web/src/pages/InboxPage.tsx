@@ -353,11 +353,11 @@ export function InboxPage() {
     (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
   );
   const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
-  const batchSuggestions = proactiveInbox.canDismissAll || proactiveInbox.canMarkAllRead;
-  // Older servers count only what the loaded pages hold; the server's unread
-  // total covers the pages past them.
+  // The server's unread total covers the pages past the loaded ones for every
+  // capability level, so the button stays up when the loaded suggestions are
+  // all read but older ones are still unread.
   const unloadedUnreadSuggestions =
-    !batchSuggestions && showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
+    showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
       ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
       : 0;
   const markAllReadCount =

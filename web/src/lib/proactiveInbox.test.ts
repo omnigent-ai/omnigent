@@ -3,6 +3,8 @@ import { authenticatedFetch } from "./identity";
 import {
   applySuggestionUpdate,
   listSuggestions,
+  markAllSuggestionsRead,
+  reconcileMarkAllRead,
   reconcileSuggestion,
   statusAfterUpdate,
   suggestionLinkTarget,
@@ -118,6 +120,34 @@ describe("API calls", () => {
     expect(url).toBe("/v1/inbox/items/sug_1");
     expect(init).toMatchObject({ method: "PATCH", body: JSON.stringify(body) });
   });
+
+  it.each([
+    [null, null, false, {}],
+    ["agent_x", "5:abc", false, { agent_id: "agent_x", after: "5:abc" }],
+    [null, null, true, { dismiss: true }],
+    ["agent_x", "5:abc", true, { agent_id: "agent_x", after: "5:abc", dismiss: true }],
+  ])(
+    "marks one batch (agent %s, after %s, dismiss %s) as %j",
+    async (agentId, after, dismiss, body) => {
+      mockFetch.mockResolvedValue(
+        response({ marked_ids: ["a", "b"], next_cursor: "1:b", unread_count: 0 }),
+      );
+
+      const result = await markAllSuggestionsRead(agentId, after, dismiss);
+
+      expect(mockFetch.mock.calls[0][0]).toBe("/v1/inbox/items/mark-read");
+      expect(mockFetch.mock.calls[0][1]).toMatchObject({
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      expect(result).toEqual({
+        markedIds: ["a", "b"],
+        nextCursor: "1:b",
+        unreadCount: 0,
+        unreadCountCapped: false,
+      });
+    },
+  );
 });
 
 describe("applySuggestionUpdate", () => {
@@ -190,6 +220,39 @@ it("maps resolutions to statuses like the server", () => {
 it("shows a capped count with a plus", () => {
   expect(unreadCountText(100, true)).toBe("100+");
   expect(unreadCountText(7, false)).toBe("7");
+});
+
+describe("reconcileMarkAllRead", () => {
+  const pages = [
+    page([
+      item({ id: "a" }),
+      item({ id: "b", agentId: "other" }),
+      item({ id: "c", status: "read" }),
+    ]),
+  ];
+
+  it("reads the items the batch marked and takes the server's total", () => {
+    const next = reconcileMarkAllRead(pages, {
+      markedIds: ["a"],
+      nextCursor: null,
+      unreadCount: 1,
+      unreadCountCapped: false,
+    })[0];
+    // Only an unread item moves; a read item and others' items stay.
+    expect(next.data.map((entry) => entry.status)).toEqual(["read", "unread", "read"]);
+    expect(next.unreadCount).toBe(1);
+  });
+
+  it("drops the items the batch dismissed and takes the server's total", () => {
+    const next = reconcileMarkAllRead(
+      pages,
+      { markedIds: ["a", "c"], nextCursor: null, unreadCount: 1, unreadCountCapped: false },
+      true,
+    )[0];
+    // Dismissed items leave the open list; the untouched item stays.
+    expect(next.data.map((entry) => entry.id)).toEqual(["b"]);
+    expect(next.unreadCount).toBe(1);
+  });
 });
 
 describe("suggestionLinkTarget", () => {

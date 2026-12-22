@@ -1816,16 +1816,24 @@ describe("InboxPage mark all as read", () => {
     };
   }
 
-  /** The hook stub for a server whose batch capabilities the test sets. */
-  function batchStub(overrides: Record<string, unknown> = {}) {
-    return proactiveInboxStub({
-      items: [suggestionItem({})],
-      unreadCount: 1,
-      canMarkAllRead: false,
-      canDismissAll: false,
-      markAllRead: vi.fn().mockResolvedValue("done"),
-      ...overrides,
-    });
+  /** Render on a fake suggestion server with the given server capabilities.
+   *  Call `useRealProactiveInbox()` first: the journeys run the real hook. */
+  function renderWithSuggestions(
+    records: Suggestion[],
+    capabilities: Record<string, unknown>,
+    options: { pageSize?: number; markReadLimit?: number } = {},
+  ) {
+    const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, options);
+    renderPage(undefined, false, {}, { inbox_items_available: true, ...capabilities });
+    return fake;
+  }
+
+  function toastRecorder() {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    return toasts;
   }
 
   it("clears every unread kind in one click and leaves approvals and sessions alone", async () => {
@@ -1858,12 +1866,13 @@ describe("InboxPage mark all as read", () => {
         ],
       }),
     );
-    const markAllRead = vi.fn().mockResolvedValue("done");
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({ canDismissAll: true, markAllRead }),
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [suggestionItem({ id: "sug_open" }), suggestionItem({ id: "sug_expanded", status: "read" })],
+      { inbox_dismiss_all: true },
     );
-    renderPage();
     await screen.findByTestId("inbox-comment");
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
     expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
@@ -1871,90 +1880,229 @@ describe("InboxPage mark all as read", () => {
     expect(getSeenCommentIds().has("cm_1")).toBe(true);
     expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(true);
     expect(markRead).toHaveBeenCalledWith("run");
-    // The batch closes every open suggestion, unread and read alike.
-    expect(markAllRead).toHaveBeenCalledWith(null, true);
+    // The batch dismisses every open suggestion, unread and read alike.
+    await waitFor(() =>
+      expect(fake.requests.some((request) => request.url.endsWith("/mark-read"))).toBe(true),
+    );
+    const batch = fake.requests.find((request) => request.url.endsWith("/mark-read"));
+    expect(batch?.body).toEqual({ dismiss: true });
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(fake.state.get("sug_open")).toMatchObject({ status: "dismissed" });
+    expect(fake.state.get("sug_expanded")).toMatchObject({ status: "dismissed" });
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
   });
 
-  it("on the advisor tab scopes the batch to that agent's items", () => {
-    const markAllRead = vi.fn().mockResolvedValue("done");
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({ canDismissAll: true, markAllRead }),
+  it("on the advisor tab scopes the batch to that agent's items", async () => {
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_advisor" }),
+        suggestionItem({ id: "sug_other", agentId: "agent_other", title: "Other agent" }),
+      ],
+      { inbox_dismiss_all: true },
     );
-    renderPage();
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
     selectTab("Omni Advisor");
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    expect(markAllRead).toHaveBeenCalledWith("agent_advisor", true);
+    await waitFor(() =>
+      expect(fake.requests.some((request) => request.url.endsWith("/mark-read"))).toBe(true),
+    );
+    const batch = fake.requests.find((request) => request.url.endsWith("/mark-read"));
+    expect(batch?.body).toEqual({ agent_id: "agent_advisor", dismiss: true });
+    expect(fake.state.get("sug_advisor")).toMatchObject({ status: "dismissed" });
+    expect(fake.state.get("sug_other")).toMatchObject({ status: "unread" });
+    // Back on All, the other agent's item is still listed.
+    selectTab("All");
+    expect(await screen.findByTestId("inbox-suggestion")).toHaveTextContent("Other agent");
   });
 
-  it("falls back to marking the batch read when the server cannot dismiss", () => {
-    const markAllRead = vi.fn().mockResolvedValue("done");
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({ canMarkAllRead: true, markAllRead }),
+  it("falls back to marking the batch read when the server cannot dismiss", async () => {
+    // WHY: the loaded suggestions are read but open, and older unloaded ones
+    // are unread — the header must still offer the batch-read fallback.
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_read_a", status: "read", createdAt: 104 }),
+        suggestionItem({ id: "sug_read_b", status: "read", createdAt: 103 }),
+        suggestionItem({ id: "sug_unread_a", createdAt: 102 }),
+        suggestionItem({ id: "sug_unread_b", createdAt: 101 }),
+      ],
+      { inbox_mark_all_read: true },
+      { pageSize: 2 },
     );
-    renderPage();
-
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    // Never a dismissal on a server that cannot do it open-only.
-    expect(markAllRead).toHaveBeenCalledWith(null, false);
-  });
-
-  it("marks the listed suggestions read one at a time on an older server", async () => {
-    const update = vi.fn().mockResolvedValue(true);
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({
-        update,
-        items: [suggestionItem({}), suggestionItem({ id: "sug_read", status: "read" })],
-      }),
-    );
-    renderPage();
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
     await waitFor(() =>
-      expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything()),
+      expect(fake.requests.some((request) => request.url.endsWith("/mark-read"))).toBe(true),
     );
-    expect(update).toHaveBeenCalledTimes(1);
+    const batch = fake.requests.find((request) => request.url.endsWith("/mark-read"));
+    // Never a dismissal on a server that cannot do it open-only.
+    expect(batch?.body).toEqual({});
+    expect(fake.state.get("sug_unread_a")).toMatchObject({ status: "read" });
+    expect(fake.state.get("sug_unread_b")).toMatchObject({ status: "read" });
+    // The loaded read-open cards stay listed; the unloaded ones were never rendered.
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
   });
 
-  it.each([
-    [
-      "partial",
-      "Stopped partway through your suggestions. Click Mark all as read again to continue.",
-    ],
-    ["failed", "Couldn’t dismiss every suggestion. Try again."],
-  ])("reports a %s dismiss batch in one toast", async (outcome, message) => {
-    const toasts: unknown[] = [];
-    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
-    window.addEventListener("omnigent:toast", onToast);
-    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({
-        items: [suggestionItem({}), suggestionItem({ id: "sug_2" })],
-        unreadCount: 2,
-        canDismissAll: true,
-        markAllRead: vi.fn().mockResolvedValue(outcome),
-      }),
-    );
-    renderPage();
+  it("marks the listed suggestions read one at a time on an older server", async () => {
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions([suggestionItem({ id: "sug_open" })], {});
+    await screen.findByTestId("inbox-suggestion");
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() => expect(toasts).toEqual([message]));
+    await waitFor(() =>
+      expect(fake.patches).toEqual([{ id: "sug_open", body: { status: "read" } }]),
+    );
+    // The item stays listed, read but open.
+    expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+    expect(fake.state.get("sug_open")).toMatchObject({ status: "read" });
   });
 
-  it("keeps the batch clear when the server cannot dismiss, only listing unread items", () => {
-    // WHY: the button's availability is what the viewer sees; on a server
-    // without batch dismissal a read-but-open suggestion alone is not enough.
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({ items: [suggestionItem({ status: "read" })], unreadCount: 0 }),
+  it("reports a partial dismiss batch in one toast", async () => {
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      Array.from({ length: 22 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      { inbox_dismiss_all: true },
+      { markReadLimit: 1 },
     );
-    renderPage();
+    await screen.findAllByTestId("inbox-suggestion");
 
-    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(
+      () =>
+        expect(toasts).toEqual([
+          "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+        ]),
+      { timeout: 4000 },
+    );
+    expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
+    expect(fake.state.get("sug_22")).toMatchObject({ status: "unread" });
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+  });
+
+  it("reports a failed dismiss batch in one toast", async () => {
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [suggestionItem({ id: "sug_a" }), suggestionItem({ id: "sug_b" })],
+      { inbox_dismiss_all: true },
+    );
+    fake.failures.markRead = 1;
+    await screen.findAllByTestId("inbox-suggestion");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(toasts).toEqual(["Couldn’t dismiss every suggestion. Try again."]), {
+      timeout: 4000,
+    });
+    // The failed batch closes nothing; the cards come back for another try.
+    expect(fake.patches).toEqual([]);
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+  });
+
+  it("reaches unread suggestions past the loaded pages on an older server", async () => {
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_new", createdAt: 3 }),
+        suggestionItem({ id: "sug_older", createdAt: 2 }),
+        suggestionItem({ id: "sug_oldest", createdAt: 1 }),
+      ],
+      {},
+      { pageSize: 1 },
+    );
+    await screen.findByTestId("inbox-suggestion");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(fake.patches).toHaveLength(3));
+    expect(fake.patches.every((patch) => patch.body.status === "read")).toBe(true);
+    // Items are only ever marked read; the loaded card stays listed and the
+    // unloaded ones were never rendered.
+    expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1);
+  });
+
+  it("reports failed suggestions in one toast on an older server", async () => {
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      ["sug_a", "sug_b"].map((id) => suggestionItem({ id })),
+      {},
+    );
+    fake.failures.patch = 2;
+    await screen.findAllByTestId("inbox-suggestion");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual(["Couldn’t mark 2 suggestions as read. Try again."]),
+    );
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+    expect([...fake.state.values()].every((record) => record.status === "unread")).toBe(true);
+  });
+
+  it("still marks the loaded suggestions when listing the rest fails", async () => {
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_loaded", createdAt: 2 }),
+        suggestionItem({ id: "sug_rest", createdAt: 1 }),
+      ],
+      {},
+      { pageSize: 1 },
+    );
+    await screen.findByTestId("inbox-suggestion");
+
+    // Hold the walk's own list request and fail it while it is held.
+    fake.holdNextList();
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(fake.heldListCount).toBe(1));
+    fake.failures.list = 1;
+    fake.releaseHeldLists();
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Couldn’t load every unread suggestion, so some are still unread. Try again.",
+      ]),
+    );
+    expect(fake.patches).toEqual([{ id: "sug_loaded", body: { status: "read" } }]);
+    expect(fake.state.get("sug_rest")).toMatchObject({ status: "unread" });
+  });
+
+  it("says when listing stops at the page cap on an older server", async () => {
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      Array.from({ length: 25 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      {},
+      { pageSize: 1 },
+    );
+    await screen.findByTestId("inbox-suggestion");
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      ]),
+    );
+    expect(fake.patches).toHaveLength(20);
+    for (let index = 21; index <= 25; index += 1) {
+      expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
+    }
   });
 
   it("is offered only while the tab lists something unread", async () => {
@@ -1982,19 +2130,19 @@ describe("InboxPage mark all as read", () => {
   });
 
   it("stays off Awaiting response while an earlier click is still marking", async () => {
-    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
-      batchStub({
-        canDismissAll: true,
-        markAllRead: vi.fn().mockReturnValue(new Promise(() => {})),
-      }),
-    );
-    renderPage();
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions([suggestionItem({})], { inbox_dismiss_all: true });
+    await screen.findByTestId("inbox-suggestion");
 
+    // Hold the batch, so the click is still marking across the tab switches.
+    fake.holdMarkReads();
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
     selectTab("Awaiting response");
+    // Awaiting response lists only approvals, so it never offers the action.
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
     selectTab("All");
-
     expect(screen.getByRole("button", { name: "Mark all as read" })).toBeDisabled();
+    fake.releaseHeldMarkReads();
   });
 
   it("keeps an explicit response made before Mark all as read", async () => {
@@ -2043,7 +2191,6 @@ describe("InboxPage mark all as read", () => {
       resolutionAction: 1,
     });
     expect(fake.state.get("sug_b")).toMatchObject({ status: "dismissed", resolution: "not_now" });
-    // The explicit response's PATCHes: the expand's read mark and the action.
     expect(fake.patches).toEqual([
       { id: "sug_a", body: { status: "read" } },
       { id: "sug_a", body: { resolution: "action_taken", resolution_action: 1 } },

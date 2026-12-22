@@ -452,47 +452,76 @@ it("stops after the batch cap and reports it as partial", async () => {
 it("resumes a capped agent run where it stopped, then starts over before it reports done", async () => {
   // WHY: an agent's capped run leaves its cursor, so the next click continues
   // instead of closing the same batches again; a resumed pass reaching the
-  // oldest makes one more pass from the newest before reporting done.
+  // oldest makes one more pass from the newest before reporting done. Other
+  // agents' items interleave in the keyset order and are never closed.
   dismissAllAvailable = true;
   useRealAdapter();
   const agentId = "b".repeat(32);
-  const fake = fakeSuggestionServer(
-    Array.from({ length: 41 }, (_, index) => ({
-      ...item,
-      id: `sug_${index + 1}`,
-      agentId,
-      createdAt: 100 - index,
-    })),
-    identityModule.authenticatedFetch,
-    { markReadLimit: 2 },
-  );
-  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(41));
-
-  let outcome: Promise<string> = Promise.resolve("");
-  act(() => {
-    outcome = result.current.markAllRead(agentId, true);
-  });
-  await expect(outcome).resolves.toBe("partial");
-  expect(fake.state.get("sug_41")).toMatchObject({ status: "unread" });
-
-  act(() => {
-    outcome = result.current.markAllRead(agentId, true);
-  });
-  await expect(outcome).resolves.toBe("done");
-
-  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
-  // 20 batches on the first click, the 41st item's batch plus the empty
-  // restart pass on the second.
-  expect(batches).toHaveLength(22);
-  expect(batches[20]?.body).toEqual({
-    agent_id: agentId,
-    dismiss: true,
-    after: "sug_40",
-  });
+  // The other agent's items interleave one per four of this agent's, so each
+  // batch walks past a non-matching row and the owed restart pass still fits
+  // in one click's budget.
+  const records: Suggestion[] = [];
+  let tick = 1_000;
+  const push = (id: string, owner: string) => {
+    tick -= 1;
+    records.push({ ...item, id, agentId: owner, createdAt: tick });
+  };
   for (let index = 1; index <= 41; index += 1) {
-    expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "dismissed" });
+    push(`agent_${index}`, agentId);
+    if (index % 4 === 0 && index < 41) {
+      push(`other_${index / 4}`, "c".repeat(32));
+    }
   }
+  const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {
+    pageSize: 100,
+    markReadLimit: 2,
+  });
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toHaveLength(51));
+
+  const run = () => {
+    let outcome: Promise<string> = Promise.resolve("");
+    act(() => {
+      outcome = result.current.markAllRead(agentId, true);
+    });
+    return outcome;
+  };
+
+  // Each two-row batch matches one of the agent's items and walks past an
+  // interleaved other-agent item; the 20-batch budget stops partway.
+  await expect(run()).resolves.toBe("partial");
+  const dismissedForAgent = () =>
+    [...fake.state.values()].filter(
+      (record) => record.agentId === agentId && record.status === "dismissed",
+    );
+  expect(dismissedForAgent().length).toBeGreaterThan(0);
+  expect(
+    [...fake.state.values()].filter(
+      (record) => record.agentId !== agentId && record.status !== "unread",
+    ),
+  ).toHaveLength(0);
+
+  // The next clicks resume after the saved cursor — closing the agent's
+  // remaining items and walking past the other agents' open ones — until a
+  // newest-first pass completes.
+  let outcome = "";
+  for (let click = 0; click < 4; click += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- Each click's batches must settle before the next resume.
+    outcome = await run();
+    if (outcome === "done") break;
+  }
+  expect(outcome).toBe("done");
+  for (let index = 1; index <= 41; index += 1) {
+    expect(fake.state.get(`agent_${index}`)).toMatchObject({
+      status: "dismissed",
+      resolution: "not_now",
+    });
+  }
+  for (let index = 1; index <= 10; index += 1) {
+    expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
+  }
+  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
+  expect(batches[0]?.body).toEqual({ agent_id: agentId, dismiss: true });
 });
 
 it.each([undefined, false])(
@@ -505,6 +534,120 @@ it.each([undefined, false])(
     expect(result.current.canDismissAll).toBe(false);
   },
 );
+
+it("keeps a dismissal queued behind a held batch from subtracting again on a list that never loaded it", async () => {
+  // Agent "b" posted the item; another agent's unread item stays unread. The
+  // Done list holds neither, but carries the same unread total: a queued
+  // dismissal must not subtract twice on lists that never loaded the item.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const theirs: Suggestion = { ...item, id: "theirs", agentId: "another", createdAt: 0 };
+  const fake = fakeSuggestionServer([item, theirs], identityModule.authenticatedFetch);
+  const { result } = renderHook(
+    () => ({ all: useProactiveInbox(true), done: useProactiveInbox(true, ["done"]) }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.all.items).toEqual([item, theirs]));
+  await waitFor(() => expect(result.current.done.unreadCount).toBe(2));
+
+  fake.holdMarkReads();
+  let bulk: Promise<string> = Promise.resolve("");
+  act(() => {
+    bulk = result.current.all.markAllRead("b".repeat(32), true);
+  });
+  act(() => {
+    void result.current.all.update("sug", { resolution: "not_now" });
+  });
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+
+  fake.releaseHeldMarkReads();
+  await expect(bulk).resolves.toBe("done");
+  // The batch closed the agent's item; the queued dismissal replaced its
+  // reason without moving any total twice.
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  expect(fake.state.get("theirs")).toMatchObject({ status: "unread" });
+  await waitFor(() => expect(result.current.all.items).toEqual([theirs]));
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+});
+
+it("leaves a failed mark-all to the caller and reloads the list", async () => {
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const fake = fakeSuggestionServer([item], identityModule.authenticatedFetch);
+  fake.failures.markRead = 1;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toEqual([item]));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
+  });
+  await expect(outcome).resolves.toBe("failed");
+  expect(showToast).not.toHaveBeenCalled();
+  // The recovery fetch restores the list for another try.
+  await waitFor(() => expect(result.current.items).toEqual([item]));
+  expect(result.current.unreadCount).toBe(1);
+});
+
+it("reports failed only after a successful batch also fails", async () => {
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const second: Suggestion = { ...item, id: "second", createdAt: 0 };
+  const fake = fakeSuggestionServer([item, second], identityModule.authenticatedFetch, {
+    markReadLimit: 1,
+  });
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toEqual([item, second]));
+  fake.failures.markReadAfter = 1;
+  fake.failures.markRead = 1;
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
+  });
+  await expect(outcome).resolves.toBe("failed");
+  // The first batch's dismissal stands; the second item is still open.
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed" });
+  expect(fake.state.get("second")).toMatchObject({ status: "unread" });
+  await waitFor(() => expect(result.current.items).toEqual([second]));
+});
+
+it("starts a run for every agent from the newest each time, even after a capped one", async () => {
+  // WHY: an agent's capped run leaves its cursor; an all-agent run must not
+  // reuse it — it closes every open item it reads, from the newest.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const fake = fakeSuggestionServer(
+    Array.from({ length: 25 }, (_, index) => ({
+      ...item,
+      id: `sug_${index + 1}`,
+      createdAt: 100 - index,
+    })),
+    identityModule.authenticatedFetch,
+    { markReadLimit: 1 },
+  );
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toHaveLength(25));
+
+  await expect(result.current.markAllRead("b".repeat(32), true)).resolves.toBe("partial");
+  // The agent run closed nothing: no seeded row belongs to agent b.
+  expect([...fake.state.values()].filter((record) => record.status === "dismissed")).toHaveLength(
+    0,
+  );
+
+  // The all-agent run starts from the newest — its first request carries no
+  // cursor, whatever a previous agent run left saved — and stops at the cap.
+  await expect(result.current.markAllRead(null, true)).resolves.toBe("partial");
+  const allBatches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
+  expect(allBatches[20]?.body).toEqual({ dismiss: true });
+  expect(allBatches[20]?.body).not.toHaveProperty("after");
+  for (let index = 1; index <= 20; index += 1) {
+    expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "dismissed" });
+  }
+  expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
+});
 
 it("keeps the item when the update and the recovery fetch both fail", async () => {
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });

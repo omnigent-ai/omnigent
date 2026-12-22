@@ -30,7 +30,7 @@ export function fakeSuggestionServer(
   );
   const patches: { id: string; body: Record<string, unknown> }[] = [];
   const requests: FakeSuggestionRequest[] = [];
-  const failures = { list: 0, patch: 0, markRead: 0 };
+  const failures = { list: 0, patch: 0, markRead: 0, markReadAfter: 0 };
   let holdingList = false;
   let listHoldsLeft = 0;
   let holdingPatch = false;
@@ -43,6 +43,23 @@ export function fakeSuggestionServer(
   const markReadLimit = options.markReadLimit ?? 100;
   const unreadTotal = () =>
     [...state.values()].filter((record) => record.status === "unread").length;
+
+  // Every record in keyset position, newest first, whatever its status: a
+  // cursor names an immutable (createdAt, id) position, so a batch that
+  // closes the cursor item does not reset the pagination.
+  const ordered = () =>
+    [...state.values()].sort(
+      (a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+    );
+  const cursorKey = (record: FakeSuggestionRecord) => `${record.createdAt}:${record.id}`;
+  const cursorStart = (cursor: string | null, all: FakeSuggestionRecord[]): number => {
+    if (cursor === null) return 0;
+    const separator = cursor.indexOf(":");
+    const createdAt = Number(cursor.slice(0, separator));
+    const id = cursor.slice(separator + 1);
+    const index = all.findIndex((record) => record.createdAt === createdAt && record.id === id);
+    return index + 1;
+  };
 
   const wireItem = (record: FakeSuggestionRecord) => ({
     id: record.id,
@@ -66,12 +83,11 @@ export function fakeSuggestionServer(
     const wanted = url.searchParams.getAll("status");
     const statuses = wanted.length > 0 ? wanted : ["unread", "read"];
     const after = url.searchParams.get("after");
-    const open = [...state.values()]
-      .filter((record) => statuses.includes(record.status))
-      .sort((a, b) => b.createdAt - a.createdAt);
-    const start = after === null ? 0 : open.findIndex((record) => record.id === after) + 1;
-    const data = open.slice(start, start + pageSize);
-    const nextCursor = start + pageSize < open.length ? data[data.length - 1].id : null;
+    const all = ordered();
+    const start = cursorStart(after, all);
+    const remaining = all.slice(start).filter((record) => statuses.includes(record.status));
+    const data = remaining.slice(0, pageSize);
+    const nextCursor = remaining.length > pageSize ? cursorKey(data[data.length - 1]) : null;
     return respond({
       data: data.map(wireItem),
       next_cursor: nextCursor,
@@ -109,12 +125,13 @@ export function fakeSuggestionServer(
   const markReadBatch = (body: Record<string, unknown>): FakeSuggestionResponse => {
     const dismiss = body.dismiss === true;
     const statuses = dismiss ? ["unread", "read"] : ["unread"];
-    const open = [...state.values()]
-      .filter((record) => statuses.includes(record.status))
-      .sort((a, b) => b.createdAt - a.createdAt);
+    const all = ordered();
     const after = typeof body.after === "string" ? body.after : null;
-    const start = after === null ? 0 : open.findIndex((record) => record.id === after) + 1;
-    const rows = open.slice(start, start + markReadLimit + 1);
+    const start = cursorStart(after, all);
+    const rows = all
+      .slice(start)
+      .filter((record) => statuses.includes(record.status))
+      .slice(0, markReadLimit + 1);
     const read = rows.slice(0, markReadLimit);
     const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
     const ids = read
@@ -132,7 +149,7 @@ export function fakeSuggestionServer(
         record.status = "read";
       }
     }
-    const nextCursor = rows.length > markReadLimit ? read[read.length - 1].id : null;
+    const nextCursor = rows.length > markReadLimit ? cursorKey(read[read.length - 1]) : null;
     return respond({
       marked_ids: ids,
       next_cursor: nextCursor,
@@ -163,7 +180,10 @@ export function fakeSuggestionServer(
     }
     if (url.pathname.endsWith("/inbox/items/mark-read")) {
       requests.push({ method, url: url.pathname, body });
-      if (failures.markRead > 0) {
+      if (failures.markReadAfter > 0) {
+        // Let this batch succeed; the counter arms the failure for the next.
+        failures.markReadAfter -= 1;
+      } else if (failures.markRead > 0) {
         failures.markRead -= 1;
         throw new Error("mark-read failed");
       }

@@ -353,12 +353,16 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     store: SqlAlchemyInboxItemStore,
 ) -> None:
     first = store.create(_new(dedupe_key="v1:first"))
+    already_read = store.create(_new(dedupe_key="v1:already-read"))
+    store.update(already_read.id, "alice", status="read", now=100)
     dismissed = store.create(_new(dedupe_key="v1:dismissed"))
     store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=100)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
     assert store.mark_read_batch("alice", limit=10) == ([first.id], None)
-    # A resolved item stays closed, and another owner's item is untouched.
+    # Only the unread item moves; a read, resolved, or other-owner item stays.
+    assert _status(store, first.id) == "read"
+    assert _status(store, already_read.id) == "read"
     assert _status(store, dismissed.id) == "dismissed"
     assert _status(store, bobs.id, "bob") == "unread"
 
@@ -373,13 +377,17 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     store.update(
         acted.id, "alice", status="done", resolution="action_taken", resolution_action=1, now=101
     )
+    # Feedback saved on an open item (a feedback-only PATCH) must survive the
+    # dismissal, like the single-item update preserves it.
+    feedback = store.create(_new(dedupe_key="v1:feedback"))
+    store.update(feedback.id, "alice", feedback_text="check the staging logs first", now=102)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
     marked, cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
 
     # Every open (unread or read) item closes with the no-reason dismissal; a
     # resolved item and another owner's item are untouched.
-    assert sorted(marked) == sorted([unread.id, read.id])
+    assert sorted(marked) == sorted([unread.id, read.id, feedback.id])
     assert cursor is None
     closed = store.get(unread.id, "alice")
     assert closed is not None
@@ -391,6 +399,14 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
         "not_now",
         200,
     )
+    feedback_back = store.get(feedback.id, "alice")
+    assert feedback_back is not None
+    assert (
+        feedback_back.status,
+        feedback_back.resolution,
+        feedback_back.feedback_text,
+        feedback_back.resolved_at,
+    ) == ("dismissed", "not_now", "check the staging logs first", 200)
     acted_back = store.get(acted.id, "alice")
     assert acted_back is not None
     assert (
@@ -400,33 +416,6 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
         acted_back.resolved_at,
     ) == ("done", "action_taken", 1, 101)
     assert _status(store, bobs.id, "bob") == "unread"
-
-
-def test_dismiss_batch_leaves_a_stale_target_resolved(
-    store: SqlAlchemyInboxItemStore,
-) -> None:
-    # A client lists the item open, an action is accepted through an
-    # independent request, and the client's dismiss batch runs after: the
-    # stored response must survive.
-    stale = store.create(
-        _new(dedupe_key="v1:stale", actions=[{"label": "Ramp", "prompt": "Ramp it"}])
-    )
-    store.update(
-        stale.id, "alice", status="done", resolution="action_taken", resolution_action=0, now=100
-    )
-
-    marked, cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
-
-    assert marked == []
-    assert cursor is None
-    resolved = store.get(stale.id, "alice")
-    assert resolved is not None
-    assert (
-        resolved.status,
-        resolved.resolution,
-        resolved.resolution_action,
-        resolved.resolved_at,
-    ) == ("done", "action_taken", 0, 100)
 
 
 def test_dismiss_batch_agent_filter_cursor_and_limit(
@@ -460,22 +449,6 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
         assert (got.status, got.resolution) == ("dismissed", "not_now")
     # The other agent's open item is neither closed nor listed as closed.
     assert _status(store, other_agent_item.id) == "unread"
-
-
-def test_dismiss_batch_without_the_field_still_marks_read(
-    store: SqlAlchemyInboxItemStore,
-) -> None:
-    unread = store.create(_new(dedupe_key="v1:unread"))
-    read = store.create(_new(dedupe_key="v1:read"))
-    store.update(read.id, "alice", status="read", now=100)
-
-    marked, cursor = store.mark_read_batch("alice", limit=10, now=200)
-
-    # The default mode only marks the unread item read; the read one stays.
-    assert marked == [unread.id]
-    assert cursor is None
-    assert _status(store, unread.id) == "read"
-    assert _status(store, read.id) == "read"
 
 
 def test_update_records_the_answer_and_when_it_was_given(
@@ -630,3 +603,47 @@ def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
     )
     assert marked == [] and cursor is not None
     _assert_one_bounded_read(plans)
+
+
+@_ITEMS_PER_SECOND
+def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
+    store: SqlAlchemyInboxItemStore, per_second: int
+) -> None:
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    _seed_mysql_plan_rows(store, per_second=per_second)
+
+    # Close a slice of the cursor's neighbourhood, so the dismiss pages must
+    # skip closed rows between open ones.
+    from omnigent.db.db_models import SqlInboxItem
+    from omnigent.db.enum_codecs import encode_inbox_item_status
+
+    closed_ids = [f"{index:032x}" for index in range(5000, 5004)]
+    with store._engine.begin() as connection:
+        for item_id in closed_ids:
+            connection.execute(
+                SqlInboxItem.__table__.update()
+                .where(SqlInboxItem.id == item_id)
+                .values(status=encode_inbox_item_status("dismissed"), resolution=None)
+            )
+
+    # No seeded row belongs to agent b, so the batch matches nothing and must
+    # still stop after one bounded page per open status.
+    (marked, cursor), plans = _explained_reads(
+        store,
+        partial(
+            store.mark_read_batch,
+            "plan-owner",
+            agent_id="b" * 32,
+            after=(5005 // per_second, f"{5005:032x}"),
+            limit=50,
+            dismiss=True,
+        ),
+    )
+    assert marked == [] and cursor is not None
+    # One bounded page per open status: the merge keeps the dismiss mode
+    # index-backed instead of scanning both statuses through one seek.
+    assert len(plans) == 2, plans
+    for plan in plans:
+        examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plan)]
+        assert max(examined) <= 200, plan
