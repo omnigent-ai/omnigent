@@ -7483,10 +7483,12 @@ async def test_restart_stopped_role_sandbox(
             stop_runner = AsyncMock(return_value=True)
             monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
             end_grace.set()
-            await orchestration._pending_archive_stops[old.id]
-            # An acknowledged stop keeps its marker until a disconnect consumes it, and
-            # none runs here. Drop it so later tests in this process see a clean cache.
-            sessions._intentional_stop_sessions.pop(old.id, None)
+            try:
+                await orchestration._pending_archive_stops[old.id]
+            finally:
+                # An acknowledged stop keeps its marker until a disconnect consumes it, and
+                # none runs here. Drop it so later tests in this process see a clean cache.
+                sessions._intentional_stop_sessions.pop(old.id, None)
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]
         assert released == []
