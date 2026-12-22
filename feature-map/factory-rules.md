@@ -149,6 +149,17 @@ with another of the owner's Spaces only when the owner asks or it rebuilds the p
 Space; it never deletes it. An open board without a Home space re-reads the project's settings
 on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
 30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
+The default-off `factory_board_push` flag lets a visible board subscribe to
+coalesced project ticket changes, including changes outside its loaded pages.
+The server checks project access before subscribing and on access hints; revoked
+subscriptions stop. The client debounces board reads after a pushed change.
+A connected flagged beta board uses a five-minute safety reconciliation, with
+status changes also driven by already-streamed session facts. Its browser clock
+keeps aging status, including the 60-second unknown-state protection. Disconnected
+or flag-off beta boards retain their existing 30-second reconciliation. With the flag off,
+a board-only tab opens no Factory socket. Tests:
+`web/src/projectHome/FactorySmokeJourneys.test.tsx` and
+`tests/server/routes/test_factory_ticket_updates_ws.py`.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

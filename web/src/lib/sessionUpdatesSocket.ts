@@ -57,6 +57,7 @@ export type SessionUpdatesFrame =
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
   | { type: "heartbeat" }
+  | { type: "board_ticket_changed"; project_id: string; ticket_ids: string[] | null }
   // Local control: a different socket now owns this tab's subscriptions.
   | { type: "ticket_subscriptions_reset" }
   | {
@@ -143,6 +144,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private tickets: TicketWatch[] = [];
   private ticketsKey = "";
   private ticketsEnabled = false;
+  private board = false;
+  private boardEnabled = false;
   private readonly listeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
@@ -269,15 +272,19 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     const key = [...ids].sort().join(",");
     const tickets = options?.tickets?.slice(0, SERVER_MAX_WATCHED_TICKETS);
     const ticketsKey = tickets === undefined ? this.ticketsKey : ticketWatchesKey(tickets);
+    const board = options?.board ?? this.board;
     if (
       key === this.watchedKey &&
       ticketsKey === this.ticketsKey &&
+      board === this.board &&
       options?.force !== true &&
       options?.forceTickets !== true
     )
       return;
     this.watchedKey = key;
     this.watched = ids;
+    this.board = board;
+    if (board) this.boardEnabled = true;
     if (tickets !== undefined) {
       if (tickets.length > 0) this.ticketsEnabled = true;
       this.tickets = tickets;
@@ -514,6 +521,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
         JSON.stringify({
           type: "watch",
           session_ids: this.watched,
+          ...(this.path === FACTORY_UPDATES_PATH && this.boardEnabled ? { board: this.board } : {}),
           ...(this.path === FACTORY_UPDATES_PATH && this.ticketsEnabled
             ? { tickets: this.tickets }
             : {}),

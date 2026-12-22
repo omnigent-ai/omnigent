@@ -216,7 +216,6 @@ export function FactoryProjectGate({
   overlayClearance?: string;
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
-  useFactoryUpdatesProject(projectId);
   // Until the project's settings load, name the view the link asks for.
   const [searchParams] = useSearchParams();
   const requestedView = searchParams.get("tab");
@@ -508,6 +507,7 @@ function FactoryProjectHome({
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
+  useFactoryUpdatesProject(projectId, !boardHidden, settings.data?.beta_available === true);
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(

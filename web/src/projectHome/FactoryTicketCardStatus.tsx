@@ -24,6 +24,9 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -40,6 +43,9 @@ import { useFactoryIdentities } from "./FactoryTicketRoles";
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
 const STALL_MS = 30 * 60_000;
+const subscribeFactoryStatus = (listener: () => void) =>
+  factoryUpdatesSocket.subscribeStatus(listener);
+const factoryConnected = () => factoryUpdatesSocket.isConnected();
 const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
@@ -68,18 +74,25 @@ export function CardStatusProvider({
   children: ReactNode;
 }) {
   const client = useQueryClient();
+  const info = useServerInfo();
+  const connected = useSyncExternalStore(subscribeFactoryStatus, factoryConnected, () => false);
+  const refreshMs =
+    isFeatureEnabled(info, "factory_board_push") && connected ? 5 * 60_000 : REFRESH_MS;
   const [now, setNow] = useState(Date.now);
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   const refreshedAt = useRef(Date.now());
+  const settingsRefreshedAt = useRef(Date.now());
   useEffect(() => {
     if (!enabled) return;
     const tick = () => {
       if (!visible || document.visibilityState === "hidden") return;
       const current = Date.now();
       setNow(current);
-      if (current - refreshedAt.current >= REFRESH_MS) {
+      let refreshedBoard = false;
+      if (current - refreshedAt.current >= refreshMs) {
         refreshedAt.current = current;
+        refreshedBoard = true;
         void client.refetchQueries(
           {
             queryKey: factoryKeys.board(projectId),
@@ -89,12 +102,18 @@ export function CardStatusProvider({
           },
           { cancelRefetch: false },
         );
-        if (refreshSettings) {
-          void client.refetchQueries(
-            { queryKey: factoryKeys.settings(projectId), type: "active" },
-            { cancelRefetch: false },
-          );
-        }
+      }
+      if (
+        refreshSettings &&
+        (refreshMs === REFRESH_MS
+          ? refreshedBoard
+          : current - settingsRefreshedAt.current >= REFRESH_MS)
+      ) {
+        settingsRefreshedAt.current = current;
+        void client.refetchQueries(
+          { queryKey: factoryKeys.settings(projectId), type: "active" },
+          { cancelRefetch: false },
+        );
       }
     };
     tick();
@@ -104,7 +123,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible, refreshSettings]);
+  }, [client, projectId, enabled, visible, refreshSettings, refreshMs]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],

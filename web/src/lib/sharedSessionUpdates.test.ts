@@ -143,6 +143,7 @@ class FakeTransport implements UpdatesTransport {
   connected = false;
   watched: string[] = [];
   tickets: TicketWatch[] = [];
+  board = false;
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
     this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
@@ -181,9 +182,17 @@ class FakeTransport implements UpdatesTransport {
     const ticketsChanged =
       options?.tickets !== undefined &&
       ticketWatchesKey(options.tickets) !== ticketWatchesKey(this.tickets);
-    if (unchanged && !ticketsChanged && options?.force !== true && options?.forceTickets !== true)
+    const boardChanged = options?.board !== undefined && options.board !== this.board;
+    if (
+      unchanged &&
+      !ticketsChanged &&
+      !boardChanged &&
+      options?.force !== true &&
+      options?.forceTickets !== true
+    )
       return;
     this.watched = watched;
+    if (options?.board !== undefined) this.board = options.board;
     if (options?.tickets !== undefined) this.tickets = options.tickets;
     this.watches.push([...watched].sort());
     if (this.serverLags) this.unanswered.push(watched);
@@ -388,6 +397,28 @@ describe("SharedSessionUpdates", () => {
       }
     },
   );
+
+  it("shares board subscriptions alongside ticket watches and removes the last board interest", async () => {
+    const first = openTab([]);
+    await settle();
+    const second = openTab([]);
+    await settle();
+    second.updates.setWatchedBoard(true);
+    expect(first.transport.board).toBe(true);
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    first.updates.setWatchedTickets([ticket]);
+    expect(first.transport.board).toBe(true);
+    const frame = {
+      type: "board_ticket_changed",
+      project_id: "project",
+      ticket_ids: ["ticket"],
+    } as const;
+    first.transport.push({ ...frame, ticket_ids: [...frame.ticket_ids] });
+    expect(second.frames.at(-1)).toEqual(frame);
+    second.updates.setWatchedBoard(false);
+    expect(first.transport.board).toBe(false);
+    expect(first.transport.tickets).toEqual([ticket]);
+  });
 
   it("avoids unchanged follower snapshots but re-acknowledges fresh ticket subscribers", async () => {
     const first = openTab(["a", "b"]);

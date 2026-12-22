@@ -32,6 +32,7 @@ import {
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
+import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import {
@@ -221,6 +222,7 @@ function serve({
       replay: string | null;
     }[],
     ticketQueries: [] as URLSearchParams[],
+    ticketListGate: null as Promise<void> | null,
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -252,7 +254,8 @@ function serve({
     if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
       return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
     if (path === "/v1/me") return json({ user_id: OWNER });
-    if (path === "/v1/info") return json({ ...INFO, ticket_activity_push: push });
+    if (path === "/v1/info")
+      return json({ ...INFO, ticket_activity_push: push, factory_project_updates: push });
     if (path === "/v1/scheduled-tasks" && method === "POST") {
       state.taskCreates.push(body);
       const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
@@ -334,11 +337,15 @@ function serve({
       });
     if (path === `${PROJECT}/tickets`) {
       state.ticketQueries.push(new URLSearchParams(requestUrl.search));
-      return json(
+      const response = json(
         page(
           requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
         ),
       );
+      const gate = state.ticketListGate;
+      state.ticketListGate = null;
+      if (gate) await gate;
+      return response;
     }
     if (path === `${PROJECT}/read-state`)
       return json(
@@ -724,6 +731,243 @@ function mountBoard() {
     CONNECTIONS_INFO,
   );
 }
+
+async function mountPushBoard(flag: boolean, betaAvailable: boolean, withAgent = false) {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.setSystemTime(Date.now() + 6 * 60_000);
+  const sockets: BoardSocket[] = [];
+  class BoardSocket {
+    static readonly OPEN = 1;
+    readyState = 0;
+    onopen: (() => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    sent: { board?: boolean; tickets?: unknown[] }[] = [];
+    constructor() {
+      sockets.push(this);
+    }
+    send(message: string) {
+      this.sent.push(JSON.parse(message));
+    }
+    close() {
+      this.readyState = 3;
+    }
+    open() {
+      this.readyState = BoardSocket.OPEN;
+      this.onopen?.();
+      this.frame({ type: "snapshot", items: [] });
+    }
+    frame(frame: SessionUpdatesFrame) {
+      this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+    }
+  }
+  vi.stubGlobal("WebSocket", BoardSocket);
+  const server = serve({ push: true, betaAvailable });
+  server.stages.push({
+    id: "review",
+    name: "Review",
+    instructions: "",
+    is_complete: false,
+    outcome: null,
+  });
+  server.ticket.card_status = {
+    observed_at: Date.now() / 1000,
+    wait: {
+      kind: "person",
+      reason: "question",
+      responders: [PERSON],
+      until: null,
+      raised_at: null,
+    },
+    agents: withAgent
+      ? [
+          {
+            session_id: "linked-session",
+            name: "Engineer",
+            identity_id: null,
+            redacted: false,
+            state: "running",
+            last_update: Date.now() / 1000,
+            raised_ask: false,
+            can_respond: false,
+          },
+        ]
+      : [],
+    agents_total: withAgent ? 1 : 0,
+    agents_total_capped: false,
+  };
+  await resolveIdentity();
+  await resolveServerInfo(true);
+  const mounted = mount(
+    <Routes>
+      <Route path="/projects/:projectName" element={<BoardView />} />
+    </Routes>,
+    "/projects/Payments",
+    {
+      ...CONNECTIONS_INFO,
+      ticket_activity_push: true,
+      factory_project_updates: true,
+      features: { ...CONNECTIONS_INFO.features, factory_board_push: flag },
+    },
+  );
+  const open = await screen.findByTestId("factory-lane-open");
+  await within(open).findByText(server.ticket.title);
+  const review = await screen.findByTestId("factory-lane-review");
+  if (flag) {
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    act(() => sockets[0].open());
+    expect(sockets[0].sent.at(-1)?.board).toBe(true);
+  } else expect(sockets).toHaveLength(0);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1100);
+  });
+  await waitFor(() => expect(mounted.client.isFetching()).toBe(0));
+  const boardReads = () =>
+    server.calls.filter(
+      ({ method, path }) =>
+        method === "GET" &&
+        [`${PROJECT}/tickets`, `${PROJECT}/tickets/summary`, `${PROJECT}/read-state`].includes(
+          path,
+        ),
+    ).length;
+  const detailReads = () => server.requests.filter((request) => request === `GET ${TICKET}`).length;
+  return { ...mounted, server, sockets, open, review, boardReads, detailReads };
+}
+
+it.each([false, true])("board push moves an unopened non-beta card (flag: %s)", async (flag) => {
+  const { server, sockets, open, review, boardReads, detailReads, client } = await mountPushBoard(
+    flag,
+    false,
+  );
+  expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+  expect(screen.queryByTestId("factory-card-status")).toBeNull();
+  const before = boardReads();
+  const detailsBefore = detailReads();
+  server.ticket.stage_id = "review";
+  server.ticket.last_position += 1;
+  if (flag)
+    act(() => {
+      const frame = {
+        type: "board_ticket_changed",
+        project_id: PROJECT_ID,
+        ticket_ids: [TICKET_ID],
+      } as const;
+      sockets[0].frame({ ...frame, ticket_ids: [...frame.ticket_ids] });
+      sockets[0].frame({ ...frame, ticket_ids: [...frame.ticket_ids] });
+    });
+  expect(boardReads()).toBe(before);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  if (flag) {
+    await within(review).findByText(server.ticket.title);
+    expect(within(open).queryByText(server.ticket.title)).toBeNull();
+    expect(detailReads() - detailsBefore).toBe(1);
+    expect(boardReads() - before).toBe(5);
+  } else {
+    expect(within(open).getByText(server.ticket.title)).toBeVisible();
+    expect(within(review).queryByText(server.ticket.title)).toBeNull();
+    expect(boardReads()).toBe(before);
+    expect(detailReads()).toBe(detailsBefore);
+  }
+});
+
+it("board push replaces in-flight lane reads before applying a moved ticket", async () => {
+  const { server, sockets, open, review, client } = await mountPushBoard(true, false);
+  let release!: () => void;
+  server.ticketListGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const old = client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+  try {
+    await waitFor(() => expect(server.ticketListGate).toBeNull());
+    server.ticket.stage_id = "review";
+    act(() =>
+      sockets[0].frame({
+        type: "board_ticket_changed",
+        project_id: PROJECT_ID,
+        ticket_ids: [TICKET_ID],
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    await within(review).findByText(server.ticket.title);
+    expect(within(open).queryByText(server.ticket.title)).toBeNull();
+  } finally {
+    await act(async () => {
+      release();
+      await old;
+    });
+  }
+  expect(within(review).getByText(server.ticket.title)).toBeVisible();
+});
+
+it.each([false, true])("board push measures five idle beta minutes (flag: %s)", async (flag) => {
+  const { server, sockets, boardReads, detailReads, client } = await mountPushBoard(flag, true);
+  const initial = boardReads();
+  // Ten 30-second windows in order, each settling before the next.
+  const advanceWindow = async () => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    if (flag) act(() => sockets[0].frame({ type: "heartbeat" }));
+  };
+  await Array.from({ length: 10 }).reduce<Promise<void>>(
+    (previous) => previous.then(advanceWindow),
+    Promise.resolve(),
+  );
+  const idleReads = boardReads() - initial;
+  expect(idleReads).toBe(flag ? 7 : 70);
+  const detailsBefore = detailReads();
+  server.ticket.latest_update = "Arrived through board push";
+  if (flag)
+    act(() =>
+      sockets[0].frame({
+        type: "board_ticket_changed",
+        project_id: PROJECT_ID,
+        ticket_ids: [TICKET_ID],
+      }),
+    );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(boardReads() - initial - idleReads).toBe(flag ? 3 : 0);
+  expect(detailReads() - detailsBefore).toBe(flag ? 1 : 0);
+  if (flag) await screen.findByText("Arrived through board push");
+});
+
+it("board push reacts to already-streamed session changes without adding session watches", async () => {
+  let listener: ((frame: SessionUpdatesFrame) => void) | undefined;
+  const subscribe = vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((callback) => {
+    listener = callback;
+    return () => {
+      listener = undefined;
+    };
+  });
+  const watches = vi.spyOn(sessionUpdatesSocket, "setWatched");
+  try {
+    const { server, boardReads, client } = await mountPushBoard(true, true, true);
+    const before = boardReads();
+    const beforeWatches = watches.mock.calls.length;
+    server.ticket.latest_update = "Session finished";
+    act(() => listener?.({ type: "changed", items: [{ id: "linked-session", status: "idle" }] }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    await screen.findByText("Session finished");
+    expect(boardReads() - before).toBe(3);
+    expect(watches).toHaveBeenCalledTimes(beforeWatches);
+  } finally {
+    cleanup();
+    subscribe.mockRestore();
+    watches.mockRestore();
+  }
+});
 
 // Permission and visibility boundaries must not become a background task inventory.
 it.each([

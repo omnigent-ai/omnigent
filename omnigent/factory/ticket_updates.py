@@ -37,6 +37,7 @@ from omnigent.factory.access import (
 from omnigent.factory.board_scan import seconds_or_off
 from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint, factory_background_context
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 
@@ -44,6 +45,8 @@ RESCAN_INTERVAL_S = 4.0
 HEARTBEAT_INTERVAL_S = 30.0
 MAX_WATCHED_TICKETS = 10
 MAX_WATCH_ENTRIES = 2 * MAX_WATCHED_TICKETS
+BOARD_COALESCE_S = 1.0
+BOARD_TICKET_IDS_MAX = 50
 SWEEP_INTERVAL_S = 60.0
 # One sweep pass's budgets, covering its preparation, reads and handovers; the rest wait
 # for later passes, in turn.
@@ -69,6 +72,131 @@ class OwnerUnresolvedError(Exception):
 
 
 _T = TypeVar("_T")
+
+
+class SocketBoard:
+    """One authorized project subscription, coalescing hints without ticket reads."""
+
+    def __init__(
+        self,
+        runtime: FactoryRuntime,
+        user_id: str | None,
+        project_id: str | None,
+        enabled: Callable[[], bool],
+        notify: Callable[[], None],
+    ) -> None:
+        self._runtime = runtime
+        self._user_id = user_id
+        self._project_id = project_id
+        self._enabled = enabled
+        self._notify = notify
+        self._workspace = current_workspace_id()
+        self._loop = asyncio.get_running_loop()
+        self._active = False
+        self._owner: str | None = None
+        self._ids: set[str] | None = set()
+        self._reauthorize = False
+        self._wake = asyncio.Event()
+        self._timer: asyncio.TimerHandle | None = None
+
+    def _allowed(self) -> bool:
+        return deployment_gate_enabled(self._enabled, "factory_board_push") and (
+            not self._active or self._runtime.enabled_for(self._owner)
+        )
+
+    def _authorize(self) -> tuple[bool, str | None]:
+        if self._project_id is None:
+            return False, None
+        try:
+            caller = project_access(self._runtime, self._project_id, self._user_id)
+        except OmnigentError:
+            return False, None
+        return True, caller.project.user_id
+
+    async def watch(self, message: dict[str, Any]) -> None:
+        if "board" not in message:
+            return
+        if message["board"] is not True or self._project_id is None:
+            self.close()
+            return
+        if not await asyncio.to_thread(self._allowed):
+            self.close()
+            return
+        if self._active:
+            return
+        authorized, owner = await asyncio.to_thread(self._authorize)
+        if not authorized or not await asyncio.to_thread(self._allowed):
+            return
+        self._owner = owner
+        self._active = True
+        self._runtime.watch_ticket_activity(self._hinted, {(self._workspace, self._project_id)})
+
+    def _hinted(self, hint: TicketActivityHint) -> None:
+        if hint.workspace_id == self._workspace:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(
+                    self._offer, hint, context=factory_background_context()
+                )
+
+    def _offer(self, hint: TicketActivityHint) -> None:
+        if not self._active or hint.project_id != self._project_id:
+            return
+        if hint.ticket_ids is None:
+            self._ids = None
+            self._reauthorize = True
+        elif self._ids is not None:
+            self._ids.update(islice(hint.ticket_ids, BOARD_TICKET_IDS_MAX + 1))
+            if len(self._ids) > BOARD_TICKET_IDS_MAX:
+                self._ids = None
+        if self._timer is None and not self._wake.is_set():
+            self._timer = self._loop.call_later(BOARD_COALESCE_S, self._ready)
+
+    def _ready(self) -> None:
+        self._timer = None
+        self._wake.set()
+        self._notify()
+
+    @property
+    def ready(self) -> bool:
+        return self._wake.is_set()
+
+    async def frame(self) -> dict[str, Any] | None:
+        # Access hints arriving while authorization runs must be checked too.
+        while True:
+            allowed = await asyncio.to_thread(self._allowed)
+            if not self._active or not allowed:
+                self.close()
+                return None
+            if not self._reauthorize:
+                break
+            self._reauthorize = False
+            authorized, owner = await asyncio.to_thread(self._authorize)
+            if not authorized:
+                self.close()
+                return None
+            self._owner = owner
+        ids, self._ids = self._ids, set()
+        self._wake.clear()
+        return {
+            "type": "board_ticket_changed",
+            "project_id": self._project_id,
+            "ticket_ids": sorted(ids) if ids is not None else None,
+        }
+
+    async def check_gate(self) -> None:
+        if self._active and not await asyncio.to_thread(self._allowed):
+            self.close()
+
+    def close(self) -> None:
+        if self._active:
+            self._runtime.watch_ticket_activity(self._hinted, ())
+        self._active = False
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._ids = set()
+        self._reauthorize = False
+        self._wake.clear()
 
 
 class SocketTickets:
@@ -356,6 +484,9 @@ class SocketTickets:
     async def wait(self) -> None:
         await self._wake.wait()
         self._wake.clear()
+
+    def notify(self) -> None:
+        self._wake.set()
 
     def close(self) -> None:
         self._closed = True
@@ -729,6 +860,13 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
         set_current_user_id(user_id)
         await websocket.accept()
         tickets = SocketTickets(runtime, user_id, project_id=project_id)
+        board = SocketBoard(
+            runtime,
+            user_id,
+            project_id,
+            lambda: websocket.app.state.feature_flags.enabled(Feature.FACTORY_BOARD_PUSH),
+            tickets.notify,
+        )
         emit_lock = asyncio.Lock()
         last_sent = time.monotonic()
 
@@ -755,6 +893,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
                 async with emit_lock:
+                    await board.watch(message)
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
                     await send({"type": "snapshot", "items": []})
                     if tickets.watch(message):
@@ -797,6 +936,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 await asyncio.sleep(max(0.0, due - time.monotonic()))
                 if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
                     read_at = time.monotonic()
+                    await board.check_gate()
                     interval = await _rescan_seconds(websocket.app.state)
                     if interval is None:
                         # No rescan will recheck access: Factory turned off for a project
@@ -822,6 +962,10 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 async with emit_lock:
                     # A hint rereads; a sweep's handover is sent without another read.
                     await emit(read=tickets.take_read_needed())
+                    if board.ready:
+                        frame = await board.frame()
+                        if frame is not None:
+                            await send(frame)
                 await rejoin()
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
@@ -844,6 +988,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 elif error is not None and not isinstance(error, WebSocketDisconnect):
                     _logger.warning("Factory updates task failed", exc_info=error)
         finally:
+            board.close()
             sweep.leave(tickets)
             tickets.close()
             for task in tasks:

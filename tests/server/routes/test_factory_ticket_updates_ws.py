@@ -20,6 +20,7 @@ from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketSto
 from omnigent.factory.work_rules import work_rules_fingerprint
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -119,6 +120,113 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
+    assert app.state.factory._activity_by_project == {}
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("change", ["comment", "stage", "ask", "new"])
+def test_board_only_socket_pushes_changes_when_enabled(
+    board: Any, db_uri: str, enabled: bool, change: str
+) -> None:
+    app, client, project, ticket = board
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push" if enabled else "factory"}
+    )
+    _shares(db_uri, project, LEVEL_READ)
+    with client.websocket_connect(
+        f"/v1/projects/{project}/factory/updates", headers=AS_BOB
+    ) as socket:
+        socket.send_json({"type": "watch", "session_ids": [], "tickets": [], "board": True})
+        assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
+        assert bool(app.state.factory._activity_by_project) is enabled
+        path = f"/v1/projects/{project}/tickets/{ticket}"
+        changed = ticket
+        if change == "comment":
+            response = client.post(
+                path + "/comments", json={"text": "Another user's comment"}, headers=AS_ALICE
+            )
+        elif change == "stage":
+            response = client.patch(path, json={"stage_id": "in_progress"}, headers=AS_ALICE)
+        elif change == "ask":
+            response = client.patch(
+                path,
+                json={
+                    "add_labels": [{"key": "needs-human", "value": "Choose wording"}],
+                    "comment": f"@{BOB} Which wording should we use?",
+                },
+                headers=AS_ALICE,
+            )
+        else:
+            response = client.post(
+                f"/v1/projects/{project}/tickets", json={"title": "New ticket"}, headers=AS_ALICE
+            )
+            if response.status_code == 200:
+                changed = response.json()["id"]
+        assert response.status_code == 200, response.text
+        if enabled:
+            frame = _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 15)
+            assert frame == {
+                "type": "board_ticket_changed",
+                "project_id": project,
+                "ticket_ids": [changed],
+            }
+        else:
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                assert receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
+    assert app.state.factory._activity_by_project == {}
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize(
+    "kind", ["union", "overflow", "project", "revoke", "disable", "owner_flag"]
+)
+def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
+    board: Any, db_uri: str, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, ticket = board
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push"}
+    )
+    _shares(db_uri, project, LEVEL_READ)
+    with client.websocket_connect(
+        f"/v1/projects/{project}/factory/updates", headers=AS_BOB
+    ) as socket:
+        socket.send_json({"type": "watch", "session_ids": [], "board": True})
+        assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
+        ids = [ticket, *[uuid.uuid4().hex for _ in range(50 if kind == "overflow" else 2)]]
+        if kind == "disable":
+            app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+        if kind == "owner_flag":
+            monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _owner: False)
+        if kind == "revoke":
+            found = app.state.factory.project(project)
+            assert found is not None
+            app.state.factory.revoke_project(found, BOB, actor=ALICE)
+
+        async def publish() -> None:
+            for changed in ids:
+                app.state.factory.ticket_activity_hinted(project, [changed])
+            if kind == "project":
+                app.state.factory.ticket_activity_hinted(project)
+
+        socket.portal.call(publish)
+        if kind in {"revoke", "disable", "owner_flag"}:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                assert receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
+            assert app.state.factory._activity_by_project == {}
+        else:
+            frame = _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 15)
+            assert frame == {
+                "type": "board_ticket_changed",
+                "project_id": project,
+                "ticket_ids": None if kind in {"overflow", "project"} else sorted(ids),
+            }
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                assert receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
     assert app.state.factory._activity_by_project == {}
 
 
