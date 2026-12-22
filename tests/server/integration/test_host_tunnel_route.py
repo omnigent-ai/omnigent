@@ -642,6 +642,38 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
     assert host_ping_interval_s(state) == expected
 
 
+def test_ping_silence_window_keeps_90s_at_the_default_cadence() -> None:
+    from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, _PingSilenceWindow
+
+    window = _PingSilenceWindow(PING_INTERVAL_S)
+    # Exact, not approximate: with no hook the host gets the same 90 s that three
+    # default intervals did before cadence changes phased in, at connect and on
+    # every tick.
+    assert window.window_s == 90.0
+    assert [window.next_tick(PING_INTERVAL_S) for _ in range(5)] == [90.0] * 5
+
+
+@pytest.mark.parametrize(
+    ("connect_interval_s", "intervals_s", "windows_s"),
+    [
+        # A cut keeps room for the pongs of the pings sent at the old cadence.
+        (120.0, [120.0, 30.0, 30.0, 30.0], [360.0, 270.0, 180.0, 90.0]),
+        # A cut before the first ping phases in the same way.
+        (120.0, [30.0, 30.0, 30.0], [270.0, 180.0, 90.0]),
+        # A raise widens the window only as the slower pings go out.
+        (30.0, [30.0, 120.0, 120.0, 120.0], [90.0, 180.0, 270.0, 360.0]),
+    ],
+    ids=["cut-120s-to-30s", "cut-before-the-first-ping", "raise-30s-to-120s"],
+)
+def test_ping_silence_window_phases_in_a_cadence_change(
+    connect_interval_s: float, intervals_s: list[float], windows_s: list[float]
+) -> None:
+    from omnigent.server.routes.host_tunnel import _PingSilenceWindow
+
+    window = _PingSilenceWindow(connect_interval_s)
+    assert [window.next_tick(interval_s) for interval_s in intervals_s] == windows_s
+
+
 async def test_host_tunnel_ping_hook_drives_cadence_and_timeout(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,
@@ -689,6 +721,73 @@ async def test_host_tunnel_ping_hook_drives_cadence_and_timeout(
         # The timeout reports the cadence the hook set, not the module default.
         assert timeout["app_ping_interval_s"] == 0.02
         assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+async def test_host_tunnel_ping_timeout_phases_in_a_shorter_cadence(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host that may still answer a ping sent at the old cadence is not closed."""
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
+    caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
+    app, registry, _store = host_app
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    cut = False
+    ticks_after_cut = 0
+
+    def ping_interval_s() -> float:
+        # Once connected, only the ping loop calls this, once at the start of each tick.
+        nonlocal monotonic_now, ticks_after_cut
+        if not cut:
+            return 0.04
+        ticks_after_cut += 1
+        if ticks_after_cut == 1:
+            # Silent for longer than three new intervals (0.03 s), but not since the
+            # ping three ticks back (0.04 + 0.04 + 0.01 s), whose pong may still come.
+            monotonic_now += 0.07
+        return 0.01
+
+    app.state.host_ping_interval_s = ping_interval_s
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-cut")
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            while True:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not cut
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    cut = True
+                if message["type"] == "websocket.close":
+                    assert message["code"] == 4003
+                    assert message["reason"] == "ping timeout"
+                    break
+        await comm.wait(timeout=budget(2.0))
+        # The first tick at the new cadence kept the host; the next one, whose window
+        # holds only one old interval (0.04 + 0.01 + 0.01 s), closed it.
+        assert ticks_after_cut == 2
+        (timeout,) = [
+            r.attributes
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "host_ping_timeout"
+        ]
+        assert timeout["app_ping_interval_s"] == 0.01
+        assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
+        assert timeout["silent_s"] == pytest.approx(0.07)
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(2.0))
@@ -834,19 +933,24 @@ async def test_host_replacement_names_retirement_without_inventing_close_code(
 
 
 @pytest.mark.parametrize(
-    ("ping_interval_s", "incumbent_silent_s"),
+    ("ping_interval_s", "ping_interval_after_connect_s", "incumbent_silent_s", "window_s"),
     [
-        (None, 0.0),
+        (None, None, 0.0, 90.0),
         # An idle host only answers pings, so with a 120 s cadence it can be
         # silent past the default 90 s window while still healthy.
-        (120.0, 91.0),
+        (120.0, None, 91.0, 360.0),
+        # Until its ping loop moves to the new cadence, the host may still be
+        # waiting for its next 120 s ping.
+        (120.0, 30.0, 100.0, 360.0),
     ],
-    ids=["default-cadence", "hooked-120s-cadence"],
+    ids=["default-cadence", "hooked-120s-cadence", "cut-120s-to-30s-after-connect"],
 )
 async def test_older_duplicate_host_cannot_replace_live_newer_host(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     ping_interval_s: float | None,
+    ping_interval_after_connect_s: float | None,
     incumbent_silent_s: float,
+    window_s: float,
 ) -> None:
     """A forgotten older daemon sharing the host id must not take over launches."""
     app, registry, store = host_app
@@ -864,6 +968,9 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
         )
         incumbent = registry.get(_HOST_ID)
         assert incumbent is not None
+        assert incumbent.liveness_window_s == window_s
+        if ping_interval_after_connect_s is not None:
+            app.state.host_ping_interval_s = lambda: ping_interval_after_connect_s
         incumbent.last_frame_monotonic -= incumbent_silent_s
         await stale.send_input(
             {

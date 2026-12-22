@@ -442,6 +442,9 @@ class HostConnection:
         frame from this host.
     :param last_frame_monotonic: Monotonic timestamp of the last frame,
         used for watchdog inactivity checks across wall-clock corrections.
+    :param liveness_window_s: How long this host may stay silent before its
+        ping loop declares it dead, e.g. ``90.0``. The ping loop keeps it
+        current; ``None`` until the tunnel is connected.
     :param pending_launches: Per-``request_id`` futures for
         in-flight ``host.launch_runner`` requests. Resolved when
         the host sends ``host.launch_runner_result``.
@@ -537,6 +540,7 @@ class HostConnection:
     connected_at: float
     last_frame_at: float
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
+    liveness_window_s: float | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
     retirement_reason: str | None = None
     sender_end_reason: str | None = None
@@ -749,13 +753,14 @@ class HostRegistry:
         :param hello: The connecting host's hello frame.
         :param owner: Authenticated owner of the connecting tunnel.
         :param max_silence_s: How recently the registered connection must have
-            sent a frame to count as live, e.g. ``90.0``.
+            sent a frame to count as live, e.g. ``90.0``, when it has no
+            ``liveness_window_s`` of its own yet.
         :param workspace_id: Tenant partition; defaults to
             :func:`current_workspace_id`.
         :returns: The registered connection when it belongs to the same owner,
-            sent a frame within ``max_silence_s``, and reports a strictly newer
-            PEP 440 version than ``hello``; otherwise ``None``, including when
-            either version does not parse.
+            sent a frame within its liveness window, and reports a strictly
+            newer PEP 440 version than ``hello``; otherwise ``None``, including
+            when either version does not parse.
         """
         from packaging.version import InvalidVersion, Version
 
@@ -764,7 +769,12 @@ class HostRegistry:
             current = self._hosts.get((ws_id, _canonical_host_id(host_id)))
             if current is None or current.owner != owner:
                 return None
-            if time.monotonic() - current.last_frame_monotonic > max_silence_s:
+            # The connection's own ping loop decides when it is dead, so a cadence
+            # change it has not caught up with yet doesn't shorten its window here.
+            window_s = (
+                max_silence_s if current.liveness_window_s is None else current.liveness_window_s
+            )
+            if time.monotonic() - current.last_frame_monotonic > window_s:
                 return None
             try:
                 is_newer = Version(current.hello.version) > Version(hello.version)

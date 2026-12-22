@@ -459,6 +459,41 @@ def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     assert newer is (registered if refused else None)
 
 
+@pytest.mark.parametrize(
+    ("liveness_window_s", "silent_s", "refused"),
+    [
+        (None, 89.0, True),
+        (None, 91.0, False),
+        (360.0, 100.0, True),
+        (360.0, 361.0, False),
+        (30.0, 60.0, False),
+    ],
+    ids=[
+        "no-own-window-inside-max-silence",
+        "no-own-window-past-max-silence",
+        "own-window-outlasts-a-cadence-cut",
+        "own-window-past",
+        "own-narrower-window-decides",
+    ],
+)
+def test_live_newer_duplicate_judges_silence_by_the_connection_window(
+    liveness_window_s: float | None, silent_s: float, refused: bool
+) -> None:
+    """A connection's own ping window, not the caller's current cadence, decides it is live."""
+    registry = HostRegistry()
+    registered = registry.register(
+        "host_ddd", FakeWebSocket(), _make_hello(version="0.24.0"), owner="dave"
+    )
+    registered.liveness_window_s = liveness_window_s
+    registered.last_frame_monotonic -= silent_s
+
+    newer = registry.live_newer_duplicate(
+        "host_ddd", _make_hello(version="0.3.0"), "dave", max_silence_s=90.0
+    )
+
+    assert newer is (registered if refused else None)
+
+
 def test_send_text_enqueues_frame() -> None:
     """
     Verify that send_text puts the frame on the connection's
