@@ -115,6 +115,7 @@ class ConnectionRuleStore:
             rule.id,
             {**extra, **payload, "v": 1},
             expected_revision=expected_revision,
+            expected_version=1,
         )
 
     def list_by_project(

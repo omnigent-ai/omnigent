@@ -85,11 +85,13 @@ def managed_tasks(
     return read_ownership(session, tasks, documents=documents)
 
 
-def managed_task_run_allowed(payload: dict[str, Any], task_id: str) -> bool:
+def managed_task_run_allowed(
+    payload: dict[str, Any], task_id: str, *, default_state: str | None = None
+) -> bool:
     """After the project gate, allow only an active current watcher outside an operation."""
     return (
         payload.get("manager_task_id") == task_id
-        and payload.get("desired_state", "active") == "active"
+        and payload.get("desired_state", default_state) == "active"
         and payload.get("manager_operation") is None
     )
 
@@ -98,7 +100,15 @@ def managed_run_problem(
     ownership: dict[str, Any], payload: dict[str, Any] | None, task_id: str, opted_in: bool
 ) -> str | None:
     """Allow only an opted-in current watcher outside a paused state or operation."""
-    if opted_in and payload is not None and managed_task_run_allowed(payload, task_id):
+    if (
+        opted_in
+        and payload is not None
+        and managed_task_run_allowed(
+            payload,
+            task_id,
+            default_state="active" if ownership["kind"] == "slack_binding" else None,
+        )
+    ):
         return None
     return managed_task_message(ownership)
 
@@ -119,22 +129,20 @@ def managed_task_message(managed_by: dict[str, Any]) -> str:
     )
 
 
-def request_managed_tasks(request: Any, tasks: Iterable[Any]) -> dict[str, dict[str, Any]]:
+def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str, Any]]:
     """Resolve a response page without touching document storage for unmarked tasks."""
     factory = getattr(request.app.state, "factory", None)
     if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
         return {}
-    selected = []
-    skipped = 0
-    for task in tasks:
-        if watcher_target(task.prompt) is None or not factory.enabled_for(task.user_id):
-            continue
-        if len(selected) < MAX_MANAGED_LOOKUPS:
-            selected.append(task)
-        else:
-            skipped += 1
+    candidates = tasks[:MAX_MANAGED_LOOKUPS]
+    skipped = len(tasks) - len(candidates)
     if skipped:
-        _logger.warning("Skipped Factory ownership metadata for %d watcher tasks", skipped)
+        _logger.warning("Factory ownership candidate limit: %d tasks not examined", skipped)
+    selected = [
+        task
+        for task in candidates
+        if watcher_target(task.prompt) is not None and factory.enabled_for(task.user_id)
+    ]
     if not selected:
         return {}
     from omnigent.factory.beta.watcher_ownership import resolve_managed_tasks

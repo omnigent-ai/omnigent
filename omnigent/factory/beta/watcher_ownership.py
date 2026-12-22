@@ -18,6 +18,7 @@ from omnigent.db.envelope import (
     EnvelopeDecodeError,
     EnvelopeWorkspaceError,
 )
+from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
@@ -105,6 +106,11 @@ def managed_tasks(
         payload = documents.get(target)
         if payload is None or payload.get("v") != 1:
             continue
+        if target.kind == "connection_rule":
+            try:
+                ConnectionRule.from_payload(payload)
+            except (KeyError, TypeError, ValueError):
+                continue
         pending = payload.get("manager_pending_retirement")
         retiring = payload.get("retiring_manager_task_id")
         if target.kind == "slack_binding" and isinstance(pending, dict):

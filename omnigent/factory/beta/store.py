@@ -884,12 +884,15 @@ class SqlAlchemyBetaFactoryStore:
         payload: dict[str, Any],
         *,
         expected_revision: int | None,
+        expected_version: int,
     ) -> bool:
         """Compare and replace a rule under its document counter's write lock."""
         project = _project(project_id)
         spec = _doc_kind("connection_rule", project)
         raw_key = _key(spec, rule_id)
         _require_version(payload)
+        if payload["v"] != expected_version:
+            raise BetaRevisionConflictError("The new connection rule has an unsupported version")
         if payload.get("revision") != (1 if expected_revision is None else expected_revision + 1):
             raise BetaRevisionConflictError("The next rule revision must advance by one")
         if not self._gate(project):
@@ -908,6 +911,10 @@ class SqlAlchemyBetaFactoryStore:
             current = self._doc(project, "connection_rule", row) if row is not None else None
             if row is not None and current is None:
                 raise BetaRevisionConflictError("The current connection rule cannot be read")
+            if current is not None and current.payload["v"] != expected_version:
+                raise BetaRevisionConflictError(
+                    "The current connection rule has an unsupported version"
+                )
             revision = current.payload.get("revision") if current is not None else None
             if (row is not None and expected_revision is None) or revision != expected_revision:
                 raise BetaRevisionConflictError("The connection rule changed; read it again")

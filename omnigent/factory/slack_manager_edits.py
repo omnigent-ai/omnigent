@@ -53,6 +53,7 @@ def manager_mutation_guard(
         if not factory.beta_ready():
             raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
 
+        from omnigent.factory.beta.connection_rules import ConnectionRule
         from omnigent.factory.beta.watcher_ownership import OWNERSHIP_READ_ERRORS
 
         runtime = factory
@@ -65,6 +66,8 @@ def manager_mutation_guard(
         def rule_guard(current: ScheduledTask) -> None:
             if current.prompt != task.prompt or current.user_id != task.user_id:
                 raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
+            if not runtime.may_be_enabled() or not runtime.enabled_for(current.user_id):
+                return
             if not runtime.beta_ready():
                 raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
             try:
@@ -76,12 +79,20 @@ def manager_mutation_guard(
             except OWNERSHIP_READ_ERRORS as error:
                 raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT) from error
             payload = documents.get(marker)
-            if marker in documents and (
-                payload is None
-                or payload.get("v") != 1
-                or payload.get("provider") not in ("jira", "linear", "github", "pagerduty")
-            ):
-                raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
+            if marker in documents:
+                try:
+                    if payload is None or payload.get("provider") not in (
+                        "jira",
+                        "linear",
+                        "github",
+                        "pagerduty",
+                    ):
+                        raise ValueError("The connection rule is unreadable")
+                    ConnectionRule.from_payload(payload)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise OmnigentError(
+                        MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT
+                    ) from error
             if ownership is not None:
                 problem = (
                     managed_run_problem(ownership, payload, current.id, opted_in)
