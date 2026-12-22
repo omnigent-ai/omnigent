@@ -1259,6 +1259,17 @@ describe("PermissionsModal", () => {
       await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "__public__", 2));
     });
 
+    it("shows a stored public Comment grant as Viewer under an Edit ceiling", async () => {
+      // Comment is stored as 5, above Edit's 2, so a clamp by value would show Editor.
+      listMock.mockResolvedValue(grantList([{ ...publicViewer, level: 5 }]));
+      render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ public_sharing_max_level: "edit" }),
+      });
+      expect(
+        await screen.findByRole("combobox", { name: "General access role" }),
+      ).toHaveTextContent(/^Viewer$/);
+    });
+
     it.each([undefined, "read"] as const)(
       "offers no role menu for a %s ceiling, only the switch",
       async (level) => {
@@ -1792,6 +1803,29 @@ describe("PermissionsModal", () => {
         expect(revokeMock).not.toHaveBeenCalled();
       },
     );
+
+    it("raises an existing Commenter to Editor when the file is shared at Editor", async () => {
+      // Comment is stored as 5 but ranks below Edit (2), so the Comment grant doesn't cover it.
+      const dana = { user_id: "dana@example.com", conversation_id: "conv_abc", level: 5 };
+      listMock.mockResolvedValue(grantList([dana]));
+      grantMock.mockResolvedValue({ ...dana, level: 2 });
+      render(
+        <PermissionsModal sessionId="conv_abc" filePath="report.md" open onOpenChange={() => {}} />,
+        { wrapper: createWrapper() },
+      );
+      await screen.findByText("dana@example.com");
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "dana@example.com" },
+      });
+      const trigger = screen.getByRole("combobox", { name: "New user permission" });
+      trigger.focus();
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "Editor" }));
+      fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+      await waitFor(() =>
+        expect(grantMock).toHaveBeenCalledWith("conv_abc", "dana@example.com", 2, true),
+      );
+    });
 
     it.each([
       [false, true],
