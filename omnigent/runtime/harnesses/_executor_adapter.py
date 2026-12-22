@@ -1863,17 +1863,21 @@ def _extract_injection_content(
         )
         # A textless newest message must never replay an older user request.
         content = newest_user.get("content") if newest_user is not None else None
-    if preserve_content_blocks or (
-        preserve_framework_notices
-        and isinstance(content, list)
-        and any(
-            isinstance(block, dict)
-            and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
-            and isinstance(block.get("context"), str)
-            for block in content
-        )
-    ):
+    if preserve_content_blocks:
         return _normalize_message_content(content, preserve_content_blocks=True)
+    if preserve_framework_notices and isinstance(content, list):
+        visible, notices = [], []
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+                and isinstance(block.get("context"), str)
+            ):
+                notices.append(block)
+            else:
+                visible.append(block)
+        if notices:
+            return [{"type": "input_text", "text": _join_text_blocks(visible)}, *notices]
     if isinstance(content, str):
         return content
     return _join_text_blocks(content) if isinstance(content, list) else ""

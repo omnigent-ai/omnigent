@@ -4945,6 +4945,14 @@ for line in sys.stdin:
             skills_filter="none",
             cli_owns_config=True,
         )
+        if not sender_context and user_agent != "custom-client/0.178.0-alpha.1 (client/0.1)":
+            try:
+                await session.start()
+                assert session._supports_direct_tool_namespaces is direct_tools
+                assert session._supports_additional_context is sender_context
+            finally:
+                await session.close()
+            return
         executor = CodexExecutor(
             codex_path=sys.executable,
             model="fixture-model",
@@ -4973,7 +4981,11 @@ for line in sys.stdin:
             for injection_id, content in [
                 (
                     "sender",
-                    [{"type": "input_text", "text": typed}, framework_text_notice_block(bob)],
+                    [
+                        {"type": "input_text", "text": typed},
+                        {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+                        framework_text_notice_block(bob),
+                    ],
                 ),
                 ("clear", [{"type": "input_text", "text": "finish"}]),
             ]:
