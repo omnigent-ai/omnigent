@@ -378,10 +378,8 @@ export function useProactiveInbox(
           const dismissCursorKey = `dismiss:${agentId ?? "all"}`;
           let runDismiss = dismiss && !scope.dismissUnsupported;
 
-          // Per-mode positions. Mark-read (origin/main's contract): the
-          // agent-scoped cursor persists across clicks and is never deleted
-          // at the start of a click; the All tab needs none, because marked
-          // rows leave its unread-only scan. Dismiss: the persisted pass.
+          // Mark-read: the agent-scoped cursor persists across clicks; the
+          // All tab needs none, since marked rows leave its unread-only scan.
           let cursor = agentId !== null ? (scope.markAllCursors.get(readCursorKey) ?? null) : null;
           let bound: string | null = null;
           let nextTop: string | null = null;
