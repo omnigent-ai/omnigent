@@ -76,6 +76,9 @@ Additive fields:
   may be null.
 - ``pr`` may carry ``labels`` of ``{name, color, description}``; ``color`` is six
   lowercase hex digits or null, and ``description`` may be null.
+- ``pr`` may carry ``projects`` of ``{title, status}``, where ``status`` may be null, and
+  ``milestone``, null when unset, else ``{title, due_on, url}`` with nullable ``due_on``
+  and ``url``. Each is omitted when the provider or its CLI cannot report it.
 - ``pr`` may carry ``merge_state_status``, GitHub's ``mergeStateStatus`` (e.g.
   ``"CLEAN"``, ``"BLOCKED"``, ``"UNKNOWN"``) or null, and ``auto_merge``, null
   when auto-merge is off, else ``{merge_method, enabled_by, enabled_at}`` with
@@ -494,9 +497,10 @@ class PullRequestFacet(Protocol):
         """
         ...
 
-    def verify_accessible(self, root: str, reference: PullRequestRef) -> None:
+    def verify_accessible(self, root: str, reference: PullRequestRef) -> PullRequestStatus | None:
         """Check that the host's credentials can read the PR before it is attached.
 
+        :returns: The PR's title and state when the check read them, else ``None``.
         :raises ValueError: With a user-facing message when they cannot.
         """
         ...

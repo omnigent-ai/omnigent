@@ -7,6 +7,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import {
   callPullRequestMethod,
   callPullRequestWrite,
+  hostOffline,
   type Method,
   servingRoutes,
   type WorkspaceClient,
@@ -110,16 +111,15 @@ export async function writePullRequestViaWorkspaceApi<T>(
  * else, such as a network failure, as the host not being reached.
  */
 async function unservedError(conversationId: string, method: Method): Promise<Error> {
-  const { serving, failures } = await servingRoutes(conversationId);
-  if (serving.length > 0) {
-    return serving.some(({ served }) => served.has(workspaceMethodName(method)))
+  const answers = await servingRoutes(conversationId);
+  if (answers.serving.length > 0) {
+    return answers.serving.some(({ served }) => served.has(workspaceMethodName(method)))
       ? new HostUnreachableError()
       : new PullRequestMethodUnservedError(method);
   }
-  const failure = failures.at(-1);
-  return failure instanceof ConnectError && failure.code === Code.Unavailable
+  return hostOffline(answers)
     ? new RunnerOfflineError()
-    : new HostUnreachableError(failure);
+    : new HostUnreachableError(answers.failures.at(-1));
 }
 
 /** {@link readPullRequestViaWorkspaceApi}, for a page with no REST path: unserved is an error. */

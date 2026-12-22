@@ -247,14 +247,7 @@ function categoryLabel(category: ContextBreakdownCategory): string {
   }
 }
 
-/**
- * Tray body splitting the context window into what fills it: a summary line,
- * a stacked bar, and a legend row per category.
- *
- * The server resolves every row, including the remainder and the free space,
- * against the measured total it read with them; this only renders them. The
- * ring's own figures fill the summary until that response arrives.
- */
+/** Renders server-resolved rows, using the ring's measured usage until the response arrives. */
 export function ComposerContextBreakdown({
   contextWindow,
   tokensUsed,

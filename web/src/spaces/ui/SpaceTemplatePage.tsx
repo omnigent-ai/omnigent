@@ -64,7 +64,7 @@ function UseTemplate({ template }: { template: SpaceTemplateSummary }) {
       });
       invalidateSpaces(queryClient);
       if (startSession) {
-        await openSpaceFullScreen(space, openSpace, { keepSidebar: true });
+        await openSpaceFullScreen(space, openSpace);
       } else {
         // Opening a space starts its session, so without one the space waits in the list.
         navigate("/space");

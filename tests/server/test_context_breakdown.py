@@ -21,7 +21,7 @@ from omnigent.entities.conversation import (
     external_item_id,
 )
 from omnigent.entities.file import StoredFile
-from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+from omnigent.mcp_selection import MCP_SELECTION_PREFIX, selected_mcp_spec
 from omnigent.runner.session_history import build_session_history
 from omnigent.runtime.context_breakdown import IMAGE_TOKEN_ESTIMATE, estimate_text_tokens
 from omnigent.runtime.prompt import (
@@ -372,7 +372,6 @@ def test_scan_history_sizes_a_native_summary_without_a_token_count() -> None:
             "conv_1",
             spec=None,
             harness=harness,
-            labels={},
             items_newest_first=reversed(items),
             lookup_file={"file_img": stored_image}.get,
         )
@@ -465,7 +464,6 @@ def test_breakdown_reports_attachment_delivery_and_estimates() -> None:
         "conv_1",
         spec=None,
         harness=None,
-        labels={},
         items_newest_first=reversed(items),
         lookup_file=files.get,
     )
@@ -513,13 +511,14 @@ def _spec() -> AgentSpec:
 
 
 def test_breakdown_estimates_the_composed_prompt_and_lists_selected_tools() -> None:
-    spec = _spec()
+    spec = selected_mcp_spec(
+        _spec(), {f"{MCP_SELECTION_PREFIX}slack": "0", f"{MCP_SELECTION_PREFIX}linear": "1"}
+    )
 
     breakdown = build_context_breakdown(
         "conv_1",
         spec=spec,
         harness="claude-sdk",
-        labels={f"{MCP_SELECTION_PREFIX}slack": "0", f"{MCP_SELECTION_PREFIX}linear": "1"},
         items_newest_first=[],
         lookup_file=lambda _file_id: None,
     )
@@ -548,7 +547,6 @@ def test_breakdown_lists_skills_only_when_the_prompt_carries_the_listing() -> No
             "conv_1",
             spec=spec,
             harness="openai-agents",
-            labels={},
             items_newest_first=[],
             lookup_file=lambda _file_id: None,
             tool_schemas=tool_schemas,
@@ -578,7 +576,6 @@ def test_breakdown_lists_skills_only_when_the_prompt_carries_the_listing() -> No
         "conv_1",
         spec=spec,
         harness="claude-native",
-        labels={},
         items_newest_first=[],
         lookup_file=lambda _file_id: None,
         tool_schemas=[_LOAD_SKILL_SCHEMA],
@@ -615,7 +612,6 @@ def test_breakdown_system_prompt_sizes_the_delivered_instructions(
         "conv_1",
         spec=spec,
         harness=harness,
-        labels={},
         items_newest_first=[],
         lookup_file=lambda _file_id: None,
         measured=ContextBreakdownMeasured(total_tokens=10_000, context_window=200_000),
@@ -634,7 +630,6 @@ def _measured_breakdown(
         "conv_1",
         spec=None,
         harness="claude-sdk",
-        labels={},
         items_newest_first=[_user("msg_1", _text("a" * text_bytes))],
         lookup_file=lambda _file_id: None,
         measured=(
@@ -656,9 +651,7 @@ def test_breakdown_derives_the_remainder_from_the_measured_total() -> None:
     # The history estimate is 1,000 tokens; rows without a figure count as nothing.
     assert (other.tokens, other.source) == (4_000, "estimated")
     # The spec did not load, so the instructions are part of the remainder too.
-    assert other.detail == (
-        "Instructions, tool schemas, content the harness adds itself and the last reply"
-    )
+    assert other.detail == "Instructions, tool schemas, content the harness adds itself"
     free = _category(breakdown, "free")
     assert (free.tokens, free.source) == (195_000, "measured")
     assert breakdown.estimates_exceed_measured is False
@@ -697,7 +690,6 @@ def test_breakdown_leaves_history_unsized_for_a_native_harness_with_its_own_rule
             "conv_1",
             spec=None,
             harness=harness,
-            labels={},
             items_newest_first=reversed(items),
             lookup_file=lambda _file_id: None,
             measured=ContextBreakdownMeasured(total_tokens=5_000, context_window=200_000),
@@ -721,7 +713,6 @@ def test_breakdown_remainder_names_every_row_it_absorbs() -> None:
         "conv_1",
         spec=_spec(),
         harness="cursor-native",
-        labels={},
         items_newest_first=[_user("msg_1", _text("a" * 4_000))],
         lookup_file=lambda _file_id: None,
         measured=ContextBreakdownMeasured(total_tokens=5_000, context_window=200_000),
@@ -732,7 +723,6 @@ def test_breakdown_remainder_names_every_row_it_absorbs() -> None:
     assert other.tokens == 5_000
     assert other.detail == (
         "Instructions, tool schemas, conversation history, content the harness adds itself"
-        " and the last reply"
     )
 
 
@@ -788,7 +778,6 @@ def test_breakdown_reflects_native_harness_prompt_and_attachment_paths() -> None
         "conv_1",
         spec=spec,
         harness="claude-native",
-        labels={},
         items_newest_first=items,
         lookup_file={"file_img": image}.get,
     )
@@ -817,16 +806,3 @@ def test_breakdown_reflects_native_harness_prompt_and_attachment_paths() -> None
         # The harness refuses a name that resolves to the parent directory.
         ("..", "missing", 4, None),
     ]
-
-
-def test_breakdown_lists_declared_servers_when_a_selection_label_is_malformed() -> None:
-    breakdown = build_context_breakdown(
-        "conv_1",
-        spec=_spec(),
-        harness="claude-sdk",
-        labels={f"{MCP_SELECTION_PREFIX}slack": "maybe"},
-        items_newest_first=[],
-        lookup_file=lambda _file_id: None,
-    )
-
-    assert _category(breakdown, "tools").detail == "MCP: github, slack"

@@ -32,8 +32,17 @@
 //      on `POST /v1/sessions/{id}/elicitations/{eid}/resolve`,
 //   3. rolls back to "pending" on network error.
 
+import type { ApprovalSendFailure } from "@/lib/approvalSendFailure";
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { type ComponentProps, Fragment, type ReactNode, useContext, useMemo } from "react";
+import { isClaudeMcpUrlConsent } from "@/lib/claudeMcpUrl";
+import {
+  type ComponentProps,
+  createContext,
+  Fragment,
+  type ReactNode,
+  useContext,
+  useMemo,
+} from "react";
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -91,7 +100,7 @@ import {
 import { ExitPlanModeReview } from "./ExitPlanModeReview";
 import { FileEditDiffView } from "./FileEditBody";
 import { ToolValueView } from "./ToolValueView";
-import { SessionMentionPill } from "./ChatMarkdown";
+import { FilePathAwareMessageResponse, SessionMentionPill } from "./ChatMarkdown";
 
 const AUTO_RESOLVED_DETAIL =
   "This request was answered outside this view, for example in the " +
@@ -148,7 +157,7 @@ function questionPromptTitle(policyName: string, phase: string, message: string)
  * structured schema), but kept for MCP-elicitation paths that may
  * emit this shape.
  */
-function extractOptionLabels(schema: Record<string, unknown>): string[] {
+function extractOptionLabels(schema: Record<string, unknown>, phase: string): string[] {
   const properties = schema.properties;
   if (!properties || typeof properties !== "object") return [];
   // Only when ``answer`` is the whole question. A schema pairing it with, say,
@@ -157,8 +166,17 @@ function extractOptionLabels(schema: Record<string, unknown>): string[] {
   if (Object.keys(properties as Record<string, unknown>).length !== 1) return [];
   const answer = (properties as Record<string, unknown>).answer;
   if (!answer || typeof answer !== "object") return [];
+  const required = schema.required;
+  if (
+    phase !== "ask_user_question" &&
+    (!Array.isArray(required) || !required.includes("answer") || Object.hasOwn(answer, "default"))
+  )
+    return [];
+  // Preserve server-supplied display labels in the schema form.
+  if (Array.isArray((answer as Record<string, unknown>).enumNames)) return [];
   const enumValues = (answer as Record<string, unknown>).enum;
   if (!Array.isArray(enumValues)) return [];
+  if (enumValues.some((value) => typeof value !== "string" || value.length === 0)) return [];
   return enumValues.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
@@ -280,6 +298,12 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
   );
 }
 
+/**
+ * Whether the viewer may answer the prompts in the chat below. A viewer without edit access
+ * is told so instead of seeing the answer controls.
+ */
+export const ApprovalAnswerableContext = createContext(true);
+
 /** The command a shell prompt would run, with a note when the preview cut it short. */
 function ShellCommandView({
   subject,
@@ -338,6 +362,31 @@ function ShellCommandView({
   );
 }
 
+/** A question and its options as plain text, for a viewer who can't answer it. */
+function ReadOnlyQuestions({
+  questions,
+}: {
+  questions: ComponentProps<typeof AskUserQuestionForm>["questions"];
+}) {
+  return (
+    <div className="flex flex-col gap-3 text-sm" data-testid="approval-card-questions">
+      {questions.map((question) => (
+        <div key={question.question} className="flex flex-col gap-1">
+          <span className="text-foreground">{question.question}</span>
+          <ul className="flex flex-col gap-0.5 text-muted-foreground">
+            {question.options.map((option) => (
+              <li key={option.label}>
+                {option.label}
+                {option.description ? ` — ${option.description}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** The working directory a prompt's tool runs in. */
 function WorkingDirectory({ cwd }: { cwd: string }) {
   return (
@@ -351,6 +400,10 @@ function WorkingDirectory({ cwd }: { cwd: string }) {
 interface ApprovalCardProps {
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
+  /** Whether the viewer may answer; defaults to ApprovalAnswerableContext. */
+  answerable?: boolean;
+  /** The verdict the server didn't take, kept so the card can offer Retry. */
+  sendFailure?: ApprovalSendFailure | null;
   nativeDelivery?: NativePermissionDelivery;
   elicitationId: string;
   message: string;
@@ -443,6 +496,11 @@ interface ApprovalCardProps {
    * sessions other than the chat store's active one.
    */
   onSubmit?: SubmitApprovalFn;
+  /**
+   * Hides the verdict actions in a structurally read-only session, where an answer
+   * would resume the turn; the request stays visible to explain why it is parked.
+   */
+  readOnly?: boolean;
   /** Set when the prompt was mirrored up from a sub-agent session. */
   requester?: SubagentRequester | null;
   /** Extra classes for the card container, e.g. to drop its border when embedded. */
@@ -453,6 +511,8 @@ const EMPTY_CODEX_PERSIST_MODES: CodexPersistMode[] = [];
 
 export function ApprovalCard({
   inChat = false,
+  answerable: answerableProp,
+  sendFailure = null,
   nativeDelivery,
   elicitationId,
   message,
@@ -475,6 +535,7 @@ export function ApprovalCard({
   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
   agyPermission,
   onSubmit,
+  readOnly: structurallyReadOnly = false,
   requester,
   className,
 }: ApprovalCardProps) {
@@ -487,6 +548,10 @@ export function ApprovalCard({
   // the child's elicitation rather than the main conversation's. null (the main
   // transcript) leaves submitApproval on its active-conversation default.
   const scopedConversationId = useContext(ConversationScopeContext);
+  const answerableFromContext = useContext(ApprovalAnswerableContext);
+  const answerable = answerableProp ?? answerableFromContext;
+  // A send the server refused as forbidden means the viewer can't answer either.
+  const readOnly = structurallyReadOnly || !answerable || sendFailure?.reason === "forbidden";
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
     ((id, action, content, meta) => {
@@ -583,7 +648,7 @@ export function ApprovalCard({
   // string. Anything else falls back to the binary card.
   const planMarkdown = exitPlanModePlan(exitPlanMode);
   const isExitPlanMode = planMarkdown !== null;
-  const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema) : [];
+  const optionLabels = askPayload === null ? extractOptionLabels(requestedSchema, phase) : [];
   const isAskUserQuestion = askPayload !== null;
   const isMultiChoice = optionLabels.length > 0;
   // Any other schema that names fields: a free-form string, several
@@ -597,6 +662,7 @@ export function ApprovalCard({
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
   const isExternalUrl = typeof url === "string" && url.length > 0 && !url.startsWith("/approve/");
+  const isClaudeMcpUrl = isExternalUrl && isClaudeMcpUrlConsent(policyName, url);
   // What the header's "· <tag>" slot shows. Native bridges stamp a synthetic
   // `policy_name` (provenance, not a policy anyone wrote), so name the product
   // that asked — and show nothing when the stamp names no vendor. A real policy
@@ -835,6 +901,33 @@ export function ApprovalCard({
   );
 
   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
+  const retrySend = sendFailure
+    ? () => submit(elicitationId, sendFailure.action, sendFailure.content, sendFailure.meta)
+    : undefined;
+  // No editor can answer in a structurally read-only session.
+  const readOnlyNotice = structurallyReadOnly ? (
+    <span className="text-xs italic">
+      This session is read only, so this request can't be answered here.
+    </span>
+  ) : (
+    <span className="text-sm text-muted-foreground">
+      Only people with edit access can answer this request.
+    </span>
+  );
+  const sendFailureText =
+    sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
+  const sendFailureNotice =
+    sendFailure && !readOnly ? (
+      <div
+        data-testid="approval-send-failure"
+        className="flex flex-wrap items-center gap-2 text-sm text-destructive"
+      >
+        <span>{sendFailureText}</span>
+        <Button size="sm" variant="outline" onClick={retrySend} componentId="approval.retry_send">
+          Retry
+        </Button>
+      </div>
+    ) : null;
 
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
@@ -855,25 +948,35 @@ export function ApprovalCard({
               ? "Kiro hasn't confirmed your decision. The previous attempt may still be pending."
               : "This request stays pending until Kiro confirms your decision."}
           </span>
+          {readOnly && <ElicitationMessage message={message} className="whitespace-pre-line" />}
           {formattedPreview && (
-            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
               {formattedPreview}
             </pre>
           )}
           {fileEditDiff && fileEdit && (
             <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
           )}
-          {unconfirmed && nativeDelivery.action && (
-            <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                onClick={() => submit(elicitationId, nativeDelivery.action!, undefined)}
-                componentId="approval.retry_delivery"
-              >
-                Retry sending {nativeDelivery.action === "accept" ? "approval" : "rejection"}
-              </Button>
-            </div>
+          {sendFailure && !readOnly && (
+            // The native retry below is the only retry control; it sends the same delivery again.
+            <p data-testid="approval-send-failure" className="text-sm text-destructive">
+              {sendFailureText}
+            </p>
           )}
+          {readOnly
+            ? readOnlyNotice
+            : unconfirmed &&
+              nativeDelivery.action && (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => submit(elicitationId, nativeDelivery.action!, undefined)}
+                    componentId="approval.retry_delivery"
+                  >
+                    Retry sending {nativeDelivery.action === "accept" ? "approval" : "rejection"}
+                  </Button>
+                </div>
+              )}
         </AlertDescription>
       </Alert>
     );
@@ -972,6 +1075,9 @@ export function ApprovalCard({
     } else if (acceptedPersist === "always") {
       icon = <CheckIcon className="size-4 text-success" />;
       label = "Always allowed";
+    } else if (accepted && isClaudeMcpUrl) {
+      icon = <CheckIcon className="size-4 text-success" />;
+      label = "Link allowed";
     } else if (accepted) {
       icon = <CheckIcon className="size-4 text-success" />;
       label = isExitPlanMode ? "Plan approved" : "Approved";
@@ -1107,22 +1213,38 @@ export function ApprovalCard({
         {isExitPlanMode ? (
           <>
             <span>Claude finished planning and wants to proceed.</span>
-            <ExitPlanModeReview
-              plan={planMarkdown}
-              onAcceptAuto={submitAllowAllEdits}
-              onAccept={() => submitBinary("accept")}
-              onReject={submitPlanRejection}
-              acceptKeys={approveKeys}
-            />
+            {readOnly ? (
+              <>
+                <div className="text-ui text-foreground">
+                  <FilePathAwareMessageResponse>{planMarkdown}</FilePathAwareMessageResponse>
+                </div>
+                {readOnlyNotice}
+              </>
+            ) : (
+              <ExitPlanModeReview
+                plan={planMarkdown}
+                onAcceptAuto={submitAllowAllEdits}
+                onAccept={() => submitBinary("accept")}
+                onReject={submitPlanRejection}
+                acceptKeys={approveKeys}
+              />
+            )}
           </>
         ) : isAskUserQuestion ? (
-          <AskUserQuestionForm
-            key={`${elicitationId}:${askQuestionsKey}`}
-            elicitationId={elicitationId}
-            questions={askPayload.questions}
-            onSubmit={submitAnswers}
-            onReject={() => submitBinary("decline")}
-          />
+          readOnly ? (
+            <>
+              <ReadOnlyQuestions questions={askPayload.questions} />
+              {readOnlyNotice}
+            </>
+          ) : (
+            <AskUserQuestionForm
+              key={`${elicitationId}:${askQuestionsKey}`}
+              elicitationId={elicitationId}
+              questions={askPayload.questions}
+              onSubmit={submitAnswers}
+              onReject={() => submitBinary("decline")}
+            />
+          )
         ) : isCodexCommandApproval ? (
           <>
             <span>Codex wants to run this command.</span>
@@ -1136,7 +1258,7 @@ export function ApprovalCard({
                 <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
               </span>
             )}
-            {codexCommandButtons}
+            {readOnly ? readOnlyNotice : codexCommandButtons}
           </>
         ) : (
           <>
@@ -1156,7 +1278,7 @@ export function ApprovalCard({
               <ShellCommandView subject={shellCommand} preview={formattedPreview} />
             ) : (
               formattedPreview && (
-                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
                   {formattedPreview}
                 </pre>
               )
@@ -1166,14 +1288,48 @@ export function ApprovalCard({
               <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
             )}
             {directoryScope}
-            {isExternalUrl ? (
+            {readOnly ? (
+              <>
+                {isMultiChoice && (
+                  <ul className="flex flex-col gap-0.5 text-sm" data-testid="approval-card-options">
+                    {optionLabels.map((optLabel) => (
+                      <li key={optLabel}>{optLabel}</li>
+                    ))}
+                  </ul>
+                )}
+                {readOnlyNotice}
+              </>
+            ) : isExternalUrl ? (
               <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>
+                {isClaudeMcpUrl && (
+                  <p className="w-full text-sm text-muted-foreground">
+                    Allowing the link gives consent to open it. Complete authorization on the
+                    external page.
+                  </p>
+                )}
                 <Button size="sm" className={MOBILE_CHOICE_CLASS} asChild>
                   <a href={url!} target="_blank" rel="noopener noreferrer">
                     <ExternalLinkIcon className="mr-1 size-3.5" />
                     Open approval page
                   </a>
                 </Button>
+                {isClaudeMcpUrl && (
+                  <>
+                    <Button size="sm" variant="outline" onClick={() => submitBinary("accept")}>
+                      Allow link
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => submitBinary("decline")}>
+                      Decline
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => submit(elicitationId, "cancel")}
+                    >
+                      Cancel
+                    </Button>
+                  </>
+                )}
               </div>
             ) : isSchemaForm ? (
               <ElicitationSchemaForm
@@ -1203,6 +1359,7 @@ export function ApprovalCard({
             )}
           </>
         )}
+        {sendFailureNotice}
       </AlertDescription>
     </Alert>
   );
@@ -1218,9 +1375,12 @@ export function ApprovalCard({
 export function ElicitationCard({
   item,
   onSubmit,
+  readOnly,
 }: {
   item: Extract<RenderItem, { kind: "elicitation" }>;
   onSubmit?: SubmitApprovalFn;
+  /** Hides the verdict actions. See ``ApprovalCardProps.readOnly``. */
+  readOnly?: boolean;
 }) {
   // A sub-agent's prompt is mirrored into its ancestors' streams with
   // ``targetSessionId`` naming the sub-agent that asked.
@@ -1254,7 +1414,9 @@ export function ElicitationCard({
       codexPersistModes={item.codexPersistModes}
       agyPermission={item.agyPermission}
       onSubmit={onSubmit}
+      readOnly={readOnly}
       requester={requester}
+      sendFailure={item.sendFailure ?? null}
     />
   );
 }

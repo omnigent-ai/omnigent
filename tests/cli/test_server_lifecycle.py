@@ -60,7 +60,13 @@ def test_split_plane_background_refuses_before_dispatch(monkeypatch, plane, orde
     spawn.assert_not_called()
 
 
-@pytest.mark.parametrize("args", [["--plane", "unknown"], ["--plane", "project", "--agent"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--plane", "unknown"],
+        ["--plane", "project", "--agent"],
+    ],
+)
 def test_server_plane_rejects_invalid_input(monkeypatch, tmp_path, args):
     spawn = Mock()
     monkeypatch.setattr("omnigent.cli._run_background_server", spawn)
@@ -83,6 +89,9 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
     SqlAlchemyConversationStore(db_uri)  # Prepare the database as an all server would.
 
     monkeypatch.setenv("OMNIGENT_PLANE", "project")  # Obsolete configuration has no effect.
+    monkeypatch.setenv("OMNIGENT_PLANE_TOKEN", "inherited-private-token")
+    monkeypatch.setenv("OMNIGENT_PLANE_INTERNAL_SOCKET", str(tmp_path / "unexpected-session.sock"))
+    monkeypatch.setenv("OMNIGENT_PLANE_PROJECT_SOCKET", str(tmp_path / "unexpected-project.sock"))
     monkeypatch.setattr("omnigent.cli._default_db_uri", lambda: db_uri)
     monkeypatch.setattr(
         "omnigent.cli._default_artifact_location", lambda: str(tmp_path / "artifacts")
@@ -114,6 +123,18 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
         assert result.exit_code == 0, result.output
         run.assert_called_once()
         assert len(apps) == 1
+        from starlette.testclient import TestClient
+
+        client = TestClient(apps[0])
+        assert (
+            client.post(
+                "/internal/v1/sessions/missing/turns",
+                json={},
+                headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
+            ).status_code
+            == 404
+        )
+        client.close()
         if plane in (None, "all"):
             lookup.assert_called_once()
             register.assert_called_once()
@@ -180,17 +201,13 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "dedicated-record",
         "stopping",
         "clock-shift",
-        "adopt-bad-record",
         "runner-token-replaced",
-        "environment-config",
-        "foreground-config-parity",
-        "ipv6-cli-bare",
-        "ipv6-cli-bracketed",
+        "explicit-port",
+        "explicit-database",
+        "explicit-artifact",
     ],
 )
-def test_identical_base_path_invocation_reuses_recorded_pair(
-    tmp_path, monkeypatch, caplog, case, db_uri
-):
+def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, case):
     # Health permits canonical foreground reuse; adoption also verifies the runtime signature.
     import contextlib
     import fcntl
@@ -199,7 +216,6 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
     import httpx
     import yaml
 
-    from omnigent.cli import _resolve_server_configuration
     from omnigent.host import local_server
     from omnigent.planes.supervisor import _identity
 
@@ -216,12 +232,6 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
     if case == "runner-token-replaced":
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
     host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
-    if case.startswith("ipv6-"):
-        host = "[::1]" if case.endswith("bracketed") else "::1"
-        monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
-        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
-        monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", "ab" * 32)
-        monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://[::1]:6767")
     if host == "0.0.0.0":
         monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
     config = tmp_path / "server.yaml"
@@ -239,108 +249,6 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         "/proxy",
         "--no-open",
     ]
-    if case in {"environment-config", "foreground-config-parity"} or case.startswith("ipv6-cli-"):
-        monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
-        user = tmp_path / "user" / "config.yaml"
-        user.parent.mkdir()
-        user.write_text("admins: [global-admin]\n")
-        if case == "foreground-config-parity" or case.startswith("ipv6-cli-"):
-            monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
-            data_config = tmp_path / "config.yaml"
-            data_config.write_text("admins: [server-admin]\n")
-            monkeypatch.setenv(
-                "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials")
-            )
-            import uvicorn.server
-
-            from omnigent.planes import supervisor
-            from omnigent.server import app as app_module
-
-            # Intercept startup after real CLI resolution; no listener serves or runner starts.
-            configurations = []
-            apps = []
-            original_create_app = app_module.create_app
-
-            def observe_app(**kwargs):
-                app = original_create_app(**kwargs)
-                apps.append(app)
-                configurations.append(
-                    {
-                        name: kwargs[name]
-                        for name in (
-                            "server_config",
-                            "admins",
-                            "allowed_domains",
-                            "policy_modules",
-                            "sandbox_config",
-                        )
-                    }
-                )
-                return app
-
-            def observe_pair(lease, *, arguments, **kwargs):
-                # Resolve the actual child arguments emitted by the supervised CLI branch.
-                duplicate = os.dup(kwargs["listener"].fileno())
-                try:
-                    child = CliRunner().invoke(
-                        cli,
-                        [
-                            "server",
-                            *arguments,
-                            "--plane",
-                            "session",
-                            "--listen-fd",
-                            str(duplicate),
-                        ],
-                    )
-                    assert child.exit_code == 0, child.output
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.close(duplicate)
-
-            monkeypatch.setattr(app_module, "create_app", observe_app)
-            monkeypatch.setattr(supervisor, "run_pair", observe_pair)
-            monkeypatch.setattr(uvicorn.server.Server, "run", lambda *args, **kwargs: None)
-            try:
-                for flags in ([], ["--two-process"]):
-                    monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
-                    result = CliRunner().invoke(
-                        cli,
-                        [
-                            "server",
-                            "--host",
-                            host,
-                            "--no-open",
-                            "--port",
-                            "0",
-                            "--database-uri",
-                            db_uri,
-                            "--artifact-location",
-                            str(tmp_path / "artifacts"),
-                            *flags,
-                        ],
-                    )
-                    assert result.exit_code == 0, result.output
-                assert len(configurations) == 2
-                assert configurations[0] == configurations[1]
-                assert configurations[1] == {
-                    "server_config": {"admins": ["server-admin"]},
-                    "admins": [],
-                    "allowed_domains": [],
-                    "policy_modules": None,
-                    "sandbox_config": None,
-                }
-            finally:
-                for app in apps:
-                    if app.state.factory is not None:
-                        app.state.factory.close()
-            return
-        monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
-        resolved = _resolve_server_configuration(None, None, None, None)
-        assert resolved["server_config"] == settings
-        assert resolved["cfg"] == {} and resolved["config_path"] is None
-        assert os.environ["OMNIGENT_CONFIG"] == str(config)
-        return
     runtime_signature = local_server.server_config_signature(two_process=True)
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
     if case == "runner-token-replaced":
@@ -388,16 +296,17 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
             "HTTPTransport",
             lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
         )
-        if case == "adopt-bad-record":
-            from omnigent.planes.supervisor import adoptable
-
-            monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
-            (tmp_path / "plane-pair.json").write_text("invalid JSON")
-            assert adoptable(tmp_path) is None
-            assert "not adoptable" in caplog.text
-            return
+        extra = {
+            "explicit-port": ["--port", "9101"],
+            "explicit-database": ["--database-uri", "sqlite:///other.db"],
+            "explicit-artifact": ["--artifact-location", str(tmp_path / "other-artifacts")],
+        }.get(case, [])
+        arguments.extend(extra)
+        before = (tmp_path / "plane-pair.json").read_text()
         result = CliRunner().invoke(cli, ["server", *arguments])
-        if case in {"stopping", "non-loopback", "dedicated-record"}:
+        if case in {"stopping", "non-loopback", "dedicated-record"} or case.startswith(
+            "explicit-"
+        ):
             assert result.exit_code != 0, result.output
             assert "reusing" not in result.output
             assert ("stopping" if case == "stopping" else "already running") in result.output
@@ -405,10 +314,144 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
             assert result.exit_code == 0, result.output
             assert "reusing" in result.output
     stored = (tmp_path / "plane-pair.json").read_text()
+    assert stored == before
     assert "runner-policy-before" not in stored and "runner-policy-after" not in stored
     assert (
         "runner-policy-before" not in result.output and "runner-policy-after" not in result.output
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["environment-config", "foreground-config-parity", "ipv6-cli-bare", "ipv6-cli-bracketed"],
+)
+def test_pair_configuration_resolution(tmp_path, monkeypatch, db_uri, case):
+    # Child arguments must preserve resolved settings without a live server or process grid.
+    import contextlib
+    import os
+
+    import yaml
+
+    from omnigent.cli import _resolve_server_configuration
+
+    host = (
+        "[::1]"
+        if case == "ipv6-cli-bracketed"
+        else "::1"
+        if case == "ipv6-cli-bare"
+        else "127.0.0.1"
+    )
+    if case.startswith("ipv6-cli-"):
+        monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", "ab" * 32)
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://[::1]:6767")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
+    config = tmp_path / "server.yaml"
+    settings = {
+        "sandbox": {"provider": "e2b", "server_url": "https://example.test", "shutdown_drain_s": 5}
+    }
+    config.write_text(yaml.safe_dump(settings))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
+    user = tmp_path / "user" / "config.yaml"
+    user.parent.mkdir()
+    user.write_text("admins: [global-admin]\n")
+    if case == "foreground-config-parity" or case.startswith("ipv6-cli-"):
+        monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+        data_config = tmp_path / "config.yaml"
+        data_config.write_text("admins: [server-admin]\n")
+        monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
+        import uvicorn.server
+
+        from omnigent.planes import supervisor
+        from omnigent.server import app as app_module
+
+        # Intercept startup after real CLI resolution; no listener serves or runner starts.
+        configurations = []
+        apps = []
+        original_create_app = app_module.create_app
+
+        def observe_app(**kwargs):
+            app = original_create_app(**kwargs)
+            apps.append(app)
+            configurations.append(
+                {
+                    name: kwargs[name]
+                    for name in (
+                        "server_config",
+                        "admins",
+                        "allowed_domains",
+                        "policy_modules",
+                        "sandbox_config",
+                    )
+                }
+            )
+            return app
+
+        def observe_pair(lease, *, arguments, **kwargs):
+            # Resolve the actual child arguments emitted by the supervised CLI branch.
+            duplicate = os.dup(kwargs["listener"].fileno())
+            try:
+                child = CliRunner().invoke(
+                    cli,
+                    [
+                        "server",
+                        *arguments,
+                        "--plane",
+                        "session",
+                        "--listen-fd",
+                        str(duplicate),
+                    ],
+                )
+                assert child.exit_code == 0, child.output
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(duplicate)
+
+        monkeypatch.setattr(app_module, "create_app", observe_app)
+        monkeypatch.setattr(supervisor, "run_pair", observe_pair)
+        monkeypatch.setattr(uvicorn.server.Server, "run", lambda *args, **kwargs: None)
+        try:
+            for flags in ([], ["--two-process"]):
+                monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+                result = CliRunner().invoke(
+                    cli,
+                    [
+                        "server",
+                        "--host",
+                        host,
+                        "--no-open",
+                        "--port",
+                        "0",
+                        "--database-uri",
+                        db_uri,
+                        "--artifact-location",
+                        str(tmp_path / "artifacts"),
+                        *flags,
+                    ],
+                )
+                assert result.exit_code == 0, result.output
+            assert len(configurations) == 2
+            assert configurations[0] == configurations[1]
+            assert configurations[1] == {
+                "server_config": {"admins": ["server-admin"]},
+                "admins": [],
+                "allowed_domains": [],
+                "policy_modules": None,
+                "sandbox_config": None,
+            }
+        finally:
+            for app in apps:
+                if app.state.factory is not None:
+                    app.state.factory.close()
+        return
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+    resolved = _resolve_server_configuration(None, None, None, None)
+    assert resolved["server_config"] == settings
+    assert resolved["cfg"] == {} and resolved["config_path"] is None
+    assert os.environ["OMNIGENT_CONFIG"] == str(config)
+    return
 
 
 def _record(
@@ -554,7 +597,7 @@ def test_server_background_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
     """``server --background`` reports the URL and exact log file of a spawned server."""
     monkeypatch.setattr(
         "omnigent.cli.ensure_local_omnigent_server",
-        lambda: LocalServerStartup(
+        lambda **kwargs: LocalServerStartup(
             url="http://127.0.0.1:8123",
             spawned=True,
             log_path=Path.home() / ".omnigent" / "logs" / "server" / "server-ab12.log",
@@ -575,7 +618,9 @@ def test_server_background_rejects_a_memory_backend_it_would_ignore(monkeypatch,
     # Background mode ignores listener descriptors, but still refuses unsupported memory flags.
     arguments = ["server", "--background", "--memory-backend", "hindsight"]
     spawned = []
-    monkeypatch.setattr("omnigent.cli.ensure_local_omnigent_server", lambda: spawned.append(True))
+    monkeypatch.setattr(
+        "omnigent.cli.ensure_local_omnigent_server", lambda **kwargs: spawned.append(True)
+    )
     if listen_fd is not None:
         arguments += ["--listen-fd", str(listen_fd)]
     result = CliRunner().invoke(cli, arguments)
@@ -598,7 +643,7 @@ def test_server_background_with_base_path_sets_env_before_spawning(
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
     seen_env: dict[str, str | None] = {}
 
-    def _fake_ensure() -> LocalServerStartup:
+    def _fake_ensure(*, two_process: bool = False) -> LocalServerStartup:
         import os
 
         seen_env["OMNIGENT_WEB_BASE_PATH"] = os.environ.get("OMNIGENT_WEB_BASE_PATH")
@@ -616,7 +661,7 @@ def test_server_background_reuses(monkeypatch: pytest.MonkeyPatch) -> None:
     """``server --background`` reports reuse and the reused server's log file."""
     monkeypatch.setattr(
         "omnigent.cli.ensure_local_omnigent_server",
-        lambda: LocalServerStartup(
+        lambda **kwargs: LocalServerStartup(
             url="http://127.0.0.1:8123",
             spawned=False,
             log_path=Path.home() / ".omnigent" / "logs" / "server" / "server-cd34.log",
@@ -641,7 +686,9 @@ def test_server_background_omits_log_when_unknown(monkeypatch: pytest.MonkeyPatc
     """
     monkeypatch.setattr(
         "omnigent.cli.ensure_local_omnigent_server",
-        lambda: LocalServerStartup(url="http://127.0.0.1:8123", spawned=False, log_path=None),
+        lambda **kwargs: LocalServerStartup(
+            url="http://127.0.0.1:8123", spawned=False, log_path=None
+        ),
     )
 
     result = CliRunner().invoke(cli, ["server", "--background"])
@@ -663,7 +710,7 @@ def test_server_start_alias_still_starts_background_server(
     """
     monkeypatch.setattr(
         "omnigent.cli.ensure_local_omnigent_server",
-        lambda: LocalServerStartup(
+        lambda **kwargs: LocalServerStartup(
             url="http://127.0.0.1:8123",
             spawned=True,
             log_path=Path.home() / ".omnigent" / "logs" / "server" / "server-ab12.log",
@@ -686,7 +733,9 @@ def test_server_start_alias_warns_on_stderr_only(monkeypatch: pytest.MonkeyPatch
     """
     monkeypatch.setattr(
         "omnigent.cli.ensure_local_omnigent_server",
-        lambda: LocalServerStartup(url="http://127.0.0.1:8123", spawned=False, log_path=None),
+        lambda **kwargs: LocalServerStartup(
+            url="http://127.0.0.1:8123", spawned=False, log_path=None
+        ),
     )
 
     result = CliRunner().invoke(cli, ["server", "start"])

@@ -17,7 +17,14 @@
 // automation shared with the viewer the subline names its owner, and every
 // action shows disabled with a tooltip saying only the owner can take it.
 
-import { useId, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import {
+  useId,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   CirclePlayIcon,
   CopyIcon,
@@ -48,12 +55,26 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
+import {
+  FactoryWatcherProvider,
+  useFactoryWatcher,
+  FACTORY_WATCHER_SETTINGS_MESSAGE,
+} from "@/hooks/useFactoryWatcher";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 
-export function ScheduledTaskRow({
+export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
+  return (
+    <FactoryWatcherProvider task={props.task}>
+      <ScheduledTaskRowContent {...props} />
+    </FactoryWatcherProvider>
+  );
+}
+
+function ScheduledTaskRowContent({
   task,
   now,
   onEdit,
@@ -64,6 +85,7 @@ export function ScheduledTaskRow({
   shareDisabledReason,
   onClone,
   busy,
+  hideActions = false,
 }: {
   task: ScheduledTask;
   // The current wall-clock time, supplied by the parent's shared `useNow` ticker
@@ -74,7 +96,8 @@ export function ScheduledTaskRow({
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
-  onDelete: (task: ScheduledTask) => void;
+  /** Omitted, the menu has no Delete. */
+  onDelete?: (task: ScheduledTask) => void;
   /** Offers Share when set: the viewer owns the task and the server can share automations. */
   onShare?: (task: ScheduledTask) => void;
   /** Shows Share disabled with this reason, e.g. while the server turns sharing off. */
@@ -82,12 +105,15 @@ export function ScheduledTaskRow({
   /** Offers Clone when set: the server can copy an automation under a new ID. */
   onClone?: (task: ScheduledTask) => void;
   busy: boolean;
+  /** Drops the ⋯ and right-click menus, for a viewer who may take none of the actions. */
+  hideActions?: boolean;
 }) {
   const navigate = useNavigate();
   const info = useServerInfo();
   const detailPageEnabled = isFeatureEnabled(info, "automations_v2");
   const triggerMode = task.sessionMode === "continue" && isTriggerPrompt(task.prompt);
   const [menuOpen, setMenuOpen] = useState(false);
+  const watcher = useFactoryWatcher();
   const failureLabelId = useId();
   const failed = task.lastRunStatus === "failed";
   const paused = task.state === "paused";
@@ -96,9 +122,13 @@ export function ScheduledTaskRow({
   // (active tasks only — a paused task has null nextRunAt). We only format the
   // delta from the server value against the ticking `now`; we never recompute
   // WHICH instant is next on the client.
+  // An event trigger runs on events; its rule is one the server keeps for older servers.
   const scheduleSummary = useMemo(
-    () => describeSchedule(task.rrule, task.timezone),
-    [task.rrule, task.timezone],
+    () =>
+      task.triggerConfig
+        ? describeOmnigentEventTrigger(task.triggerConfig)
+        : describeSchedule(task.rrule, task.timezone),
+    [task.triggerConfig, task.rrule, task.timezone],
   );
   const nextRun = useMemo(() => formatNextRunAt(task.nextRunAt, now), [task.nextRunAt, now]);
 
@@ -143,8 +173,8 @@ export function ScheduledTaskRow({
             {" · "}
           </>
         )}
-        {triggerMode ? "Runs when new items match" : scheduleSummary}
-        {!triggerMode && nextRun && (
+        {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+        {!triggerMode && !task.triggerConfig && nextRun && (
           <>
             {" · "}
             <span data-testid="task-next-run">Next run {nextRun}</span>
@@ -159,6 +189,9 @@ export function ScheduledTaskRow({
     paused,
     triggerMode,
     readOnly,
+    watcherRestricted: watcher.restricted,
+    watcherCanRun: watcher.canRun,
+    onOpenWatcher: () => navigate(`/tasks/${encodeURIComponent(task.id)}`),
     onEdit,
     onPauseToggle,
     onRunNow,
@@ -183,7 +216,8 @@ export function ScheduledTaskRow({
         // inset so the two edges are symmetric. A subtle `hover:bg-muted/40`
         // keeps the full-card hover affordance. Paused rows are NOT dimmed — the
         // title must stay legible (AA); the "Paused" pill is the sole signal.
-        "group relative flex items-center gap-3 rounded-xl border border-border bg-card py-3 pr-12 pl-4 transition-colors hover:bg-muted/40",
+        "group relative flex items-center gap-3 rounded-xl border border-border bg-card py-3 pl-4 transition-colors hover:bg-muted/40",
+        !hideActions && "pr-12",
       )}
     >
       {/* Stretch the body's hit area across the card while keeping the menu
@@ -207,42 +241,45 @@ export function ScheduledTaskRow({
           action button: absolute-positioned on the right, hidden until the row
           is hovered / focused, and kept surfaced while the menu is open via
           `aria-expanded`. */}
-      <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Actions for ${task.name}`}
-            data-testid="task-row-menu"
-            disabled={busy}
-            // Sit above the body's hit area; don't bubble into card navigation.
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
-            className={cn(
-              "-translate-y-1/2 absolute top-1/2 right-3 z-10 transition-opacity",
-              "md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
-              "md:aria-expanded:opacity-100",
-            )}
-          >
-            <MoreHorizontalIcon className="size-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        {/* The menu content portals to the body, so a click inside it can't
+      {!hideActions && (
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={`Actions for ${task.name}`}
+              data-testid="task-row-menu"
+              disabled={busy}
+              // Sit above the body's hit area; don't bubble into card navigation.
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              className={cn(
+                "-translate-y-1/2 absolute top-1/2 right-3 z-10 transition-opacity",
+                "md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
+                "md:aria-expanded:opacity-100",
+              )}
+            >
+              <MoreHorizontalIcon className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          {/* The menu content portals to the body, so a click inside it can't
             bubble to the card; guard anyway for the rare non-portalled path and
             to keep item selection from triggering navigation. */}
-        <DropdownMenuContent
-          align="end"
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <TaskMenuItems Item={DropdownMenuItem} {...menuItemProps} />
-        </DropdownMenuContent>
-      </DropdownMenu>
+          <DropdownMenuContent
+            align="end"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <TaskMenuItems Item={DropdownMenuItem} {...menuItemProps} />
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
     </div>
   );
 
   // Right-clicking the card opens the same actions in place of the browser menu.
+  if (hideActions) return card;
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild disabled={busy}>
@@ -264,33 +301,72 @@ interface TaskMenuItemProps {
   children?: ReactNode;
   variant?: "default" | "destructive";
   disabled?: boolean;
+  "aria-disabled"?: boolean;
+  "aria-describedby"?: string;
+  className?: string;
   onSelect?: (event: Event) => void;
   "data-testid"?: string;
 }
 
-// A menu action shown but disabled, with a tooltip saying why. Disabled items
-// take no pointer events, so the wrapper owns the hover.
-function DisabledTaskMenuItem({
+// Keep the wrapper and Item mounted while the binding loads so focus survives.
+// Restricted watcher actions stay focusable so keyboard users can read why.
+function TaskMenuItem({
   Item,
   reason,
   testId,
+  explainOnActivation = false,
+  onSelect,
+  variant,
   children,
 }: {
   Item: ComponentType<TaskMenuItemProps>;
-  reason: string;
+  reason?: string;
   testId: string;
+  explainOnActivation?: boolean;
+  onSelect?: TaskMenuItemProps["onSelect"];
+  variant?: TaskMenuItemProps["variant"];
   children: ReactNode;
 }) {
+  const [open, setOpen] = useState(false);
+  const reasonId = useId();
   return (
-    <Tooltip>
+    <Tooltip open={!!reason && open} onOpenChange={(value) => setOpen(!!reason && value)}>
       <TooltipTrigger asChild>
-        <div>
-          <Item disabled data-testid={testId}>
+        <div
+          onClick={
+            explainOnActivation
+              ? (event) => {
+                  event.preventDefault();
+                  setOpen(true);
+                }
+              : undefined
+          }
+        >
+          <Item
+            disabled={!!reason && !explainOnActivation}
+            {...(explainOnActivation ? { "aria-disabled": true } : {})}
+            aria-describedby={explainOnActivation && open ? reasonId : undefined}
+            className={explainOnActivation ? "cursor-default opacity-50" : undefined}
+            onSelect={
+              explainOnActivation
+                ? (event) => {
+                    event.preventDefault();
+                    setOpen(true);
+                  }
+                : onSelect
+            }
+            variant={reason ? undefined : variant}
+            data-testid={testId}
+          >
             {children}
           </Item>
         </div>
       </TooltipTrigger>
-      <TooltipContent side="left">{reason}</TooltipContent>
+      {reason && (
+        <TooltipContent id={reasonId} side="left">
+          {reason}
+        </TooltipContent>
+      )}
     </Tooltip>
   );
 }
@@ -303,6 +379,9 @@ function TaskMenuItems({
   paused,
   triggerMode,
   readOnly,
+  watcherRestricted,
+  watcherCanRun,
+  onOpenWatcher,
   onEdit,
   onPauseToggle,
   onRunNow,
@@ -317,10 +396,14 @@ function TaskMenuItems({
   triggerMode: boolean;
   /** The automation is shared with the viewer, so every action is the owner's. */
   readOnly: boolean;
+  watcherRestricted: boolean;
+  watcherCanRun: boolean;
+  onOpenWatcher: () => void;
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
-  onDelete: (task: ScheduledTask) => void;
+  /** Omitted, the menu has no Delete. */
+  onDelete?: (task: ScheduledTask) => void;
   onShare?: (task: ScheduledTask) => void;
   shareDisabledReason?: string;
   onClone?: (task: ScheduledTask) => void;
@@ -334,17 +417,26 @@ function TaskMenuItems({
     children: ReactNode,
     variant?: TaskMenuItemProps["variant"],
   ) {
-    if (readOnly) {
-      return (
-        <DisabledTaskMenuItem Item={Item} reason={ownerOnlyReason} testId={testId}>
-          {children}
-        </DisabledTaskMenuItem>
-      );
-    }
+    const restricted = readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted);
     return (
-      <Item variant={variant} onSelect={onSelect} data-testid={testId}>
+      <TaskMenuItem
+        Item={Item}
+        reason={
+          restricted
+            ? watcherRestricted
+              ? FACTORY_WATCHER_SETTINGS_MESSAGE
+              : ownerOnlyReason
+            : undefined
+        }
+        testId={testId}
+        explainOnActivation={
+          watcherRestricted && ["task-edit", "task-delete", "task-pause-toggle"].includes(testId)
+        }
+        onSelect={onSelect}
+        variant={variant}
+      >
         {children}
-      </Item>
+      </TaskMenuItem>
     );
   }
   const share = (
@@ -355,6 +447,7 @@ function TaskMenuItems({
   );
   return (
     <>
+      {watcherRestricted && <Item onSelect={onOpenWatcher}>Open watcher</Item>}
       {!triggerMode &&
         action(
           "task-run-now",
@@ -380,16 +473,20 @@ function TaskMenuItems({
           Edit
         </>,
       )}
-      {readOnly ? (
-        <DisabledTaskMenuItem Item={Item} reason={OWNER_ONLY_REASONS.share} testId="task-share">
+      {readOnly || watcherRestricted ? (
+        <TaskMenuItem
+          Item={Item}
+          reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : OWNER_ONLY_REASONS.share}
+          testId="task-share"
+        >
           {share}
-        </DisabledTaskMenuItem>
+        </TaskMenuItem>
       ) : (
         onShare &&
         (shareDisabledReason ? (
-          <DisabledTaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
+          <TaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
             {share}
-          </DisabledTaskMenuItem>
+          </TaskMenuItem>
         ) : (
           <Item
             onSelect={() => {
@@ -434,19 +531,20 @@ function TaskMenuItems({
           </>
         ),
       )}
-      {action(
-        "task-delete",
-        OWNER_ONLY_REASONS.delete,
-        () => {
-          trackClick("tasks.scheduled.delete", "button");
-          onDelete(task);
-        },
-        <>
-          <Trash2Icon className="size-4" />
-          Delete
-        </>,
-        "destructive",
-      )}
+      {onDelete &&
+        action(
+          "task-delete",
+          OWNER_ONLY_REASONS.delete,
+          () => {
+            trackClick("tasks.scheduled.delete", "button");
+            onDelete(task);
+          },
+          <>
+            <Trash2Icon className="size-4" />
+            Delete
+          </>,
+          "destructive",
+        )}
     </>
   );
 }

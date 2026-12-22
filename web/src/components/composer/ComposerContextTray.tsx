@@ -3,6 +3,8 @@ import { MinusIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { ComposerFloatingTray } from "@/components/ComposerFloatingTray";
+import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { getSessionContextBreakdown } from "@/lib/sessionsApi";
 import { ComposerContextBreakdown } from "./ComposerContextBreakdown";
 import { CONTEXT_TRAY_ID } from "./ComposerContextRing";
@@ -66,7 +68,14 @@ export function ComposerContextTray({
     };
     // Captured ahead of the composer's own Escape handling (stop a turn, close a dock).
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || !isOwn(event)) return;
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        !isOwn(event) ||
+        isImeCompositionKeyEvent({ nativeEvent: event }) ||
+        isKeyOwningOverlayOpen(trayRef.current)
+      )
+        return;
       event.preventDefault();
       event.stopPropagation();
       onClose(true);
@@ -85,6 +94,7 @@ export function ComposerContextTray({
       id={CONTEXT_TRAY_ID}
       role="region"
       aria-labelledby={titleId}
+      data-escape-owner=""
       data-testid="composer-context-tray"
       className="bottom-full mb-2 overflow-hidden px-4 pt-2.5 pb-3"
     >
