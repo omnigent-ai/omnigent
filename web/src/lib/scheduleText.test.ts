@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Tests for the client-side schedule text + next-run derivation, and the RRULE
 // builder + validation that feed them. Covers every shape the create form can
 // produce: the simple presets (Hourly/Daily/Weekdays/Weekly) and all five
@@ -599,6 +600,9 @@ describe("describeRunFailure", () => {
       reason: "The host was offline.",
     });
     expect(describeRunFailure("session_create_failed", "failed").stage).toBe("Session");
+    expect(describeRunFailure("session_policies_failed", "failed").stage).toBe("Session");
+    expect(describeRunFailure("continued_session_policy_conflict", "failed").stage).toBe("Session");
+    expect(describeRunFailure("automation_policies_disabled", "failed").stage).toBe("Session");
     expect(describeRunFailure("sandbox_create_failed", "failed").stage).toBe("Sandbox");
     expect(describeRunFailure("sandbox_registration_timeout", "failed").stage).toBe("Sandbox");
     expect(describeRunFailure("runner_start_failed", "failed").stage).toBe("Runner");
@@ -613,6 +617,18 @@ describe("describeRunFailure", () => {
     });
     expect(describeRunFailure("task_paused", "skipped").reason).toContain("paused");
     expect(describeRunFailure("retry_cancelled", "skipped").reason).toContain("turned off");
+  });
+
+  it("says a skipped run waited on the previous one", () => {
+    expect(describeRunFailure("previous_run_active", "skipped")).toEqual({
+      stage: "Schedule",
+      reason: "The previous run was still going.",
+    });
+    expect(describeRunFailure("queue_full", "skipped")).toEqual({
+      stage: "Schedule",
+      reason: "Another run was already queued behind the previous run.",
+    });
+    expect(describeRunFailure("session_awaiting_answer", "skipped").reason).toContain("approval");
   });
 
   it("points settings failures at editing the automation", () => {

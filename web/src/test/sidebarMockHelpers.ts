@@ -1,8 +1,8 @@
 /** Default hook stubs and data builders for Sidebar component tests. */
 import { vi } from "vitest";
-import type { Conversation, useConversations } from "@/hooks/useConversations";
+import { fireEvent, screen } from "@testing-library/react";
+import type { Conversation, ProjectSummary, useConversations } from "@/hooks/useConversations";
 import type { SidebarListQuery } from "@/hooks/useSidebarData";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
 /** Records the row menu's mute/unmute writes. */
@@ -10,6 +10,7 @@ export const setConversationMutedMock = vi.fn();
 
 export function conversationHooksMock() {
   return {
+    PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     useConversations: vi.fn(),
     // Same gate as the real hook, so tests drive it through the server info.
     useAutomationsEnabled: () => {
@@ -45,6 +46,8 @@ export function conversationHooksMock() {
     useBulkStopSessions: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     useStopSession: () => ({ mutate: vi.fn() }),
     useProjects: () => ({ data: [] }),
+    useProjectNameResolution: (name: string, projects?: ProjectSummary[]) =>
+      projects?.find((project) => project.name === name),
     useProjectSessions: () => ({
       data: undefined,
       isLoading: false,
@@ -61,7 +64,6 @@ export function conversationHooksMock() {
     useProjectConfig: () => ({ data: undefined, isLoading: false }),
     useUpdateProjectConfig: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     fetchProjectSessionIds: () => Promise.resolve([]),
-    PROJECT_LABEL_KEY,
   };
 }
 
@@ -100,4 +102,11 @@ export function conversationPage(
     isFetchingNextPage: false,
   } satisfies SidebarListQuery;
   return result as unknown as ReturnType<typeof useConversations>;
+}
+
+/** Pick an owner and dismiss both menu levels. */
+export function chooseSidebarOwners(value: "all" | "mine" | "shared") {
+  fireEvent.click(screen.getByTestId(`session-owner-${value}`));
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 }

@@ -107,7 +107,7 @@ afterEach(() => {
 describe("ChatComposer's panel appearance", () => {
   it.each([
     ["panel", "none"],
-    ["default", "180px"],
+    ["default", "min(180px, var(--composer-editor-max-height, 180px))"],
   ] as const)("sizes the editor for the %s appearance", async (appearance, maxHeight) => {
     await loadedCodeMirror();
     render(

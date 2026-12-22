@@ -44,6 +44,12 @@ export function focusInChatPane(conversationId: string): boolean {
   return body?.getAttribute(CHAT_PANE_BODY_ATTRIBUTE) === conversationId;
 }
 
+/** Whether no element has the keyboard, as after a click on a chat's text. */
+export function focusOnNothing(): boolean {
+  const active = document.activeElement;
+  return active === null || active === document.body;
+}
+
 /** Whether the keyboard is on the page itself, not in a field, terminal, dialog or menu. */
 export function focusOnPage(): boolean {
   const active = document.activeElement;

@@ -57,6 +57,8 @@ Additive fields:
 - ``auth``: a :class:`PullRequestAuth`; null when ``available`` is false.
 - ``capabilities``: :meth:`ProviderCapabilities.to_json`; null for an unsupported remote.
 - ``remote_host``: only with ``reason: "unsupported_remote"``.
+- ``reason: "no_remote"`` with ``available: true``: a checkout with no git remote
+  whose repository the provider couldn't resolve otherwise; ``repo`` and ``pr`` are null.
 - ``repo.host``: the host of the repository's forge instance, e.g. ``"github.com"``;
   omitted when the provider doesn't know it.
 - ``workspace_repo``: ``{name_with_owner, host}`` of the workspace checkout's own
@@ -74,6 +76,9 @@ Additive fields:
   may be null.
 - ``pr`` may carry ``labels`` of ``{name, color, description}``; ``color`` is six
   lowercase hex digits or null, and ``description`` may be null.
+- ``pr`` may carry ``projects`` of ``{title, status}``, where ``status`` may be null, and
+  ``milestone``, null when unset, else ``{title, due_on, url}`` with nullable ``due_on``
+  and ``url``. Each is omitted when the provider or its CLI cannot report it.
 - ``pr`` may carry ``merge_state_status``, GitHub's ``mergeStateStatus`` (e.g.
   ``"CLEAN"``, ``"BLOCKED"``, ``"UNKNOWN"``) or null, and ``auto_merge``, null
   when auto-merge is off, else ``{merge_method, enabled_by, enabled_at}`` with
@@ -112,6 +117,8 @@ PR_DETAILS_OBJECT = "session.github.pr_details"
 PR_ATTACHMENT_OBJECT = "session.github.pr_attachment"
 # Info ``reason`` when no provider recognizes the workspace's git remote.
 UNSUPPORTED_REMOTE = "unsupported_remote"
+# Info ``reason``, with ``available: true``, when the checkout has no git remote.
+NO_REMOTE = "no_remote"
 # PR diff ``unavailable_reason`` when the PR's repository is not the workspace's.
 PR_OUTSIDE_WORKSPACE = "pr_outside_workspace"
 
@@ -490,9 +497,10 @@ class PullRequestFacet(Protocol):
         """
         ...
 
-    def verify_accessible(self, root: str, reference: PullRequestRef) -> None:
+    def verify_accessible(self, root: str, reference: PullRequestRef) -> PullRequestStatus | None:
         """Check that the host's credentials can read the PR before it is attached.
 
+        :returns: The PR's title and state when the check read them, else ``None``.
         :raises ValueError: With a user-facing message when they cannot.
         """
         ...

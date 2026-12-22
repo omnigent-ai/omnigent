@@ -26,6 +26,14 @@ describe("detectMentions", () => {
     expect(written("@@octo @-octo @octo- @octo.js")).toEqual([]);
   });
 
+  it("finds a managed user's login, and leaves one longer than GitHub allows as written", () => {
+    expect(written("cc @mona-cat_octo.")).toEqual(["@mona-cat_octo"]);
+    expect(written(`cc @${"a".repeat(34)}_octo`)).toEqual([`@${"a".repeat(34)}_octo`]);
+    expect(written(`cc @${"a".repeat(35)}_octo`)).toEqual([]);
+    expect(written(`cc @${"a-".repeat(20)}a`)).toEqual([]);
+    expect(written("cc @monä_octo @mona_octé")).toEqual([]);
+  });
+
   it("finds nothing without an `@`", () => {
     expect(detectMentions("plain text")).toEqual([]);
   });
