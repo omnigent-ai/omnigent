@@ -4779,11 +4779,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("sessions_with_pending_inputs_bounded") as session:
             rows = session.execute(query).all()
         if len(rows) > cap:
-            _logger.warning(
-                "%d sessions hold more saved inputs than %d each; some may be missed",
-                len(session_ids),
-                MAX_PENDING_INPUTS,
-            )
+            raise OmnigentError("Too many saved inputs to list", code=ErrorCode.CONFLICT)
         undelivered = (encode_item_status("in_progress"), encode_item_status("incomplete"))
         waiting = (row.conversation_id for row in rows if row.status in undelivered)
         return list(dict.fromkeys(waiting))

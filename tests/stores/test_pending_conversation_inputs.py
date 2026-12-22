@@ -465,7 +465,7 @@ def test_pending_input_probe_matches_its_unbatched_form(db_uri):
         assert store.sessions_with_pending_inputs_bounded(ids) == []
 
 
-def test_bounded_pending_input_probe_limits_the_rows_it_reads(db_uri, caplog, monkeypatch):
+def test_bounded_pending_input_probe_limits_the_rows_it_reads(db_uri, monkeypatch):
     from omnigent.stores.conversation_store import sqlalchemy_store
 
     store = SqlAlchemyConversationStore(db_uri)
@@ -479,11 +479,13 @@ def test_bounded_pending_input_probe_limits_the_rows_it_reads(db_uri, caplog, mo
     with pytest.raises(ValueError, match="at most 100"):
         store.sessions_with_pending_inputs_bounded([uuid4().hex for _ in range(101)])
 
-    # Appends cap each queue, so only a broken cap overflows; it must not fail the listing.
+    # The read budget is sessions times the queue cap: the 4 stored rows fit a cap of 2, not 1.
+    monkeypatch.setattr(sqlalchemy_store, "MAX_PENDING_INPUTS", 2)
+    assert store.sessions_with_pending_inputs_bounded(ids) == [ids[1]]
     monkeypatch.setattr(sqlalchemy_store, "MAX_PENDING_INPUTS", 1)
-    with caplog.at_level("WARNING"):
-        assert set(store.sessions_with_pending_inputs_bounded(ids)) <= {ids[1]}
-    assert "more saved inputs than" in caplog.text
+    with pytest.raises(OmnigentError) as overflow:
+        store.sessions_with_pending_inputs_bounded(ids)
+    assert overflow.value.code == ErrorCode.CONFLICT
 
 
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):
