@@ -40,8 +40,11 @@ from omnigent.onboarding.ucode_setup import (
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION, MIN_TMUX_VERSION_HINT, tmux_version
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from omnigent._runner_startup import RunnerStartupProgress
     from omnigent.onboarding.ambient import DetectedProvider
+    from omnigent.onboarding.genie_app_server import GenieProfiles
     from omnigent.onboarding.openclaw_config import OpenClawDiscovery, SourceKind
     from omnigent.onboarding.provider_config import ProviderEntry
 
@@ -2724,28 +2727,144 @@ def _manage_kiro_harness() -> None:
 
 
 def _manage_genie_harness() -> None:
-    """Install, sign-in, and workspace status for Genie Code CLI.
+    """Install Genie Code CLI, then select or add the Databricks workspace it uses.
 
-    Genie signs in through its own onboarding (bare ``genie``), which writes the
-    chosen Databricks profile to ``$GENIE_HOME/config.toml``; Omnigent stores no
-    Genie credential.
+    Genie 0.6.0 and later work like a harness's credentials: the drill-in lists
+    the Databricks CLI profiles Genie can use, with the one in use marked, and
+    adds a workspace by URL, which Genie's bundled Databricks CLI signs in to (so
+    no Databricks CLI of the user's is needed). Choosing a profile asks Genie to
+    use it, through Genie's own ``genie app-server`` requests. An older Genie
+    signs in through its own onboarding (bare ``genie``). Either way Genie writes
+    its own config; Omnigent stores no Genie credential.
 
-    :returns: None. Side effects: may run Genie's installer and ``genie`` in the
-        foreground.
+    :returns: None. Side effects: may run Genie's installer, Genie's browser
+        sign-in, or ``genie`` in the foreground.
     """
-    from omnigent.onboarding.harness_install import (
-        GENIE_KEY,
-        genie_onboarded,
-        genie_workspace,
-        harness_cli_installed,
-        harness_login,
-    )
-    from omnigent.onboarding.interactive import console, select
+    from omnigent.onboarding import genie_setup
+    from omnigent.onboarding.harness_install import GENIE_KEY, harness_cli_installed
+    from omnigent.onboarding.interactive import console
 
     if not harness_cli_installed(GENIE_KEY) and not _prompt_install_harness(
         GENIE_KEY, label="Genie", next_step="sign-in"
     ):
         return
+    predates, version = genie_setup.installed_genie_predates_setup_requests()
+    if not predates and _manage_genie_workspaces(console):
+        return
+    _manage_genie_in_its_terminal(console, version)
+
+
+def _manage_genie_workspaces(console: Console) -> bool:
+    """Run the "select or add a workspace" loop for a Genie with workspace requests.
+
+    :param console: Rich console for the prompts and Genie's messages.
+    :returns: ``True`` when the user left the menu; ``False`` when this Genie
+        lacks a request it needs, so its own onboarding should run instead.
+    """
+    from rich.markup import escape
+
+    from omnigent.onboarding import genie_setup
+    from omnigent.onboarding.genie_app_server import (
+        GenieAppServerError,
+        GenieMethodsUnsupported,
+    )
+    from omnigent.onboarding.harness_install import genie_onboarded, genie_workspace
+    from omnigent.onboarding.interactive import select
+
+    status: str | None = None
+    while True:
+        try:
+            listing = genie_setup.list_genie_profiles()
+        except GenieMethodsUnsupported:
+            return False
+        except GenieAppServerError as error:
+            # Nothing to list or change until Genie starts: say why, and offer a retry.
+            retry_rows = [
+                _HarnessMenuRow("Try again", action="retry"),
+                _HarnessMenuRow("← Back", action="back"),
+            ]
+            idx = select(
+                "Genie",
+                [row.label for row in retry_rows],
+                clear_on_exit=True,
+                status=f"✗ Genie: {error}",
+            )
+            if idx < 0 or retry_rows[idx].action == "back":
+                return True
+            continue
+        in_use = genie_workspace()[1] if genie_onboarded() else None
+        users = genie_setup.databricks_profile_users(_load_global_config())
+        rows: list[_HarnessMenuRow] = []
+        for item in genie_setup.order_profiles(listing.profiles, users):
+            label = escape(genie_setup.profile_label(item, users))
+            if item.name == in_use:
+                label = f"[bold green]{label}  ✓ in use[/]"
+            rows.append(_HarnessMenuRow(label, action="use", provider=item.name))
+        rows.append(_HarnessMenuRow("+ Add a workspace", action="add"))
+        rows.append(_HarnessMenuRow("← Back", action="back"))
+        idx = select(
+            "Genie — select or add a workspace",
+            [row.label for row in rows],
+            clear_on_exit=True,
+            status=status or (None if in_use else "✗ Not signed in"),
+        )
+        if idx < 0 or rows[idx].action == "back":
+            return True
+        try:
+            profile = rows[idx].provider
+            if profile is None:
+                profile, status = _sign_in_genie_to_new_workspace(console, listing)
+                if profile is None:
+                    status = status or None
+                    continue
+            status = _use_genie_profile(console, profile, listing.login_command)
+        except GenieMethodsUnsupported:
+            # A Genie (e.g. a dev build) that lists profiles but lacks a later request.
+            return False
+        except GenieAppServerError as error:
+            status = f"✗ Genie: {error}"
+
+
+def _use_genie_profile(console: Console, profile: str, login_command: str | None) -> str:
+    """Ask Genie to use *profile*, signing in again once if Genie asks for it.
+
+    :param login_command: Genie's command that signs in a profile, for the
+        no-browser hint.
+    :returns: The menu's status line: what Genie uses now, or why it didn't
+        take the profile.
+    :raises GenieAppServerError: When Genie refuses a request or doesn't start.
+    :raises GenieMethodsUnsupported: When this Genie lacks a request it needs.
+    """
+    from rich.markup import escape
+
+    from omnigent.onboarding import genie_setup
+
+    selection, check = genie_setup.use_genie_profile(profile)
+    if selection.outcome == "signInRequired":
+        # Genie's reason here is the Databricks CLI's own text, which says to run that CLI.
+        console.print(f"\n  Profile [bold]{escape(profile)}[/bold] needs a new sign-in.")
+        failed = _run_genie_browser_sign_in(console, login_command, profile, None)
+        if failed:
+            return failed
+        selection, check = genie_setup.use_genie_profile(profile)
+    if selection.outcome != "selected":
+        return f"✗ {selection.message or 'Genie did not accept that workspace'}"
+    if check is not None and check.status == "blocked":
+        reason = check.text or "its startup check is blocked"
+        return f"! Genie uses profile {profile} but can't run there: {reason}"
+    return f"✓ Genie uses profile {profile}"
+
+
+def _manage_genie_in_its_terminal(console: Console, version: str | None) -> None:
+    """Sign-in status for a Genie without workspace requests (before 0.6.0).
+
+    Such a Genie signs in through its own onboarding (bare ``genie``) and changes
+    workspace only in its own config.
+
+    :param version: The installed Genie's version, e.g. ``"0.5.1"``.
+    """
+    from omnigent.onboarding.harness_install import genie_onboarded, genie_workspace
+    from omnigent.onboarding.interactive import select
 
     status = ""
     while True:
@@ -2754,8 +2873,7 @@ def _manage_genie_harness() -> None:
             console.print(
                 f"\n  Genie is signed in to {host or 'a Databricks workspace'}"
                 + (f" with Databricks CLI profile [bold]{profile}[/bold]" if profile else "")
-                + ".\n  To use another workspace, change that profile in "
-                "$GENIE_HOME/config.toml (default ~/.genie/config.toml).\n"
+                + ".\n  Update Genie to 0.6.0 to change the workspace here.\n"
             )
             return
         rows = [
@@ -2770,12 +2888,96 @@ def _manage_genie_harness() -> None:
         )
         if idx < 0 or rows[idx].action == "back":
             return
+        status = _sign_in_genie_in_its_terminal(console, version)
+
+
+def _sign_in_genie_to_new_workspace(
+    console: Console, listing: GenieProfiles
+) -> tuple[str | None, str]:
+    """Ask for a workspace URL and create a profile for it with Genie's sign-in.
+
+    :returns: ``(profile, "")`` with the profile to use (an existing one when the
+        workspace has one), or ``(None, status)`` with ``""`` when the user went
+        back and a ``✗`` status line for a URL with no host or a sign-in that
+        didn't complete.
+    """
+    from omnigent.onboarding import genie_setup
+    from omnigent.onboarding.interactive import prompt_text
+
+    entered = prompt_text("Databricks workspace URL (empty to go back)", default="").strip()
+    if not entered:
+        return None, ""
+    workspace_url = genie_setup.workspace_url_from_input(entered)
+    if workspace_url is None:
+        return None, f"✗ Not a workspace URL: {entered}"
+    existing = genie_setup.profile_for_workspace(workspace_url, listing.profiles)
+    if existing is not None:
+        return existing, ""
+    profile = genie_setup.new_profile_name(workspace_url, (item.name for item in listing.profiles))
+    failed = _run_genie_browser_sign_in(console, listing.login_command, profile, workspace_url)
+    return (None, failed) if failed else (profile, "")
+
+
+def _run_genie_browser_sign_in(
+    console: Console, login_command: str | None, profile: str, host: str | None
+) -> str:
+    """Run Genie's browser sign-in for *profile* (a new one when *host* is given).
+
+    :returns: ``""`` once signed in, else a ``✗`` status line.
+    """
+    from rich.markup import escape
+
+    from omnigent.onboarding import genie_setup
+
+    manual = (
+        genie_setup.manual_sign_in_command(login_command, profile, host) if login_command else None
+    )
+    # Genie refuses a browser sign-in under BROWSER=none. Its refusal below gives the command.
+    if os.environ.get("BROWSER", "").strip().lower() != "none":
         console.print(
-            "\n  Genie will ask you to pick a Databricks CLI profile. When its chat screen "
-            "opens, type [bold]/quit[/bold] to come back here.\n"
+            "  Sign in in your browser. Ctrl-C cancels."
+            + (f"\n  [dim]No browser? Run:[/dim] {escape(manual)}" if manual else "")
         )
-        if not harness_login(GENIE_KEY):
-            status = "✗ Genie sign-in did not complete"
+    result = genie_setup.sign_in_genie(profile, host=host)
+    if result.status == "completed":
+        return ""
+    if result.status == "browserDisabled":
+        if manual:
+            console.print(
+                "\n  No browser (BROWSER=none). Run this, then pick the workspace here:"
+                f"\n    {escape(manual)}\n"
+            )
+        return "✗ No browser to sign in"
+    if result.status == "cancelled":
+        return "✗ Sign-in cancelled"
+    if result.status == "timedOut":
+        return "✗ Sign-in timed out"
+    return f"✗ Sign-in failed: {result.message or 'Genie gave no reason'}"
+
+
+def _sign_in_genie_in_its_terminal(console: Console, version: str | None) -> str:
+    """Sign in through an older Genie's own onboarding (bare ``genie``).
+
+    :param version: The installed Genie's version, e.g. ``"0.5.1"``.
+    :returns: ``""`` when Genie's onboarding wrote a provider, else a status line.
+    """
+    from rich.markup import escape
+
+    from omnigent.onboarding.harness_install import (
+        GENIE_KEY,
+        harness_install_display,
+        harness_login,
+    )
+
+    installed = f"Genie {escape(version)}" if version else "This Genie"
+    console.print(
+        f"\n  [dim]{installed} signs in on its own screen. Update to 0.6.0 to sign in here: "
+        f"{escape(harness_install_display(GENIE_KEY))}[/dim]"
+        "\n  Pick a profile there, then type [bold]/quit[/bold] to come back.\n"
+    )
+    if not harness_login(GENIE_KEY):
+        return "✗ Genie sign-in did not complete"
+    return ""
 
 
 def _manage_devin_harness() -> None:
