@@ -91,6 +91,24 @@ interface ScopeState {
 
 const scopes = new WeakMap<QueryClient, Map<string, ScopeState>>();
 
+/** The cursor-key prefix for a mode: dismissal and mark-read never share positions. */
+function runDismissPrefix(dismiss: boolean): string {
+  return dismiss ? "dismiss:" : "read:";
+}
+
+/**
+ * Whether an error is an older replica's 422 rejecting the dismissal field
+ * (rolling deploy or rollback). Narrow: the status plus the field's name in
+ * the validation message the adapter surfaces.
+ */
+function isDismissUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 422 &&
+    /(^|\W)dismiss(\W|$)/.test(error.message)
+  );
+}
+
 /** Most server batches one Mark all as read runs; each reads up to 100 items. */
 export const MARK_ALL_READ_BATCHES = 20;
 
@@ -112,6 +130,7 @@ function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState 
       resolved: new Set(),
       dismissUnsupported: false,
       markAllCursors: new Map(),
+      markAllTops: new Map(),
       confirmed: new Map(),
       started: new Map(),
       listeners: new Set(),
@@ -322,56 +341,71 @@ export function useProactiveInbox(
       const key = JSON.parse(scopeKeyText) as unknown[];
       scope.inFlight += 1;
       void queryClient.cancelQueries({ queryKey: key });
-      const applyBatch = (reply: MarkReadBatchResult) => {
+      const applyBatch = (reply: MarkReadBatchResult, effectiveDismiss: boolean) => {
         const before = dataVersions(queryClient, key);
         queryClient.setQueriesData<Pages>({ queryKey: key }, (data) =>
-          data ? { ...data, pages: reconcileMarkAllRead(data.pages, reply, dismiss) } : data,
+          data
+            ? { ...data, pages: reconcileMarkAllRead(data.pages, reply, effectiveDismiss) }
+            : data,
         );
         // A change queued behind this batch builds on the status the server
         // now holds, so lists that never loaded the item move their total right.
         for (const id of reply.markedIds) {
-          if (scope.confirmed.has(id)) scope.confirmed.set(id, dismiss ? "dismissed" : "read");
+          if (scope.confirmed.has(id)) {
+            scope.confirmed.set(id, effectiveDismiss ? "dismissed" : "read");
+          }
         }
         carryStartedVersions(scope, before, dataVersions(queryClient, key));
       };
       const request: Promise<MarkAllReadOutcome> = scope.chain
         .then(async () => {
-          // Invariant: a pass that starts at the newest and reaches the oldest
-          // — even spread over several clicks — completes the run, and every
-          // batch's cursor advances over the rows it scanned (closed rows
-          // included), so a capped run always makes forward progress. Dismiss
-          // mode keeps its continuation cursor for every scope, including All,
-          // because its walk scans closed history; mark-read mode keeps
-          // agent-scoped cursors only, because its walk only reads
-          // unread rows, so a fresh pass from the newest never loses progress.
-          const cursorKey = agentId ?? "";
+          // Pass contract: a pass starts at the newest, closes every open
+          // item down to its oldest end, then catches up the items posted
+          // since it began with a newer-than-bounded walk from the newest —
+          // possibly several top-up segments, each bounded by the previous
+          // pass's top. It reports done only when a walk reaches its bound
+          // having found nothing new, and partial when the batch budget runs
+          // out first; the continuation {cursor, top} resumes exactly there
+          // on the next click. Dismiss mode keeps this per scope, including
+          // All, because its walk scans closed history; mark-read mode keeps
+          // agent-scoped cursors, because its walk only reads unread rows,
+          // so a fresh pass from the newest never loses progress.
+          const scopeTag = agentId ?? "all";
+          const cursorKey = `${runDismissPrefix(dismiss)}${scopeTag}`;
           let runDismiss = dismiss && !scope.dismissUnsupported;
-          // A downgrade drops the dismissal cursor: the fallback walk reads
-          // only unread rows, so continuing from the dismissal walk's position
-          // would skip the open items it scanned past.
+          // A downgrade drops the dismissal position: the fallback walk reads
+          // only unread rows, so starting from the newest is always safe.
           if (!runDismiss) scope.markAllCursors.delete(cursorKey);
           let cursor = runDismiss ? (scope.markAllCursors.get(cursorKey) ?? null) : null;
+          let top = runDismiss ? (scope.markAllTops.get(cursorKey) ?? null) : null;
+          let segmentClosed = 0;
+          let lastReply: MarkReadBatchResult | null = null;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
             try {
               // oxlint-disable-next-line no-await-in-loop -- Each batch starts at the cursor the one before returned.
-              reply = await markAllSuggestionsRead(agentId, cursor, runDismiss);
+              reply = await markAllSuggestionsRead(
+                agentId,
+                cursor,
+                runDismiss,
+                // The newer-than bound applies to a walk that starts at the
+                // newest (a top-up); a continuation walk runs older, below
+                // the top, unbounded.
+                cursor === null && top !== null ? top : null,
+              );
             } catch (error) {
-              if (
-                runDismiss &&
-                error instanceof ApiError &&
-                error.status === 422 &&
-                /(^|\W)dismiss(\W|$)/.test(error.message)
-              ) {
+              if (isDismissUnsupported(error)) {
                 // An older replica rejects the dismissal field with a 422
                 // (rolling deploy or rollback): downgrade this page session to
-                // mark-read and restart without the dismissal cursor. The
+                // mark-read and restart without the dismissal position. The
                 // fallback walk reads only unread rows, so starting from the
                 // newest is always safe.
                 scope.dismissUnsupported = true;
                 scope.markAllCursors.delete(cursorKey);
+                scope.markAllTops.delete(cursorKey);
                 runDismiss = false;
                 cursor = null;
+                top = null;
                 continue;
               }
               // The caller reports the failure; the refetch below restores the list.
@@ -379,14 +413,61 @@ export function useProactiveInbox(
             }
             // oxlint-disable-next-line no-await-in-loop -- Drop a fetch that may predate this batch.
             await queryClient.cancelQueries({ queryKey: key });
-            applyBatch(reply);
-            cursor = reply.nextCursor;
-            if (cursor === null && (runDismiss || agentId !== null)) {
-              scope.markAllCursors.delete(cursorKey);
-            } else if (cursor !== null && (runDismiss || agentId !== null)) {
-              scope.markAllCursors.set(cursorKey, cursor);
+            lastReply = reply;
+            applyBatch(reply, runDismiss);
+            if (runDismiss) {
+              segmentClosed += reply.markedIds.length;
+              if (cursor === null && reply.firstCursor) {
+                // The walk started at the newest: this is the pass's top.
+                top = reply.firstCursor;
+                scope.markAllTops.set(cursorKey, top);
+              }
             }
-            if (cursor === null) return "done";
+            cursor = reply.nextCursor;
+            if (cursor !== null && (runDismiss || agentId !== null)) {
+              scope.markAllCursors.set(cursorKey, cursor);
+              continue;
+            }
+            // The walk reached its bound (or its start, when empty).
+            if (!runDismiss) {
+              // Mark-read: unread-only walk; reaching the oldest means done.
+              scope.markAllCursors.delete(cursorKey);
+              return "done";
+            }
+            if (reply.openCount === 0) {
+              // Nothing open remains for the owner: items posted during the
+              // segment are picked up by the next click's pass.
+              scope.markAllCursors.delete(cursorKey);
+              scope.markAllTops.delete(cursorKey);
+              return "done";
+            }
+            // Open items remain (posted during the segment, or other agents'
+            // on the advisor tab): catch them up with a walk from the newest,
+            // bounded below by the top this segment scanned.
+            segmentClosed = 0;
+            cursor = null;
+          }
+          // Budget out mid-pass. Remaining history is not remaining work:
+          // when the reply reports no open items left for the owner, the run
+          // is complete — the next pass's fresh walk catches anything posted
+          // afterwards. Otherwise the continuation {cursor, top} resumes
+          // exactly here on the next click.
+          if (runDismiss && lastReply !== null && lastReply.openCount === 0) {
+            scope.markAllCursors.delete(cursorKey);
+            scope.markAllTops.delete(cursorKey);
+            return "done";
+          }
+          if (runDismiss) {
+            scope.markAllCursors.set(cursorKey, cursor);
+            scope.markAllTops.set(cursorKey, top ?? "");
+            console.log(
+              "HOOK budget-out",
+              cursorKey,
+              cursor,
+              top,
+              "batches:",
+              MARK_ALL_READ_BATCHES,
+            );
           }
           return "partial";
         })
@@ -427,8 +508,12 @@ export function useProactiveInbox(
     update,
     /** Whether {@link markAllRead} is available; older servers mark one item at a time. */
     canMarkAllRead: enabled && info.inbox_mark_all_read === true,
-    /** Whether {@link markAllRead} can close open items; older servers cannot. */
-    canDismissAll: enabled && info.inbox_dismiss_all === true,
+    /**
+     * Whether {@link markAllRead} can close open items. False once an older
+     * server rejected the dismissal field: the page session falls back to
+     * mark-read, and the header count and button follow mark-read semantics.
+     */
+    canDismissAll: enabled && info.inbox_dismiss_all === true && !state.dismissUnsupported,
     markAllRead,
   };
 }

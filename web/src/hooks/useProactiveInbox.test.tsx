@@ -450,6 +450,79 @@ it("continues capped runs from the saved cursor until a pass reaches the oldest 
   expect(batches[0]?.body).toEqual({ agent_id: agentId, dismiss: true });
 });
 
+it("keeps the All-tab dismiss cursor separate and finishes its pass across clicks", async () => {
+  // WHY: the All tab's dismiss walk scans closed history, so a capped run
+  // must leave a continuation cursor for the All scope too — a fresh pass
+  // from the newest would re-walk the rows the budget already spent and
+  // never reach the tail. Closed items interleave with open ones; a new item
+  // posted after a completed pass is caught by the next pass's fresh walk.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const records: Suggestion[] = [];
+  let tick = 1_000;
+  for (let index = 1; index <= 30; index += 1) {
+    tick -= 1;
+    records.push({
+      ...item,
+      id: `sug_${index}`,
+      createdAt: tick,
+      // Every third item is already closed history.
+      ...(index % 3 === 0
+        ? { status: "dismissed" as const, resolution: "not_now" as const }
+        : {}),
+    });
+  }
+  const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {
+    pageSize: 100,
+    markReadLimit: 1,
+  });
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items.length).toBeGreaterThan(0));
+
+  const run = () => {
+    let outcome: Promise<string> = Promise.resolve("");
+    act(() => {
+      outcome = result.current.markAllRead(null, true);
+    });
+    return outcome;
+  };
+  const openCount = () =>
+    [...fake.state.values()].filter((record) => record.status !== "dismissed").length;
+  const dismissedCount = () =>
+    [...fake.state.values()].filter((record) => record.status === "dismissed").length;
+
+  // Pass boundary 1: the budget runs out partway through the open rows —
+  // some open, some closed history.
+  await expect(run()).resolves.toBe("partial");
+  expect(dismissedCount()).toBeGreaterThan(0);
+
+  // Pass boundary 2: the resumed click finishes the pass — every item that
+  // was open at the pass's start is dismissed.
+  await expect(run()).resolves.toBe("done");
+  expect(openCount()).toBe(0);
+  expect(dismissedCount()).toBe(30);
+
+  // A new item posted after the completed pass: the next pass's fresh walk
+  // closes it first (open_count drops to zero), then walks the closed
+  // history; the budget runs out, and the run reports done — nothing open
+  // remains anywhere.
+  tick -= 1;
+  fake.state.set("sug_new", {
+    ...item,
+    id: "sug_new",
+    createdAt: tick + 1_000,
+    status: "unread",
+    resolution: "none",
+  });
+  await expect(run()).resolves.toBe("done");
+  expect(fake.state.get("sug_new")).toMatchObject({ status: "dismissed" });
+  expect(openCount()).toBe(0);
+  expect(dismissedCount()).toBe(31);
+  // Every batch was a dismiss batch on the All scope.
+  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
+  expect(batches.every((request) => request.body?.dismiss === true)).toBe(true);
+});
+
 it("keeps the item when the update and the recovery fetch both fail", async () => {
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toEqual([item]));
