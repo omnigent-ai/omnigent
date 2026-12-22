@@ -154,7 +154,8 @@ class GitHubProvider:
         match = _SCP_REMOTE.match(candidate) or _URL_REMOTE.match(candidate)
         if match is None:
             return None
-        parts = match["path"].removesuffix(".git").strip("/").split("/")
+        # Slashes come off before ``.git``, or ``o/r.git/`` would keep the suffix.
+        parts = match["path"].strip("/").removesuffix(".git").strip("/").split("/")
         if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
             return None
         host = match["host"].lower()
