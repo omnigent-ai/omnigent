@@ -30,7 +30,7 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
-from omnigent.stores.project_store import ProjectStore, factory_enabled
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 
 _logger = logging.getLogger(__name__)
 
@@ -122,7 +122,7 @@ def project_uses_factory(project: Project) -> bool:
         factory is not None
         and factory.may_be_enabled()
         and factory.enabled_for(project.user_id)
-        and factory_enabled(project.config)
+        and factory_config_enabled(project.config)
     )
 
 
