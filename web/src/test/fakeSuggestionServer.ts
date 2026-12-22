@@ -119,18 +119,34 @@ export function fakeSuggestionServer(
   };
 
   const markReadBatch = (body: Record<string, unknown>): FakeSuggestionResponse => {
+    try {
+      return markReadBatchInner(body);
+    } catch (error) {
+      console.log("FAKE batch THREW", (error as Error).message);
+      throw error;
+    }
+  };
+  const markReadBatchInner = (body: Record<string, unknown>): FakeSuggestionResponse => {
     const dismiss = body.dismiss === true;
     const all = ordered();
     const after = typeof body.after === "string" ? body.after : null;
     const newerThan = typeof body.newer_than === "string" ? body.newer_than : null;
     // Both bounds are positions in the immutable newest-first ordering: the
     // walk covers rows strictly older than the `after` cursor and strictly
-    // newer than the `newer_than` bound, then limits — matching the server's
-    // two keyset predicates — before any open-status filtering, so the
-    // cursor advances over closed rows too.
+    // newer than the `newer_than` bound, then limits. The status predicate
+    // matches production: mark-read's SQL filters unread rows in, and the
+    // dismiss walk filters open rows in Python after the read.
     const begin = cursorStart(after, all);
-    const end = newerThan !== null ? cursorStart(newerThan, all) - 1 : all.length;
-    const rows = all.slice(begin, Math.max(end, begin)).slice(0, markReadLimit + 1);
+    const endExclusive = newerThan !== null ? cursorStart(newerThan, all) - 1 : all.length;
+    // Mark-read's SQL filters unread rows in; the dismiss walk scans every
+    // row in the keyset range (closed included — the cursor advances over
+    // closed rows too, so a sparse page costs more batches) and filters
+    // open rows in Python after the read.
+    const candidates =
+      dismiss || after === null
+        ? all.slice(begin, endExclusive)
+        : all.slice(begin, endExclusive).filter((record) => record.status === "unread");
+    const rows = candidates.slice(0, markReadLimit + 1);
     const read = rows.slice(0, markReadLimit);
     const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
     const ids = read
@@ -153,7 +169,9 @@ export function fakeSuggestionServer(
       }
     }
     const nextCursor = rows.length > markReadLimit ? cursorKey(read[read.length - 1]) : null;
-    const firstCursor = after === null && all.length > 0 ? cursorKey(ordered()[0]) : null;
+    // Production sets first_cursor only on a dismiss walk that starts at
+    // the newest.
+    const firstCursor = dismiss && after === null && rows.length > 0 ? cursorKey(rows[0]) : null;
     return respond({
       marked_ids: ids,
       next_cursor: nextCursor,

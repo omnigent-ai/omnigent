@@ -67,13 +67,19 @@ interface ScopeState {
   markAllCursors: Map<string, string>;
   /**
    * The dismiss pass state, per the same scope keys: the walk's `after`
-   * cursor, its `top` (the newest row scanned when the pass's main walk
-   * started), and its phase — "main" walks older from the top, "catch-up"
-   * walks newer than the top. It persists across clicks.
+   * cursor, the `bound` its catch-up walks use (fixed for the whole walk),
+   * the `nextTop` the current walk scanned (the next catch-up's bound), and
+   * its phase — "main" walks older, "catch-up" walks newer than the bound.
+   * It persists across clicks.
    */
   markAllPasses: Map<
     string,
-    { cursor: string | null; top: string | null; phase: "main" | "catch-up" }
+    {
+      cursor: string | null;
+      bound: string | null;
+      nextTop: string | null;
+      phase: "main" | "catch-up";
+    }
   >;
   /**
    * An older replica rejected the dismissal field with a 422, so this page
@@ -362,11 +368,12 @@ export function useProactiveInbox(
       };
       const request: Promise<MarkAllReadOutcome> = scope.chain
         .then(async () => {
-          // Invariants: inside one click every walk keeps requesting batches
-          // while the reply's next_cursor is non-null, until the batch budget
-          // runs out. Agent-scoped mark-read runs resume their saved cursor
-          // across clicks; the dismiss pass persists {cursor, top, phase} and
-          // reports done only once its newer-than catch-up finds nothing new.
+          // Invariants: every walk keeps requesting batches while the reply's
+          // next_cursor is non-null, until the batch budget runs out.
+          // Agent-scoped mark-read runs resume their saved cursor across
+          // clicks; the dismiss pass persists {cursor, bound, nextTop,
+          // phase} and reports done only once its newer-than catch-up finds
+          // nothing new.
           const readCursorKey = `read:${agentId ?? "all"}`;
           const dismissCursorKey = `dismiss:${agentId ?? "all"}`;
           let runDismiss = dismiss && !scope.dismissUnsupported;
@@ -376,13 +383,14 @@ export function useProactiveInbox(
           // at the start of a click; the All tab needs none, because marked
           // rows leave its unread-only scan. Dismiss: the persisted pass.
           let cursor = agentId !== null ? (scope.markAllCursors.get(readCursorKey) ?? null) : null;
-          let top: string | null = null;
+          let bound: string | null = null;
+          let nextTop: string | null = null;
           let phase: "main" | "catch-up" = "main";
           let startedFreshThisClick = true;
           if (runDismiss) {
             const saved = scope.markAllPasses.get(dismissCursorKey);
             if (saved) {
-              ({ cursor, top, phase } = saved);
+              ({ cursor, bound, nextTop, phase } = saved);
               startedFreshThisClick = false;
             }
           }
@@ -396,8 +404,9 @@ export function useProactiveInbox(
                 agentId,
                 cursor,
                 runDismiss,
-                // The newer-than bound applies to the catch-up walk only.
-                runDismiss && phase === "catch-up" ? top : null,
+                // The newer-than bound applies to the catch-up walk only,
+                // and stays fixed for the whole walk and across clicks.
+                runDismiss && phase === "catch-up" ? bound : null,
               );
             } catch (error) {
               if (isDismissUnsupported(error)) {
@@ -422,14 +431,15 @@ export function useProactiveInbox(
             if (runDismiss) {
               segmentClosed += reply.markedIds.length;
               if (cursor === null && reply.firstCursor) {
-                // The walk started at the newest: this is the pass's top.
-                top = reply.firstCursor;
+                // The walk started at the newest: its top becomes the next
+                // catch-up's bound.
+                nextTop = reply.firstCursor;
               }
             }
             cursor = reply.nextCursor;
             // Persist per mode and scope.
             if (runDismiss) {
-              scope.markAllPasses.set(dismissCursorKey, { cursor, top, phase });
+              scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
             } else if (agentId !== null && cursor !== null) {
               scope.markAllCursors.set(readCursorKey, cursor);
             }
@@ -454,9 +464,10 @@ export function useProactiveInbox(
               // A resumed main walk reached the oldest: always catch up the
               // items posted since the pass began, even if it closed nothing.
               phase = "catch-up";
+              bound = nextTop;
               cursor = null;
               segmentClosed = 0;
-              scope.markAllPasses.set(dismissCursorKey, { cursor, top, phase });
+              scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
               continue;
             }
             if (segmentClosed === 0) {
@@ -465,17 +476,16 @@ export function useProactiveInbox(
               return "done";
             }
             // The catch-up closed something, so items may have been posted
-            // during it: another catch-up, bounded by its own top (captured
-            // when this walk started at the newest).
-            phase = "catch-up";
+            // during it: another catch-up, bounded by its own top.
+            bound = nextTop;
             cursor = null;
             segmentClosed = 0;
-            scope.markAllPasses.set(dismissCursorKey, { cursor, top, phase });
+            scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
           }
           // Budget out mid-walk: the persisted state resumes exactly here on
           // the next click.
           if (runDismiss) {
-            scope.markAllPasses.set(dismissCursorKey, { cursor, top, phase });
+            scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
           } else if (agentId !== null && cursor !== null) {
             scope.markAllCursors.set(readCursorKey, cursor);
           }
