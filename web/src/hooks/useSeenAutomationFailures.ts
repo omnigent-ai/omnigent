@@ -1,4 +1,8 @@
 import { useMemo, useSyncExternalStore } from "react";
+import { withBasePath } from "@/lib/basePath";
+import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
+import { useRebasePath } from "@/lib/routing";
+import { useViewerId } from "./useViewerId";
 
 const MAX_ENTRIES = 1_000;
 const stores = new Map<string, ReturnType<typeof createStore>>();
@@ -54,17 +58,38 @@ function createStore(key: string, persist: boolean) {
   };
 }
 
-/** Browser-local read state, isolated by backend, mount path and viewer. */
-export function useSeenAutomationFailures(scope: string, persist: boolean) {
+/**
+ * The scope that isolates browser-local Inbox read state by backend, mount path and
+ * viewer. It persists only when the backend identifies itself.
+ */
+export function useInboxReadStateScope() {
+  const viewerId = useViewerId();
+  const rebasePath = useRebasePath();
+  const server = getOmnigentServerIdentity();
+  const scope = JSON.stringify([
+    server ?? `mount:${getOmnigentHostGeneration()}`,
+    withBasePath(rebasePath("/")),
+    viewerId,
+  ]);
+  return { scope, persist: server !== null, viewerId };
+}
+
+/** Browser-local read state for one kind of Inbox item, e.g. `"automation-failures"`. */
+export function useSeenInboxKeys(kind: string, scope: string, persist: boolean) {
   const store = useMemo(() => {
-    const key = `omnigent:seen-automation-failures:v1:${scope}`;
+    const key = `omnigent:seen-${kind}:v1:${scope}`;
     let existing = stores.get(key);
     if (!existing) {
       existing = createStore(key, persist);
       stores.set(key, existing);
     }
     return existing;
-  }, [scope, persist]);
+  }, [kind, scope, persist]);
   const seen = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
   return { seen, markRead: store.markRead };
+}
+
+/** Browser-local read state, isolated by backend, mount path and viewer. */
+export function useSeenAutomationFailures(scope: string, persist: boolean) {
+  return useSeenInboxKeys("automation-failures", scope, persist);
 }

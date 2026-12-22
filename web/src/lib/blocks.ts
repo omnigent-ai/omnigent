@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
@@ -561,6 +562,14 @@ const SPECIFIC_ERROR_CODES = new Set([
   "wrong_replica",
   "native_policy_not_enforced",
   "model_change_not_applied",
+  "claude_prompt_pending",
+  "claude_terminal_dialog_open",
+  "claude_input_box_occupied",
+  "claude_composer_not_cleared",
+  "claude_message_not_accepted",
+  "claude_terminal_not_ready",
+  "claude_terminal_exited",
+  "claude_terminal_not_advertised",
 ]);
 
 /** The server is retrying. */
@@ -572,6 +581,11 @@ export interface RetryBlock {
   attempt: number;
   maxAttempts: number;
   delaySeconds: number;
+  /** Tool being retried when `source` is "tool". */
+  toolName?: string;
+  /** Classified failure being retried, e.g. "safety_check_unavailable". */
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 /**
@@ -696,6 +710,8 @@ export interface ElicitationBlock {
     content?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   } | null;
+  /** The last verdict the server didn't take, kept for Retry; null once a send starts. */
+  sendFailure?: ApprovalSendFailure | null;
   /**
    * Structured AskUserQuestion payload — present when the gated
    * tool is Claude's built-in AskUserQuestion. ApprovalCard reads
@@ -720,6 +736,8 @@ export interface ElicitationBlock {
    * codex-native command approvals so the card can show command,
    * working directory, and reason without exposing transport ids.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;

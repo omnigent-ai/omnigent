@@ -94,7 +94,7 @@ describe("PullRequestStackLandingNotice", () => {
     cleanup();
     const failed = diffWith({ kind: "failed" });
     render(<PullRequestStackLandingNotice landing={stackLanding(merged(), pr(), failed)} />);
-    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(failed.retry).toHaveBeenCalledOnce();
   });
 

@@ -1,4 +1,4 @@
-// Check Again for a comment change the session's host made but GitHub didn't confirm: read the
+// Check again for a comment change the session's host made but GitHub didn't confirm: read the
 // PR again through the session, then say what its reads show of the comment. A comment they
 // may simply not list, past the reads' limits, is neither there nor gone: the change stays held.
 

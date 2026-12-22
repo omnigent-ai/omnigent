@@ -313,6 +313,10 @@ class PermissionStore(ABC):
         """Read the target account and generation before an operation on another user."""
         ...
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Reject a revoked captured account before returning a retained operation."""
+        raise NotImplementedError("This store cannot validate captured account authority")
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:  # noqa: ARG002
         """Return those of *user_ids* that name a deleted account, read in one batch.
 
@@ -348,6 +352,23 @@ class PermissionStore(ABC):
         :returns: e.g. ``{"alice": "r1767225600"}``.
         """
         return {}
+
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One account's registration, and whether the account is gone, from one lookup.
+
+        The registration is what :meth:`account_registrations` names for it. It is gone
+        when it has no registration and :meth:`deleted_accounts` or :meth:`outlived_accounts`
+        names it. The default composes those three batch reads; a store that can answer
+        from one row overrides it.
+
+        :returns: ``(registration, gone)``, e.g. ``("r1767225600", False)``.
+        """
+        registration = self.account_registrations([user_id]).get(user_id)
+        gone = registration is None and (
+            user_id in self.outlived_accounts([user_id])
+            or user_id in self.deleted_accounts([user_id])
+        )
+        return registration, gone
 
     @abstractmethod
     def user_exists(self, user_id: str) -> bool:

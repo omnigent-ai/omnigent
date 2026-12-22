@@ -51,9 +51,9 @@ export interface LifecycleActionDefinition {
   running: string;
   done: string;
   failed: string;
-  /** Said when GitHub may have made it, before Check Again. */
+  /** Said when GitHub may have made it, before Check again. */
   maybe: string;
-  /** Its notice's name in ⌘K, as "Dismiss … Notice". */
+  /** Its notice's name in ⌘K, as "Dismiss … notice". */
   noticeName: string;
 }
 
@@ -61,58 +61,58 @@ export const LIFECYCLE_ACTIONS: Record<LifecycleActionId, LifecycleActionDefinit
   convert_to_draft: {
     operation: "pull_request_convert_to_draft",
     label: "Convert to draft…",
-    paletteLabel: "Convert Pull Request to Draft…",
-    namedPaletteLabel: (name) => `Convert ${name} to Draft…`,
+    paletteLabel: "Convert pull request to draft…",
+    namedPaletteLabel: (name) => `Convert ${name} to draft…`,
     githubLabel: "Convert to draft on GitHub",
-    namedGithubLabel: (name) => `Convert ${name} to Draft on GitHub`,
+    namedGithubLabel: (name) => `Convert ${name} to draft on GitHub`,
     confirms: true,
     running: "Converting to draft…",
     done: "Converted to draft",
     failed: "Couldn’t convert to a draft",
     maybe: "GitHub may have converted this pull request to a draft.",
-    noticeName: "Convert to Draft",
+    noticeName: "convert to draft",
   },
   ready_for_review: {
     operation: "pull_request_ready_for_review",
     label: "Ready for review",
-    paletteLabel: "Mark Pull Request Ready for Review",
-    namedPaletteLabel: (name) => `Mark ${name} Ready for Review`,
+    paletteLabel: "Mark pull request ready for review",
+    namedPaletteLabel: (name) => `Mark ${name} ready for review`,
     githubLabel: "Mark ready for review on GitHub",
-    namedGithubLabel: (name) => `Mark ${name} Ready for Review on GitHub`,
+    namedGithubLabel: (name) => `Mark ${name} ready for review on GitHub`,
     confirms: false,
     running: "Marking ready for review…",
     done: "Ready for review",
     failed: "Couldn’t mark ready for review",
     maybe: "GitHub may have marked this pull request ready for review.",
-    noticeName: "Ready for Review",
+    noticeName: "ready for review",
   },
   enable_auto_merge: {
     operation: "pull_request_auto_merge_enable",
     label: "Enable auto-merge",
-    paletteLabel: "Enable Auto-merge…",
-    namedPaletteLabel: (name) => `Enable Auto-merge for ${name}…`,
+    paletteLabel: "Enable auto-merge…",
+    namedPaletteLabel: (name) => `Enable auto-merge for ${name}…`,
     githubLabel: "Enable auto-merge on GitHub",
-    namedGithubLabel: (name) => `Enable Auto-merge for ${name} on GitHub`,
+    namedGithubLabel: (name) => `Enable auto-merge for ${name} on GitHub`,
     confirms: true,
     running: "Turning on auto-merge…",
     done: "Auto-merge turned on",
     failed: "Couldn’t turn on auto-merge",
     maybe: "GitHub may have turned on auto-merge for this pull request.",
-    noticeName: "Auto-merge",
+    noticeName: "auto-merge",
   },
   disable_auto_merge: {
     operation: "pull_request_auto_merge_disable",
     label: "Disable auto-merge",
-    paletteLabel: "Disable Auto-merge",
-    namedPaletteLabel: (name) => `Disable Auto-merge for ${name}`,
+    paletteLabel: "Disable auto-merge",
+    namedPaletteLabel: (name) => `Disable auto-merge for ${name}`,
     githubLabel: "Disable auto-merge on GitHub",
-    namedGithubLabel: (name) => `Disable Auto-merge for ${name} on GitHub`,
+    namedGithubLabel: (name) => `Disable auto-merge for ${name} on GitHub`,
     confirms: false,
     running: "Turning off auto-merge…",
     done: "Auto-merge turned off",
     failed: "Couldn’t turn off auto-merge",
     maybe: "GitHub may have turned off auto-merge for this pull request.",
-    noticeName: "Auto-merge",
+    noticeName: "auto-merge",
   },
 };
 
@@ -226,7 +226,7 @@ export interface LifecycleNotice {
     /** The session's host the change was made through. */
     host: HostChangeRoute;
   };
-  /** Everything the click bound to, which a Try Again must still be, account included. */
+  /** Everything the click bound to, which a Try again must still be, account included. */
   boundTo: Omit<
     StateChangeCapture<LifecycleActionDefinition["operation"]>,
     "prUrl" | "owner" | "operation"
@@ -239,7 +239,7 @@ export interface LifecycleNotice {
     /** What the click captured no longer held, so nothing was sent. */
     | { kind: "skipped" }
     /**
-     * Auto-merge only: Check Again read it the other way from the change. That's where it is
+     * Auto-merge only: Check again read it the other way from the change. That's where it is
      * now, which can't say whether the change was made and then undone.
      */
     | { kind: "checked"; autoMergeOn: boolean };
@@ -266,9 +266,9 @@ export interface LifecycleActionState {
   running: LifecycleActionId | null;
   notice: LifecycleNotice | null;
   confirming: LifecycleConfirmation | null;
-  /** A Check Again read is under way, from whichever entry point asked. */
+  /** A Check again read is under way, from whichever entry point asked. */
   checking: boolean;
-  /** The last Check Again couldn't read where the PR stands, so the hold stays. */
+  /** The last Check again couldn't read where the PR stands, so the hold stays. */
   checkFailed: boolean;
 }
 
@@ -371,11 +371,11 @@ export function lifecycleNoticeActionLabel(
 ): string {
   switch (action) {
     case "check":
-      return palette ? "Check Pull Request Again" : "Check Again";
+      return palette ? "Check pull request again" : "Check again";
     case "open":
-      return palette ? "Open Pull Request on GitHub" : "Open on GitHub";
+      return palette ? "Open pull request on GitHub" : "Open on GitHub";
     case "dismiss":
-      return palette ? `Dismiss ${LIFECYCLE_ACTIONS[notice.id].noticeName} Notice` : "Dismiss";
+      return palette ? `Dismiss ${LIFECYCLE_ACTIONS[notice.id].noticeName} notice` : "Dismiss";
   }
 }
 

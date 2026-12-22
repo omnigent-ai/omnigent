@@ -97,6 +97,7 @@ export function claudePermissionModeFromSession(
     | undefined,
 ): string | null {
   const labelled = session?.labels?.[CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY];
+  if (labelled === "unknown") return null;
   if (typeof labelled === "string" && labelled) return labelled;
   const args = session?.terminalLaunchArgs ?? [];
   const flagIndex = args.indexOf("--permission-mode");

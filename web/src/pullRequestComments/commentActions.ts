@@ -1,5 +1,5 @@
 // What a pull request comment's ⋯ menu and its ⌘K rows offer, from one set of definitions:
-// Show in Changes, Edit, Quote Reply, Add Reaction…, Copy Link, Open in Browser and Delete…, each only where
+// Show in changes, edit, quote reply, add reaction…, copy link, open in browser and delete…, each only where
 // it can do something, and the editor's and recovery's own rows in ⌘K.
 
 import {
@@ -18,6 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { CommentQuoteDestination } from "@/lib/commentQuote";
+import { hasCommandModifier } from "@/lib/hotkeys";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 
 export type CommentActionId =
@@ -54,8 +55,8 @@ export interface CommentActionDefinition {
 export const COMMENT_ACTIONS: Record<CommentActionId, CommentActionDefinition> = {
   "show-in-changes": {
     id: "show-in-changes",
-    menuLabel: "Show in Changes",
-    paletteLabel: "Show Conversation in Changes",
+    menuLabel: "Show in changes",
+    paletteLabel: "Show conversation in changes",
     icon: FileDiffIcon,
     keywords: ["conversation", "thread", "changes", "diff", "file", "line", "pull request"],
     movesFocus: true,
@@ -63,45 +64,45 @@ export const COMMENT_ACTIONS: Record<CommentActionId, CommentActionDefinition> =
   edit: {
     id: "edit",
     menuLabel: "Edit",
-    paletteLabel: "Edit Comment",
+    paletteLabel: "Edit comment",
     icon: PencilIcon,
     keywords: ["comment", "edit", "change", "pull request"],
     movesFocus: true,
   },
   quote: {
     id: "quote",
-    menuLabel: "Quote Reply",
-    paletteLabel: "Quote Reply",
+    menuLabel: "Quote reply",
+    paletteLabel: "Quote reply",
     icon: QuoteIcon,
     keywords: ["comment", "reply", "quote", "pull request"],
     movesFocus: true,
   },
   "add-reaction": {
     id: "add-reaction",
-    menuLabel: "Add Reaction…",
-    paletteLabel: "Add Reaction to Comment…",
+    menuLabel: "Add reaction…",
+    paletteLabel: "Add reaction to comment…",
     icon: SmilePlusIcon,
     keywords: ["comment", "reaction", "react", "emoji", "thumbs up", "pull request"],
     movesFocus: true,
   },
   "copy-link": {
     id: "copy-link",
-    menuLabel: "Copy Link",
-    paletteLabel: "Copy Comment Link",
+    menuLabel: "Copy link",
+    paletteLabel: "Copy comment link",
     icon: LinkIcon,
     keywords: ["comment", "link", "url", "permalink", "copy", "pull request"],
   },
   open: {
     id: "open",
-    menuLabel: "Open in Browser",
-    paletteLabel: "Open Comment in Browser",
+    menuLabel: "Open in browser",
+    paletteLabel: "Open comment in browser",
     icon: ExternalLinkIcon,
     keywords: ["comment", "open", "browser", "github", "external", "pull request"],
   },
   delete: {
     id: "delete",
     menuLabel: "Delete…",
-    paletteLabel: "Delete Comment…",
+    paletteLabel: "Delete comment…",
     icon: Trash2Icon,
     keywords: ["comment", "delete", "remove", "pull request"],
     movesFocus: true,
@@ -110,7 +111,7 @@ export const COMMENT_ACTIONS: Record<CommentActionId, CommentActionDefinition> =
   "cancel-edit": {
     id: "cancel-edit",
     menuLabel: "Cancel",
-    paletteLabel: "Cancel Comment Edit",
+    paletteLabel: "Cancel comment edit",
     icon: XIcon,
     keywords: ["comment", "edit", "cancel", "discard", "pull request"],
     movesFocus: true,
@@ -118,32 +119,32 @@ export const COMMENT_ACTIONS: Record<CommentActionId, CommentActionDefinition> =
   },
   "keep-mine": {
     id: "keep-mine",
-    menuLabel: "Keep Mine",
-    paletteLabel: "Keep My Comment Edit",
+    menuLabel: "Keep mine",
+    paletteLabel: "Keep my comment edit",
     icon: CheckIcon,
     keywords: ["comment", "edit", "conflict", "keep", "mine", "pull request"],
     paletteOnly: true,
   },
   "load-latest": {
     id: "load-latest",
-    menuLabel: "Load Latest",
-    paletteLabel: "Load Latest Comment",
+    menuLabel: "Load latest",
+    paletteLabel: "Load latest comment",
     icon: RotateCcwIcon,
     keywords: ["comment", "edit", "conflict", "latest", "github", "pull request"],
     paletteOnly: true,
   },
   "check-again": {
     id: "check-again",
-    menuLabel: "Check Again",
-    paletteLabel: "Check Comment Again",
+    menuLabel: "Check again",
+    paletteLabel: "Check comment again",
     icon: RefreshCwIcon,
     keywords: ["comment", "check", "again", "edit", "delete", "github", "pull request"],
     paletteOnly: true,
   },
   "copy-kept": {
     id: "copy-kept",
-    menuLabel: "Copy Text",
-    paletteLabel: "Copy Unsaved Comment Text",
+    menuLabel: "Copy text",
+    paletteLabel: "Copy unsaved comment text",
     icon: CopyIcon,
     keywords: ["comment", "copy", "unsaved", "text", "pull request"],
     paletteOnly: true,
@@ -151,7 +152,7 @@ export const COMMENT_ACTIONS: Record<CommentActionId, CommentActionDefinition> =
   "discard-kept": {
     id: "discard-kept",
     menuLabel: "Discard",
-    paletteLabel: "Discard Unsaved Comment Text",
+    paletteLabel: "Discard unsaved comment text",
     icon: Trash2Icon,
     keywords: ["comment", "discard", "unsaved", "text", "pull request"],
     paletteOnly: true,
@@ -159,7 +160,7 @@ export const COMMENT_ACTIONS: Record<CommentActionId, CommentActionDefinition> =
 };
 
 /**
- * A comment's reaction command: Add Reaction… where the viewer may react. The smiley, the ⋯
+ * A comment's reaction command: Add reaction… where the viewer may react. The smiley, the ⋯
  * menu and ⌘K all run this same row.
  */
 export interface CommentReactionActions {
@@ -191,7 +192,7 @@ export interface CommentEditActions {
   /** The text in the editor can be saved: non-empty and not too long. */
   saveable: boolean;
   conflict: boolean;
-  /** A change GitHub didn't confirm, and whether Check Again can read it now. */
+  /** A change GitHub didn't confirm, and whether Check again can read it now. */
   unconfirmed: boolean;
   canCheck: boolean;
   checking: boolean;
@@ -273,7 +274,7 @@ function editRows(edit: CommentEditActions): CommentActionRow[] {
       run: edit.askDelete,
     });
   }
-  // The editor's own ⌘K row saves, as "Save Comment Edit"; Cancel is the card's.
+  // The editor's own ⌘K row saves, as "Save comment edit"; Cancel is the card's.
   if (edit.editing && !edit.unconfirmed) {
     rows.push({
       definition: COMMENT_ACTIONS["cancel-edit"],
@@ -315,4 +316,20 @@ export function commentPermalink(url: string | null, pullRequestUrl: string | nu
   if (!href) return null;
   const pullRequestHref = pullRequestUrl ? parseHttpUrl(pullRequestUrl)?.href : undefined;
   return href === pullRequestHref ? null : href;
+}
+
+/** The parts of a click that decide whether it opens a comment's link. */
+export type CommentLinkClick = Pick<
+  MouseEvent,
+  "defaultPrevented" | "button" | "shiftKey" | "altKey" | "metaKey" | "ctrlKey"
+>;
+
+/**
+ * Whether a click on a comment's time opens its link the way Open in browser does: a plain
+ * primary click or the platform's command-click. Shift, Option and other buttons keep the
+ * browser's own link handling, such as a new window or a download.
+ */
+export function opensCommentLink(click: CommentLinkClick, isMac?: boolean): boolean {
+  if (click.defaultPrevented || click.button !== 0 || click.shiftKey || click.altKey) return false;
+  return !(click.metaKey || click.ctrlKey) || hasCommandModifier(click, isMac);
 }

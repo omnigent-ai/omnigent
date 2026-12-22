@@ -1,8 +1,8 @@
-// A pull request's own header actions, beside its sections: the Pull Request Actions menu, which
-// holds Refresh Pull Request, its links and its removals. Each runs the same command ⌘K and the
-// list's row menus offer, so their labels and availability can't drift.
+// A pull request's own header actions, beside its sections: a Refresh pull request button, then
+// the Pull request actions menu of its links and its removals. Each runs the same command ⌘K and
+// the list's row menus offer, so their labels and availability can't drift.
 
-import { Loader2Icon, MoreHorizontalIcon, Trash2Icon, type LucideIcon } from "lucide-react";
+import { MoreHorizontalIcon, RefreshCwIcon, Trash2Icon, type LucideIcon } from "lucide-react";
 import { Fragment } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
 import {
   pullRequestRefreshFailureText,
   type PullRequestRefreshFailure,
@@ -24,11 +25,12 @@ import {
   isCommandListed,
 } from "@/store/paletteCommands";
 
+import { IconButton } from "./PullRequestPanelControls";
 import { PULL_REQUEST_COMMAND_ICONS } from "./pullRequestCommands/icons";
 import type { PullRequestCommandSection } from "./pullRequestCommands/model";
 import type { PullRequestInViewCommand } from "./pullRequestCommands/usePullRequestInViewCommands";
 
-export const PULL_REQUEST_ACTIONS_LABEL = "Pull Request Actions";
+export const PULL_REQUEST_ACTIONS_LABEL = "Pull request actions";
 
 /** The session's merged and closed pull requests' removal, as the header's menu offers it. */
 export interface PullRequestHeaderRemoveFinished {
@@ -38,13 +40,7 @@ export interface PullRequestHeaderRemoveFinished {
 }
 
 /** The menu's groups, in order; a separator goes between each that has items. */
-const MENU_SECTIONS: readonly PullRequestCommandSection[] = [
-  "refresh",
-  "link",
-  "open",
-  "copy",
-  "remove",
-];
+const MENU_SECTIONS: readonly PullRequestCommandSection[] = ["link", "open", "copy", "remove"];
 
 interface MenuItem {
   id: string;
@@ -70,6 +66,7 @@ export function PullRequestHeaderActions({
   refreshing: boolean;
   removeFinished: PullRequestHeaderRemoveFinished | null;
 }) {
+  const refresh = commands.find(({ command }) => command.section === "refresh");
   const items: MenuItem[] = [
     ...commands
       .filter(({ command }) => MENU_SECTIONS.includes(command.section))
@@ -102,11 +99,25 @@ export function PullRequestHeaderActions({
   const menuDisabled = !items.some((item) => isCommandAvailable(item.availability));
   return (
     <>
-      {/* Said for screen readers only, and out of the layout: the menu's own glyph shows it. */}
+      {/* Said for screen readers only, and out of the layout: the button's spinning glyph shows it. */}
       {refreshing && (
         <span role="status" className="sr-only">
           Refreshing…
         </span>
+      )}
+      {/* Shown whenever the refresh command is listed; its glyph spins while a refresh runs. */}
+      {refresh && (
+        <IconButton
+          label={refresh.command.menuLabel}
+          unavailableReason={
+            isCommandAvailable(refresh.command.availability)
+              ? null
+              : (unavailableReason(refresh.command.availability) ?? refresh.command.menuLabel)
+          }
+          onClick={refresh.run}
+        >
+          <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} aria-hidden />
+        </IconButton>
       )}
       <DropdownMenu>
         <Tooltip>
@@ -116,19 +127,10 @@ export function PullRequestHeaderActions({
                 variant="ghost"
                 size="icon-xs"
                 aria-label={PULL_REQUEST_ACTIONS_LABEL}
-                aria-busy={refreshing || undefined}
                 disabled={menuDisabled}
                 className="shrink-0"
               >
-                {/* A refresh chosen from the menu shows that it's running in the menu's place. */}
-                {refreshing ? (
-                  <Loader2Icon
-                    className="size-3.5 animate-spin text-muted-foreground"
-                    aria-hidden
-                  />
-                ) : (
-                  <MoreHorizontalIcon className="size-3.5" aria-hidden />
-                )}
+                <MoreHorizontalIcon className="size-3.5" aria-hidden />
               </Button>
             </DropdownMenuTrigger>
           </TooltipTrigger>
@@ -186,7 +188,7 @@ export function PullRequestRefreshNotice({
         disabled={refreshing}
         onClick={onTryAgain}
       >
-        Try Again
+        Try again
       </Button>
     </div>
   );
