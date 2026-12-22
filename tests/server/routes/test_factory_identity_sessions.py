@@ -1043,12 +1043,28 @@ def _start(
     )
 
 
-def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
+def _use_role_form(
+    client: httpx.AsyncClient,
+    form: str,
+    *,
+    pending_requests: list[asyncio.Task[httpx.Response]] | None = None,
+) -> None:
     if form == "http":
         app = client._transport.app
         internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+        transport = httpx.ASGITransport(app=internal)
+        client_transport: httpx.AsyncBaseTransport = transport
+        if pending_requests is not None:
+            # A dispatched ASGI request outlives the client timeout; the test joins it.
+            class IndependentRolePlane(httpx.AsyncBaseTransport):
+                async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                    dispatched = asyncio.create_task(transport.handle_async_request(request))
+                    pending_requests.append(dispatched)
+                    return await asyncio.shield(dispatched)
+
+            client_transport = IndependentRolePlane()
         app.state.role_sessions = HttpRoleSessions(
-            token="role-test-token", transport=httpx.ASGITransport(app=internal)
+            token="role-test-token", transport=client_transport
         )
 
 
@@ -1226,7 +1242,10 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
-    _use_role_form(first, form)
+    plane_requests: list[asyncio.Task[httpx.Response]] = []
+    _use_role_form(
+        first, form, pending_requests=plane_requests if state.startswith("deadline-") else None
+    )
     if second is not first:
         _use_role_form(second, form)
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
@@ -1356,6 +1375,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_LIMIT", 0)
+        recovery_budget = HttpRoleSessions._timeout
         if form == "http":
             monkeypatch.setattr(HttpRoleSessions, "_timeout", 0.1)
         app = first._transport.app
@@ -1425,6 +1445,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     else:
                         retried = await retry
                         assert retried.status_code == 503, retried.text
+                if form == "http":
+                    # Initial starts use the short HTTP budget; recovery gets the default one.
+                    monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1479,7 +1502,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
-                        *app.state.factory._role_finishers.values(), return_exceptions=True
+                        *app.state.factory._role_finishers.values(),
+                        *plane_requests,
+                        return_exceptions=True,
                     ),
                     10,
                 )
