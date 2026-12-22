@@ -7170,7 +7170,7 @@ describe("Factory project tools", () => {
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
     const team = await within(rail).findByRole("tab", {
-      name: "Team: No reviewer: you review changes yourself.",
+      name: "Team: Reviewer not set",
     });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
     fireEvent.click(team);
@@ -7277,7 +7277,7 @@ describe("Factory project tools", () => {
       approvals: [{ ...REQUIRED_REVIEW_RULES.approvals![0], key: "product-ok" }],
     },
     {
-      viewer: "a Manager, who can't set reviewers",
+      viewer: "a Manager (no setup notice)",
       owned: false,
       stage: "open",
       ids: [],
@@ -7312,7 +7312,7 @@ describe("Factory project tools", () => {
       fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
       const panel = await screen.findByRole("tabpanel", { name: "Team" });
       await within(panel).findByRole("list", { name: "Team members" });
-      const name = marked ? "Team: No reviewer: you review changes yourself." : "Team";
+      const name = marked ? "Team: Reviewer not set" : "Team";
       expect(within(rail).getByRole("tab", { name })).toBeInTheDocument();
       expect(within(rail).queryAllByTestId("attention-dot")).toHaveLength(marked ? 1 : 0);
       expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(
@@ -7333,12 +7333,12 @@ describe("Factory project tools", () => {
     });
     renderHome(true, undefined, { title: true });
     const trigger = await screen.findByRole("button", {
-      name: "Project actions for Payments, Team: No reviewer: you review changes yourself.",
+      name: "Project actions for Payments, Team: Reviewer not set",
     });
     expect(within(trigger).getByTestId("attention-dot")).toBeInTheDocument();
     fireEvent.pointerDown(trigger, { button: 0 });
     const team = await screen.findByRole("menuitem", {
-      name: "Team: No reviewer: you review changes yourself.",
+      name: "Team: Reviewer not set",
     });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
     // With no rail, the menu's Team opens the panel full screen, which leads to the fix.

@@ -2522,9 +2522,7 @@ describe("Factory routing and opt-in", () => {
         workRules: REQUIRED_REVIEW_RULES,
       });
       renderHome();
-      fireEvent.click(
-        await screen.findByRole("tab", { name: "Team: No reviewer: you review changes yourself." }),
-      );
+      fireEvent.click(await screen.findByRole("tab", { name: "Team: Reviewer not set" }));
       const panel = await screen.findByRole("tabpanel", { name: "Team" });
       expect(
         await within(panel).findByRole("region", { name: "Needs attention" }),

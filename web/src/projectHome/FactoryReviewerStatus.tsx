@@ -3,6 +3,8 @@ import type { FactoryWorkRules, IdentityPage } from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { reviewerAssignmentSupported } from "./FactoryTeamDialog";
 
+export const REVIEWER_SETUP_ATTENTION = "Reviewer not set";
+
 function configuredReviewerIds(page: IdentityPage): string[] {
   if (page.reviewer_identity_ids !== undefined) return page.reviewer_identity_ids;
   return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];

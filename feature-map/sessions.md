@@ -314,6 +314,8 @@ the header menu), and each place is a separate entry point.
   with no separate setup card. Only when an enabled, required, undelegated technical
   review (`approved`) rule exists and no reviewer is set does the owner see a dot on
   the rail's **Team** tab (on phones, on the header's ⋯ menu and its **Team** item).
+  Attention uses the short label **Reviewer not set**, so the tab reads
+  **Team: Reviewer not set**.
   A Review stage alone does not trigger it. Rules with named people or human access
   roles as approvers do not trigger it either; absent or empty approvers leave the
   rule undelegated. The notice uses work rules from the existing settings observers,

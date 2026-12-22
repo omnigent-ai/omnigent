@@ -120,7 +120,7 @@ import {
   useSetupCommandQueued,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
-import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
@@ -129,7 +129,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import { REVIEWER_SETUP_ATTENTION, useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -808,7 +808,7 @@ function FactoryProjectHome({
       attention={{
         team: [
           teamNeedsResponse && "Needs response",
-          reviewerSetupNeeded && reviewerEmptyStateText(owner),
+          reviewerSetupNeeded && REVIEWER_SETUP_ATTENTION,
         ]
           .filter(Boolean)
           .join(", "),
