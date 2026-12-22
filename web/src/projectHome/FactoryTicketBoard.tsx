@@ -157,6 +157,7 @@ import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
+  liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
   withLegacyFilesTool,
@@ -170,6 +171,7 @@ import {
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
 import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
+import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -287,6 +289,7 @@ function FactoryProjectHome({
   }, [eligibilityViewerId, viewerId, refetchSettings]);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const replaceSearchParams = useReplaceSearchParams();
   // @deprecated Old Summary links open the Board without their Summary-only parameters.
   // Remove this redirect in 0.29.0.
@@ -315,6 +318,9 @@ function FactoryProjectHome({
         isProjectSessionPanelOpen(searchParams, requestedSessionId),
     ) ?? null;
   const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
+  // The team chat the panel moved here from, while the roster still has it.
+  const previousPanelSessionId = usePreviousPanelSession(sessionPanelId);
+  const previousPanelIdentity = liveRoleForSession(identities.data?.data, previousPanelSessionId);
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const sessionPanelRef = useRef<HTMLElement>(null);
@@ -323,6 +329,8 @@ function FactoryProjectHome({
   const previousSessionPanel = useRef<string | null>(null);
   const previousSessionWasLead = useRef(true);
   const teamOpenedSession = useRef<string | null>(null);
+  // Config's Back to a chat moves focus into the chat panel it reopens.
+  const chatReturnTakesFocus = useRef(false);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -496,7 +504,7 @@ function FactoryProjectHome({
     const sessionPanelTakesFocus =
       sessionPanelId !== null &&
       previousSessionPanel.current === null &&
-      (phone || teamOpenedSession.current === sessionPanelId);
+      (phone || teamOpenedSession.current === sessionPanelId || chatReturnTakesFocus.current);
     if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
@@ -548,6 +556,10 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
+  // Back's focus is for the entry it lands on, with or without a panel; runs after the above.
+  useLayoutEffect(() => {
+    chatReturnTakesFocus.current = false;
+  }, [location.key]);
   function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
@@ -947,6 +959,9 @@ function FactoryProjectHome({
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                    onBackToChat={() => {
+                      chatReturnTakesFocus.current = true;
+                    }}
                   />
                 ) : null
               }
@@ -985,6 +1000,18 @@ function FactoryProjectHome({
               ) : undefined
             }
             emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            back={
+              previousPanelIdentity
+                ? {
+                    label: `Back to ${previousPanelIdentity.name}`,
+                    onBack: () => {
+                      // The panel stays, so focus does too once this button goes.
+                      sessionPanelRef.current?.focus();
+                      void navigate(-1);
+                    },
+                  }
+                : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>
