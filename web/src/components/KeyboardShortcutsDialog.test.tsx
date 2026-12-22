@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
@@ -126,7 +126,7 @@ describe("KeyboardShortcutsList in the Main session", () => {
     useChatStore.setState({ conversationId: null });
   });
 
-  it("describes Mod+Enter as queueing there with Always steer off, as its composer steers", async () => {
+  it("describes Mod+Enter as queueing there with Always steer off, and not in another session", async () => {
     writeAlwaysSteer(false);
     mainSessionEnabled.mockReturnValue(true);
     vi.mocked(authenticatedFetch).mockResolvedValue(Response.json({ session_id: "conv_main" }));
@@ -134,15 +134,9 @@ describe("KeyboardShortcutsList in the Main session", () => {
     renderWithQueryClient(<KeyboardShortcutsList />);
     expect(await screen.findByText("Queue message until the agent finishes")).toBeTruthy();
     expect(screen.queryByText("Send now, with all queued messages")).toBeNull();
-  });
 
-  it("keeps the preference's description in another session", async () => {
-    writeAlwaysSteer(false);
-    mainSessionEnabled.mockReturnValue(true);
-    vi.mocked(authenticatedFetch).mockResolvedValue(Response.json({ session_id: "conv_main" }));
-    useChatStore.setState({ conversationId: "conv_other" });
-    renderWithQueryClient(<KeyboardShortcutsList />);
-    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalled());
+    // Main is known now; another open session follows the preference.
+    act(() => useChatStore.setState({ conversationId: "conv_other" }));
     expect(screen.getByText("Send now, with all queued messages")).toBeTruthy();
     expect(screen.queryByText("Queue message until the agent finishes")).toBeNull();
   });
