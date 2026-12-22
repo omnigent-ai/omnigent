@@ -103,6 +103,7 @@ describe("isClaudeInjectedContextContent", () => {
       "These instruction files changed — each replaces its earlier copy:\n\nContents of CLAUDE.md:",
     ),
     reminder("The session context has changed; these values replace the earlier ones:"),
+    reminder("Contents of /repo/.claude/rules/general.md:\n\n# Rules\nKeep changes focused."),
   ])("hides Claude Code's injected context: %s", (value) => {
     expect(isClaudeInjectedContextContent(text(value))).toBe(true);
     expect(isClaudeInjectedContextContent([...text(value), ...text(sessionContext)])).toBe(true);
@@ -114,6 +115,7 @@ describe("isClaudeInjectedContextContent", () => {
     `Explain this:\n${instructions}`,
     "<system-reminder>\nCodebase and user instructions are shown below.",
     reminder("Please read: Codebase and user instructions are shown below."),
+    reminder("Contents of my notes:\nKeep changes focused."),
   ])("keeps other messages visible: %s", (value) => {
     expect(isClaudeInjectedContextContent(text(value))).toBe(false);
   });

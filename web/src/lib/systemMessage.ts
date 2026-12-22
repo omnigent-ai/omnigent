@@ -59,6 +59,8 @@ const CLAUDE_INJECTED_CONTEXT_OPENERS = [
   "The session context has changed",
   "The session context was re-read",
 ];
+// A nested CLAUDE.md or rules file Claude Code loads mid-turn.
+const CLAUDE_CONTEXT_FILE_RE = /^Contents of [^\n]+\.md(?: \([^\n)]*\))?:\n/;
 const SYSTEM_REMINDER_RE = /^<system-reminder>([\s\S]*?)<\/system-reminder>/;
 
 /** Recognize a user row holding only Claude Code's injected instructions or session context. */
@@ -73,7 +75,10 @@ export function isClaudeInjectedContextContent(content: MessageContentBlock[]): 
       const match = SYSTEM_REMINDER_RE.exec(remaining);
       if (!match) return false;
       const body = (match[1] ?? "").trimStart();
-      if (CLAUDE_INJECTED_CONTEXT_OPENERS.some((opener) => body.startsWith(opener))) {
+      if (
+        CLAUDE_INJECTED_CONTEXT_OPENERS.some((opener) => body.startsWith(opener)) ||
+        CLAUDE_CONTEXT_FILE_RE.test(body)
+      ) {
         injected = true;
       }
       remaining = remaining.slice(match[0].length).trimStart();
