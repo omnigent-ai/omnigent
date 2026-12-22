@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  readSessionWorkspaceState,
+  type SessionWorkspaceState,
+  writeSessionWorkspaceState,
+} from "@/lib/sessionWorkspaceState";
+import {
   type DefaultWorkspaceTab,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   writePinnedWorkspaceTabs,
@@ -168,5 +173,13 @@ describe("setPinnedForEverySession", () => {
     setPinnedForEverySession("files", false);
     expect(stored()).toBe(unpinnedBySettings);
     expect(pinned()).toEqual(["subagents", "tasks"]);
+  });
+
+  it("keeps a page a session opened when the first pin is made with nothing stored", () => {
+    const state: SessionWorkspaceState = { rightRailTab: "changes", openPanels: ["changes"] };
+    writeSessionWorkspaceState("conv", state);
+    setPinnedForEverySession("files", true);
+    expect(pinned()).toEqual(["files"]);
+    expect(readSessionWorkspaceState("conv")).toEqual(state);
   });
 });

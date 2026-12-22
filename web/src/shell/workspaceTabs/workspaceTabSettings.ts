@@ -68,6 +68,7 @@ export function setPinnedForEverySession(page: DefaultWorkspaceTab, pinned: bool
   const current = readWorkspaceTabSettings().pinned;
   writePinnedWorkspaceTabs(
     defaultWorkspaceTabs.filter((tab) => (tab === page ? pinned : current.includes(tab))),
+    "tabs",
   );
 }
 
