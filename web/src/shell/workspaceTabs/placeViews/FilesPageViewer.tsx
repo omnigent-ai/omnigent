@@ -432,7 +432,7 @@ function TextFile({
   useCommentSelectionRequest(
     commentSelection,
     path,
-    settled && !dirty && canEdit && fileComments.loaded ? content : null,
+    settled && !dirty && canEdit && fileComments.settled ? content : null,
     selectText,
   );
   // Once shown, the comments stay mounted while hidden, so a comment being written survives.
@@ -648,7 +648,13 @@ function useFileComments(conversationId: string, path: string, content: string) 
     () => classifyAndRemapComments(fileComments, content, remapFormatted),
     [fileComments, content, remapFormatted],
   );
-  return { open, addressed, loaded: commentsQuery.data !== undefined };
+  return {
+    open,
+    addressed,
+    loaded: commentsQuery.data !== undefined,
+    // Loaded or failed: a handed selection needn't wait for comments that won't come.
+    settled: !commentsQuery.isPending,
+  };
 }
 
 const UNSAVED_EDITS = {

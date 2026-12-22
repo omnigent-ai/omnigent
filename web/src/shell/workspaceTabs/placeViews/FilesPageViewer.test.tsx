@@ -44,11 +44,15 @@ vi.mock("@/hooks/useSandboxResume", () => ({
   useSandboxResume: () => sandboxResume.view,
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
-const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
+const sessionComments = vi.hoisted(() => ({
+  data: undefined as Comment[] | undefined,
+  failed: false,
+}));
 const commentMutations = vi.hoisted(() => ({ add: vi.fn() }));
 vi.mock("@/hooks/useComments", () => ({
   useComments: (_sessionId: string, path?: string) => ({
     data: sessionComments.data?.filter((comment) => comment.path === path),
+    isPending: sessionComments.data === undefined && !sessionComments.failed,
   }),
   useAddComment: () => ({ mutateAsync: commentMutations.add }),
   useUpdateComment: () => ({ mutate: vi.fn() }),
@@ -130,6 +134,7 @@ beforeEach(() => {
   captured.editor = null;
   captured.viewer = null;
   sessionComments.data = [];
+  sessionComments.failed = false;
   sandboxResume.view.status = "none";
   sandboxResume.view.failure = null;
   sandboxResume.view.availability = { available: false };
@@ -719,6 +724,27 @@ describe("FilesPageViewer", () => {
     );
     expect(onOpenComment).toHaveBeenCalledWith("open");
     expect(captured.editor!.lockedReason).toBeUndefined();
+  });
+
+  it("still starts a handed comment when the file's comments fail to load", () => {
+    sessionComments.data = undefined;
+    sessionComments.failed = true;
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "const a = 1;\n") },
+      {
+        commentSelection: {
+          id: "no-comments",
+          path: "src/app.ts",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+          text: "const a = 1;\n",
+        },
+      },
+    );
+    expect(captured.editor!.commentOptions!.activeSelection?.anchor_content).toBe("const");
+    expect(screen.getByPlaceholderText("Add a comment…")).toBeInTheDocument();
   });
 
   it("doesn't start a handed comment for a reader", () => {
