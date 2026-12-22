@@ -139,6 +139,11 @@ describe("MarkdownCommentPlugin comment permission", () => {
     } as unknown as Selection);
   }
 
+  // Later editors in this file must get jsdom's real selection back.
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it.each([
     { canComment: true, shown: true },
     { canComment: false, shown: false },
