@@ -1235,18 +1235,20 @@ def _latest_message_reads(statements: list[str]) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("conversation_count", "cutoff_cap", "expected_reads"),
+    ("conversation_count", "limit", "cutoff_cap", "expected_reads"),
     [
-        (6, None, ["union:6"]),
-        (57, None, ["cutoff"]),
-        (57, 10, ["cutoff"] * 6),
+        (6, 3, None, ["union:6"]),
+        (57, 3, None, ["cutoff"]),
+        (57, 1, None, ["cutoff"]),
+        (57, 3, 10, ["cutoff"] * 6),
     ],
-    ids=["union", "cutoff", "cutoff_chunked"],
+    ids=["union", "cutoff", "cutoff_limit_1", "cutoff_chunked"],
 )
 def test_list_latest_message_items_matches_window_ranking(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
     conversation_count: int,
+    limit: int,
     cutoff_cap: int | None,
     expected_reads: list[str],
 ) -> None:
@@ -1260,7 +1262,6 @@ def test_list_latest_message_items_matches_window_ranking(
         monkeypatch.setattr(
             sqlalchemy_store, "_LATEST_MESSAGE_CUTOFF_CONVERSATIONS_PER_STATEMENT", cutoff_cap
         )
-    limit = 3
     message_counts = [0, 1, limit - 1, limit, limit + 1, 3 * limit]
     conversation_ids: list[str] = []
     for index in range(conversation_count):
@@ -1334,19 +1335,23 @@ def test_list_latest_message_items_reads_only_the_current_workspace(
     conversation_store: SqlAlchemyConversationStore, extra_conversations: int
 ) -> None:
     """The same conversation id in two workspaces returns only the messages of
-    the workspace the caller is scoped to, on both statement shapes."""
+    the workspace the caller is scoped to, on both statement shapes. The other
+    workspace holds more and newer-positioned messages than the limit, so a
+    cutoff computed across workspaces would hide this workspace's messages."""
     from omnigent.db.db_models import workspace_scope
 
     conversation = conversation_store.create_conversation(title="home")
-    conversation_store.append(conversation.id, [_message("home 0"), _message("home 1")])
+    conversation_store.append(conversation.id, [_message(f"home {index}") for index in range(3)])
     with workspace_scope(17):
         conversation_store.create_conversation(title="other", conversation_id=conversation.id)
-        conversation_store.append(conversation.id, [_message("other 0"), _reasoning()])
+        conversation_store.append(
+            conversation.id, [_message(f"other {index}") for index in range(5)] + [_reasoning()]
+        )
     requested = [conversation.id, *(uuid.uuid4().hex for _ in range(extra_conversations))]
 
     def _texts() -> list[str]:
         items = conversation_store.list_latest_message_items_for_conversations(
-            requested, per_conversation_limit=5
+            requested, per_conversation_limit=2
         )[conversation.id]
         texts: list[str] = []
         for item in items:
@@ -1354,9 +1359,9 @@ def test_list_latest_message_items_reads_only_the_current_workspace(
             texts.append(item.data.content[0]["text"])
         return texts
 
-    assert _texts() == ["home 1", "home 0"]
+    assert _texts() == ["home 2", "home 1"]
     with workspace_scope(17):
-        assert _texts() == ["other 0"]
+        assert _texts() == ["other 4", "other 3"]
     with workspace_scope(18):
         assert _texts() == []
 

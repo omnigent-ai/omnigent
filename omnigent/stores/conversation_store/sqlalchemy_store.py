@@ -1483,6 +1483,9 @@ _LATEST_MESSAGE_CUTOFF_CONVERSATIONS_PER_STATEMENT = 500
 # Most rows one latest-message statement may return (same guide: UNION ALL
 # branch bounds, like any bounded read, sum to at most 10,001).
 _LATEST_MESSAGE_ROWS_PER_STATEMENT = 10_000
+# Dialect names of the MySQL family, which take the cutoff statement's index hints.
+_MYSQL_DIALECT_NAMES = ("mysql", "mariadb")
+_ITEMS_BY_TYPE_HINT = "FORCE INDEX (ix_conversation_items_conv_type_position)"
 # Cutoff for a conversation with fewer messages than the limit: below any position.
 _LATEST_MESSAGE_NO_CUTOFF = -(2**31)
 
@@ -1513,19 +1516,12 @@ def _latest_message_items_statement(branch_count: int) -> Select[Any] | Compound
     """
     The newest-messages ``UNION ALL`` for ``branch_count`` conversations, with every value bound.
 
-    One branch per conversation, each an ``ORDER BY position DESC LIMIT n`` over a
-    single ``(workspace_id, conversation_id, type)`` prefix of
-    ``ix_conversation_items_conv_type_position``, so each branch stops after its
-    newest ``n`` index entries however long the conversation is. A
-    ``row_number()`` window over all the conversations would instead read, sort
-    and materialize every message of each before keeping ``n``. Each branch is
-    wrapped in a subquery because SQLite rejects ``ORDER BY`` / ``LIMIT``
-    directly on a compound member. Built once per branch count and executed
-    with a parameter dict: constructing a fresh compound select, or copying
-    this one with ``.params()``, costs time that grows with the branch count on
-    every call, while a reused statement hits SQLAlchemy's compiled cache.
-    Rows come in no set order across conversations. The heavy ``search_text``
-    column is omitted because the message-preview caller never reads it.
+    A ``LIMIT`` per conversation lets each branch stop after its newest ``n``
+    index entries; one ranking over all the conversations would read every
+    message of each. Branches are subqueries because SQLite rejects ``LIMIT``
+    on a compound member. Cached per branch count because building, or
+    ``.params()``-copying, a compound select costs time per branch on every
+    call. ``search_text`` is left out because the preview never reads it.
 
     :param branch_count: Number of conversations the statement reads, between 1
         and ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT``.
@@ -1591,14 +1587,16 @@ def _build_latest_message_items_by_cutoff() -> Select[Any]:
     ``ix_conversation_items_conv_type_position``), and the join reads that index
     as the range ``position >= cutoff``. Positions are unique per conversation
     (the ``next_position`` allocator never reuses one), so the range holds
-    exactly the newest ``n``. The derived table's own ``LIMIT`` (the id count)
-    keeps engines from merging it into the join, which would turn the cutoff
-    back into a per-row subquery. MySQL sorts each conversation's messages to
-    find the cutoff (index-only), so there it reads every message of each;
-    callers with few ids use the ``UNION ALL`` form, which never does.
+    exactly the newest ``n``. ``conversations`` supplies one row per requested id
+    because no portable way exists to select from a bound id list. The derived
+    table's own ``LIMIT`` (the id count) keeps engines from merging it into the
+    join, which would turn the cutoff back into a per-row subquery. MySQL sorts
+    each conversation's message index entries to find the cutoff, so there it
+    reads every message entry of each; callers with few ids use the
+    ``UNION ALL`` form, which never does.
     """
     newer_item = aliased(SqlConversationItem, name="newer_item")
-    cutoff = func.coalesce(
+    cutoff_position = (
         select(newer_item.position)
         .where(
             newer_item.workspace_id == bindparam("workspace_id"),
@@ -1608,43 +1606,50 @@ def _build_latest_message_items_by_cutoff() -> Select[Any]:
         .order_by(desc(newer_item.position))
         .limit(1)
         .offset(bindparam("cutoff_offset", type_=Integer))
-        .scalar_subquery(),
-        _LATEST_MESSAGE_NO_CUTOFF,
     )
+    statement = select(
+        SqlConversationItem.conversation_id,
+        SqlConversationItem.id,
+        SqlConversationItem.response_id,
+        SqlConversationItem.created_at,
+        SqlConversationItem.status,
+        SqlConversationItem.position,
+        SqlConversationItem.type,
+        SqlConversationItem.data,
+        SqlConversationItem.created_by,
+    )
+    for dialect_name in _MYSQL_DIALECT_NAMES:
+        # MySQL's optimizer otherwise reads the cutoff through the items primary
+        # key (every item, payload included), drives the join from that key, or
+        # scans every conversation of the workspace while its statistics are new.
+        cutoff_position = cutoff_position.with_hint(newer_item, _ITEMS_BY_TYPE_HINT, dialect_name)
+        statement = statement.prefix_with("STRAIGHT_JOIN", dialect=dialect_name).with_hint(
+            SqlConversationItem, _ITEMS_BY_TYPE_HINT, dialect_name
+        )
     cutoffs = (
-        select(SqlConversation.id.label("conversation_id"), cutoff.label("cutoff"))
+        select(
+            SqlConversation.id.label("conversation_id"),
+            func.coalesce(cutoff_position.scalar_subquery(), _LATEST_MESSAGE_NO_CUTOFF).label(
+                "cutoff"
+            ),
+        )
         .where(
             SqlConversation.workspace_id == bindparam("workspace_id"),
             SqlConversation.id.in_(bindparam("conversation_ids", expanding=True)),
         )
         .limit(bindparam("conversation_count", type_=Integer))
-        .subquery("cutoffs")
     )
-    return (
-        select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.id,
-            SqlConversationItem.response_id,
-            SqlConversationItem.created_at,
-            SqlConversationItem.status,
-            SqlConversationItem.position,
-            SqlConversationItem.type,
-            SqlConversationItem.data,
-            SqlConversationItem.created_by,
-        )
-        .select_from(cutoffs)
-        .join(
-            SqlConversationItem,
-            and_(
-                SqlConversationItem.workspace_id == bindparam("workspace_id"),
-                SqlConversationItem.conversation_id == cutoffs.c.conversation_id,
-                SqlConversationItem.type == bindparam("message_type"),
-                SqlConversationItem.position >= cutoffs.c.cutoff,
-            ),
-        )
-        # WHY: without it MySQL 8 drives the join from the items primary key and
-        # reads every item row of the workspace before probing the cutoffs.
-        .prefix_with("STRAIGHT_JOIN", dialect="mysql")
+    for dialect_name in _MYSQL_DIALECT_NAMES:
+        cutoffs = cutoffs.with_hint(SqlConversation, "FORCE INDEX (PRIMARY)", dialect_name)
+    cutoffs_subquery = cutoffs.subquery("cutoffs")
+    return statement.select_from(cutoffs_subquery).join(
+        SqlConversationItem,
+        and_(
+            SqlConversationItem.workspace_id == bindparam("workspace_id"),
+            SqlConversationItem.conversation_id == cutoffs_subquery.c.conversation_id,
+            SqlConversationItem.type == bindparam("message_type"),
+            SqlConversationItem.position >= cutoffs_subquery.c.cutoff,
+        ),
     )
 
 
