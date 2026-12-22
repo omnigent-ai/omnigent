@@ -129,7 +129,7 @@ function renderViewer(
 beforeEach(() => {
   captured.editor = null;
   captured.viewer = null;
-  sessionComments.data = undefined;
+  sessionComments.data = [];
   sandboxResume.view.status = "none";
   sandboxResume.view.failure = null;
   sandboxResume.view.availability = { available: false };
@@ -654,6 +654,52 @@ describe("FilesPageViewer", () => {
     expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
     expect(screen.queryByTestId("comments-panel")).toBeNull();
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("opens the thread of a comment a handed selection covers, once the comments load", () => {
+    const onOpenComment = vi.fn();
+    const request = {
+      id: "on-open",
+      path: "src/app.ts",
+      start_index: 6,
+      end_index: 7,
+      anchor_content: "a",
+      text: "const a = 1;\n",
+    };
+    sessionComments.data = undefined;
+    const { rerender, onClose } = renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", request.text) },
+      { commentSelection: request, onOpenComment },
+    );
+    expect(onOpenComment).not.toHaveBeenCalled();
+    sessionComments.data = [
+      {
+        id: "open",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    rerender(
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active
+        onClose={onClose}
+        commentSelection={request}
+        onOpenComment={onOpenComment}
+      />,
+    );
+    expect(onOpenComment).toHaveBeenCalledWith("open");
+    expect(captured.editor!.lockedReason).toBeUndefined();
   });
 
   it("doesn't start a handed comment for a reader", () => {

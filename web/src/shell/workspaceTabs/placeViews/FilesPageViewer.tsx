@@ -400,12 +400,25 @@ function TextFile({
     },
     [keepsDraft, onCommentsOpenChange],
   );
-  // Another view's selection waits for unsaved edits to save, so it's checked against them.
+  // A click on a mark reports the comment's range: a selection on an open comment's text opens
+  // its thread, in the app's viewer, and any other selection starts a new comment.
+  const selectText = useCallback(
+    (next: ActiveSelection) => {
+      const clicked = comments.find(
+        (comment) =>
+          comment.start_index === next.start_index && comment.end_index === next.end_index,
+      );
+      if (!clicked) startComment(next);
+      else if (!keepsDraft()) onOpenComment?.(clicked.id);
+    },
+    [comments, startComment, keepsDraft, onOpenComment],
+  );
+  // Another view's selection waits for unsaved edits to save, and for the comments it may be on.
   useCommentSelectionRequest(
     commentSelection,
     path,
-    settled && !dirty && canEdit ? content : null,
-    startComment,
+    settled && !dirty && canEdit && fileComments.loaded ? content : null,
+    selectText,
   );
   // Once shown, the comments stay mounted while hidden, so a comment being written survives.
   const [commentsMounted, setCommentsMounted] = useState(commentsOpen);
@@ -420,23 +433,11 @@ function TextFile({
       comments,
       activeSelection: selection,
       pendingBodyRef,
-      onSetActiveSelection: (next: ActiveSelection | null) => {
-        if (!next) {
-          setSelection(null);
-          return;
-        }
-        // A click on a mark reports the comment's range; the comment it marks is the one to open.
-        const clicked = comments.find(
-          (comment) =>
-            comment.start_index === next.start_index && comment.end_index === next.end_index,
-        );
-        if (!clicked) startComment(next);
-        // Its thread opens in the app's viewer, which would drop a comment being typed here.
-        else if (!keepsDraft()) onOpenComment?.(clicked.id);
-      },
+      onSetActiveSelection: (next: ActiveSelection | null) =>
+        next ? selectText(next) : setSelection(null),
       canComment: true,
     }),
-    [comments, selection, startComment, keepsDraft, onOpenComment],
+    [comments, selection, selectText],
   );
   const stickyScroll = useStickyScroll();
   const leave = useLeaveQuestion(UNSAVED_EDITS);
