@@ -36,6 +36,14 @@ class _NoIdentityAuthProvider:
         return
 
 
+class _HeaderUserAuthProvider:
+    """Auth provider that takes the user from an ``x-user`` header."""
+
+    def get_user_id(self, request: object) -> str | None:
+        """Return the header's user, or ``None`` when it's absent."""
+        return request.headers.get("x-user")  # type: ignore[attr-defined]
+
+
 def _fake_app(**router_kwargs: object) -> FastAPI:
     """Bare app carrying only the dictation router with a fake engine."""
     app = FastAPI()
@@ -153,3 +161,34 @@ def test_stream_capacity_cap(monkeypatch: pytest.MonkeyPatch) -> None:
                 with pytest.raises(WebSocketDisconnect) as excinfo:
                     second.receive_text()
                 assert excinfo.value.code == 1013
+
+
+def test_per_user_websocket_limits_apply_to_dictation() -> None:
+    """The stream binds its user, so a per-user connection cap covers dictation too."""
+    from types import MappingProxyType
+
+    from omnigent.server.traffic_limits import (
+        WebSocketLimits,
+        WebSocketMessageLimit,
+        WebSocketMessageLimitsMiddleware,
+        WebSocketUserLimit,
+    )
+
+    app = _fake_app(auth_provider=_HeaderUserAuthProvider())
+    limits = WebSocketLimits(
+        endpoints=MappingProxyType(
+            {"dictation": WebSocketMessageLimit(per_user=WebSocketUserLimit(max_connections=1))}
+        )
+    )
+    app.add_middleware(WebSocketMessageLimitsMiddleware, limits=limits)
+    alice = {"x-user": "alice@example.com"}
+    with TestClient(app) as tc, tc.websocket_connect("/v1/dictation/stream", headers=alice) as ws:
+        assert json.loads(ws.receive_text()) == {"type": "ready"}
+        with tc.websocket_connect("/v1/dictation/stream", headers=alice) as second:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                second.receive_text()
+        assert closed.value.code == 1013
+        assert json.loads(closed.value.reason)["limit"] == "ws_connections"
+        bob = {"x-user": "bob@example.com"}
+        with tc.websocket_connect("/v1/dictation/stream", headers=bob) as other_user:
+            assert json.loads(other_user.receive_text()) == {"type": "ready"}
