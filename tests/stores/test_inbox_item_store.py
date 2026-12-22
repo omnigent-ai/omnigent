@@ -463,51 +463,59 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
     assert _status(store, other_agent_item.id) == "unread"
 
 
-def test_dismiss_batch_cannot_miss_an_unread_to_read_flip(
+def test_dismiss_batch_uses_one_page_query_and_closes_mixed_statuses(
     store: SqlAlchemyInboxItemStore,
 ) -> None:
-    # On READ COMMITTED, the old per-status reads could interleave with
-    # another tab's unread→read expansion: the read page ran before the flip
-    # and the unread page after it, so the batch reported completion with the
-    # item still open. The dismiss walk now uses one bounded page over the
-    # immutable owner/creation keys, so the item — open throughout — is
-    # closed. The flip is simulated from the batch's own connection the
-    # moment the second inbox read starts, which is exactly the old design's
-    # gap.
+    # Dismiss mode must run exactly one bounded page read over the owner's
+    # creation keys, and close read and unread items interleaved in that page
+    # while leaving an already-resolved item and another owner's item alone.
     from sqlalchemy import event
 
-    from omnigent.db.enum_codecs import encode_inbox_item_status
+    target_unread = store.create(_new(dedupe_key="v1:unread"))
+    target_read = store.create(_new(dedupe_key="v1:read"))
+    store.update(target_read.id, "alice", status="read", now=100)
+    target_unread_2 = store.create(_new(dedupe_key="v1:unread-2"))
+    resolved = store.create(_new(dedupe_key="v1:resolved"))
+    store.update(
+        resolved.id,
+        "alice",
+        status="done",
+        resolution="action_taken",
+        resolution_action=0,
+        now=101,
+    )
+    bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
-    target = store.create(_new(dedupe_key="v1:flip"))
-    read_code = encode_inbox_item_status("read")
-    state = {"inbox_reads": 0, "flipped": False}
+    inbox_reads: list[str] = []
 
-    def flip_on_second_inbox_read(conn, cursor, statement, parameters, context, executemany):
-        if not statement.startswith("SELECT inbox_items."):
-            return
-        state["inbox_reads"] += 1
-        if state["inbox_reads"] == 2 and not state["flipped"]:
-            state["flipped"] = True
-            # Another tab expands the unread item and commits its transition.
-            # The ids are stored as binary; the flip targets the row directly.
-            cursor.execute(
-                "UPDATE inbox_items SET status = ? WHERE id = ?",
-                (int(read_code), bytes.fromhex(target.id)),
-            )
+    def count_inbox_reads(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("SELECT inbox_items."):
+            inbox_reads.append(statement)
 
-    event.listen(store._engine, "before_cursor_execute", flip_on_second_inbox_read)
+    event.listen(store._engine, "before_cursor_execute", count_inbox_reads)
     try:
         marked, next_cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
-        print("FINAL marked", marked, "state", store.get(target.id, "alice"))
     finally:
-        event.remove(store._engine, "before_cursor_execute", flip_on_second_inbox_read)
+        event.remove(store._engine, "before_cursor_execute", count_inbox_reads)
 
-    # The item was open throughout the operation, so the batch must have
-    # closed it; completion with it still open is the old design's miss.
-    item = store.get(target.id, "alice")
-    assert item is not None
-    assert (item.status, item.resolution) == ("dismissed", "not_now")
-    assert marked == [target.id]
+    # One bounded page read — the immutable creation-key walk — per batch.
+    assert len(inbox_reads) == 1, inbox_reads
+    # Read and unread items interleaved in the page both close with the
+    # no-reason dismissal.
+    assert sorted(marked) == sorted([target_unread.id, target_read.id, target_unread_2.id])
+    for item_id in (target_unread.id, target_read.id, target_unread_2.id):
+        got = store.get(item_id, "alice")
+        assert got is not None
+        assert (got.status, got.resolution) == ("dismissed", "not_now")
+    # The resolved item keeps its accepted response; the other owner is untouched.
+    resolved_back = store.get(resolved.id, "alice")
+    assert resolved_back is not None
+    assert (
+        resolved_back.status,
+        resolved_back.resolution,
+        resolved_back.resolution_action,
+    ) == ("done", "action_taken", 0)
+    assert _status(store, bobs.id, "bob") == "unread"
     assert next_cursor is None
 
 

@@ -192,16 +192,16 @@ class InboxItemStore(ABC):
         """Mark read — or, with *dismiss*, close — one bounded batch of the
         owner's items, newest first.
 
-        The mark-read mode reads at most *limit* unread items after *after*,
-        over the owner's status index, and marks read those *agent_id* posted
-        (all of them when ``None``); only unread items change, so a resolved
-        item stays closed. The dismiss mode walks one bounded page over the
-        owner's creation index — immutable ordering keys, so an item whose
-        status flips mid-walk cannot be missed — and closes every still-open
-        item in that page with the ``not_now`` resolution, advancing the
-        cursor over closed rows too; a write re-checks each item's status, so
-        an item resolved concurrently keeps its resolution, action index, and
-        feedback. Call again with the returned cursor until it is ``None``.
+        Mark-read mode reads at most *limit* unread items after *after* over
+        the owner's status index and marks read those *agent_id* posted (all
+        of them when ``None``); only unread items change, so a resolved item
+        stays closed. Dismiss mode walks one bounded page over the owner's
+        creation index — immutable ordering keys, so no status flip can be
+        missed — and closes every still-open item in that page with the
+        ``not_now`` resolution, advancing the cursor over closed rows too.
+        A write re-checks each item's status, so an item resolved
+        concurrently keeps its resolution, action index, and feedback. Call
+        again with the returned cursor until it is ``None``.
 
         :param user_id: The owner.
         :param agent_id: Hex UUID of the posting agent to limit it to, or

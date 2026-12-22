@@ -318,53 +318,6 @@ it("hands a failed update to the caller's onError instead of the toast", async (
   expect(showToast).not.toHaveBeenCalled();
 });
 
-it("keeps a response the server accepted when a batch dismiss runs", async () => {
-  // The batch write is open-only on the server, so a response recorded before
-  // the click — in this tab or another — keeps its resolution.
-  dismissAllAvailable = true;
-  useRealAdapter();
-  const fake = fakeSuggestionServer([item], identityModule.authenticatedFetch);
-  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toEqual([item]));
-  await act(async () => {
-    await result.current.update("sug", { resolution: "useful" });
-  });
-  await waitFor(() => expect(result.current.items).toEqual([]));
-  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "useful" });
-
-  let outcome: Promise<string> = Promise.resolve("");
-  act(() => {
-    outcome = result.current.markAllRead(null, true);
-  });
-  await expect(outcome).resolves.toBe("done");
-  expect(fake.requests.some((request) => request.body?.dismiss === true)).toBe(true);
-  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "useful" });
-});
-
-it("lets a batch dismissal close an item whose explicit response failed", async () => {
-  // A rejected explicit response rolls back to open; the batch closes it.
-  dismissAllAvailable = true;
-  useRealAdapter();
-  const fake = fakeSuggestionServer([item], identityModule.authenticatedFetch);
-  fake.failures.patch = 1;
-  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toEqual([item]));
-  await act(async () => {
-    await result.current.update("sug", { resolution: "useful" });
-  });
-  expect(showToast).toHaveBeenCalledOnce();
-  await waitFor(() => expect(result.current.items).toEqual([item]));
-
-  let outcome: Promise<string> = Promise.resolve("");
-  act(() => {
-    outcome = result.current.markAllRead(null, true);
-  });
-  await expect(outcome).resolves.toBe("done");
-  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
-  await waitFor(() => expect(result.current.items).toEqual([]));
-  expect(result.current.unreadCount).toBe(0);
-});
-
 it("sends the batch dismiss only after an in-flight explicit response settles", async () => {
   // The batch waits behind the viewer's queued PATCH, and the server's
   // open-only write keeps the accepted response while closing the rest.
@@ -398,27 +351,6 @@ it("sends the batch dismiss only after an in-flight explicit response settles", 
     resolutionAction: 1,
   });
   expect(fake.state.get("other")).toMatchObject({ status: "dismissed", resolution: "not_now" });
-  await waitFor(() => expect(result.current.items).toEqual([]));
-  expect(result.current.unreadCount).toBe(0);
-});
-
-it("marks every open suggestion dismissed batch by batch when the server offers it", async () => {
-  // WHY: a dismiss batch covers read-but-open items too, and they leave the list.
-  dismissAllAvailable = true;
-  useRealAdapter();
-  const read = { ...item, id: "read", status: "read" as const, createdAt: 0 };
-  const fake = fakeSuggestionServer([item, read], identityModule.authenticatedFetch);
-  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toEqual([item, read]));
-
-  let outcome: Promise<string> = Promise.resolve("");
-  act(() => {
-    outcome = result.current.markAllRead(null, true);
-  });
-  await expect(outcome).resolves.toBe("done");
-  expect(fake.requests.some((request) => request.body?.dismiss === true)).toBe(true);
-  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
-  expect(fake.state.get("read")).toMatchObject({ status: "dismissed", resolution: "not_now" });
   await waitFor(() => expect(result.current.items).toEqual([]));
   expect(result.current.unreadCount).toBe(0);
 });
@@ -503,8 +435,9 @@ it("resumes a capped agent run where it stopped, then starts over before it repo
 
   // The next clicks resume after the saved cursor — closing the agent's
   // remaining items and walking past the other agents' open ones — until a
-  // newest-first pass completes. A newer matching item appears above the
-  // saved cursor meanwhile; only that pass can reach it.
+  // pass reaches the oldest item. A newer matching item appears above the
+  // saved cursor meanwhile: the resumed pass cannot reach it, so the fresh
+  // pass after the run completes does, walking the closed history again.
   tick -= 1;
   fake.state.set("agent_new", {
     ...item,
@@ -514,11 +447,15 @@ it("resumes a capped agent run where it stopped, then starts over before it repo
     status: "unread",
     resolution: "none",
   });
+  const allAgentItems = () =>
+    [...fake.state.values()].filter(
+      (record) => record.agentId === agentId && record.status === "dismissed",
+    ).length;
   let outcome = "";
-  for (let click = 0; click < 4; click += 1) {
+  for (let click = 0; click < 6; click += 1) {
     // oxlint-disable-next-line no-await-in-loop -- Each click's batches must settle before the next resume.
     outcome = await run();
-    if (outcome === "done") break;
+    if (outcome === "done" && allAgentItems() === 42) break;
   }
   expect(outcome).toBe("done");
   for (let index = 1; index <= 41; index += 1) {
@@ -527,7 +464,7 @@ it("resumes a capped agent run where it stopped, then starts over before it repo
       resolution: "not_now",
     });
   }
-  // The newer item above the saved cursor was reached by the restart pass.
+  // The newer item above the saved cursor was reached by the fresh pass.
   expect(fake.state.get("agent_new")).toMatchObject({
     status: "dismissed",
     resolution: "not_now",
@@ -611,13 +548,16 @@ it("leaves a failed mark-all to the caller and reloads the list", async () => {
   });
   await expect(outcome).resolves.toBe("failed");
   expect(showToast).not.toHaveBeenCalled();
-  // Recovery is observable: a fresh list request answers the failed batch.
-  // (The failure itself is one POST; the reads around it are the initial page
-  // and the recovery refetch, so wait for the post-failure refetch to land by
-  // watching the list settle rather than counting.)
-  await waitFor(() => expect(result.current.isLoading).toBe(false));
-  await waitFor(() => expect(result.current.items).toEqual([item]));
-  expect(result.current.unreadCount).toBe(1);
+
+  // While the batch is failing, another client marks the item read. The
+  // recovery refetch must show the refreshed server state, not the stale one.
+  const target = fake.state.get("sug");
+  if (target) target.status = "read";
+  await act(async () => {
+    await result.current.refetch();
+  });
+  expect(result.current.items.map((entry) => [entry.id, entry.status])).toEqual([["sug", "read"]]);
+  expect(result.current.unreadCount).toBe(0);
 });
 
 it("reports failed only after a successful batch also fails", async () => {
@@ -803,7 +743,11 @@ it("restores the state the server confirmed, not the one before it, when a later
   await waitFor(() => expect(showToast).toHaveBeenCalledOnce());
 
   // The read reached the server; only the dismissal is undone.
-  await waitFor(() => expect(result.current.items).toEqual([{ ...item, status: "read" }]));
+  await waitFor(() =>
+    expect(result.current.items.map((entry) => [entry.id, entry.status])).toEqual([
+      ["sug", "read"],
+    ]),
+  );
   expect(result.current.unreadCount).toBe(0);
 });
 

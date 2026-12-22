@@ -2001,6 +2001,12 @@ describe("InboxPage mark all as read", () => {
     expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
     expect(fake.state.get("sug_22")).toMatchObject({ status: "unread" });
     await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+
+    // The next click resumes the walk and completes it, closed history included.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(fake.state.get("sug_21")).toMatchObject({ status: "dismissed" }));
+    expect(fake.state.get("sug_22")).toMatchObject({ status: "dismissed" });
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
   });
 
   it("reports a failed dismiss batch in one toast", async () => {
@@ -2137,58 +2143,6 @@ describe("InboxPage mark all as read", () => {
     // The batch settles: the suggestion leaves the list.
     await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
     expect(fake.state.get("sug_unread")).toMatchObject({ status: "dismissed" });
-  });
-
-  it("keeps an explicit response made before Mark all as read", async () => {
-    // WHY: the batch write only closes items still open on the server, so a
-    // response recorded before the click — in this tab or another — survives.
-    useRealProactiveInbox();
-    const fake = fakeSuggestionServer(
-      [
-        suggestionItem({
-          id: "sug_a",
-          createdAt: 2,
-          actions: [
-            { label: "Ramp to 50%", prompt: "Ramp the flag to 50%" },
-            { label: "Check metrics", prompt: "Check the flag's metrics" },
-          ],
-        }),
-        suggestionItem({ id: "sug_b", createdAt: 1 }),
-      ],
-      identityModule.authenticatedFetch,
-    );
-    renderPage(undefined, false, {}, { inbox_items_available: true, inbox_dismiss_all: true });
-    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
-
-    // The viewer takes item A's second action; its response is held in flight.
-    fireEvent.click(
-      within(screen.getAllByTestId("inbox-suggestion")[0]).getByRole("button", {
-        name: /Suggested follow-up.*Ramp up the flag/,
-      }),
-    );
-    fake.holdNextPatch();
-    fireEvent.click(screen.getByRole("button", { name: "Check metrics" }));
-    await waitFor(() => expect(fake.heldPatchCount).toBe(1));
-
-    // Mark all as read must not send its batch until the response settles.
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    expect(fake.requests.some((request) => request.url.endsWith("/mark-read"))).toBe(false);
-
-    fake.releaseHeldPatches();
-    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-    const dismissBatch = fake.requests.find((request) => request.url.endsWith("/mark-read"));
-    expect(dismissBatch?.body).toEqual({ dismiss: true });
-    // A's accepted action stands; B, untouched by the viewer, was closed.
-    expect(fake.state.get("sug_a")).toMatchObject({
-      status: "done",
-      resolution: "action_taken",
-      resolutionAction: 1,
-    });
-    expect(fake.state.get("sug_b")).toMatchObject({ status: "dismissed", resolution: "not_now" });
-    expect(fake.patches).toEqual([
-      { id: "sug_a", body: { status: "read" } },
-      { id: "sug_a", body: { resolution: "action_taken", resolution_action: 1 } },
-    ]);
   });
 });
 

@@ -55,11 +55,14 @@ interface ScopeState {
    */
   resolved: Set<string>;
   /**
-   * Where one agent's Mark all as read left off, keyed by agent id, when it
-   * stopped before the oldest item. That run skips other agents' items without
-   * closing them, so restarting from the newest would close the same batches
-   * again on every click. A run for every agent closes all it reads, so it
-   * always starts from the newest and keeps no cursor.
+   * Where a Mark all as read run left off, keyed by scope (the posting agent's
+   * id, or ``""`` for every agent), when it stopped before the oldest item.
+   * Dismiss continuation is kept for every scope: the dismiss walk scans
+   * closed rows too, so a fresh pass from the newest would re-walk history the
+   * budget already spent. Mark-read continuation stays agent-scoped
+   * (origin/main's contract): its walk only ever reads unread rows, so
+   * previously marked rows never block progress and a fresh pass from the
+   * newest is always correct.
    */
   markAllCursors: Map<string, string>;
   /**
@@ -300,10 +303,12 @@ export function useProactiveInbox(
    * item's status, so a response recorded meanwhile keeps its resolution.
    * Resolves to `"done"`, `"partial"` when it stopped after
    * {@link MARK_ALL_READ_BATCHES} batches, or `"failed"`; the caller reports
-   * it. An agent's run that stops early leaves its cursor for that agent's
-   * next run. A run picked up that way still has to start over from the
-   * newest once it reaches the oldest, since items above the cursor may have
-   * changed since; only a pass from the newest to the oldest reports `"done"`.
+   * it. A run that stops early leaves its cursor for the next run of the same
+   * scope (this agent, or every agent), and the next run resumes from there —
+   * so a pass that starts at the newest and reaches the oldest, even spread
+   * over several clicks, completes. Items reopened after a pass completed are
+   * still picked up: the next pass walks the closed history again from the
+   * newest.
    */
   const markAllRead = useCallback(
     (agentId: string | null, dismiss: boolean): Promise<MarkAllReadOutcome> => {
@@ -325,8 +330,17 @@ export function useProactiveInbox(
       };
       const request: Promise<MarkAllReadOutcome> = scope.chain
         .then(async () => {
-          let cursor = agentId === null ? null : (scope.markAllCursors.get(agentId) ?? null);
-          let restarted = !cursor;
+          // Invariant: a pass that starts at the newest and reaches the oldest
+          // — even spread over several clicks — completes the run, and every
+          // batch's cursor advances over the rows it scanned (closed rows
+          // included), so a capped run always makes forward progress. Dismiss
+          // mode keeps its continuation cursor for every scope, including All,
+          // because its walk scans closed history; mark-read mode keeps
+          // origin/main's agent-scoped cursors because its walk only reads
+          // unread rows, so a fresh pass from the newest never loses progress.
+          const cursorKey = agentId ?? "";
+          let cursor = scope.markAllCursors.get(cursorKey) ?? null;
+          if (!dismiss) cursor = agentId === null ? null : cursor;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
             try {
@@ -340,17 +354,12 @@ export function useProactiveInbox(
             await queryClient.cancelQueries({ queryKey: key });
             applyBatch(reply);
             cursor = reply.nextCursor;
-            if (agentId !== null) {
-              if (cursor === null) scope.markAllCursors.delete(agentId);
-              else scope.markAllCursors.set(agentId, cursor);
+            if (cursor === null && (dismiss || agentId !== null)) {
+              scope.markAllCursors.delete(cursorKey);
+            } else if (cursor !== null && (dismiss || agentId !== null)) {
+              scope.markAllCursors.set(cursorKey, cursor);
             }
-            if (cursor === null) {
-              if (restarted) return "done";
-              // A resumed pass reached the oldest; items above where it
-              // stopped may have changed, so make one pass from the newest
-              // before reporting done.
-              restarted = true;
-            }
+            if (cursor === null) return "done";
           }
           return "partial";
         })

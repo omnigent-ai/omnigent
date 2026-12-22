@@ -124,18 +124,20 @@ export function fakeSuggestionServer(
 
   const markReadBatch = (body: Record<string, unknown>): FakeSuggestionResponse => {
     const dismiss = body.dismiss === true;
-    const statuses = dismiss ? ["unread", "read"] : ["unread"];
     const all = ordered();
     const after = typeof body.after === "string" ? body.after : null;
     const start = cursorStart(after, all);
-    const rows = all
-      .slice(start)
-      .filter((record) => statuses.includes(record.status))
-      .slice(0, markReadLimit + 1);
+    // Production limits the scanned page first and filters the open
+    // statuses within it, so the cursor advances over closed rows too.
+    const rows = all.slice(start, start + markReadLimit + 1);
     const read = rows.slice(0, markReadLimit);
     const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
     const ids = read
-      .filter((record) => agentId === null || record.agentId === agentId)
+      .filter(
+        (record) =>
+          ["unread", "read"].includes(record.status) &&
+          (agentId === null || record.agentId === agentId),
+      )
       .map((record) => record.id);
     for (const id of ids) {
       const record = state.get(id);

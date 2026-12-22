@@ -384,17 +384,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
     ) -> tuple[list[str], tuple[int, str] | None]:
         """See base class.
 
-        The mark-read mode is origin/main's: one bounded seek over the owner's
-        unread range of ``ix_inbox_items_user_status_created``. The dismiss
-        mode walks one bounded, cursor-bounded page over the owner's
-        ``ix_inbox_items_user_created`` — immutable ordering keys, so the page
-        cannot miss an item whose status flips mid-walk — and filters the open
-        statuses and the agent within that page, advancing the cursor over
-        every scanned row (closed rows included, so a sparse page just costs
-        more batches). ``limit + 1`` rows decide whether a next batch exists.
-        The read locks the rows it scanned, so the ids it returns are the ones
-        the update changed; the update re-checks each item's status, so an
-        item resolved meanwhile keeps its resolution.
+        Mark-read mode: one bounded seek over the owner's unread range of
+        ``ix_inbox_items_user_status_created``. Dismiss mode: one bounded,
+        cursor-bounded page over ``ix_inbox_items_user_created`` (immutable
+        ordering keys, so no status flip can be missed), filtering open
+        statuses and the agent within the page and advancing the cursor over
+        every scanned row, closed ones included. Both lock the rows they
+        scanned; the write re-checks each item's status, so an item resolved
+        meanwhile keeps its resolution, action index, and feedback.
         """
 
         def write(session: Session) -> tuple[list[str], tuple[int, str] | None]:
@@ -473,49 +470,6 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             return ids, next_cursor
 
         return run_write_transaction(self._session_immediate, "mark_inbox_items_read", write)
-
-    def _mark_unread_read_batch(
-        self,
-        session: Session,
-        user_id: str,
-        *,
-        agent_id: str | None,
-        after: tuple[int, str] | None,
-        limit: int,
-    ) -> tuple[list[str], tuple[int, str] | None]:
-        """Origin/main's bounded mark-read: one seek over the owner's unread
-        range, marking read the rows the given agent posted (all of them when
-        ``agent_id`` is ``None``)."""
-        unread = encode_inbox_item_status("unread")
-        stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
-            SqlInboxItem.workspace_id == current_workspace_id(),
-            SqlInboxItem.user_id == user_id,
-            SqlInboxItem.status == unread,
-        )
-        if after is not None:
-            stmt = stmt.where(self._before_cursor(after))
-        stmt = (
-            stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
-            .limit(limit + 1)
-            .with_for_update()
-        )
-        rows = session.execute(stmt).all()
-        read = rows[:limit]
-        ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
-        if ids:
-            session.execute(
-                sql_update(SqlInboxItem)
-                .where(
-                    SqlInboxItem.workspace_id == current_workspace_id(),
-                    SqlInboxItem.id.in_(ids),
-                    SqlInboxItem.user_id == user_id,
-                    SqlInboxItem.status == unread,
-                )
-                .values(status=encode_inbox_item_status("read"))
-                .execution_options(synchronize_session=False)
-            )
-        next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
-        return ids, next_cursor
 
     def _mark_unread_read_batch(
         self,
