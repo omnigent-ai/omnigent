@@ -59,7 +59,7 @@ interface ProgrammaticScroll {
 
 const LEGACY_SEEK_PAGE_LIMIT = 30;
 
-function sameEntries(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>) {
+function sameEntries<Value>(left: ReadonlyMap<string, Value>, right: ReadonlyMap<string, Value>) {
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
 }
 
@@ -145,7 +145,7 @@ export function FactoryTicketActivity({
   );
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
-  const lastScrolled = useRef<{ position: number; group: string | null } | null>(null);
+  const lastScrolled = useRef<{ position: number; placement: string | null } | null>(null);
   const handledScrollRequest = useRef(scrollRequest?.count ?? 0);
   const entries = query.events;
   // A question shows once: its comment, worded as the ask it raised.
@@ -182,8 +182,27 @@ export function FactoryTicketActivity({
   const [foldKeys, setFoldKeys] = useState<ReadonlyMap<string, string>>(new Map());
   const nextFoldKeys = useMemo(() => ticketEventFoldKeys(grouped, foldKeys), [grouped, foldKeys]);
   if (!sameEntries(nextFoldKeys, foldKeys)) setFoldKeys(nextFoldKeys);
-  // Agent notes start open; remember explicit choices by entry as loaded runs change.
+  // Save each group's state for its members so new arrivals inherit it.
   const [openFolds, setOpenFolds] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const nextOpenFolds = useMemo(() => {
+    const next = new Map<string, boolean>();
+    for (const group of grouped) {
+      if (!Array.isArray(group)) continue;
+      let hasSaved = false;
+      let open = false;
+      for (const entry of group) {
+        const saved = openFolds.get(entry.id);
+        if (saved !== undefined) {
+          hasSaved = true;
+          open ||= saved;
+        }
+      }
+      if (!hasSaved) open = isAgentNote(group[0]);
+      for (const entry of group) next.set(entry.id, open);
+    }
+    return next;
+  }, [grouped, openFolds]);
+  if (!sameEntries(nextOpenFolds, openFolds)) setOpenFolds(nextOpenFolds);
   const setFoldOpen = useCallback((events: readonly TicketEvent[], open: boolean) => {
     setOpenFolds((current) => {
       const next = new Map(current);
@@ -191,7 +210,7 @@ export function FactoryTicketActivity({
       return next;
     });
   }, []);
-  // Following an entry opens its group once each time that group changes.
+  // Only a move between a summary and a nested row reopens a followed group.
   const targetGroup =
     shownTarget === null
       ? undefined
@@ -200,26 +219,29 @@ export function FactoryTicketActivity({
             ? group.some((entry) => entry.position === shownTarget)
             : group.position === shownTarget,
         );
-  const targetGroupKey = targetGroup
-    ? JSON.stringify(
-        (Array.isArray(targetGroup) ? targetGroup : [targetGroup]).map((entry) => entry.id),
-      )
-    : null;
+  const targetPlacement =
+    Array.isArray(targetGroup) &&
+    !isAgentNote(targetGroup[0]) &&
+    groupTimelineEvent(targetGroup).position !== shownTarget
+      ? JSON.stringify(["nested", nextFoldKeys.get(targetGroup[0].id) ?? targetGroup[0].id])
+      : targetGroup
+        ? "summary"
+        : null;
   const [followed, setFollowed] = useState<{
     ticketId: string;
     target: number | null;
-    group: string | null;
+    placement: string | null;
   }>({
     ticketId,
     target,
-    group: null,
+    placement: null,
   });
   if (
     followed.ticketId !== ticketId ||
     followed.target !== target ||
-    followed.group !== targetGroupKey
+    followed.placement !== targetPlacement
   ) {
-    setFollowed({ ticketId, target, group: targetGroupKey });
+    setFollowed({ ticketId, target, placement: targetPlacement });
     if (Array.isArray(targetGroup)) setFoldOpen(targetGroup, true);
   }
   const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
@@ -284,13 +306,13 @@ export function FactoryTicketActivity({
       scrollRequest.position === target;
     if (
       lastScrolled.current?.position === shownTarget &&
-      lastScrolled.current.group === targetGroupKey &&
+      lastScrolled.current.placement === targetPlacement &&
       !requested
     )
       return;
     const item = listRef.current?.querySelector(`[data-ticket-event-position="${shownTarget}"]`);
     if (!item) return;
-    lastScrolled.current = { position: shownTarget, group: targetGroupKey };
+    lastScrolled.current = { position: shownTarget, placement: targetPlacement };
     if (requested) handledScrollRequest.current = scrollRequest.count;
     // scrollIntoView would also move every scrollable ancestor, so only the nearest one moves.
     const scroller = nearestScrollParent(item) ?? window;
@@ -300,7 +322,7 @@ export function FactoryTicketActivity({
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
-  }, [shownTarget, target, targetGroupKey, entries, scrollRequest]);
+  }, [shownTarget, target, targetPlacement, entries, scrollRequest]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
@@ -372,8 +394,7 @@ export function FactoryTicketActivity({
           const timelineEvent = groupTimelineEvent(group);
           const groupKey = nextFoldKeys.get(firstEvent.id) ?? firstEvent.id;
           const open =
-            Array.isArray(group) &&
-            group.some((entry) => openFolds.get(entry.id) ?? isAgentNote(entry));
+            Array.isArray(group) && (nextOpenFolds.get(firstEvent.id) ?? isAgentNote(firstEvent));
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider

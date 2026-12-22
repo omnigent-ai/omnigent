@@ -1598,7 +1598,7 @@ it.each([null, 1])(
     const { client } = mount(
       <>
         <Link to="?event=3">See second edit</Link>
-        <Link to="?event=8">See newest edit</Link>
+        <Link to="?event=9">See newest edit</Link>
         <FactoryTicketActivity
           projectId={PROJECT_ID}
           ticketId={TICKET_ID}
@@ -1655,12 +1655,21 @@ it.each([null, 1])(
         "true",
       ),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Hide 1 agent note" }));
+    server.events.push(note(7, "Awaiting review"));
+    server.ticket.last_position = 7;
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+    );
+    const growingRun = await screen.findByRole("button", { name: "2 agent notes" });
+    expect(growingRun).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Check the result")).toBeNull();
+    expect(screen.queryByText("Awaiting review")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
     const notesOpen = firstUnreadPosition === null;
-    fireEvent.click(screen.getByRole("button", { name: "Hide 1 agent note" }));
-    if (notesOpen) fireEvent.click(screen.getByRole("button", { name: "1 agent note" }));
-    server.events.push(comment(7, "Ready for the next check"), edit(8));
-    server.ticket.last_position = 8;
+    if (notesOpen) fireEvent.click(growingRun);
+    server.events.push(comment(8, "Ready for the next check"), edit(9));
+    server.ticket.last_position = 9;
     await act(() =>
       client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
     );
@@ -1669,22 +1678,22 @@ it.each([null, 1])(
     expect(
       within(extendedFold).getByRole("button", { name: "Hide description edits" }),
     ).toHaveAttribute("aria-expanded", "true");
-    expect(document.querySelectorAll('[data-ticket-event-position="8"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-ticket-event-position="9"]')).toHaveLength(1);
     expect(document.querySelectorAll('[aria-current="true"]')).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: /^(Hide )?\d+ agent notes?$/ })).toHaveLength(1);
     expect(
-      screen.getByRole("button", { name: notesOpen ? "Hide 3 agent notes" : "3 agent notes" }),
+      screen.getByRole("button", { name: notesOpen ? "Hide 4 agent notes" : "4 agent notes" }),
     ).toHaveAttribute("aria-expanded", String(notesOpen));
     expect(
       Array.from(extendedFold.parentElement!.children)
         .filter((entry) => entry.getAttribute("data-testid") === "factory-ticket-event")
         .map((entry) => entry.getAttribute("data-ticket-event-position")),
-    ).toEqual(notesOpen ? ["0", "2", "4", "6", "7", "8"] : ["0", "7", "8"]);
+    ).toEqual(notesOpen ? ["0", "2", "4", "6", "7", "8", "9"] : ["0", "8", "9"]);
     expect(within(extendedFold).getAllByTestId("factory-ticket-event")).toHaveLength(3);
     fireEvent.click(screen.getByRole("link", { name: "See newest edit" }));
     await waitFor(() => expect(extendedFold).toHaveAttribute("aria-current", "true"));
     expect(document.querySelectorAll('[aria-current="true"]')).toHaveLength(1);
-    expect(document.querySelectorAll('[data-ticket-event-position="8"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-ticket-event-position="9"]')).toHaveLength(1);
   },
 );
 
@@ -2183,98 +2192,156 @@ it.each([false, true])(
   },
 );
 
-it("centers a linked activity entry in its own scroller and leaves the page where it was", async () => {
-  // jsdom has no layout, so the scroller and the linked entry get fixed boxes here.
-  const box = (top: number, height: number) =>
-    ({ top, bottom: top + height, height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
-  const boxes = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
-    this: Element,
-  ) {
-    if (this.getAttribute("data-testid") === "activity-scroller") return box(100, 200);
-    if ((this as HTMLElement).dataset.ticketEventPosition === "2") {
-      const scroller = document.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
-      const nested = this.parentElement?.closest('[data-testid="factory-ticket-event"]');
-      return box(100 + (nested ? 900 : 600) - scroller.scrollTop, 40);
+it.each(["note", "edit"])(
+  "centers a followed %s only when its row placement changes",
+  async (kind) => {
+    // jsdom has no layout, so the scroller and the linked entry get fixed boxes here.
+    const box = (top: number, height: number) =>
+      ({ top, bottom: top + height, height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
+    const boxes = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.getAttribute("data-testid") === "activity-scroller") return box(100, 200);
+      if ((this as HTMLElement).dataset.ticketEventPosition === "2") {
+        const scroller = document.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+        const nested = this.parentElement?.closest('[data-testid="factory-ticket-event"]');
+        return box(100 + (nested ? 900 : 600) - scroller.scrollTop, 40);
+      }
+      return box(0, 0);
+    });
+    const heights = vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (
+      this: Element,
+    ) {
+      return this.getAttribute("data-testid") === "activity-scroller" ? 200 : 0;
+    });
+    const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+    const windowScroll = vi.spyOn(window, "scrollTo");
+    const server = serve();
+    server.eventPageSize = 2;
+    const edit = (position: number): TicketEvent => ({
+      ...comment(position, ""),
+      kind: "updated",
+      payload: { changes: { description: `Progress ${position}` } },
+    });
+    const note = (position: number): TicketEvent => ({
+      ...comment(position, `Agent note ${position}`),
+      session_id: "worker",
+      payload: { text: `Agent note ${position}`, audience: "agents" },
+    });
+    server.events.push(
+      kind === "note" ? note(1) : edit(1),
+      kind === "note" ? note(2) : edit(2),
+      kind === "note" ? note(3) : comment(3, "Last note"),
+    );
+    server.ticket.last_position = 3;
+    await resolveIdentity();
+    const { container, client } = mount(
+      <div data-testid="page-scroller" style={{ overflowY: "auto", height: 300 }}>
+        <div style={{ height: 800 }} />
+        <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+          <FactoryTicketActivity
+            projectId={PROJECT_ID}
+            ticketId={TICKET_ID}
+            lastPosition={3}
+            firstUnreadPosition={null}
+            viewerId={OWNER}
+          />
+        </div>
+      </div>,
+      `/projects/Payments?ticket=${TICKET_ID}&event=2`,
+    );
+    const pageScroller = container.querySelector<HTMLElement>('[data-testid="page-scroller"]')!;
+    const activity = container.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+    pageScroller.scrollTop = 150;
+    await waitFor(() =>
+      expect(container.querySelector('[data-ticket-event-position="2"]')).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    const linked = container.querySelector<HTMLElement>('[data-ticket-event-position="2"]')!;
+    // Centering the 40px entry in the 200px scroller puts its top at 600 - 80 = 520.
+    await waitFor(() => expect(activity.scrollTop).toBe(520));
+    expect(scrollIntoView.mock.contexts).not.toContain(linked);
+    expect(windowScroll).not.toHaveBeenCalled();
+    expect(pageScroller.scrollTop).toBe(150);
+    if (kind === "note") {
+      expect(screen.getByRole("button", { name: "Hide 2 agent notes" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
+      activity.scrollTop = 100;
+      server.events.push(note(4));
+      server.ticket.last_position = 4;
+      await act(() =>
+        client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+      );
+      expect(await screen.findByRole("button", { name: "3 agent notes" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(activity.scrollTop).toBe(100);
+      activity.scrollTop = 0;
+      fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+      await screen.findByText("Initial report");
+      expect(screen.getByRole("button", { name: "4 agent notes" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(activity.scrollTop).toBe(0);
+      fireEvent.click(screen.getByRole("button", { name: "4 agent notes" }));
+      expect(container.querySelector('[data-ticket-event-position="2"]')).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+      expect(activity.scrollTop).toBe(0);
+    } else {
+      activity.scrollTop = 100;
+      server.events.push(edit(4));
+      server.ticket.last_position = 4;
+      await act(() =>
+        client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+      );
+      await screen.findByText(/edited the description 2 times/);
+      expect(screen.getByRole("button", { name: "Hide description edits" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      const highlighted = container.querySelectorAll('[aria-current="true"]');
+      expect(highlighted).toHaveLength(1);
+      expect(highlighted[0]).toHaveAttribute("data-ticket-event-position", "2");
+      await waitFor(() => expect(activity.scrollTop).toBe(820));
+      fireEvent.click(screen.getByRole("button", { name: "Hide description edits" }));
+      activity.scrollTop = 300;
+      server.events.push(edit(5));
+      server.ticket.last_position = 5;
+      await act(() =>
+        client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+      );
+      await screen.findByText(/edited the description 3 times/);
+      expect(screen.getByRole("button", { name: "Show description edits" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(activity.scrollTop).toBe(300);
+      activity.scrollTop = 0;
+      fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+      await screen.findByText("Initial report");
+      await screen.findByText(/edited the description 4 times/);
+      expect(screen.getByRole("button", { name: "Show description edits" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(activity.scrollTop).toBe(0);
     }
-    return box(0, 0);
-  });
-  const heights = vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (
-    this: Element,
-  ) {
-    return this.getAttribute("data-testid") === "activity-scroller" ? 200 : 0;
-  });
-  const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
-  const windowScroll = vi.spyOn(window, "scrollTo");
-  const server = serve();
-  const edit = (position: number): TicketEvent => ({
-    ...comment(position, ""),
-    kind: "updated",
-    payload: { changes: { description: `Progress ${position}` } },
-  });
-  server.events.push(comment(1, "First note"), edit(2), comment(3, "Last note"));
-  server.ticket.last_position = 3;
-  await resolveIdentity();
-  const { container, client } = mount(
-    <div data-testid="page-scroller" style={{ overflowY: "auto", height: 300 }}>
-      <div style={{ height: 800 }} />
-      <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
-        <FactoryTicketActivity
-          projectId={PROJECT_ID}
-          ticketId={TICKET_ID}
-          lastPosition={3}
-          firstUnreadPosition={null}
-          viewerId={OWNER}
-        />
-      </div>
-    </div>,
-    `/projects/Payments?ticket=${TICKET_ID}&event=2`,
-  );
-  const pageScroller = container.querySelector<HTMLElement>('[data-testid="page-scroller"]')!;
-  const activity = container.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
-  pageScroller.scrollTop = 150;
-  await waitFor(() =>
-    expect(container.querySelector('[data-ticket-event-position="2"]')).toHaveAttribute(
-      "aria-current",
-      "true",
-    ),
-  );
-  const linked = container.querySelector<HTMLElement>('[data-ticket-event-position="2"]')!;
-  // Centering the 40px entry in the 200px scroller puts its top at 600 - 80 = 520.
-  await waitFor(() => expect(activity.scrollTop).toBe(520));
-  expect(scrollIntoView.mock.contexts).not.toContain(linked);
-  expect(windowScroll).not.toHaveBeenCalled();
-  expect(pageScroller.scrollTop).toBe(150);
-  activity.scrollTop = 100;
-  server.events.push(edit(4));
-  server.ticket.last_position = 4;
-  await act(() =>
-    client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
-  );
-  await screen.findByText(/edited the description 2 times/);
-  expect(screen.getByRole("button", { name: "Hide description edits" })).toHaveAttribute(
-    "aria-expanded",
-    "true",
-  );
-  const highlighted = container.querySelectorAll('[aria-current="true"]');
-  expect(highlighted).toHaveLength(1);
-  expect(highlighted[0]).toHaveAttribute("data-ticket-event-position", "2");
-  await waitFor(() => expect(activity.scrollTop).toBe(820));
-  expect(pageScroller.scrollTop).toBe(150);
-  fireEvent.click(screen.getByRole("button", { name: "Hide description edits" }));
-  activity.scrollTop = 300;
-  await act(() =>
-    client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
-  );
-  expect(screen.getByRole("button", { name: "Show description edits" })).toHaveAttribute(
-    "aria-expanded",
-    "false",
-  );
-  expect(activity.scrollTop).toBe(300);
-  boxes.mockRestore();
-  heights.mockRestore();
-  scrollIntoView.mockRestore();
-  windowScroll.mockRestore();
-});
+    expect(pageScroller.scrollTop).toBe(150);
+    boxes.mockRestore();
+    heights.mockRestore();
+    scrollIntoView.mockRestore();
+    windowScroll.mockRestore();
+  },
+);
 
 it("shows an automatic board check as System, not as the project owner who authorizes it", async () => {
   // The entry keeps the owner's user id for authorization; the feed only changes its display.
