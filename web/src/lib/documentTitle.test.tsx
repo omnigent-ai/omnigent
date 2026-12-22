@@ -1,9 +1,11 @@
+// Guards the browser tab title: a page owns it while shown, the app name fills in
+// when nothing does, and an embedding host page keeps its own.
 import { render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ServerInfo } from "./capabilities";
 import { CapabilitiesContext } from "./CapabilitiesContext";
-import { joinTitle, useAppNameTitle, useDocumentTitle } from "./documentTitle";
+import { joinTitle, useDocumentTitle, useFallbackDocumentTitle } from "./documentTitle";
 import { EmbeddedProvider } from "./embedded";
 
 function Page({ title }: { title: string | null }) {
@@ -58,25 +60,52 @@ describe("useDocumentTitle", () => {
   });
 });
 
-describe("useAppNameTitle", () => {
-  function Root({ children }: { children: ReactNode }) {
-    useAppNameTitle("Acme Agent");
-    return withInfo(children, branded);
+describe("useFallbackDocumentTitle", () => {
+  function Root({ children }: { children?: ReactNode }) {
+    useFallbackDocumentTitle();
+    return children;
   }
 
-  it("titles a page that sets no title with the branded name, and lets a page's title win", () => {
+  beforeEach(() => {
     document.title = "Omnigent";
-    const view = render(
-      <Root>
-        <Page title="Inbox" />
-      </Root>,
+  });
+
+  it("brands a view that sets no title once branding arrives, and lets a page's title win", () => {
+    const untitled = render(withInfo(<Root />));
+    expect(document.title).toBe("Omnigent");
+    untitled.rerender(withInfo(<Root />, branded));
+    expect(document.title).toBe("Acme Agent");
+    untitled.unmount();
+
+    const titled = render(
+      withInfo(
+        <Root>
+          <Page title="Inbox" />
+        </Root>,
+      ),
+    );
+    titled.rerender(
+      withInfo(
+        <Root>
+          <Page title="Inbox" />
+        </Root>,
+        branded,
+      ),
     );
     expect(document.title).toBe("Inbox");
-    view.unmount();
-    // A first load straight onto a page without its own title.
-    document.title = "Omnigent";
-    render(<Root>{null}</Root>);
-    expect(document.title).toBe("Acme Agent");
+  });
+
+  it("leaves the host page's title alone when embedded", () => {
+    document.title = "Host page";
+    render(
+      withInfo(
+        <EmbeddedProvider>
+          <Root />
+        </EmbeddedProvider>,
+        branded,
+      ),
+    );
+    expect(document.title).toBe("Host page");
   });
 });
 

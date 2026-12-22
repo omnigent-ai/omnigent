@@ -1,3 +1,4 @@
+// Guards each top-level page naming its browser tab before its data loads.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
 import type { ComponentType } from "react";
