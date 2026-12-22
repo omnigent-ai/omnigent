@@ -1563,8 +1563,8 @@ def test_copilot_command_without_sdk_names_the_extra_instead_of_launching(
 @pytest.mark.parametrize(
     "launch",
     [
-        ["copilot", "--server", "https://omnigent.example.databricksapps.com"],
-        ["copilot", "agent.yaml", "--server", "https://omnigent.example.databricksapps.com"],
+        ["copilot", "--server", "https://example.com"],
+        ["copilot", "agent.yaml", "--server", "https://example.com"],
     ],
     ids=["shorthand-only", "positional-agent"],
 )
