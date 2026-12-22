@@ -79,6 +79,22 @@ _log = logging.getLogger(__name__)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
 
+
+def fails_closed(
+    phase: str, data: Mapping[str, object], fail_closed_phases: tuple[str, ...]
+) -> bool:
+    """Whether a missing or failed verdict for this evaluation denies.
+
+    A result check that names its tool (``request_data``) gates what is
+    surfaced, so it fails closed on every path that defaults a verdict.
+    Callers pass their module's ``FAIL_CLOSED_PHASES`` so a module-level
+    override still applies.
+    """
+    return phase in fail_closed_phases or (
+        phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict)
+    )
+
+
 # Cumulative usage the policy engine reports before a session's first LLM call.
 INITIAL_USAGE: Mapping[str, float] = {
     "input_tokens": 0,
