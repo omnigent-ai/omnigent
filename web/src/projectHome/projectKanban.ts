@@ -2,6 +2,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { sessionFamilyGroups } from "@/lib/sessionFamilies";
 import {
+  conversationDisplayLabel,
   dedupeConversationsById,
   filterConversations,
   isSharedAutomationRun,
@@ -18,6 +19,8 @@ export interface KanbanCard {
   column: StatusBucket;
   /** Nested members that put the card in Needs attention when its head doesn't need it. */
   attentionMembers: Conversation[];
+  /** The family head's title on a nested session's own card; absent otherwise. */
+  familyHeadLabel?: string;
 }
 
 /**
@@ -32,6 +35,24 @@ function isStaleNestedFailure(member: Conversation, members: readonly Conversati
   if (!Number.isFinite(failedAt) || failedAt <= 0) return false;
   const latestActivity = Math.max(failedAt, member.updated_at);
   return members.some((other) => other !== member && other.updated_at > latestActivity);
+}
+
+/**
+ * The title of the family a nested row belongs to: its representative's, even
+ * when that row isn't loaded. Null for a family head or a lone session.
+ */
+function nestedFamilyHeadLabel(
+  row: Conversation,
+  families: ReadonlyMap<string, Conversation[]>,
+): string | null {
+  const family = row.family!;
+  const head = families.get(family.id)![0];
+  if (family.representative_id === null)
+    return head === row ? null : conversationDisplayLabel(head);
+  if (row.id === family.representative_id) return null;
+  return head.id === family.representative_id
+    ? conversationDisplayLabel(head)
+    : family.representative_title || null;
 }
 
 /** The board's left-to-right lanes, so a finished turn moves right into Unread beside Done. */
@@ -64,13 +85,29 @@ export function projectBoardRows(
  * One card per family (or lone session) in the sidebar's Status-grouping columns,
  * keeping the rows' order. A family sits in its most urgent member's column,
  * except that a nested failure older than the family's latest activity doesn't count.
+ * With `nestedCards`, every session gets its own card in its own column instead.
  */
 export function kanbanColumns(
   rows: readonly Conversation[],
   columnOf: (row: Conversation) => StatusBucket,
+  { nestedCards = false }: { nestedCards?: boolean } = {},
 ): Map<StatusBucket, KanbanCard[]> {
   const columns = new Map<StatusBucket, KanbanCard[]>(KANBAN_COLUMNS.map((column) => [column, []]));
   const families = sessionFamilyGroups(rows);
+  if (nestedCards) {
+    for (const row of rows) {
+      const familyHeadLabel = row.family ? nestedFamilyHeadLabel(row, families) : null;
+      const column = columnOf(row);
+      columns.get(column)!.push({
+        conversation: row,
+        members: [row],
+        column,
+        attentionMembers: [],
+        ...(familyHeadLabel !== null ? { familyHeadLabel } : {}),
+      });
+    }
+    return columns;
+  }
   const placed = new Set<string>();
   for (const row of rows) {
     if (placed.has(row.id)) continue;

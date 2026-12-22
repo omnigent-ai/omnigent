@@ -12,10 +12,15 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEY,
+    REQUESTED_HOST_ID_LABEL_KEY,
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
+    archive_stop_policy,
     launch_managed_host,
+    managed_repo_labels,
+    parse_repo_workspace,
     parse_sandbox_config,
     resume_managed_host,
     stop_archived_session_sandbox,
@@ -23,11 +28,14 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
 pytestmark = pytest.mark.asyncio
@@ -84,20 +92,29 @@ async def _stop(fake, host_store, conversations, conv, **deployment) -> bool:
     )
 
 
-async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resumes_it(db_uri):
+@pytest.mark.parametrize("session_hook", [False, True], ids=["legacy", "session-aware"])
+async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resumes_it(
+    db_uri, monkeypatch, session_hook
+):
     fake, host_store, conversations, conv = await _archived_session_on_a_sandbox(db_uri)
     sandbox_id = host_store.get_host(conv.host_id).sandbox_id
+    session_ids: list[str] = []
+    if session_hook:
+        monkeypatch.setattr(fake, "set_session_id", session_ids.append, raising=False)
 
     assert await _stop(fake, host_store, conversations, conv) is True
+    assert session_ids == ([conv.id] if session_hook else [])
     assert fake.stopped == [sandbox_id] and fake.terminated == []
     # The host row stays, so an unarchived session's next message wakes it.
     host_store.set_offline(conv.host_id)
-    await resume_managed_host(conv.host_id, host_store, _deployment(fake))
+    await resume_managed_host(conv.host_id, host_store, _deployment(fake), session_id=conv.id)
     assert fake.resumed == [sandbox_id]
 
 
 async def test_leaves_the_sandbox_running_when_not_enabled(db_uri):
     fake, host_store, conversations, conv = await _archived_session_on_a_sandbox(db_uri)
+    host = host_store.get_host(conv.host_id)
+    assert archive_stop_policy(host, _deployment(fake, stop_on_archive=False)) is None
     assert await _stop(fake, host_store, conversations, conv, stop_on_archive=False) is False
     assert fake.stopped == []
 
@@ -190,6 +207,130 @@ async def test_keeps_a_sandbox_a_side_chat_or_sub_agent_runs_on(db_uri, archived
 
     assert await _stop(fake, host_store, conversations, conv) is False
     assert fake.stopped == []
+
+
+@pytest.mark.parametrize("mismatch", ["owner", "identity", "project"])
+async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    _, hosts, conversations, old = await _archived_session_on_a_sandbox(db_uri, labels=labels)
+    conversations.set_conversation_project(old.id, "b" * 32)
+    conversations.set_labels(old.id, {ARCHIVED_AT_LABEL_KEY: "1"})
+    successor = conversations.create_conversation(
+        project_id="c" * 32 if mismatch == "project" else "b" * 32,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "d" * 32} if mismatch == "identity" else labels,
+    )
+    owner = "other@example.com" if mismatch == "owner" else _OWNER
+    candidate = orchestration._stopped_role_sandbox(old.id, successor, owner, conversations, hosts)
+    assert candidate is None
+
+
+async def test_role_reuse_checks_only_known_repo_keys(db_uri):
+    class ExactKeysOnly(dict):
+        def items(self):
+            pytest.fail("reuse scanned the successor's labels")
+
+    workspace = "https://example.com/org/repo#main"
+    labels = managed_repo_labels([workspace])
+    _, hosts, _, previous = await _archived_session_on_a_sandbox(db_uri, labels=labels)
+    host = hosts.get_host(previous.host_id)
+    successor = replace(previous, labels=ExactKeysOnly(labels))
+    repos = [parse_repo_workspace(workspace)]
+    args = previous, host, successor, host.sandbox_provider, None
+    assert orchestration._can_reuse_role_sandbox(*args, repos)
+    assert not orchestration._can_reuse_role_sandbox(*args, repos * 2)
+    successor.labels[f"{MANAGED_REPO_LABEL_KEY}.9"] = workspace
+    assert not orchestration._can_reuse_role_sandbox(*args, repos)
+
+
+@pytest.mark.parametrize(
+    "race",
+    [
+        "shared",
+        "generation",
+        "expired",
+        "undo",
+        "rearchive",
+        "inactive",
+        "archived",
+        "runner",
+        "waiting",
+        "codec",
+        "keyed",
+        "other-host",
+        "target-marked",
+    ],
+)
+async def test_archived_host_handoff_requires_exclusive_unchanged_binding(
+    db_uri, race, monkeypatch
+):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+    from tests.factory.test_session_ids import DECIMAL, _project
+
+    project = _project(db_uri)
+    labels = {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    _, hosts, conversations, previous = await _archived_session_on_a_sandbox(db_uri, labels=labels)
+    conversations.set_conversation_project(previous.id, project)
+    if race == "runner":
+        conversations.set_runner_id(previous.id, "runner")
+    keyed = race in {"keyed", "target-marked"}
+    marker = "another-host" if race == "other-host" else None
+    if keyed:
+        marker = previous.host_id
+    if marker is not None:
+        conversations.set_labels(previous.id, {REQUESTED_HOST_ID_LABEL_KEY: marker})
+    conversations.set_labels(previous.id, {ARCHIVED_AT_LABEL_KEY: "1"})
+    successor = conversations.create_conversation(project_id=project, labels=labels)
+    previous, host = orchestration._stopped_role_sandbox(
+        previous.id, successor, _OWNER, conversations, hosts
+    )
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project, LEAD_IDENTITY_UUID, previous.id if race == "inactive" else successor.id
+    )
+    if race == "target-marked":
+        conversations.set_labels(successor.id, {REQUESTED_HOST_ID_LABEL_KEY: "another-host"})
+    if keyed or race in {"codec", "other-host"}:
+        assert conversations.handoff_archived_host(
+            replace(previous, id=DECIMAL.to_public(previous.id)),
+            replace(successor, id=DECIMAL.to_public(successor.id)),
+            host,
+            reuse=True,
+            to_stored=DECIMAL.to_stored,
+        )
+        hosts.set_offline(host.host_id)
+        source = conversations.get_conversation(previous.id)
+        target = conversations.get_conversation(successor.id)
+        assert source.host_id is None and target.host_id == host.host_id
+        assert target.labels.get(REQUESTED_HOST_ID_LABEL_KEY) == (host.host_id if keyed else None)
+        assert source.labels.get(REQUESTED_HOST_ID_LABEL_KEY) == (None if keyed else marker)
+        assert ARCHIVED_AT_LABEL_KEY not in target.labels
+        assert orchestration._managed_wake_is_keyed(target, request=None) is keyed
+        return
+    if race == "shared":
+        conversations.create_conversation(host_id=previous.host_id, workspace="/other")
+    elif race == "generation":
+        host = replace(host, sandbox_id="previous-generation")
+    elif race == "expired":
+        from omnigent.stores import host_store
+
+        expired = host.updated_at + host_store.HOST_LIVENESS_TTL_S + 1
+        monkeypatch.setattr(host_store, "now_epoch", lambda: expired)
+    elif race in {"undo", "rearchive"}:
+        conversations.update_conversation(previous.id, archived=False)
+        if race == "rearchive":
+            conversations.update_conversation(previous.id, archived=True)
+    elif race == "archived":
+        conversations.update_conversation(successor.id, archived=True)
+    elif race == "runner":
+        conversations.touch_runner_liveness(["runner"], previous.updated_at)
+    elif race == "waiting":
+        conversations.set_session_live_status(previous.id, "waiting")
+    assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
+    assert conversations.get_conversation(previous.id).host_id == host.host_id
+    assert conversations.get_conversation(successor.id).host_id is None
+    if race == "rearchive":
+        conversations.delete_label(previous.id, ARCHIVED_AT_LABEL_KEY)
+        unlabeled = conversations.get_conversation(previous.id)
+        assert not conversations.handoff_archived_host(unlabeled, successor, host, reuse=True)
 
 
 async def test_a_session_without_its_own_host_binding_is_left_alone(db_uri):
@@ -404,7 +545,7 @@ async def test_an_undo_during_the_new_grace_keeps_the_sandbox(db_uri, monkeypatc
     monkeypatch.setattr(asyncio, "sleep", gated_sleep)
 
     await _launch_for(conversations, host_store, fake, conv.id)
-    await asyncio.wait_for(in_grace.wait(), timeout=5)
+    await asyncio.wait_for(in_grace.wait(), timeout=budget(5))
     # Undo on another replica: only the persisted flag changes.
     conversations.update_conversation(conv.id, archived=False)
     release.set()
@@ -474,11 +615,11 @@ async def test_a_turn_that_may_be_running_finishes_before_the_teardown(
 
     await _launch_for(conversations, host_store, fake, conv.id)
     teardown = orchestration._pending_archive_stops[conv.id]
-    await asyncio.wait_for(polled.wait(), timeout=5)
+    await asyncio.wait_for(polled.wait(), timeout=budget(5))
     assert not teardown.done() and fake.stopped == []
 
     conversations.set_session_live_status(conv.id, "idle")
-    await asyncio.wait_for(teardown, timeout=5)
+    await asyncio.wait_for(teardown, timeout=budget(5))
     assert len(fake.stopped) == 1
 
 

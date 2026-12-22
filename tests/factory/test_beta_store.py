@@ -1,4 +1,4 @@
-"""Document/event journeys and connection-pool isolation run against real storage."""
+"""Document/event journeys and shared-engine lifetime run against real storage."""
 
 from __future__ import annotations
 
@@ -14,19 +14,16 @@ import omnigent
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
 )
-from omnigent.db.utils import create_small_pool_engine, get_or_create_engine
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import slack_reply
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.store import (
-    POOL_SIZE,
-    POOL_TIMEOUT_SECONDS,
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
     WorkerLease,
     day_of,
 )
-from omnigent.factory.runtime import FactoryRuntime
-from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory._beta_helpers import FakeClock
@@ -148,86 +145,21 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
     )
 
 
-def test_beta_pool_saturation_leaves_the_core_pool_free(
+def test_beta_and_main_store_share_an_engine_that_survives_beta_close(
     store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
 ) -> None:
-    """Saturating beta connections leaves the independent core database pool available."""
-    core = get_or_create_engine(db_uri)
-    pool: Any = store._engine.pool
-    assert store._engine is not core and pool.size() == POOL_SIZE
-    held = [store._engine.connect() for _ in range(POOL_SIZE)]
-    try:
-        with pytest.raises(sa.exc.TimeoutError):
-            store.get_doc(project, "note", "k")
-        with core.connect() as connection:
-            assert connection.execute(sa.text("SELECT 1")).scalar() == 1
-    finally:
-        for connection in held:
-            connection.close()
+    """Sharing preserves deployment connection settings and other stores' live pool."""
+    main = SqlAlchemyProjectStore(db_uri)
+    assert store._engine is main._engine
+    main.create(project, "Shared engine", None)
+    assert store.put_doc(project, "note", "k", {"v": 1}) is True
+    pool = main._engine.pool
 
+    store.close()
 
-def test_supplied_engine_serves_beta_storage_and_is_disposed(
-    db_uri: str, project: str, clock: FakeClock
-) -> None:
-    """A real engine verifies factory ownership through storage and pool disposal."""
-    created: list[tuple[str, sa.Engine]] = []
-
-    def engine_factory(uri: str) -> sa.Engine:
-        engine = create_small_pool_engine(
-            uri, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
-        )
-        created.append((uri, engine))
-        return engine
-
-    supplied = SqlAlchemyBetaFactoryStore(
-        db_uri, gate=lambda _: True, clock=clock, engine_factory=engine_factory
-    )
-    engine = created[0][1]
-    pool = engine.pool
-    try:
-        assert supplied._engine is engine
-        assert supplied.put_doc(project, "note", "k", {"v": 1}) is True
-        doc = supplied.get_doc(project, "note", "k")
-        assert doc is not None and doc.payload == {"v": 1}
-        assert created == [(db_uri, engine)]
-    finally:
-        supplied.close()
-    assert engine.pool is not pool
-
-
-def test_runtime_opens_the_supplied_beta_engine_only_on_first_use(
-    db_uri: str, project: str
-) -> None:
-    """Guards the flags-off promise through runtime forwarding and first-use timing."""
-    created: list[tuple[str, sa.Engine]] = []
-
-    def engine_factory(uri: str) -> sa.Engine:
-        engine = create_small_pool_engine(
-            uri, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
-        )
-        created.append((uri, engine))
-        return engine
-
-    runtime = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _: False,
-        access_provider=DefaultProjectAccessProvider(),
-        beta_engine_factory=engine_factory,
-    )
-    try:
-        assert created == []
-        assert runtime.project(project) is None
-        assert created == []
-        beta = runtime.beta
-        assert len(created) == 1
-        uri, engine = created[0]
-        assert uri == db_uri and beta._engine is engine
-        pool = engine.pool
-        assert runtime.beta is beta
-        assert created == [(db_uri, engine)]
-    finally:
-        runtime.close()
-    assert engine.pool is not pool
+    assert main._engine.pool is pool
+    saved = main.get(project, user_id=None)
+    assert saved is not None and saved.name == "Shared engine"
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(

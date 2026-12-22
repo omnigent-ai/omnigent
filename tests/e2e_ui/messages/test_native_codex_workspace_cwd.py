@@ -234,6 +234,9 @@ def test_codex_native_shell_runs_in_selected_workspace(
     # "Worked for Ns" -> "Ran 1 shell command" -> the `pwd` command row.
     worked = page.get_by_role("button", name=re.compile(r"^Worked for"))
     expect(worked.first).to_be_visible(timeout=30_000)
+    # The fold mounts open, then closes on the next animation frame.
+    # Wait for that automatic close before explicitly opening it.
+    expect(worked.first).to_have_attribute("aria-expanded", "false")
     _expand_collapsible(page, worked)
     shell_run = page.get_by_role("button", name="Ran 1 shell command")
     expect(shell_run.first).to_be_visible(timeout=30_000)
