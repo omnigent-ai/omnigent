@@ -5046,6 +5046,10 @@ def _split_saved_echo_waits(
     return awaiting, others
 
 
+# Stages at which the runner reported the turn carrying a queued input as failed.
+_FAILED_TURN_DELIVERY_STAGES = frozenset({"native_turn_failed", "rejected_before_handoff"})
+
+
 def _build_skipped_native_items(
     session_id: str,
     conv: Conversation,
@@ -5076,6 +5080,7 @@ def _build_skipped_native_items(
             "Kiro did not accept this web message into its structured session "
             "transcript. The native terminal may have shown the underlying error."
         )
+        failed_turn_message = message
     else:
         native_agent = _native_coding_agent_for_session(conv)
         display_name = native_agent.display_name if native_agent is not None else "The agent"
@@ -5086,8 +5091,14 @@ def _build_skipped_native_items(
             "accepting a later one, so it was not delivered. The native terminal may "
             "have shown the underlying error."
         )
+        # A message whose own turn failed was not dropped in favour of the later one.
+        failed_turn_message = (
+            f"{display_name} never recorded this message because the turn that carried "
+            "it failed, so it was not delivered. That turn's error says why."
+        )
     items: list[NewConversationItem] = []
     for skipped in skipped_entries:
+        turn_failed = skipped.last_delivery_stage in _FAILED_TURN_DELIVERY_STAGES
         turn_id = generate_task_id()
         items.append(
             NewConversationItem(
@@ -5108,7 +5119,11 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="error",
                 response_id=turn_id,
-                data=ErrorData(source="execution", code=code, message=message),
+                data=ErrorData(
+                    source="execution",
+                    code=code,
+                    message=failed_turn_message if turn_failed else message,
+                ),
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
                     f"omnigent-skipped-{harness_key}-error:{session_id}:{skipped.pending_id}",
