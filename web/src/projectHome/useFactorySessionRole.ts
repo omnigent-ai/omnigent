@@ -66,8 +66,8 @@ export function useFactorySessionProjectSharePath(
   const projectId = session?.project_id;
   if (!projectId) return null;
   const project = projects?.find((candidate) => candidate.id === projectId);
-  if (project && !project.factory_enabled) return null;
-  return `${projectHomePath(project?.name ?? "Project", projectId)}&share=open`;
+  if (project?.factory_enabled !== true) return null;
+  return `${projectHomePath(project.name, projectId)}&share=open`;
 }
 
 function roleSettings(projectId: string) {

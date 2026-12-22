@@ -37,6 +37,7 @@ from omnigent.server.auth import (
     AuthProvider,
     canonical_grantee_id,
 )
+from omnigent.server.permissions import session_access_roots
 from omnigent.server.routes._auth_helpers import (
     get_session_owner_id as _get_session_owner_id,
 )
@@ -136,6 +137,7 @@ def register_permissions_routes(
             401 if unauthenticated.
         """
         user_id = _require_user(request, auth_provider)
+        ancestry = {}
         conversation = await _require_access(
             user_id,
             session_id,
@@ -143,15 +145,8 @@ def register_permissions_routes(
             permission_store,
             conversation_store,
             read_conversation=True,
+            ancestry=ancestry,
         )
-        if conversation is None:
-            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conversation is not None:
-            await asyncio.to_thread(
-                require_session_share_allowed,
-                conversation_store.storage_location,
-                conversation.project_id,
-            )
         # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
         # the event loop in every mode: the mode callable can read a file, and
         # RESTRICTED_READ_ONLY also loads the session's workspace from the store.
@@ -161,6 +156,18 @@ def register_permissions_routes(
             level=body.level,
             load_workspace=lambda: _session_workspace(conversation_store, session_id),
         )
+        if conversation is None:
+            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conversation is not None:
+            roots = await asyncio.to_thread(
+                session_access_roots, conversation_store, [conversation], ancestry
+            )
+            root = roots.get(conversation.id)
+            await asyncio.to_thread(
+                require_session_share_allowed,
+                conversation_store.storage_location,
+                root.project_id if root is not None else conversation.project_id,
+            )
         if permission_store is None:
             raise OmnigentError(
                 "Permissions not enabled",

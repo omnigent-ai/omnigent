@@ -86,11 +86,21 @@ def _single_user_app(db_uri: str) -> FastAPI:
     return app
 
 
-def test_file_and_unfile_session_single_user(db_uri: str) -> None:
+def test_file_and_unfile_session_single_user(db_uri: str, request: pytest.FixtureRequest) -> None:
     """PATCH project_id files the session; project_id="" unfiles it."""
     _ensure_agent(db_uri)
     conv = SqlAlchemyConversationStore(db_uri).create_conversation(title="s", agent_id=AGENT_ID)
-    client = TestClient(_single_user_app(db_uri))
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.permissions import ProjectSessionAccessMiddleware
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+    )
+    request.addfinalizer(runtime.close)
+    app = _single_user_app(db_uri)
+    app.add_middleware(ProjectSessionAccessMiddleware, access=runtime)
+    client = TestClient(app)
 
     project = client.post("/v1/projects", json={"name": "Work"}).json()
 
@@ -122,6 +132,16 @@ def test_file_and_unfile_session_single_user(db_uri: str) -> None:
     assert client.get("/v1/sessions?project=Work").json()["data"] == []
     unfiled = client.get("/v1/sessions?project=")
     assert conv.id in [s["id"] for s in unfiled.json()["data"]]
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project["id"], actor_user_id=None, changes={"enabled": True}
+    )
+    sessions = SqlAlchemyConversationStore(db_uri)
+    inside = sessions.create_conversation(agent_id=AGENT_ID, project_id=project["id"])
+    for moving, destination in ((conv, project["id"]), (inside, "")):
+        refused = client.patch(f"/v1/sessions/{moving.id}", json={"project_id": destination})
+        assert refused.status_code == 403, refused.text
+        assert sessions.get_conversation(moving.id).project_id == moving.project_id
 
 
 def test_standalone_projects_router_defaults_factory_rollout_off(db_uri: str) -> None:
@@ -455,26 +475,3 @@ def test_project_listing_is_owner_scoped(db_uri: str) -> None:
     # (Bob's) does not surface: the listing is owner-scoped.
     alice_list = client.get("/v1/sessions?project=Shared", headers=_hdr(ALICE))
     assert alice_list.json()["data"] == []
-
-
-@pytest.mark.parametrize("moving_out", [True, False])
-def test_factory_project_refuses_existing_session_moves(db_uri: str, moving_out: bool) -> None:
-    _ensure_agent(db_uri)
-    import uuid
-
-    projects = SqlAlchemyProjectStore(db_uri)
-    project = projects.create(uuid.uuid4().hex, "Work", None)
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project.id, actor_user_id=None, changes={"enabled": True}
-    )
-    sessions = SqlAlchemyConversationStore(db_uri)
-    session = sessions.create_conversation(
-        agent_id=AGENT_ID, project_id=project.id if moving_out else None
-    )
-    with TestClient(_single_user_app(db_uri)) as client:
-        response = client.patch(
-            f"/v1/sessions/{session.id}", json={"project_id": "" if moving_out else project.id}
-        )
-    assert response.status_code == 403, response.text
-    assert "Factory project" in response.json()["error"]["message"]
-    assert sessions.get_conversation(session.id).project_id == session.project_id

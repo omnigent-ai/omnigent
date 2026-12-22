@@ -41,6 +41,7 @@ from omnigent.server.permissions import (
     resolved_allows,
     resolved_level,
 )
+from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -152,6 +153,7 @@ def require_user(
     return user_id
 
 
+@project_policy_read_scope()
 def _require_access_sync(
     user_id: str | None,
     conversation_id: str,
@@ -349,6 +351,7 @@ class SessionAccess:
     user_grant_level: int | None = None
 
 
+@project_policy_read_scope()
 def require_access_and_level_sync(
     user_id: str | None,
     conversation_id: str,

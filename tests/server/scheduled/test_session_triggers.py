@@ -353,7 +353,7 @@ def test_admin_access_alone_does_not_fire(stores: _Stores) -> None:
 
 @pytest.mark.parametrize("factory_project", [False, True], ids=["non-project", "factory-project"])
 def test_only_sessions_the_owner_holds_a_grant_on_fire(
-    stores: _Stores, db_uri: str, factory_project: bool
+    stores: _Stores, db_uri: str, factory_project: bool, request: pytest.FixtureRequest
 ) -> None:
     from tests._helpers.statements import recorded_statements
 
@@ -367,6 +367,23 @@ def test_only_sessions_the_owner_holds_a_grant_on_fire(
         SqlAlchemyFactorySettingsStore(db_uri).update(
             project_id, actor_user_id=BOB, changes={"enabled": True}
         )
+        from omnigent.factory.runtime import FactoryRuntime
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+
+        runtime = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _: True,
+            access_provider=SqlProjectShareProvider(db_uri),
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+        request.addfinalizer(runtime.close)
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
     task = stores.task()
     owner_task = stores.task(owner=BOB)
     bobs = stores.session(owner=BOB)
@@ -374,6 +391,12 @@ def test_only_sessions_the_owner_holds_a_grant_on_fire(
     stores.permissions.grant(RESERVED_USER_PUBLIC, public.id, LEVEL_READ)
     shared = stores.session(owner=BOB, project_id=project_id, title="Project work")
     stores.permissions.grant(ALICE, shared.id, LEVEL_READ)
+    other_observer = None
+    if factory_project:
+        observer = "viewer@example.com"
+        stores.permissions.ensure_user(observer)
+        stores.permissions.grant(observer, shared.id, LEVEL_READ)
+        other_observer = stores.task(owner=observer)
     child = stores.conversations.create_conversation(
         agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent", title="Child work"
     )
@@ -393,6 +416,8 @@ def test_only_sessions_the_owner_holds_a_grant_on_fire(
         child.id,
     }
     assert project_reads == [0, 0, int(factory_project), int(factory_project)]
+    if other_observer is not None:
+        assert stores.events(other_observer) == []
     if factory_project:
         for session in (shared, child):
             key = f"event:omnigent:{session.id}:turn.completed:r"

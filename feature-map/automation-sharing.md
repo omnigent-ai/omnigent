@@ -9,6 +9,11 @@ runs' sessions in their own Omnigent Automation folder.
 
 ## Sub-features
 
+- `factory-run-access`: runs in a live Factory project follow the project's ACL.
+  Automation sharing skips those sessions, including continued runs, without failing
+  the run or deleting stored session grants. When the owner's Factory flag or the
+  project setting turns off, ordinary run sharing resumes at its next trigger.
+
 - `share-action`: Share appears on an automation's detail page and in its row's
   ⋯ and right-click menus only when the server advertises
   `scheduled_task_sharing`, the server is not single-user, and the viewer owns

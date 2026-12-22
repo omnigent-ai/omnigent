@@ -694,12 +694,15 @@ async def test_agent_write_guard_bounds_grant_pages_and_fails_closed(
     from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, Grant, Page
 
     client, provider, app = await server("factory")
-    project_id = await _project(client, db_uri)
+    project_id = await _project(client, db_uri, opted_in=False)
     session_id = _seed_session(db_uri, ALICE)
     response = await client.patch(
         f"/v1/sessions/{session_id}", json={"project_id": project_id}, headers=AS_ALICE
     )
     assert response.status_code == 200, response.text
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
     session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert session is not None
     calls = []

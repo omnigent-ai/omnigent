@@ -295,7 +295,7 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             await client.put(factory_url, json={"enabled": True}, headers=AS_ALICE)
         ).status_code == 404
         app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
-        assert await _level(client, session_id) is None
+        assert await _level(client, session_id) == LEVEL_READ
         app.state.permission_store.revoke(BOB, session_id)
         enabled_users.add(ALICE)
         assert await _level(client, session_id) == expected
@@ -463,11 +463,16 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
     from omnigent.spec.types import AgentSpec, SharePolicy
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
-    app, _ = _app(db_uri, tmp_path, "")
+    enabled_users = {ALICE}
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
     permissions = app.state.permission_store
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
-        # The plain project setting applies even without the owner's live feature flag.
         for grantee in (BOB, RESERVED_USER_PUBLIC, "local"):
             refused = await client.put(
                 f"/v1/sessions/{session_id}/permissions",
@@ -507,8 +512,30 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
             host_registry=None,
         )
         assert permissions.get_direct(BOB, session_id) is None
-        # Turning Factory off makes the same session shareable again.
-        _set_opt_in(db_uri, project_id, enabled=False)
+        conversations = SqlAlchemyConversationStore(db_uri)
+        child = conversations.create_conversation(
+            agent_id=AGENT_ID,
+            parent_conversation_id=session_id,
+            kind="sub_agent",
+            title="Child work",
+        )
+        assert child.project_id is None
+        child_share = await client.put(
+            f"/v1/sessions/{child.id}/permissions",
+            headers=AS_ALICE,
+            json={"user_id": BOB, "level": LEVEL_READ},
+        )
+        assert child_share.status_code == 403, child_share.text
+        assert permissions.get_direct(BOB, child.id) is None
+        permissions.grant(BOB, child.id, LEVEL_READ)
+        with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+            ws.send_json({"type": "watch", "session_ids": [child.id]})
+            frame = ws.receive_json()
+            assert frame["type"] == "snapshot" and frame["items"] == [], frame
+        # Disabling the live flag restores sharing without changing stored settings.
+        enabled_users.clear()
+        stored_project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+        assert stored_project is not None and stored_project.config["factory"]["enabled"] is True
         shared = await client.put(
             f"/v1/sessions/{session_id}/permissions",
             json={"user_id": BOB, "level": LEVEL_READ},
@@ -538,7 +565,28 @@ async def test_factory_session_legacy_share_is_hidden_but_project_viewer_still_r
         assert listed.status_code == 200, listed.text
         assert session_id not in {row["id"] for row in listed.json()["data"]}
         _shares(db_uri, project_id, LEVEL_READ)
-        assert await _level(client, session_id) == LEVEL_READ
+        with _statements(db_uri) as combined:
+            assert await _level(client, session_id) == LEVEL_READ
+        assert (
+            sum(
+                name is not None
+                and name.endswith(("select_projects_for_access", "select_factory_project"))
+                for name, _ in combined
+            )
+            == 1
+        )
+        with _statements(db_uri) as combined_list:
+            assert (
+                await client.get("/v1/sessions?visibility=shared", headers=AS_BOB)
+            ).status_code == 200
+        assert (
+            sum(
+                name is not None
+                and name.endswith(("select_projects_for_access", "select_factory_project"))
+                for name, _ in combined_list
+            )
+            == 1
+        )
         # Stored grants survive, and become effective again when Factory is off.
         _set_opt_in(db_uri, project_id, enabled=False)
         assert await _level(client, session_id) == LEVEL_MANAGE

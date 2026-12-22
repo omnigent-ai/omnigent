@@ -5627,6 +5627,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         uploaded = await post_session_bundle(
             client.post, "/v1/sessions", bundle, metadata=metadata
         )
+    if scenario == "direct-grant":
+        assert uploaded.status_code == 404, uploaded.text
+        return
     assert uploaded.status_code == 201, uploaded.text
     child = store.get_conversation(uploaded.json()["session_id"])
     assert child is not None
@@ -7706,22 +7709,24 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert after == before and after is not None and after.runner_id == "f" * 32
     shown = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()
     assert shown["items"] == items_before
-    # A bulk move sends one request per session: only the plain session leaves.
+    # A bulk move sends one request per session; the project retains every member.
     bulk = await asyncio.gather(*(move(on, s, other_id) for s in (solo_plain, solo_role, plain)))
-    assert [r.status_code for r in bulk] == [200, 409, 409]
-    stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
+    assert [r.status_code for r in bulk] == [403, 409, 409]
+    stored = {
+        s: conversations.get_conversation(s) for s in (solo_plain, plain, solo_role, hidden_role)
+    }
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
-    # Deleting the project archives and unfiles each family in one request, a role's included.
+    # Archiving cannot bypass the live Factory project's move refusal.
     writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
     )
     leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
     unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
     deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
-    assert deleting.status_code == 200, deleting.text
+    assert deleting.status_code == 403, deleting.text
     left = conversations.get_conversation(leaving_role)
-    assert left is not None and left.archived and left.project_id is None
+    assert left is not None and not left.archived and left.project_id == project_id
     # Archiving a representative unfiles its family, so a live role sibling still holds it.
     holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
     assert holding.status_code == 409, holding.text
@@ -7735,10 +7740,16 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 75, statements
+    assert len(statements) == 69, statements
+    # Only the destination ownership check reads a project while Factory is off.
+    assert sum("FROM projects" in sql for sql in statements) == 1, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
+    deleting = await off.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 200, deleting.text
+    left = conversations.get_conversation(leaving_role)
+    assert left is not None and left.archived and left.project_id is None
 
 
 async def test_roles_without_a_project_default_run_their_own_copies_of_the_host_default(

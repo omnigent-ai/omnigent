@@ -618,7 +618,19 @@ def test_factory_session_ignores_legacy_grants_with_one_project_read(
     perm_store.ensure_user(user)
     perm_store.grant(user, conv.id, LEVEL_OWNER if owner else LEVEL_MANAGE)
 
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.session_sharing import factory_session_policy_scope
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+    )
+
     def allowed(row):
+        with factory_session_policy_scope(runtime):
+            return allowed_in_scope(row)
+
+    def allowed_in_scope(row):
         if helper == "check":
             return check_session_access(user, row.id, LEVEL_READ, perm_store, conv_store, row)
         try:
@@ -642,23 +654,21 @@ def test_factory_session_ignores_legacy_grants_with_one_project_read(
     assert perm_store.get_direct(user, conv.id) is not None
 
 
-def test_factory_session_store_seam_retains_inherited_folder_access(
-    db_uri: str, conv_store
-) -> None:
+def test_factory_session_store_filter_dispatches_extension_result(db_uri: str, conv_store) -> None:
     from dataclasses import replace
 
     from omnigent.server.permissions import check_session_access
     from omnigent.server.routes._auth_helpers import require_access_and_level_sync
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
-    class FolderPermissions(SqlAlchemyPermissionStore):
+    class ExtensionPermissions(SqlAlchemyPermissionStore):
         def filter_session_access(self, user_id, conversation_id, access, **options):
             filtered = super().filter_session_access(user_id, conversation_id, access, **options)
             if user_id == "viewer@example.com":
                 return replace(filtered, user_grant_level=LEVEL_READ)
             return filtered
 
-    permissions = FolderPermissions(db_uri)
+    permissions = ExtensionPermissions(db_uri)
     project = SqlAlchemyProjectStore(db_uri).create(
         uuid.uuid4().hex, "Work", "owner@example.com", {"factory": {"enabled": True}}
     )
@@ -671,7 +681,7 @@ def test_factory_session_store_seam_retains_inherited_folder_access(
     viewer = "viewer@example.com"
     permissions.ensure_user(viewer)
     permissions.grant(viewer, conv.id, LEVEL_MANAGE)
-    # This store supplies folder access; no project session_levels provider is installed.
+    # This verifies extension dispatch, not a production folder-inheritance implementation.
     assert check_session_access(viewer, conv.id, LEVEL_READ, permissions, conv_store)
     assert not check_session_access(viewer, conv.id, LEVEL_EDIT, permissions, conv_store)
     access = require_access_and_level_sync(viewer, conv.id, LEVEL_READ, permissions, conv_store)

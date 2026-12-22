@@ -23,7 +23,7 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
@@ -50,6 +50,7 @@ from omnigent.server.scheduled.schedule import (
     events_share_hosts,
     original_trigger_key,
 )
+from omnigent.server.session_sharing import factory_session_policy_scope, project_policy_read_scope
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -1235,6 +1236,14 @@ def _is_own_session(task: ScheduledTask, conversation: Conversation, root: Conve
     )
 
 
+@contextlib.contextmanager
+def _event_project_policy() -> Iterator[None]:
+    factory = _wiring.factory_runtime if _wiring is not None else None
+    with factory_session_policy_scope(factory), project_policy_read_scope(fresh=True):
+        yield
+
+
+@_event_project_policy()
 def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     wiring = _wiring
     if not enabled() or wiring is None:
@@ -1771,6 +1780,7 @@ def render_event_prompt(
     return rendered
 
 
+@_event_project_policy()
 def render_events_prompt(
     prompt: str,
     trigger_keys: Sequence[str | None],

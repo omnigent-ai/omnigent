@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
+from omnigent.server.session_sharing import factory_session_policy_scope, project_policy_read_scope
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -43,8 +44,37 @@ def session_memory_owner_id(
     return conversation_store.get_session_owner_bounded(conversation.root_conversation_id)
 
 
+def session_access_roots(
+    conversation_store: ConversationStore,
+    sessions: Sequence[Conversation],
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> dict[str, Conversation | None]:
+    """Reuse loaded governing roots, fetching missing roots in bounded batches."""
+    from itertools import batched
+
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
+    loaded: dict[str, Conversation | None] = {} if ancestry is None else dict(ancestry)
+    loaded.update((session.id, session) for session in sessions)
+    roots = {
+        session.id: (session.root_conversation_id or session.parent_conversation_id)
+        if session.parent_conversation_id is not None
+        else session.id
+        for session in sessions
+    }
+    missing = list(dict.fromkeys(root_id for root_id in roots.values() if root_id not in loaded))
+    for chunk in batched(missing, MAX_LEVELS_BATCH):
+        found = conversation_store.get_conversations(list(chunk), label_keys=())
+        loaded.update((root_id, found.get(root_id)) for root_id in chunk)
+    return {session_id: loaded.get(root_id) for session_id, root_id in roots.items()}
+
+
 class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
+
+    def may_be_enabled(self) -> bool: ...
+
+    def enabled_for(self, owner_id: str | None) -> bool: ...
 
     def session_levels(
         self, user_id: str | None, sessions: Sequence[Conversation]
@@ -72,7 +102,11 @@ class ProjectSessionAccessMiddleware:
             await self._app(scope, receive, send)
             return
         with project_session_access_scope(self._access):
-            await self._app(scope, receive, send)
+            if scope["type"] == "http":
+                with project_policy_read_scope():
+                    await self._app(scope, receive, send)
+            else:
+                await self._app(scope, receive, send)
 
 
 @contextlib.contextmanager
@@ -80,7 +114,8 @@ def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]
     """Let the checks in this scope add the session access *access*'s projects confer."""
     token = _project_session_access.set(access)
     try:
-        yield
+        with factory_session_policy_scope(access):
+            yield
     finally:
         _project_session_access.reset(token)
 
@@ -180,7 +215,7 @@ def check_session_access(
         incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    with shared_read_scope():
+    with shared_read_scope(), project_policy_read_scope():
         allowed = _check_session_access(
             user_id,
             conversation_id,

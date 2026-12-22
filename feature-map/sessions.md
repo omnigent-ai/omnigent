@@ -9,6 +9,14 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
+- `factory-project-sharing`: a session governed by a live Factory project's ACL offers
+  **Project Share** in its header and menu. Session Share commands are hidden, and
+  opening its sharing dialog shows **Project access** with a Project Share link.
+  Execution children follow their root's project, including children with no filing.
+  Unknown, missing, failed, or older project-catalog responses keep ordinary Share.
+  Existing session grants are retained and count again when the owner's live Factory
+  flag or the project's Factory setting turns off.
+
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing
