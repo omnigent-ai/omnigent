@@ -12,6 +12,7 @@ also supports future ticket cleanup in bounded ask_event_id/responder_id pages.
 Deploy before the gated readers and writers; no application code uses this table
 yet, and there is no backfill. Roll back table-using code before downgrading with
 a build that knows this revision. Downgrade drops the table and all its records.
+A rerun skips the table and index when they already exist.
 """
 
 from __future__ import annotations
@@ -56,48 +57,55 @@ def _sqlite_checks() -> list[sa.CheckConstraint]:
 
 def upgrade() -> None:
     """Create ask records and the viewer's newest-first page index."""
-    op.create_table(
-        _TABLE,
-        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
-        sa.Column("id", Uuid16(), nullable=False),
-        sa.Column("project_id", Uuid16(), nullable=False),
-        sa.Column("ticket_id", Uuid16(), nullable=False),
-        # Match permission identity width, with exact comparison on MySQL.
-        sa.Column(
-            "responder_id",
-            sa.String(128).with_variant(
-                VARCHAR(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+    offline = op.get_context().as_sql
+    if offline or not sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.create_table(
+            _TABLE,
+            sa.Column("workspace_id", sa.BigInteger(), nullable=False),
+            sa.Column("id", Uuid16(), nullable=False),
+            sa.Column("project_id", Uuid16(), nullable=False),
+            sa.Column("ticket_id", Uuid16(), nullable=False),
+            # Match permission identity width, with exact comparison on MySQL.
+            sa.Column(
+                "responder_id",
+                sa.String(128).with_variant(
+                    VARCHAR(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+                ),
+                nullable=False,
             ),
-            nullable=False,
-        ),
-        sa.Column("ask_event_id", Uuid16(), nullable=False),
-        # Open = 1, done = 2. Every value is supplied by the application.
-        sa.Column("state", sa.SmallInteger(), nullable=False),
-        # Unix epoch seconds; done_at is NULL until the record is done.
-        sa.Column("created_at", sa.BigInteger(), nullable=False),
-        sa.Column("updated_at", sa.BigInteger(), nullable=False),
-        sa.Column("done_at", sa.BigInteger(), nullable=True),
-        sa.PrimaryKeyConstraint("workspace_id", "id"),
-        sa.CheckConstraint("state IN (1, 2)", name="ck_project_ticket_ask_records_state"),
-        *_sqlite_checks(),
-        sa.UniqueConstraint(
-            "workspace_id",
-            "project_id",
-            "ticket_id",
-            "ask_event_id",
-            "responder_id",
-            name="uq_project_ticket_ask_records_ask_responder",
-        ),
-    )
-    op.create_index(
-        _VIEWER_INDEX,
-        _TABLE,
-        ["workspace_id", "responder_id", "state", "updated_at", "id"],
-        unique=False,
-    )
+            sa.Column("ask_event_id", Uuid16(), nullable=False),
+            # Open = 1, done = 2. Every value is supplied by the application.
+            sa.Column("state", sa.SmallInteger(), nullable=False),
+            # Unix epoch seconds; done_at is NULL until the record is done.
+            sa.Column("created_at", sa.BigInteger(), nullable=False),
+            sa.Column("updated_at", sa.BigInteger(), nullable=False),
+            sa.Column("done_at", sa.BigInteger(), nullable=True),
+            sa.PrimaryKeyConstraint("workspace_id", "id"),
+            sa.CheckConstraint("state IN (1, 2)", name="ck_project_ticket_ask_records_state"),
+            *_sqlite_checks(),
+            sa.UniqueConstraint(
+                "workspace_id",
+                "project_id",
+                "ticket_id",
+                "ask_event_id",
+                "responder_id",
+                name="uq_project_ticket_ask_records_ask_responder",
+            ),
+        )
+    if offline or not sa.inspect(op.get_bind()).has_index(_TABLE, _VIEWER_INDEX):
+        op.create_index(
+            _VIEWER_INDEX,
+            _TABLE,
+            ["workspace_id", "responder_id", "state", "updated_at", "id"],
+            unique=False,
+        )
 
 
 def downgrade() -> None:
     """Drop only the ask-record index and table, including their constraints and data."""
-    op.drop_index(_VIEWER_INDEX, table_name=_TABLE)
+    offline = op.get_context().as_sql
+    if not offline and not sa.inspect(op.get_bind()).has_table(_TABLE):
+        return
+    if offline or sa.inspect(op.get_bind()).has_index(_TABLE, _VIEWER_INDEX):
+        op.drop_index(_VIEWER_INDEX, table_name=_TABLE)
     op.drop_table(_TABLE)

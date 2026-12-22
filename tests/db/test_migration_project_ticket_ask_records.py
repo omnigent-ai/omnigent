@@ -92,9 +92,9 @@ def test_upgrade_enforces_ask_identity_and_downgrade_removes_only_its_table(
                 ],
             }
         ]
+        indexes = inspector.get_indexes(_TABLE.name)
         assert {
-            index["name"]: (index["column_names"], bool(index["unique"]))
-            for index in inspector.get_indexes(_TABLE.name)
+            index["name"]: (index["column_names"], bool(index["unique"])) for index in indexes
         } == {
             "ix_project_ticket_ask_records_responder_state_updated": (
                 ["workspace_id", "responder_id", "state", "updated_at", "id"],
@@ -116,6 +116,24 @@ def test_upgrade_enforces_ask_identity_and_downgrade_removes_only_its_table(
         }
         with engine.begin() as connection:
             connection.execute(_TABLE.insert(), row)
+            connection.execute(
+                sa.text("UPDATE alembic_version SET version_num = :revision"),
+                {"revision": _PREVIOUS},
+            )
+        with migration_connection(engine) as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, migration.revision)
+        inspector = sa.inspect(engine)
+        assert [
+            (column["name"], str(column["type"]), column["nullable"], column["default"])
+            for column in inspector.get_columns(_TABLE.name)
+        ] == [
+            (column["name"], str(column["type"]), column["nullable"], column["default"])
+            for column in columns
+        ]
+        assert inspector.get_indexes(_TABLE.name) == indexes
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(_TABLE)).mappings().one() == row
         with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
             connection.execute(_TABLE.insert(), {**row, "id": "5" * 32})
         with engine.begin() as connection:
