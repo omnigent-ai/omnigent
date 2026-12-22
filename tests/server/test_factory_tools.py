@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
@@ -25,7 +25,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools, parse_tool_arguments
+from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
 from omnigent.harnesses.claude_native.bridge import (
     _TOOL_RELAY_FILE,
     _read_json_file,
@@ -375,7 +375,6 @@ async def test_tools_call_the_board_in_process_as_the_session(
     create_schema = next(
         tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
     )
-    # Discovery stays compatible with gateways that forbid the new arguments.
     assert set(create_schema["inputSchema"]["properties"]) == {
         "title",
         "description",
@@ -383,9 +382,14 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "labels",
         "related_ids",
         "external_ref",
+        "source_ticket_id",
+        "follow_up_for",
     }
-    assert "source_ticket_id" not in json.dumps(create_schema)
-    assert "follow_up_for" not in json.dumps(create_schema)
+    assert not {"source_ticket_id", "follow_up_for"}.intersection(
+        create_schema["inputSchema"].get("required", [])
+    )
+    assert "same-project" in create_schema["description"]
+    assert "explicit human request" in create_schema["description"]
     # Tool discovery preserves the structured-ask examples from the edit model.
     update_schema = next(
         tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_update"
@@ -405,7 +409,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed, follow_up
     assert follow_up["requested_by"] == follow_up["owner_id"] == ALICE
     assert follow_up["related_ids"] == [ticket["id"]]
-    # Future callers can already send both hidden arguments through the gateway.
+    # An explicit human request uses the caller even when the source has another owner.
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_EDIT)
     failed, deliberate = await _call(
@@ -634,6 +638,44 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
             assert receipt["ask"] == {key: full["ask"][key] for key in ("reason", "responders")}
         else:
             assert receipt["ask"] is None
+
+
+@pytest.mark.parametrize(
+    "asker_level",
+    [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE],
+    ids=["viewer", "editor", "manager"],
+)
+async def test_stage_tool_requires_a_manager_or_owner_to_ask(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    asker_level: int,
+) -> None:
+    client = client_for("factory")
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    agent = _agent_in(db_uri, project_id)
+    source = factory.session_conversation(_session_of(agent)[0])
+    assert source is not None
+    _share(db_uri, project_id, asker_level)
+    caller = FactoryTools(factory)._caller(source, {"run_as": BOB})
+    call = _Call(factory, caller, source, None)
+    arguments = parse_tool_arguments("stages_set", {"stages": [{"id": "open", "name": "Ready"}]})
+    assert arguments is not None
+    url = f"/v1/projects/{project_id}/factory"
+    before = (await client.get(url, headers=HEADERS)).json()["stages"]
+    if asker_level < LEVEL_MANAGE:
+        with pytest.raises(OmnigentError, match="needs a Manager or the owner to ask") as refused:
+            await _set_stages(call, arguments)
+        assert refused.value.code == ErrorCode.FORBIDDEN
+        assert (await client.get(url, headers=HEADERS)).json()["stages"] == before
+    else:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            saved = await _set_stages(call, arguments)
+        assert sum("FROM project_identities" in statement for statement in statements) == 0, (
+            statements
+        )
+        assert saved["stages"][0]["name"] == "Ready"
+        assert (await client.get(url, headers=HEADERS)).json()["stages"] == saved
 
 
 async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
@@ -2240,6 +2282,9 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
     )
     assert not failed, output
     project["stages"]["stages"][0]["instructions"] = "Triage new work."
+    failed, output = await _call(client, agent, "stages_set", stages=project["stages"]["stages"])
+    assert failed and "needs a Manager or the owner to ask" in output, output
+    _as(db_uri, agent, ALICE)
     failed, saved = await _call(client, agent, "stages_set", stages=project["stages"]["stages"])
     assert not failed, saved
     failed, current = await _call(client, agent, "project_get")

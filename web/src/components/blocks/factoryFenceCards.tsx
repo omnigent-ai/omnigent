@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import { parseFactoryFence } from "@/lib/factoryFences";
+import { FactoryQuestionCard } from "./FactoryQuestionCard";
 import { FactoryTeamCard } from "./FactoryTeamCard";
 import { MandateProposalCard } from "./MandateProposalCard";
 
@@ -21,5 +22,7 @@ export function renderFactoryFenceCard(
       return <MandateProposalCard proposalId={fence.proposalId} fallback={fallback} />;
     case "team":
       return <FactoryTeamCard fence={fence} fallback={fallback} />;
+    case "question":
+      return <FactoryQuestionCard fence={fence} fallback={fallback} />;
   }
 }

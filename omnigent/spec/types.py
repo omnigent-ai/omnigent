@@ -1073,6 +1073,9 @@ class MCPServerConfig:
     # agent it must be absolute and outside the workspace; otherwise a relative path is taken from
     # the workspace and ``~`` is expanded. ``None`` uses the runner's default.
     cwd: str | None = None
+    # Set when a ``${VAR}`` in the URL's origin was expanded from the server
+    # environment, so summaries that hide endpoints omit the origin.
+    url_host_from_env: bool = field(default=False, repr=False, compare=False)
 
     def __repr__(self) -> str:
         """

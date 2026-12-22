@@ -41,6 +41,7 @@
  * what clears an approval.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -200,6 +201,7 @@ const PRIMARY_ACTION =
   "mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal rounded-md bg-foreground text-ui text-card hover:bg-foreground/80 [&_svg]:text-card";
 
 export function InboxPage() {
+  useDocumentTitle("Inbox");
   const queryClient = useQueryClient();
   const { trackClick } = useOmnigentAnalytics();
   useEffect(() => {

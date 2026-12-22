@@ -26,7 +26,11 @@ ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 # Explicit defaults and re-launches without stored flags keep their original policy.
-_DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
+_DEFAULT_MODES = {
+    "claude-native": "default",
+    "codex-native": "approve-for-me",
+    "pi-native": "ask",
+}
 
 
 class MissingRolePermissionDefault(OmnigentError):

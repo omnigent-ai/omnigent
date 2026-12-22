@@ -273,6 +273,11 @@ _CODEX_NATIVE_COLLABORATION_MODES: frozenset[str] = frozenset({"default", "plan"
 # ``terminal_launch_args`` records only the launch mode, so this label is what
 # the web UI reads back after a reload.
 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.permission_mode"
+_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY = (
+    "omnigent.claude_native.permission_mode_revision"
+)
+# The owner-selected approval-skipping or approval-asking mode used to authorize relaunch.
+_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.launch_permission_mode"
 
 
 # Permission modes switchable on a running session — the ones Claude
@@ -289,6 +294,10 @@ _CLAUDE_NATIVE_READABLE_PERMISSION_MODES: frozenset[str] = _CLAUDE_NATIVE_PERMIS
     "bypassPermissions",
     "dontAsk",
 }
+# Modes that need a matching owner choice to relaunch.
+_CLAUDE_NATIVE_OWNER_PERMISSION_MODES: frozenset[str] = frozenset(
+    {"auto", "acceptEdits", "bypassPermissions", "dontAsk"}
+)
 
 
 _CODEX_NATIVE_SUBAGENT_DISPLAY_FALLBACK = "Codex"
@@ -1233,11 +1242,14 @@ __all__ = [
     "_CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY",
     "_CLAUDE_NATIVE_EDIT_TOOLS",
     "_CLAUDE_NATIVE_HARNESS",
+    "_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY",
     "_CLAUDE_NATIVE_MESSAGE_TIMEOUT_S",
     "_CLAUDE_NATIVE_MODEL",
+    "_CLAUDE_NATIVE_OWNER_PERMISSION_MODES",
     "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S",
     "_CLAUDE_NATIVE_PERMISSION_MODES",
     "_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY",
+    "_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY",
     "_CLAUDE_NATIVE_READABLE_PERMISSION_MODES",
     "_CLAUDE_NATIVE_REMEMBER_INELIGIBLE_TOOLS",
     "_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY",

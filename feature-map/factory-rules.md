@@ -41,6 +41,10 @@ Only project owners can edit **Approvals**.
   Agent & model, Team shows the effective harness and permission mode when
   available. The owner can pick a supported mode, inherit the default, or
   remove an unsupported mode with **Remove permission_mode**.
+  On pi-native, this picker and Project settings' **Default permission mode**
+  offer only **Ask before Pi’s changes** (Omnigent's `ask` mode), and only when
+  `/v1/harnesses` declares Pi's `factory_role_modes` entry. An older server
+  declares none, so they offer no Pi mode and a Pi role doesn't start there.
   Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most
@@ -74,7 +78,14 @@ Only project owners can edit **Approvals**.
   kinds and their instructions are preserved. Previously paused approvals stay paused
   until the owner explicitly chooses **Save and activate**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Delegation is staged off by default. Only deployments enforcing compatible
+  readers and membership writers (including rollback targets) may supply
+  `app.state.factory_approval_writers_ready`. With that guarantee and built-in sharing,
+  owners select **Approvers** by exact role or named Editor or Manager. Any selected
+  person can sign. Commit rules require the full reviewed SHA. The signer or owner
+  can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
+  rule and membership changes reset all configured decisions. Unconfigured custom
+  approvals remain owner-only.
   Landing guidance does not block Done or confer permission to merge.
 - Owners and Managers can add kinds by name, edit a kind inline or choose **Delete**
   after clearing its approval references. When **Ticket kinds** is empty, preview the
@@ -92,8 +103,9 @@ Only project owners can edit **Approvals**.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Config. Choose a section in Config's
-navigation, or use Copy URL in Ownership & access to share that section. A role's
-**Edit** on the Lead's team card in chat opens that role in Agent teams.
+navigation, or use Copy URL in Ownership & access to share that section. A row of
+the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
+with **Back** above the content returning to that chat (its tooltip names it), in any Config section.
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
@@ -104,6 +116,8 @@ Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while B
 the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
+the prompt closes if the Home space changes meanwhile.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
@@ -160,4 +174,4 @@ shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
 `spaces` are enabled) sits beside Board and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside Config.
+and ownership transfer remain outside Config.
