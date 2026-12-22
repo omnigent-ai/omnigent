@@ -57,19 +57,12 @@ class AcpPermissionStance:
 
     :param session_modes: Omnigent mode -> the agent's own session mode id, sent with
         ``session/set_mode`` when ``session/new`` advertises that id.
-    :param read_tool_names: The agent's names for tools that only read, allowed in every
-        mode the stance serves when the request has no kind. ACP's ``read``, ``search``
-        and ``think`` kinds count too.
     :param auto_edit_modes: Omnigent modes that also allow requests of kind ``edit`` whose
         every target lies inside the session's cwd and outside ``.git``.
-    :param edit_path_arguments: The agent's ``rawInput`` keys naming the file an edit
-        writes, e.g. ``"TargetFile"``, checked beside ACP's ``locations``.
     """
 
     session_modes: Mapping[str, str] = field(default_factory=dict)
-    read_tool_names: frozenset[str] = frozenset()
     auto_edit_modes: frozenset[str] = frozenset()
-    edit_path_arguments: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -107,6 +100,10 @@ class AcpExtension:
         embedded resource when the agent accepts ``embeddedContext``, else as a text block
         before the new message. ``None`` (the default) replays a plain transcript without
         tool history.
+    :param tool_call_adapter: Given one of the agent's tool calls (an announcement or a
+        permission request's ``toolCall``), returns a copy on the argument keys and kinds
+        the generic identity reads, plus the agent's own machine name for the tool when it
+        gives a trusted one. ``None`` (the default) reads the protocol shape as sent.
     """
 
     name: str
@@ -121,6 +118,9 @@ class AcpExtension:
     steers_with_prompt: Callable[[Mapping[str, object]], bool] | None = None
     permission_stance: AcpPermissionStance | None = None
     history_handoff: Callable[[Sequence[Message], frozenset[str], str | None], str] | None = None
+    tool_call_adapter: (
+        Callable[[Mapping[str, object]], tuple[dict[str, object], str | None]] | None
+    ) = None
 
     @property
     def surfaces_subagents(self) -> bool:

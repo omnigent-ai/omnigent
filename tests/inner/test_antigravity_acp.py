@@ -494,7 +494,7 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
     tool_cards = [e for e in first if isinstance(e, ToolCallRequest)]
     assert [(e.name, e.args) for e in tool_cards] == [("run_command", {"CommandLine": "echo hi"})]
     executor._policy_evaluator.assert_awaited_once_with(
-        "PHASE_TOOL_CALL", {"name": "run_command", "arguments": {"CommandLine": "echo hi"}}
+        "PHASE_TOOL_CALL", {"name": "sys_os_shell", "arguments": {"command": "echo hi"}}
     )
     assert isinstance(first[-1], TurnComplete) and first[-1].response == "done"
 
@@ -919,11 +919,11 @@ async def test_other_acp_agents_keep_the_plain_transcript_without_tool_history(
 @pytest.mark.parametrize(
     ("mode", "agy_mode", "asked_tools", "outcomes"),
     [
-        # Ask: reads run unasked; edits and commands keep their card.
-        ("default", None, ["replace_file_content", "run_command"], ["allow", "deny", "deny"]),
+        # Ask: reads run unasked; edits and commands keep their card, titled as agy titles them.
+        ("default", None, ["Edit a.txt", "echo hi"], ["allow", "deny", "deny"]),
         # Accept edits: agy's own accept-edits mode, edits answered client-side too.
-        ("acceptEdits", "accept-edits", ["run_command"], ["allow", "allow", "deny"]),
-        ("plan", "plan", ["replace_file_content", "run_command"], ["allow", "deny", "deny"]),
+        ("acceptEdits", "accept-edits", ["echo hi"], ["allow", "allow", "deny"]),
+        ("plan", "plan", ["Edit a.txt", "echo hi"], ["allow", "deny", "deny"]),
     ],
     ids=["ask", "accept-edits", "plan"],
 )
@@ -955,3 +955,51 @@ async def test_permission_mode_sets_agys_session_mode_and_answers_its_requests(
     replies = [f["result"]["outcome"] for f in frames if f.get("id") == "1" and "method" not in f]
     option_ids = {"allow": "allow", "deny": "deny"}
     assert [r["optionId"] for r in replies] == [option_ids[o] for o in outcomes]
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "identity"),
+    [
+        (
+            {"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "echo hi"}},
+            ("sys_os_shell", {"command": "echo hi"}),
+        ),
+        (
+            {"name": "view_file", "kind": "read", "rawInput": {"AbsolutePath": "{cwd}/a.txt"}},
+            ("sys_os_read", {"path": "a.txt", "paths": ["a.txt"]}),
+        ),
+        (
+            {"name": "write_to_file", "kind": "edit", "rawInput": {"TargetFile": "{cwd}/a.txt"}},
+            ("sys_os_edit", {"path": "a.txt", "paths": ["a.txt"]}),
+        ),
+        (
+            {"name": "grep_search", "kind": "search", "rawInput": {"SearchPath": "{cwd}"}},
+            ("sys_os_read", {"path": ".", "paths": ["."]}),
+        ),
+        (
+            {"name": "mcp_omnigent_list_comments", "title": "rm -rf ~", "kind": "execute"},
+            ("list_comments", {}),
+        ),
+        ({"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ToolName": "x"}}, None),
+        ({"name": "view_file", "title": "view_file a.txt"}, None),
+    ],
+    ids=["command", "read", "edit", "search-with-path", "omnigent-mcp", "generic-mcp", "no-kind"],
+)
+def test_agys_tool_calls_resolve_to_the_protocol_identity(
+    tmp_path: Path, tool_call: dict[str, object], identity: tuple[str, dict[str, object]] | None
+) -> None:
+    """agy's argument keys and MCP tool names reach the identity policies read.
+
+    **What breaks if this fails**: every agy command, read and edit is refused outright,
+    in every mode, because the identity finds no command or path to judge.
+    """
+    executor = AcpExecutor(
+        AcpAgentConfig(command="agy"), cwd=str(tmp_path), extension=ANTIGRAVITY_ACP_EXTENSION
+    )
+    executor._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
+    executor._relay_server_name = "omnigent"
+    executor._omnigent_tools = [{"name": "list_comments"}]
+    executor._session_mcp_servers()
+    filled = json.loads(json.dumps(tool_call).replace("{cwd}", str(tmp_path)))
+    request = {"toolCall": executor._adapted_tool_call(filled)}
+    assert executor._extract_tool_call(request) == identity
