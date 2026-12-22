@@ -381,24 +381,23 @@ def _check_approvers(
     config: dict[str, Any],
     settings: dict[str, Any],
     previous: dict[str, Any],
-    enabled: Callable[[], bool],
+    uses_sql_sharing: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
 
-    def selections(config: dict[str, Any]) -> dict[str, set[str]]:
-        work = project_work_rules(config)
-        if not isinstance(work, WorkRules):
-            return {}
+    def selections(work: WorkRules) -> dict[str, set[str]]:
         return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
 
-    selected = selections(settings)
+    work = project_work_rules(settings)
+    selected = selections(work) if isinstance(work, WorkRules) else {}
+    if selected and not uses_sql_sharing():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
-    if not enabled():
-        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
-    old = selections(previous)
+    before = project_work_rules(previous)
+    old = selections(before) if isinstance(before, WorkRules) else {}
     revision = config.get(APPROVAL_MEMBERSHIP)
     if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
         config[APPROVAL_MEMBERSHIP] = uuid4().hex
@@ -520,9 +519,9 @@ class SqlAlchemyFactorySettingsStore:
         storage_location: str,
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
-        approval_delegation_enabled: Callable[[], bool] | None = None,
+        uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
-        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
+        self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -756,7 +755,7 @@ class SqlAlchemyFactorySettingsStore:
                             config,
                             settings,
                             unchanged,
-                            self._approval_delegation_enabled,
+                            self._uses_sql_sharing,
                         )
                     continue
                 if value is None:
