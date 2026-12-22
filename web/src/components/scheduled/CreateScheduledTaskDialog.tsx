@@ -154,11 +154,8 @@ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
-import {
-  FactoryWatcherProvider,
-  useFactoryWatcher,
-  FACTORY_WATCHER_SETTINGS_MESSAGE,
-} from "@/hooks/useFactoryWatcher";
+import { FactoryWatcherGuidance } from "./FactoryWatcherAction";
+import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
@@ -2262,8 +2259,10 @@ function ScheduledTaskDialogContent({
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
           <DialogHeader>
-            <DialogTitle>Slack watcher</DialogTitle>
-            <DialogDescription>{FACTORY_WATCHER_SETTINGS_MESSAGE}</DialogDescription>
+            <DialogTitle>{watcher.managedBy ? "Factory watcher" : "Slack watcher"}</DialogTitle>
+            <DialogDescription>
+              <FactoryWatcherGuidance />
+            </DialogDescription>
           </DialogHeader>
           <p className="text-sm">
             Open the watcher from Connections to view its status and history.

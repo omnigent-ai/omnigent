@@ -21,7 +21,8 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { automationPagePath } from "@/lib/automationFromSession";
 import { sharedAutomationsListed } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
-import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
+import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+import { useRunNowErrorMessage } from "@/hooks/useFactoryWatcher";
 import { NO_UNAVAILABLE_TOOLS, type FactoryProjectToolId } from "./FactoryProjectToolsRail";
 
 const CreateScheduledTaskDialog = lazy(() =>
@@ -202,6 +203,7 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
   const now = useNow();
   const update = useUpdateScheduledTask();
   const runNow = useRunScheduledTaskNow();
+  const runNowErrorMessage = useRunNowErrorMessage();
   const openAutomation = () => navigate(automationPagePath(info, task));
   return (
     <li data-testid="factory-automation-row">
@@ -223,12 +225,7 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
               showToast(
                 "Run triggered, it will start shortly. Open automation details to check run history.",
               ),
-            onError: (error) =>
-              showToast(
-                error instanceof ScheduledTaskApiError && error.status === 409
-                  ? "This run is already in progress"
-                  : "Couldn't start the run",
-              ),
+            onError: (error) => showToast(runNowErrorMessage(task, error)),
           })
         }
       />

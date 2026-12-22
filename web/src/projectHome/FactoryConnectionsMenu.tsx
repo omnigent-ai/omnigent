@@ -1,11 +1,11 @@
-import { lazy, Suspense, useId, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
+import { FactorySlackLinksSettings, useConnectionSelection } from "./FactorySlackLinksSettings";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
   decodeTriggerPrompt,
@@ -21,9 +21,19 @@ import { useScheduledTasks } from "@/hooks/useScheduledTasks";
 import { automationPagePath } from "@/lib/automationFromSession";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { Link, useRebasePath } from "@/lib/routing";
+import { PROJECT_CONNECTIONS_PARAM, PROJECT_CONNECTION_PARAM } from "./projectHomeNavigation";
+import { Link, useRebasePath, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
-import { factoryKeys, getProjectConnections, type ProjectConnections } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  getProjectConnections,
+  getConnectionRule,
+  listConnectionRules,
+  type ConnectionRule,
+  type ConnectionRuleProvider,
+  type ProjectConnections,
+} from "@/lib/factoryApi";
+import { ApiError } from "@/lib/sessionsApi";
 
 const CreateScheduledTaskDialog = lazy(() =>
   import("@/components/scheduled/CreateScheduledTaskDialog").then((module) => ({
@@ -40,6 +50,7 @@ interface ConnectionsProps {
   owner: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
+  requestedConnection?: { provider: string; id: string } | null;
   panel?: {
     open: boolean;
     onOpenChange: (open: boolean) => void;
@@ -79,6 +90,35 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const open = props.panel?.open ?? localOpen;
   const setOpen = props.panel?.onOpenChange ?? setLocalOpen;
   const [slackOpen, setSlackOpen] = useState(false);
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  const [requestedConnection, setRequestedConnection] = useState<{
+    provider: string;
+    id: string;
+  } | null>(null);
+  const [connectionUnavailable, setConnectionUnavailable] = useState(false);
+  const onConnectionUnavailable = useCallback(() => {
+    setConnectionUnavailable(true);
+    setSlackOpen(false);
+    setOpen(true);
+  }, [setOpen]);
+  useEffect(() => {
+    const provider = searchParams.get(PROJECT_CONNECTIONS_PARAM);
+    const id = searchParams.get(PROJECT_CONNECTION_PARAM);
+    if (!available || !provider || !id) return;
+    setRequestedConnection({ provider, id });
+    setConnectionUnavailable(false);
+    setOpen(true);
+    if (provider === "slack") {
+      if (props.slackAvailable) setSlackOpen(true);
+      else setConnectionUnavailable(true);
+    }
+    if (provider !== "slack") return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_CONNECTIONS_PARAM);
+    next.delete(PROJECT_CONNECTION_PARAM);
+    replaceSearchParams(next);
+  }, [available, searchParams, replaceSearchParams, setOpen, props.slackAvailable]);
   const [source, setSource] = useState<Source | null>(null);
   const preset =
     source &&
@@ -136,10 +176,16 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
           <h2 id={titleId} className="font-medium">
             Connections
           </h2>
+          {connectionUnavailable && (
+            <p role="status" className="pt-2 text-sm">
+              This connection no longer exists or isn't available in this view.
+            </p>
+          )}
           {open &&
             (props.owner ? (
               <OwnerConnections
                 {...props}
+                requestedConnection={requestedConnection}
                 sourcesAvailable={sourcesAvailable}
                 onSetup={(provider) => {
                   setOpen(false);
@@ -152,6 +198,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               />
             ) : (
               <ReaderConnections
+                projectId={props.projectId}
+                requestedConnection={requestedConnection}
                 connections={connections.data}
                 pending={connections.isPending}
                 error={connections.isError}
@@ -179,7 +227,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>Connections · Slack channels</DialogTitle>
             </DialogHeader>
-            <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
+            <FactorySlackLinksSettings
+              projectId={props.projectId}
+              canManage={props.owner}
+              selectedConnectionId={
+                requestedConnection?.provider === "slack" ? requestedConnection.id : undefined
+              }
+              onConnectionUnavailable={onConnectionUnavailable}
+            />
           </DialogContent>
         </Dialog>
       )}
@@ -209,6 +264,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
 }
 
 function ReaderConnections({
+  projectId,
+  requestedConnection,
   connections,
   pending,
   error,
@@ -216,6 +273,8 @@ function ReaderConnections({
   slackAvailable,
   onOpenSlackSettings,
 }: {
+  projectId: string;
+  requestedConnection?: ConnectionsProps["requestedConnection"];
   connections: ProjectConnections | null | undefined;
   pending: boolean;
   error: boolean;
@@ -255,12 +314,23 @@ function ReaderConnections({
           summary = `${configured.automation_count}${more} configured${stateSuffix}`;
         }
         return (
-          <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
+          <section
+            key={provider}
+            aria-label={triggerServiceName(provider)}
+            className="space-y-2 border-t py-2"
+          >
             <div>
               <p className="font-medium">{triggerServiceName(provider)}</p>
               <p className="text-muted-foreground">{summary}</p>
             </div>
-          </div>
+            <RuleConnections
+              projectId={projectId}
+              provider={provider}
+              selectedId={
+                requestedConnection?.provider === provider ? requestedConnection.id : undefined
+              }
+            />
+          </section>
         );
       })}
       <div className="flex items-center justify-between gap-3 border-t pt-2">
@@ -291,6 +361,7 @@ function ReaderConnections({
 }
 
 function OwnerConnections({
+  requestedConnection,
   projectId,
   initialStage,
   onSetup,
@@ -305,7 +376,12 @@ function OwnerConnections({
   return (
     <>
       {sourcesAvailable && (
-        <SourceConnections projectId={projectId} initialStage={initialStage} onSetup={onSetup} />
+        <SourceConnections
+          projectId={projectId}
+          initialStage={initialStage}
+          onSetup={onSetup}
+          requestedConnection={requestedConnection}
+        />
       )}
       <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
         <h3 className="font-medium">Slack</h3>
@@ -323,6 +399,7 @@ function OwnerConnections({
 }
 
 function SourceConnections({
+  requestedConnection,
   projectId,
   initialStage,
   onSetup,
@@ -330,6 +407,7 @@ function SourceConnections({
   projectId: string;
   initialStage?: { id: string; name: string };
   onSetup: (source: Source) => void;
+  requestedConnection?: ConnectionsProps["requestedConnection"];
 }) {
   const info = useServerInfo();
   const tasks = useScheduledTasks();
@@ -365,6 +443,7 @@ function SourceConnections({
         const rows = (tasks.data ?? []).filter(
           (task) =>
             task.viewerRole !== "viewer" &&
+            task.managedBy == null &&
             task.projectId === projectId &&
             task.sessionMode === "continue" &&
             triggerPromptSource(task.prompt) === provider,
@@ -384,6 +463,13 @@ function SourceConnections({
             className="space-y-2 border-t pt-3 text-sm"
           >
             <h3 className="font-medium">{triggerServiceName(provider)}</h3>
+            <RuleConnections
+              projectId={projectId}
+              provider={provider}
+              selectedId={
+                requestedConnection?.provider === provider ? requestedConnection.id : undefined
+              }
+            />
             {rows.map((task) => {
               const config = decodeTriggerPrompt(task.prompt);
               const scope =
@@ -438,5 +524,216 @@ function SourceConnections({
         <p>Confirmed ticket intake: Not available yet</p>
       </div>
     </>
+  );
+}
+
+function RuleConnections({
+  projectId,
+  provider,
+  selectedId,
+}: {
+  projectId: string;
+  provider: ConnectionRuleProvider;
+  selectedId?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (selectedId) setExpanded(true);
+  }, [selectedId]);
+  return (
+    <div className="space-y-2">
+      <Button size="sm" variant="outline" onClick={() => setExpanded((value) => !value)}>
+        {expanded ? "Hide connections" : "View connections"}
+      </Button>
+      {expanded && (
+        <RuleReadView projectId={projectId} provider={provider} selectedId={selectedId} />
+      )}
+    </div>
+  );
+}
+
+const RULE_READ_OPTIONS = {
+  retry: false,
+  refetchInterval: false,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+  refetchOnMount: false,
+  retryOnMount: false,
+} as const;
+
+function RuleReadView({
+  projectId,
+  provider,
+  selectedId,
+}: {
+  projectId: string;
+  provider: ConnectionRuleProvider;
+  selectedId?: string;
+}) {
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  const item = useQuery({
+    ...RULE_READ_OPTIONS,
+    queryKey: ["factory", projectId, "connection-rule", provider, selectedId],
+    queryFn: async ({ signal }) => {
+      const rule = await getConnectionRule(projectId, selectedId!, signal);
+      if (rule.provider !== provider) throw new Error("Unexpected connection provider");
+      return rule;
+    },
+    enabled: selectedId != null,
+  });
+  const rules = useInfiniteQuery({
+    ...RULE_READ_OPTIONS,
+    queryKey: ["factory", projectId, "connection-rules", provider],
+    queryFn: ({ pageParam, signal }) => listConnectionRules(projectId, provider, pageParam, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+  });
+  const missing =
+    item.error instanceof ApiError && item.error.status === 404 && item.error.code === "not_found";
+  useEffect(() => {
+    if (!selectedId || (!missing && !(item.isSuccess && rules.isSuccess))) return;
+    if (
+      searchParams.get(PROJECT_CONNECTION_PARAM) !== selectedId ||
+      searchParams.get(PROJECT_CONNECTIONS_PARAM) !== provider
+    )
+      return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_CONNECTION_PARAM);
+    next.delete(PROJECT_CONNECTIONS_PARAM);
+    replaceSearchParams(next);
+  }, [
+    selectedId,
+    provider,
+    item.isSuccess,
+    rules.isSuccess,
+    missing,
+    searchParams,
+    replaceSearchParams,
+  ]);
+  const selected = !missing && item.isSuccess ? item.data : undefined;
+  const selectedRow = useConnectionSelection<HTMLLIElement>({
+    selectedId: selected?.id,
+    found: selected != null,
+    pending: item.isPending,
+    fetching: item.isFetching,
+    failed: false,
+  });
+  const rows = missing
+    ? []
+    : (rules.data?.pages.flatMap((page) => page.data).filter((rule) => rule.id !== selectedId) ??
+      []);
+  return (
+    <div className="space-y-2" aria-label={`${triggerServiceName(provider)} connection rules`}>
+      {selectedId && item.isPending && <p role="status">Loading connection…</p>}
+      {missing ? (
+        <p role="status">This connection no longer exists.</p>
+      ) : (
+        item.isError && (
+          <RuleReadError
+            error={item.error}
+            updatedAt={item.errorUpdatedAt}
+            pending={item.isFetching}
+            retry={() => item.refetch()}
+          />
+        )
+      )}
+      <ul className="space-y-2">
+        {selected && (
+          <li
+            ref={selectedRow}
+            aria-current="true"
+            className="rounded-md bg-accent p-2 ring-2 ring-ring"
+          >
+            <RuleDetails rule={selected} />
+          </li>
+        )}
+        {rows.map((rule) => (
+          <li key={rule.id} className="rounded-md border p-2">
+            <RuleDetails rule={rule} />
+          </li>
+        ))}
+      </ul>
+      {rules.isPending && <p role="status">Loading connections…</p>}
+      {rules.isError && !missing && (
+        <RuleReadError
+          error={rules.error}
+          updatedAt={rules.errorUpdatedAt}
+          pending={rules.isFetching}
+          retry={() => (rules.isFetchNextPageError ? rules.fetchNextPage() : rules.refetch())}
+        />
+      )}
+      {rules.hasNextPage && !rules.isError && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={rules.isFetching}
+          onClick={() => void rules.fetchNextPage()}
+        >
+          Show more
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function RuleDetails({ rule }: { rule: ConnectionRule }) {
+  // Connection rules are read-only on this surface.
+  const health = rule.health.state.replaceAll("_", " ");
+  return (
+    <div className="space-y-1 text-sm">
+      <p className="font-medium">{rule.source_label}</p>
+      <p>State: {rule.desired_state.replaceAll("_", " ")}</p>
+      <p>Health: {health ? health[0].toUpperCase() + health.slice(1) : "Unavailable"}</p>
+      <p>Events: {rule.events.join(", ")}</p>
+      <p>Destination: {rule.destination.kind.replaceAll("_", " ")}</p>
+      {rule.can_manage && (
+        <>
+          <p>Connected by: {rule.account_user_id}</p>
+          {rule.health.reason && <p>{rule.health.reason}</p>}
+          {rule.health.action && <p>{rule.health.action}</p>}
+        </>
+      )}
+    </div>
+  );
+}
+
+function RuleReadError({
+  error,
+  updatedAt,
+  pending,
+  retry,
+}: {
+  error: unknown;
+  updatedAt: number;
+  pending: boolean;
+  retry: () => Promise<unknown>;
+}) {
+  const retryAt =
+    error instanceof ApiError && error.status === 429 ? updatedAt + (error.retryAfterMs ?? 0) : 0;
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (retryAt <= Date.now()) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function wake() {
+      const remaining = retryAt - Date.now();
+      if (remaining > 0) timer = setTimeout(wake, Math.min(2 ** 31 - 1, remaining));
+      else tick((value) => value + 1);
+    }
+    wake();
+    return () => clearTimeout(timer);
+  }, [retryAt]);
+  return (
+    <div role="alert" className="space-y-2 text-sm">
+      <p>Couldn't load connection details. Please retry.</p>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={pending || retryAt > Date.now()}
+        onClick={() => void retry()}
+      >
+        Retry
+      </Button>
+    </div>
   );
 }

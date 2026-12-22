@@ -2652,13 +2652,9 @@ describe("run history chart", () => {
 });
 
 describe("Factory watcher detail controls", () => {
-  it.each([
-    ["task-detail-edit", 2],
-    ["task-detail-delete", 3],
-    ["task-detail-pause-toggle", 4],
-  ] as const)(
+  it.each(["task-detail-edit", "task-detail-delete", "task-detail-pause-toggle"] as const)(
     "hands focus to %s when the binding resolves as unbound",
-    async (control, tabSteps) => {
+    async (control) => {
       const user = userEvent.setup();
       let resolveBinding!: (response: Response) => void;
       const bindingResponse = new Promise<Response>((resolve) => {
@@ -2679,7 +2675,7 @@ describe("Factory watcher detail controls", () => {
       );
       const restricted = screen.getByTestId(control);
       expect(restricted).toBeDisabled();
-      await user.keyboard("{Tab}".repeat(tabSteps));
+      act(() => restricted.parentElement!.focus());
       expect(restricted.parentElement).toHaveFocus();
       await act(async () => {
         resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
@@ -2702,22 +2698,21 @@ describe("Factory watcher detail controls", () => {
   it.each(
     (
       [
-        ["active", "task-detail-edit", 2, ["hover", "focus", "click"]],
-        ["active", "task-detail-delete", 3, ["focus"]],
-        ["active", "task-detail-pause-toggle", 5, ["focus"]],
-        ["paused", "task-detail-pause-toggle", 5, ["hover", "focus", "click"]],
+        ["active", "task-detail-edit", ["hover", "focus", "click"]],
+        ["active", "task-detail-delete", ["focus"]],
+        ["active", "task-detail-pause-toggle", ["focus"]],
+        ["paused", "task-detail-pause-toggle", ["hover", "focus", "click"]],
       ] as const
-    ).flatMap(([state, control, tabSteps, interactions]) =>
+    ).flatMap(([state, control, interactions]) =>
       interactions.map((interaction) => ({
         state,
         control,
         interaction,
-        tabSteps,
       })),
     ),
   )(
     "explains $control by $interaction when $state without mutating",
-    async ({ state, control, interaction, tabSteps }) => {
+    async ({ state, control, interaction }) => {
       const user = userEvent.setup({ skipHover: true });
       setTask(task({ prompt: factorySlackManager.prompt, state }));
       render(
@@ -2736,12 +2731,14 @@ describe("Factory watcher detail controls", () => {
       if (interaction === "hover") await user.hover(wrapper);
       else if (interaction === "click") await user.click(wrapper);
       else {
-        await user.keyboard("{Tab}".repeat(tabSteps));
+        act(() => wrapper.focus());
         expect(wrapper).toHaveFocus();
-        expect(screen.getByRole("tooltip")).toBeVisible();
+        expect(screen.getByRole("dialog", { name: "Automation connection" })).toBeVisible();
         await user.keyboard("{Enter} ");
       }
-      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+      expect(
+        await screen.findByRole("dialog", { name: "Automation connection" }, { timeout: 2000 }),
+      ).toHaveTextContent(
         "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
       );
       expect(item).toBeDisabled();
@@ -2763,11 +2760,11 @@ describe("Factory watcher detail controls", () => {
           </CapabilitiesProvider>,
         );
         const enabled = screen.getByTestId(control);
-        await user.keyboard("{Tab}".repeat(tabSteps));
+        act(() => enabled.focus());
         expect(enabled).toHaveFocus();
         expect(enabled).toBeEnabled();
         await user.hover(enabled);
-        expect(screen.queryByRole("tooltip")).toBeNull();
+        expect(screen.queryByRole("dialog", { name: "Automation connection" })).toBeNull();
         fireEvent.click(enabled);
         if (control === "task-detail-edit")
           expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();

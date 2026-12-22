@@ -5,7 +5,7 @@
 // object — no hook mocking needed. The ⋯ menu is a Radix dropdown; opening it
 // uses pointerDown on the trigger (matching the TasksPage tests).
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
@@ -409,19 +409,54 @@ describe("right-click context menu", () => {
 });
 
 describe("Factory watcher restrictions", () => {
+  it("closes connection guidance with one Escape and restores the menu item", async () => {
+    const user = userEvent.setup({ skipHover: true });
+    renderRow(
+      task({
+        prompt: factorySlackManager.prompt,
+        viewerRole: "owner",
+        managedBy: {
+          kind: "slack_binding",
+          project_id: "1".repeat(32),
+          connection_id: "2".repeat(32),
+          provider: "slack",
+          watcher: "current",
+          slack_channel_id: "C0FACTORY",
+          run_blocked_reason: null,
+        },
+      }),
+      {},
+      { factory: true },
+    );
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    const item = screen.getByTestId("task-edit");
+    act(() => item.focus());
+    const guidance = await screen.findByRole("dialog", { name: "Automation connection" });
+    await user.tab();
+    expect(within(guidance).getByRole("link", { name: "Manage in Connections" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Automation connection" })).toBeNull();
+      expect(item).toHaveFocus();
+    });
+    act(() => item.blur());
+    act(() => item.focus());
+    expect(await screen.findByRole("dialog", { name: "Automation connection" })).toBeVisible();
+  });
+
   it.each(
     (["dropdown", "context"] as const).flatMap((menu) =>
       (
         [
-          ["task-edit", 1, "onEdit"],
-          ["task-delete", 3, "onDelete"],
-          ["task-pause-toggle", 2, "onPauseToggle"],
+          ["task-edit", "onEdit"],
+          ["task-delete", "onDelete"],
+          ["task-pause-toggle", "onPauseToggle"],
         ] as const
-      ).map(([control, arrowSteps, handler]) => ({ menu, control, arrowSteps, handler })),
+      ).map(([control, handler]) => ({ menu, control, handler })),
     ),
   )(
     "keeps focus on $control in the $menu menu when the binding resolves as unbound",
-    async ({ menu, control, arrowSteps, handler }) => {
+    async ({ menu, control, handler }) => {
       const user = userEvent.setup();
       let resolveBinding!: (response: Response) => void;
       const bindingResponse = new Promise<Response>((resolve) => {
@@ -438,10 +473,10 @@ describe("Factory watcher restrictions", () => {
         fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
       else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
       const item = screen.getByTestId(control);
-      await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
+      act(() => item.focus());
       expect(item).toHaveFocus();
       expect(item).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByRole("tooltip")).toBeVisible();
+      expect(screen.getByRole("dialog", { name: "Automation connection" })).toBeVisible();
       await user.keyboard("{Enter}");
       expect(props[handler]).not.toHaveBeenCalled();
       await act(async () => {
@@ -452,7 +487,7 @@ describe("Factory watcher restrictions", () => {
       );
       expect(screen.getByTestId(control)).toHaveFocus();
       expect(screen.getByTestId(control)).toBe(item);
-      expect(screen.queryByRole("tooltip")).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Automation connection" })).toBeNull();
       expect(screen.getByTestId(control)).not.toHaveAttribute("aria-describedby");
       await user.keyboard("{Enter}");
       expect(props[handler]).toHaveBeenCalledExactlyOnceWith(props.task);
@@ -462,25 +497,24 @@ describe("Factory watcher restrictions", () => {
   it.each(
     (
       [
-        ["active", "task-edit", 2, ["hover", "focus", "click"]],
-        ["active", "task-delete", 4, ["focus", "click"]],
-        ["active", "task-pause-toggle", 3, ["focus"]],
-        ["paused", "task-pause-toggle", 3, ["hover", "focus", "click"]],
+        ["active", "task-edit", ["hover", "focus", "click"]],
+        ["active", "task-delete", ["focus", "click"]],
+        ["active", "task-pause-toggle", ["focus"]],
+        ["paused", "task-pause-toggle", ["hover", "focus", "click"]],
       ] as const
-    ).flatMap(([state, control, arrowSteps, interactions]) =>
+    ).flatMap(([state, control, interactions]) =>
       (["dropdown", "context"] as const).flatMap((menu) =>
         interactions.map((interaction) => ({
           state,
           menu,
           control,
           interaction,
-          arrowSteps,
         })),
       ),
     ),
   )(
     "explains $control by $interaction in the $menu menu when $state",
-    async ({ state, menu, control, interaction, arrowSteps }) => {
+    async ({ state, menu, control, interaction }) => {
       const user = userEvent.setup({ skipHover: true });
       const props = renderRow(
         task({ prompt: factorySlackManager.prompt, state }),
@@ -495,12 +529,14 @@ describe("Factory watcher restrictions", () => {
       if (interaction === "hover") await user.hover(item.parentElement!);
       else if (interaction === "click") await user.click(item);
       else {
-        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps));
+        act(() => item.focus());
         expect(item).toHaveFocus();
-        expect(screen.getByRole("tooltip")).toBeVisible();
+        expect(screen.getByRole("dialog", { name: "Automation connection" })).toBeVisible();
         await user.keyboard("{Enter} ");
       }
-      expect(await screen.findByRole("tooltip", {}, { timeout: 2000 })).toHaveTextContent(
+      expect(
+        await screen.findByRole("dialog", { name: "Automation connection" }, { timeout: 2000 }),
+      ).toHaveTextContent(
         "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
       );
       expect(item).toHaveAttribute("aria-disabled", "true");
@@ -515,11 +551,11 @@ describe("Factory watcher restrictions", () => {
           fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
         else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
         const enabled = screen.getByTestId(control);
-        await user.keyboard("{Home}" + "{ArrowDown}".repeat(arrowSteps - 1));
+        act(() => enabled.focus());
         expect(enabled).toHaveFocus();
         expect(enabled).not.toHaveAttribute("aria-disabled", "true");
         await user.hover(enabled);
-        expect(screen.queryByRole("tooltip")).toBeNull();
+        expect(screen.queryByRole("dialog", { name: "Automation connection" })).toBeNull();
         fireEvent.click(enabled);
         const handler =
           control === "task-edit"

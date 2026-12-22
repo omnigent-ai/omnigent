@@ -22,6 +22,7 @@ import {
   CalendarOffIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
+  CopyIcon,
   Loader2Icon,
   MessageSquareIcon,
   PencilIcon,
@@ -38,7 +39,6 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { showToast } from "@/components/ui/toast";
-import { showActionFailed } from "@/lib/actionFailedToast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
 import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
@@ -56,7 +56,10 @@ import {
   isSharedWithViewer,
   OWNER_ONLY_REASONS,
 } from "@/components/scheduled/ownerOnlyActions";
-import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
+import {
+  FactoryWatcherAction,
+  FactoryWatcherGuidance,
+} from "@/components/scheduled/FactoryWatcherAction";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import {
   decodeTriggerPrompt,
@@ -133,7 +136,8 @@ import {
 import {
   FactoryWatcherProvider,
   useFactoryWatcher,
-  FACTORY_WATCHER_SETTINGS_MESSAGE,
+  useRunNowErrorMessage,
+  showScheduledTaskActionFailed,
 } from "@/hooks/useFactoryWatcher";
 import { unavailableBecause } from "@/store/paletteCommands";
 import { cn } from "@/lib/utils";
@@ -200,6 +204,7 @@ function TaskDetailContent({
   const { data: task, isLoading, isError, error, refetch } = taskQuery;
   useDocumentTitle(joinTitle(task?.name, "Automations"));
   const watcher = useFactoryWatcher();
+  const runNowErrorMessage = useRunNowErrorMessage();
   // Run history only fetches once we have a real id.
   const {
     data: runs,
@@ -443,14 +448,21 @@ function TaskDetailContent({
   const actions = automationDetailActions({
     readOnly,
     busy,
-    triggerMode,
+    triggerMode: triggerMode && !watcher.restricted,
     runStarting: awaitingRunRow,
     paused,
     canShare,
     shareDisabledReason,
   }).map((action) =>
     (action.id === "run-now" ? !watcher.canRun : watcher.restricted)
-      ? { ...action, availability: unavailableBecause(FACTORY_WATCHER_SETTINGS_MESSAGE) }
+      ? {
+          ...action,
+          availability: unavailableBecause(
+            action.id === "run-now"
+              ? (watcher.runBlockedReason ?? watcher.message)
+              : watcher.message,
+          ),
+        }
       : action,
   );
   const actionAvailable = (id: AutomationDetailActionId) =>
@@ -462,7 +474,10 @@ function TaskDetailContent({
       { id: task!.id, input: { state: paused ? "active" : "paused" } },
       {
         onError: (err) =>
-          showActionFailed(paused ? "resume the automation" : "pause the automation", err),
+          showScheduledTaskActionFailed(
+            paused ? "resume the automation" : "pause the automation",
+            err,
+          ),
       },
     );
   }
@@ -493,13 +508,7 @@ function TaskDetailContent({
       onError: (err) => {
         pendingRunHighlightRef.current = null;
         clearAwaitingRunRow();
-        // A 409 (CONFLICT) means a run for this task is already in flight — the
-        // run is fine. Show a truthful, non-alarming message.
-        if (err instanceof ScheduledTaskApiError && err.status === 409) {
-          showToast("This run is already in progress");
-        } else {
-          showToast("Couldn't start the run");
-        }
+        showToast(runNowErrorMessage(task!, err, watcher.restricted));
       },
     });
   }
@@ -524,7 +533,7 @@ function TaskDetailContent({
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
       onSuccess: () => navigate("/tasks"),
-      onError: (err) => showActionFailed("delete the automation", err),
+      onError: (err) => showScheduledTaskActionFailed("delete the automation", err),
     });
   }
 
@@ -575,8 +584,12 @@ function TaskDetailContent({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {readOnly ? (
-            <DisabledActionTooltip reason={OWNER_ONLY_REASONS.share} label="Share automation">
+          {readOnly || watcher.restricted ? (
+            <FactoryWatcherAction
+              restricted={watcher.restricted}
+              reason={readOnly ? OWNER_ONLY_REASONS.share : undefined}
+              label="Share automation"
+            >
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -586,7 +599,7 @@ function TaskDetailContent({
               >
                 <ShareIcon className="size-4" />
               </Button>
-            </DisabledActionTooltip>
+            </FactoryWatcherAction>
           ) : (
             canShare &&
             (shareDisabledReason ? (
@@ -624,6 +637,19 @@ function TaskDetailContent({
               </Button>
             ))
           )}
+          {watcher.restricted && (
+            <FactoryWatcherAction restricted label="Clone automation">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Clone automation"
+                data-testid="task-detail-clone"
+                disabled
+              >
+                <CopyIcon className="size-4" />
+              </Button>
+            </FactoryWatcherAction>
+          )}
           <OwnerOnly
             readOnly={readOnly}
             watcherRestricted={watcher.restricted}
@@ -658,8 +684,14 @@ function TaskDetailContent({
               <Trash2Icon className="size-4" />
             </Button>
           </OwnerOnly>
-          {!triggerMode && (
-            <OwnerOnly readOnly={readOnly} label="Run now" reason={OWNER_ONLY_REASONS.runNow}>
+          {(!triggerMode || watcher.restricted) && (
+            <OwnerOnly
+              readOnly={readOnly}
+              watcherRestricted={watcher.restricted && !watcher.canRun}
+              watcherReason={watcher.runBlockedReason}
+              label="Run now"
+              reason={OWNER_ONLY_REASONS.runNow}
+            >
               <Button
                 data-testid="task-detail-run-now"
                 disabled={!actionAvailable("run-now")}
@@ -683,8 +715,8 @@ function TaskDetailContent({
       </div>
 
       {watcher.restricted && (
-        <p role="status" className="mt-3 text-sm text-muted-foreground">
-          {FACTORY_WATCHER_SETTINGS_MESSAGE}
+        <p className="mt-3 text-sm text-muted-foreground">
+          <FactoryWatcherGuidance />
         </p>
       )}
       {/* Status line: active toggle (Switch, ON = active) + state pill +
@@ -927,24 +959,32 @@ function TaskDetailContent({
 function OwnerOnly({
   readOnly,
   watcherRestricted = false,
+  watcherReason,
   label,
   reason,
   children,
 }: {
   readOnly: boolean;
   watcherRestricted?: boolean;
+  watcherReason?: string;
   label: string;
   reason: string;
   children: ReactNode;
 }) {
   return (
-    <DisabledActionTooltip
-      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : readOnly ? reason : undefined}
+    <FactoryWatcherAction
+      restricted={watcherRestricted}
+      reason={
+        watcherRestricted && watcherReason !== undefined
+          ? watcherReason
+          : readOnly
+            ? reason
+            : undefined
+      }
       label={label}
-      openOnClick={watcherRestricted}
     >
       {children}
-    </DisabledActionTooltip>
+    </FactoryWatcherAction>
   );
 }
 
