@@ -58,8 +58,8 @@ const teamText = (title = "Your team") =>
   })}`;
 
 /** Serves the project's settings, roster and waiting proposals; accepts and dismisses them, and
- * keeps an edited accept's text. An `acceptGate` holds accept responses until it resolves, and
- * `refusals` accepts are refused before one saves. */
+ * keeps an edited accept's text. An `acceptGate` holds accept responses until it resolves,
+ * `refusals` accepts are refused before one saves, and `roster` is the project's role ids. */
 function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = false } = {}) {
   const state = {
     pending: [...pending],
@@ -68,6 +68,7 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = fal
     acceptGate: undefined as Promise<void> | undefined,
     refusals: 0,
     mandate: undefined as string | undefined,
+    roster: ["orchestrator", ENGINEER],
   };
   const proposals = `${PROJECT}/factory/mandate-proposals`;
   vi.stubGlobal(
@@ -95,16 +96,18 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = fal
           data: [
             { id: "orchestrator", name: "Otto", is_lead: true },
             { id: ENGINEER, name: "Frontend Engineer", is_lead: false },
-          ].map((role) => ({
-            ...role,
-            instructions: "",
-            session_overrides: {},
-            active_session_id: null,
-            created_by_session_id: null,
-            router: false,
-            reviewer: false,
-            retired: null,
-          })),
+          ]
+            .filter((role) => state.roster.includes(role.id))
+            .map((role) => ({
+              ...role,
+              instructions: "",
+              session_overrides: {},
+              active_session_id: null,
+              created_by_session_id: null,
+              router: false,
+              reviewer: false,
+              retired: null,
+            })),
           next_cursor: null,
           router_identity_id: null,
         });
@@ -325,6 +328,21 @@ describe("the pinned Factory cards", () => {
     await settled(client);
     expect(within(tray).queryByRole("region", { name: "Your team" })).toBeNull();
     expect(stubs()).toEqual(["Mandate proposal, pinned at the end of the chat"]);
+  });
+
+  it("leave the team inline until the project has every role it lists, then pin it", async () => {
+    const server = serve({ pending: [] });
+    server.roster = ["orchestrator"];
+    const { client } = renderChat([said("u1"), replied("t1", teamText())]);
+    await settled(client);
+    expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+    expect(stubs()).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Your team" })).toBeNull();
+    server.roster = ["orchestrator", ENGINEER];
+    await client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+    const tray = await pinned();
+    expect(await within(tray).findByRole("region", { name: "Your team" })).toBeInTheDocument();
+    expect(stubs()).toEqual(["Team, pinned at the end of the chat"]);
   });
 
   it("stub only the team they pin when one text lists two", async () => {
