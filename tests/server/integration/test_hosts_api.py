@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -59,6 +60,39 @@ _HOST_ID = "33296f9b15e02671c34e013dd711407e"
 # Binding persistence can exceed two seconds under parallel CI load.
 # A receive timeout cancels the ASGI app and disconnects the fake host.
 _LAUNCH_FRAME_TIMEOUT_S = 10.0
+
+
+def _blocking_gate(
+    workspace: ContextVar[str],
+) -> tuple[Callable[[], bool], threading.Event, threading.Event]:
+    entered, release = threading.Event(), threading.Event()
+
+    def enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another host connected")
+        return current in {"slow", "fast"}
+
+    return enabled, entered, release
+
+
+def _add_workspace_middleware(
+    app: FastAPI, workspace: ContextVar[str], workspaces: dict[str, str]
+) -> None:
+    class WorkspaceContext:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            token = workspace.set(workspaces[scope["path"]])
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                workspace.reset(token)
+
+    app.add_middleware(WorkspaceContext)
 
 
 def _make_hello(
@@ -513,8 +547,16 @@ async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
         if has_setting
         else None
     )
+    gate_calls: list[bool] = []
+
+    def profile_setup_enabled() -> bool:
+        gate_calls.append(True)
+        return True
+
     app, registry, _host_store, _conversations = _build_host_api_app(
-        db_uri, chrome_profile_setup=setting
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
     )
     comm = await _connect_host(app, registry, capabilities=capabilities)
 
@@ -525,6 +567,7 @@ async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
         assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
     else:
         assert await comm.receive_nothing(timeout=0.2)
+    assert gate_calls == ([True] if expects_settings else [])
 
 
 @pytest.mark.parametrize(
@@ -559,6 +602,59 @@ async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
         ]
 
 
+async def test_slow_profile_setup_gate_keeps_hosts_responsive_and_unregistered_until_ready(
+    db_uri: str,
+) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    profile_setup_enabled, entered, release = _blocking_gate(workspace)
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+    app, registry, _hosts, _conversations = _build_host_api_app(
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
+    )
+    slow_host_id, fast_host_id = str(uuid.uuid4()), str(uuid.uuid4())
+    slow_path, fast_path = (
+        f"/v1/hosts/{host_id}/tunnel" for host_id in (slow_host_id, fast_host_id)
+    )
+    _add_workspace_middleware(app, workspace, {slow_path: "slow", fast_path: "fast"})
+    slow = ApplicationCommunicator(app, _websocket_scope(slow_path))
+    fast = ApplicationCommunicator(app, _websocket_scope(fast_path))
+    started: list[ApplicationCommunicator] = []
+    try:
+        for connection in (slow, fast):
+            started.append(connection)
+            await connection.send_input({"type": "websocket.connect"})
+            assert (await connection.receive_output(timeout=budget(2)))[
+                "type"
+            ] == "websocket.accept"
+            await connection.send_input(
+                {
+                    "type": "websocket.receive",
+                    "text": _make_hello(capabilities=[CAP_CHROME_PROFILE_SETUP]),
+                }
+            )
+            if connection is slow:
+                assert await asyncio.to_thread(entered.wait, budget(2))
+                # Launch/recovery cannot discover this connection before setup is decided.
+                assert registry.get(slow_host_id) is None
+        frame = decode_host_frame((await fast.receive_output(timeout=budget(2)))["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert frame.profile_setup == setting.to_json_object()
+        assert await slow.receive_nothing(timeout=budget(0.01))
+        assert registry.get(slow_host_id) is None
+        release.set()
+        frame = decode_host_frame((await slow.receive_output(timeout=budget(2)))["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert frame.profile_setup == setting.to_json_object()
+        assert registry.get(slow_host_id) is not None
+    finally:
+        release.set()
+        for connection in started:
+            await connection.send_input({"type": "websocket.disconnect", "code": 1000})
+            await connection.wait(timeout=budget(5))
+
+
 async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri: str) -> None:
     workspace = ContextVar("workspace", default="outside-request")
     setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
@@ -580,18 +676,7 @@ async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri:
     assert calls == []
     workspaces: dict[str, str] = {}
 
-    class WorkspaceContext:
-        def __init__(self, app):
-            self.app = app
-
-        async def __call__(self, scope, receive, send):
-            token = workspace.set(workspaces[scope["path"]])
-            try:
-                await self.app(scope, receive, send)
-            finally:
-                workspace.reset(token)
-
-    app.add_middleware(WorkspaceContext)
+    _add_workspace_middleware(app, workspace, workspaces)
     steps = (("enabled", setting), ("disabled", None), ("error", None), ("enabled", setting))
     for index, (current, expected) in enumerate(steps):
         host_id = str(uuid.uuid4())

@@ -936,6 +936,9 @@ HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
 
 
+CHROME_BROWSER_PROFILE_SETUP_GATE = "chrome_browser_profile_setup"
+
+
 # The flags this process serves with, read live, so what it sends runners can carry
 # its current answers; unset outside a server.
 _serving_feature_flags: Callable[[], FeatureFlags] | None = None
