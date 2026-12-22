@@ -930,6 +930,8 @@ async def test_noncompletion_callers_do_not_enqueue(
                             ),
                             store,
                             runner,
+                            user_authored=True,
+                            factory=None,
                         )
                     else:
                         monkeypatch.setattr(
