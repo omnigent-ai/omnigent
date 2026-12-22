@@ -159,6 +159,7 @@ export function FactoryTicketDecision({
   answer,
   onReply,
   children,
+  hasSignableApproval = false,
   askText = null,
   onShowAsk,
   linkedPullRequests = NO_PULL_REQUESTS,
@@ -174,6 +175,8 @@ export function FactoryTicketDecision({
   onReply?: () => void;
   /** Pending formal sign-off rows, composed into the ask card by the ticket heading. */
   children?: ReactNode;
+  /** A pending formal approval can need this viewer even when the ask names someone else. */
+  hasSignableApproval?: boolean;
   /** The whole text of the comment that raised the ask, once the timeline has loaded it. */
   askText?: string | null;
   /** Scrolls the timeline to the ask's comment and highlights it. */
@@ -189,7 +192,7 @@ export function FactoryTicketDecision({
   // Measured on the server's copy as stored, before trimming or removing choice lines.
   const cut = codePointLength(ask.question ?? "") >= STORED_QUESTION_LIMIT;
   const isQuestion = ask.reason === QUESTION_REASON;
-  const title = askAttentionText(ask, viewerId);
+  const title = hasSignableApproval ? "Your sign-off is needed" : askAttentionText(ask, viewerId);
   const position = typeof ask.position === "number" ? ask.position : null;
   const seeFullAsk = position !== null && onShowAsk && (
     <SeeFullAsk position={position} onShowAsk={onShowAsk} />
@@ -221,7 +224,9 @@ export function FactoryTicketDecision({
   return (
     <TicketAttentionCard
       title={title}
-      testId={needsViewer ? "factory-ticket-decision" : "factory-ticket-waiting"}
+      testId={
+        needsViewer || hasSignableApproval ? "factory-ticket-decision" : "factory-ticket-waiting"
+      }
     >
       <p className="text-xs text-muted-foreground">
         {asker && `From ${asker}`}

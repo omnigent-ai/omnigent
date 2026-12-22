@@ -7,6 +7,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 import {
   approveTicketSignOff,
   factoryKeys,
@@ -15,7 +16,7 @@ import {
 } from "@/lib/factoryApi";
 import { refreshApprovalDecisions } from "./useTicketActivityPush";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
-import { TicketAttentionCard } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 
 const requirement = {
   key: "risk-ok",
@@ -34,6 +35,7 @@ const stored = { key: "approved", sha: "c".repeat(40), freshness: "unverified" a
 
 function Panel({ position = 1, withAsk = false }: { position?: number; withAsk?: boolean }) {
   const client = useQueryClient();
+  const answer = useMutation({ mutationFn: async (text: string) => text });
   const approve = useMutation({
     mutationFn: (submission: TicketSignOffSubmission) =>
       approveTicketSignOff("project", "ticket", submission),
@@ -52,11 +54,21 @@ function Panel({ position = 1, withAsk = false }: { position?: number; withAsk?:
       approve={approve}
       renderAsk={
         withAsk
-          ? (pending) => (
-              <TicketAttentionCard title="Sign-off · Waiting on Pat">
-                <p>Please review the release risk.</p>
+          ? (pending, hasSignableApproval) => (
+              <FactoryTicketDecision
+                ask={{
+                  reason: "risk-ok",
+                  responders: ["pat@example.test"],
+                  question: "Please review the release risk.",
+                }}
+                viewerId="manager@example.test"
+                identities={undefined}
+                canAnswer
+                answer={answer}
+                hasSignableApproval={hasSignableApproval}
+              >
                 {pending}
-              </TicketAttentionCard>
+              </FactoryTicketDecision>
             )
           : undefined
       }
@@ -87,7 +99,9 @@ function setup(
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const view = render(
     <QueryClientProvider client={client}>
-      <Panel withAsk={withAsk} />
+      <MemoryRouter>
+        <Panel withAsk={withAsk} />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
   return { requests, client, ...view };
@@ -152,17 +166,32 @@ it.each([
   expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
 });
 
-it("composes pending approvals into the ask, retaining actions and read-error recovery", async () => {
+it("highlights a named approver outside the ask's responders and retains read-error recovery", async () => {
   const writes: unknown[] = [];
   let unavailable = false;
   const { client } = setup((method, body) => {
     if (method === "POST") writes.push(body);
     return unavailable
       ? [503, { detail: "Unavailable" }]
-      : [200, { ...initial, approvals: [{ ...approval, recorded: false }] }];
+      : [
+          200,
+          {
+            ...initial,
+            pending: [{ ...approval, approvers: { roles: [], members: ["manager@example.test"] } }],
+            approvals: [
+              {
+                ...approval,
+                recorded: false,
+                approvers: { roles: [], members: ["manager@example.test"] },
+              },
+            ],
+          },
+        ];
   }, true);
-  const card = await screen.findByRole("region", { name: "Sign-off · Waiting on Pat" });
+  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
+  expect(card).toHaveAttribute("data-testid", "factory-ticket-decision");
+  expect(approve).toBeEnabled();
   expect(screen.getAllByRole("region")).toHaveLength(1);
   expect(card).toHaveTextContent("Please review the release risk.");
   fireEvent.click(approve);
@@ -176,6 +205,22 @@ it("composes pending approvals into the ask, retaining actions and read-error re
   );
   expect(screen.getByRole("region", { name: "Approvals" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull();
+});
+
+it("keeps the ask's audience title when pending approvals are not signable", async () => {
+  const row = {
+    ...approval,
+    eligible: false,
+    action: null,
+    recorded: false,
+    approvers: { roles: [], members: ["pat@example.test"] },
+  };
+  setup(() => [200, { ...initial, pending: [row], approvals: [row] }], true);
+  const card = await screen.findByRole("region", { name: "Sign-off · Waiting on Pat" });
+  await within(card).findByText("Risk approval");
+  expect(card).toHaveAttribute("data-testid", "factory-ticket-waiting");
+  expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull();
+  expect(within(card).queryByRole("button", { name: "Approve Risk approval" })).toBeNull();
 });
 
 it.each([

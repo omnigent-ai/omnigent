@@ -566,10 +566,11 @@ function FactoryTicketPanelBody({
       </div>
     </>
   );
-  const renderAsk = (pendingSignOffs?: ReactNode) =>
+  const renderAsk = (pendingSignOffs?: ReactNode, hasSignableApproval = false) =>
     ticket.ask ? (
       <FactoryTicketDecision
         ask={ticket.ask}
+        hasSignableApproval={hasSignableApproval}
         linkedPullRequests={linkedPullRequests}
         viewerId={viewerId}
         identities={identities.data}

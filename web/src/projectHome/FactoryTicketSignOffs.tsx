@@ -42,7 +42,7 @@ export function FactoryTicketSignOffs({
   updating: boolean;
   approve: UseMutationResult<unknown, Error, TicketSignOffSubmission>;
   /** Render the sign-off ask, sharing its card with pending formal sign-off rows. */
-  renderAsk?: (pending?: ReactNode) => ReactNode;
+  renderAsk?: (pending?: ReactNode, hasSignableApproval?: boolean) => ReactNode;
 }) {
   const client = useQueryClient();
   const settings = useQuery({
@@ -253,10 +253,11 @@ export function FactoryTicketSignOffs({
   );
   // Only pending requirements in a successful read block; stored SHAs, results and errors don't.
   if (!query.isError && data?.pending.length) {
-    if (renderAsk) return renderAsk(body);
+    const hasSignableApproval = data.pending.some(signable);
+    if (renderAsk) return renderAsk(body, hasSignableApproval);
     return (
       <TicketAttentionCard
-        title={data.pending.some(signable) ? "Your sign-off is needed" : "Sign-offs are needed"}
+        title={hasSignableApproval ? "Your sign-off is needed" : "Sign-offs are needed"}
         className="text-sm"
       >
         {body}
