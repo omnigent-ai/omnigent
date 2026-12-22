@@ -842,7 +842,7 @@ def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None
             title="Repeated ask",
             labels=[{"key": "needs-human", "value": secret + "?"}],
         )
-        for suffix in ("", "B", "B"):
+        for suffix, options in (("", None), ("B", None), ("B", ["Ship", "Hold"])):
             previous = filed["ask"]["position"]
             filed = tickets.update_ticket(
                 factory,
@@ -850,9 +850,12 @@ def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None
                 filed["id"],
                 add_labels=[{"key": "needs-human", "value": secret + suffix + "?"}],
                 comment="@peer please review.",
+                ask_options=options,
             )
             assert filed["ask"]["responders"] == [peer]
             assert filed["ask"]["position"] > previous
+            # A refresh whose label redacts to the same stored value still takes choices.
+            assert filed["ask"].get("options", []) == (options or [])
         previous = filed["ask"]["position"]
         filed = tickets.update_ticket(
             factory,

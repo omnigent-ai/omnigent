@@ -1187,14 +1187,14 @@ def update_ticket(
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
         if options:
-            if (
-                settled.raised is None
-                or settled.raised.reason != QUESTION
-                or not raises_ask(ticket.labels, settled.labels)
-            ):
+            # _settle recognizes a refreshed question from the unsanitized labels, so its
+            # result decides; the choices must come with the comment that asks them.
+            if settled.raised is None or settled.raised.reason != QUESTION:
                 raise _invalid(
                     "ask_options requires a new question ask: add or change needs-human"
                 )
+            if posted is None:
+                raise _invalid("ask_options requires a comment with the question")
             settled = replace(settled, raised=replace(settled.raised, options=options))
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None

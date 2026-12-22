@@ -3021,6 +3021,16 @@ async def test_question_options_round_trip_and_require_a_new_question(board: Any
         assert refused["error"]["code"] == "invalid_input"
         assert "new question ask" in refused["error"]["message"]
         assert await board.request("GET", path) == raised
+    # A label-only ask has no comment for the choices to answer.
+    label_only = await board.request(
+        "PATCH",
+        path,
+        status=400,
+        add_labels=[{"key": "needs-human", "value": "Which layout?"}],
+        ask_options=["Compact", "Spacious"],
+    )
+    assert "requires a comment" in label_only["error"]["message"]
+    assert await board.request("GET", path) == raised
     changed = await board.request(
         "PATCH",
         path,
