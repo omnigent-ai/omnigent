@@ -19,6 +19,7 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
@@ -498,7 +499,13 @@ class AgentSessionScope:
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"
             if method == "POST" and path.endswith(
-                ("/mcp", "/policies/evaluate", "/hooks/route-turn", "/recovery/admit")
+                (
+                    "/mcp",
+                    f"/mcp{PI_ASK_MCP_PATH_SUFFIX}",
+                    "/policies/evaluate",
+                    "/hooks/route-turn",
+                    "/recovery/admit",
+                )
             ):
                 operation = "own"
             elif connection.scope["type"] == "websocket":

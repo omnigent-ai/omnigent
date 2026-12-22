@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -30,6 +31,7 @@ def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
+        approval_delegation_enabled=lambda: True,
         access_provider=SqlProjectShareProvider(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -437,6 +439,7 @@ def test_agent_ask_needs_a_question(
     agent = _caller(board, OWNER, _working_as(db_uri, project, role))
     before = tickets.get_ticket(factory, agent, ticket)
     events = tickets.list_events(factory, agent, ticket)
+    listing = factory.tickets.list_tickets(project).items
     with pytest.raises(OmnigentError) as error:
         if write == "create":
             tickets.create_ticket(
@@ -451,11 +454,15 @@ def test_agent_ask_needs_a_question(
             )
     assert error.value.code == ErrorCode.INVALID_INPUT
     assert str(error.value) == (
-        "A needs-human ask needs the exact question: put it in `comment`, "
+        "A needs-human ask needs the exact question: put it in the `needs-human` label value, "
+        "or create the ticket first and ask with ticket_update and `comment`."
+        if write == "create"
+        else "A needs-human ask needs the exact question: put it in `comment`, "
         "with an @mention of the person who decides."
     )
     assert tickets.get_ticket(factory, agent, ticket) == before
     assert tickets.list_events(factory, agent, ticket) == events
+    assert factory.tickets.list_tickets(project).items == listing
 
 
 def test_person_can_add_a_bare_ask(board: tuple[FactoryRuntime, str]) -> None:
@@ -609,3 +616,124 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     assert land_gate(labels, stage=stage, grants=[custom], **options).may_land
     assert pending_sign_offs(labels, **options) == []
     assert pending_sign_offs(labels[:1], **options) == ["product-ok"]
+
+
+def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+    """Current people, policy and membership govern decisions independently of labels."""
+    from omnigent.factory.signoffs import land_gate
+    from omnigent.factory.stages import default_stages
+    from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
+
+    factory, project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(
+        factory, owner, title="Release", labels=[{"key": "risk"}, {"key": "risk-ok"}]
+    )["id"]
+    work = software_template().document()
+    risk = next(rule for rule in work["approvals"] if rule["key"] == "risk-ok")
+    risk["approvers"] = {"members": ["unknown@example.com"]}
+    work["approvals"] = [
+        risk,
+        {
+            "key": "approved",
+            "name": "Review",
+            "required": True,
+            "when": [{}],
+            "approvers": {"roles": ["editor"]},
+        },
+        {"name": "Legal", "when": [{}], "approvers": {"roles": ["manager"]}},
+    ]
+
+    def save() -> None:
+        settings = factory_settings(_caller(board, OWNER).project.config)
+        factory.settings.update(
+            project,
+            actor_user_id=OWNER,
+            changes={"work_rules": work},
+            expected_config=f'"{work_rules_fingerprint(settings)}"',
+        )
+
+    with pytest.raises(OmnigentError, match="Editor or Manager"):
+        save()
+    risk["approvers"] = {"members": [EDITOR]}
+    save()
+
+    def view(person: str) -> dict:
+        return sign_off_actions.get_sign_offs(factory, _caller(board, person), ticket)
+
+    def decide(person: str, key: str, **kwargs: Any) -> dict:
+        return sign_off_actions.approve_sign_off(
+            factory,
+            _caller(board, person),
+            ticket,
+            key=key,
+            snapshot=view(person)["snapshot"],
+            **kwargs,
+        )
+
+    for person in (OWNER, MANAGER):
+        assert view(person)["approvals"][0]["action"] is None
+        with pytest.raises(OmnigentError, match="unavailable"):
+            decide(person, "risk-ok")
+    assert not view(EDITOR)["approvals"][0]["recorded"]
+    assert view(MANAGER)["approvals"][1]["action"] is None
+    assert view(OWNER)["approvals"][2]["action"] is None
+    with pytest.raises(OmnigentError, match="approval action"):
+        tickets.update_ticket(
+            factory,
+            _caller(board, OWNER),
+            ticket,
+            add_labels=[{"key": "risk-ok", "value": "forged"}],
+        )
+    assert decide(EDITOR, "risk-ok")["approvals"][0]["approved_by"] == EDITOR
+    assert decide(EDITOR, "approved", sha="b" * 40)["stored_commits"][0]["sha"] == "b" * 40
+    event = factory.tickets.latest_event(project, ticket, "ticket_approval")
+    assert event
+    stored = SqlAlchemyProjectStore(db_uri).update(
+        project, user_id=OWNER, config={APPROVAL_MEMBERSHIP: "f" * 32}
+    )
+    assert stored and stored.config[APPROVAL_MEMBERSHIP] == event.payload["membership"]
+    for sha, valid in [("b" * 40, True), ("a" * 40, False)]:
+        assert (
+            land_gate(
+                [{"key": "risk"}, {"key": "approved", "value": sha}],
+                owner=OWNER,
+                requested_by=OWNER,
+                stage=default_stages().initial,
+                sha=sha,
+                settings=factory_settings(_caller(board, OWNER).project.config),
+                approval_event=event.payload,
+                membership=stored.config[APPROVAL_MEMBERSHIP],
+            ).may_land
+            is valid
+        )
+    key = view(MANAGER)["approvals"][2]["key"]
+    assert decide(MANAGER, key)["approvals"][2]["approved_by"] == MANAGER
+    assert not decide(OWNER, key, withdraw=True)["approvals"][2]["recorded"]
+    tickets.update_ticket(factory, _caller(board, OWNER), ticket, title="Edited")
+    work = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
+    risk = work["approvals"][0]
+    risk["name"] = "Release approval"
+    save()
+    assert view(OWNER)["approvals"][0]["recorded"]
+    snapshot = view(EDITOR)["snapshot"]
+    risk["approvers"]["members"] = [MANAGER]
+    save()
+    risk["approvers"]["members"] = [EDITOR]
+    save()
+    assert not view(EDITOR)["approvals"][0]["recorded"]
+    with pytest.raises(OmnigentError, match="reload"):
+        sign_off_actions.approve_sign_off(
+            factory, _caller(board, EDITOR), ticket, key="risk-ok", snapshot=snapshot
+        )
+    assert decide(EDITOR, "risk-ok")["approvals"][0]["recorded"]
+    editor = _caller(board, EDITOR)
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
+    assert view(OWNER)["approvals"][0]["recorded"]
+    factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
+    with pytest.raises(OmnigentError):
+        sign_off_actions.approve_sign_off(
+            factory, editor, ticket, key="risk-ok", snapshot=view(OWNER)["snapshot"]
+        )
+    factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
+    assert not any(row["recorded"] for row in view(EDITOR)["approvals"])

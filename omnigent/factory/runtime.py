@@ -366,7 +366,7 @@ def _session_ended(project_id: str, identity_id: str, session: Conversation) -> 
     """Whether *session* is archived or closed, left the project, or lost its identity label."""
     return (
         session.archived
-        or is_session_closed(session.labels, session.title)
+        or is_session_closed(session.labels, session.title, conversation_id=session.id)
         or session.project_id != project_id
         or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
     )
@@ -446,6 +446,7 @@ class FactoryRuntime:
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
         ticket_numbers_ready: Callable[[], bool] | None = None,
+        approval_delegation_enabled: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
         ticket_writes: TicketWrites | None = None,
@@ -457,6 +458,7 @@ class FactoryRuntime:
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._ticket_numbers_ready = ticket_numbers_ready or self.tables_ready
+        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
@@ -523,6 +525,7 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        self._project_loop_restarts = 0
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
@@ -810,12 +813,20 @@ class FactoryRuntime:
 
     def session_events_open(self, project_id: str | None) -> bool:
         """Use the existing project gate at enqueue time and again before sending."""
+        return self.session_events_project(project_id) is not None
+
+    def session_events_project(self, project_id: str | None) -> Project | None:
+        """Resolve an active project once, retaining its owner for live flag checks."""
         if project_id is None or not self.may_be_enabled():
-            return False
-        project = self.project(project_id)
-        return project is not None and self.project_active(project)
+            return None
+        project = self.project(project_id, refresh_gate=False)
+        return project if self.refresh_project_gate(project_id, project) else None
 
     # ── Beta gate ───────────────────────────────────────────────────────────
+
+    def approval_delegation_enabled(self) -> bool:
+        """Delegation requires deployment opt-in and transactional SQL sharing."""
+        return self._approval_delegation_enabled() and self.uses_sql_sharing()
 
     def owner_handoffs_enabled(self) -> bool:
         """Whether deployment has opted in after upgrading every owner-preserving writer."""
@@ -1391,7 +1402,11 @@ class FactoryRuntime:
         self, project: Project, session: Conversation | None
     ) -> Conversation | None:
         """Check a loaded destination whose labels include the closed-session marker."""
-        if session is None or session.archived or is_session_closed(session.labels, session.title):
+        if (
+            session is None
+            or session.archived
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
+        ):
             return None
         owner = self.owner_of_session(session) if self._session_owner is not None else None
         if parse_id(session.project_id) != parse_id(project.id) or (
@@ -1443,7 +1458,7 @@ class FactoryRuntime:
             if (
                 session is None
                 or session.archived
-                or is_session_closed(session.labels, session.title)
+                or is_session_closed(session.labels, session.title, conversation_id=session.id)
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1453,7 +1468,7 @@ class FactoryRuntime:
                 if (
                     session is None
                     or session.archived
-                    or is_session_closed(session.labels, session.title)
+                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 ):
                     break
                 if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1952,7 +1967,9 @@ class FactoryRuntime:
         if (
             identity_id is None
             or conversation.archived
-            or is_session_closed(conversation.labels, conversation.title)
+            or is_session_closed(
+                conversation.labels, conversation.title, conversation_id=conversation.id
+            )
         ):
             return None
         identity = self.identities.get_identity(
@@ -2054,7 +2071,9 @@ class FactoryRuntime:
         return self._store(
             "settings",
             lambda: SqlAlchemyFactorySettingsStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                approval_delegation_enabled=self.approval_delegation_enabled,
             ),
         )
 
@@ -2131,6 +2150,15 @@ class FactoryRuntime:
         routes.mount(app, auth_provider)
         if tools.TOOLS:
             self.register_tool_provider(tools.BetaToolProvider(self))
+
+    @property
+    def project_loop_restarts(self) -> int:
+        """Count of project pushes that found the gate open; retiring loops compare it."""
+        return self._project_loop_restarts
+
+    def request_project_loop_restart(self) -> None:
+        """Mark that a project push saw the gate open; a loop that read closed keeps running."""
+        self._project_loop_restarts += 1
 
     def start_beta_hooks(self) -> None:
         """Join the beta features' session callbacks once, even while Factory is off.
@@ -2222,14 +2250,18 @@ class FactoryRuntime:
 
     def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
         """Notify external providers even when SQL cleanup is unavailable."""
+        if tables_ready or not self.uses_sql_sharing():
+            self._access_provider.on_project_deleted(project)
+
+    def uses_sql_sharing(self) -> bool:
+        """Whether membership changes participate in the project's SQL transaction."""
         from omnigent.factory.share_provider import SqlProjectShareProvider
         from omnigent.factory.sharing_policy import SharingPolicyProvider
 
         provider = self._access_provider
         while isinstance(provider, SharingPolicyProvider):
             provider = provider.inner
-        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
-            self._access_provider.on_project_deleted(project)
+        return isinstance(provider, SqlProjectShareProvider)
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""
@@ -2341,6 +2373,8 @@ class FactoryRuntime:
         enabled: Callable[[], bool],
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
 
@@ -2348,8 +2382,12 @@ class FactoryRuntime:
         """
         return asyncio.create_task(
             self.run_beta_retention(
-                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
-            )
+                enabled=enabled,
+                owned_projects=owned_projects,
+                interval_seconds=interval_seconds,
+                stop_when_closed=stop_when_closed,
+            ),
+            context=context,
         )
 
     async def run_beta_retention(
@@ -2358,11 +2396,13 @@ class FactoryRuntime:
         enabled: Callable[[], bool],
         owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+        stop_when_closed: bool = False,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
-        background gate, is closed. The default interval is ten minutes.
+        background gate, is closed. The default interval is ten minutes. With
+        *stop_when_closed*, the loop instead ends at the first tick that finds the gate closed.
         Purge and claims always use global leases. Each pod with an ownership hook
         walks its own project cursor. Cancellation waits for the bounded run to
         finish and release its lease.
@@ -2370,7 +2410,13 @@ class FactoryRuntime:
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
-            if not enabled():
+            restarts_before_read = self.project_loop_restarts
+            # The project plane's gate may do I/O, so its read stays off the event loop.
+            gate_open = await asyncio.to_thread(enabled) if stop_when_closed else enabled()
+            if not gate_open:
+                # A push during the read keeps the loop; nothing awaits before the return.
+                if stop_when_closed and restarts_before_read == self.project_loop_restarts:
+                    return
                 continue
             filter_projects = (
                 self.project_ownership.for_sweep(owned_projects)

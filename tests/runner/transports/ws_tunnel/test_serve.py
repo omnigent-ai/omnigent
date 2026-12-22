@@ -55,6 +55,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     serve_tunnel,
 )
 from omnigent.telemetry.request_headers import client_user_agent
+from tests.budgets import budget
 
 
 @dataclass
@@ -3523,7 +3524,7 @@ async def test_server_silence_reconnects_despite_protocol_pongs(
     from websockets.asyncio.server import ServerConnection
 
     protocol_pong = asyncio.Event()
-    timeout_s = 0.4 if application_traffic else 0.1
+    timeout_s = 1.0 if application_traffic else 0.5
     monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", timeout_s, raising=False)
     monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
 
@@ -3532,8 +3533,8 @@ async def test_server_silence_reconnects_despite_protocol_pongs(
         await (await ws.ping())
         protocol_pong.set()
         if application_traffic:
-            for n in range(4):
-                await asyncio.sleep(timeout_s * 0.5)
+            for n in range(8):
+                await asyncio.sleep(timeout_s * 0.25)
                 await ws.send(encode_frame(PingFrame(ts=n)))
                 pong = json.loads(await ws.recv())
                 assert pong == {"kind": "pong", "ts": n}
@@ -3551,7 +3552,7 @@ async def test_server_silence_reconnects_despite_protocol_pongs(
             runner_version="0.1.0",
             shutdown_event=asyncio.Event() if with_shutdown else None,
         )
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(budget(10)):
             if application_traffic:
                 await call
             else:
@@ -4277,8 +4278,9 @@ async def test_application_silence_preserves_connection_owned_requests(
     import websockets
     from websockets.asyncio.client import ClientConnection
 
-    monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", 0.15)
-    monkeypatch.setattr(serve_module, "_RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S", 1.0)
+    # The peer's pauses keep their ratio to these windows: late < silence < sleep < request.
+    monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(serve_module, "_RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S", 2.0)
     started = asyncio.Event()
     cancelled = asyncio.Event()
     finish = asyncio.Event()
@@ -4321,26 +4323,28 @@ async def test_application_silence_preserves_connection_owned_requests(
     async def peer(ws):
         await ws.recv()
         if late_request:
-            await asyncio.sleep(0.075)
+            await asyncio.sleep(0.25)
         frame = (
             WSOpenFrame(ch_id="work", path=path)
             if method == "WS"
             else RequestFrame(id="work", method=method, path=path, headers={})
         )
         await ws.send(encode_frame(frame))
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=budget(10))
         if blocked_pong:
             await ws.send(encode_frame(PingFrame(ts=122)))
-            await asyncio.wait_for(pong_started.wait(), timeout=2)
-            await asyncio.wait_for(await ws.ping(), timeout=2)
+            await asyncio.wait_for(pong_started.wait(), timeout=budget(10))
+            await asyncio.wait_for(await ws.ping(), timeout=budget(10))
         if quick_request:
             finish.set()
             while json.loads(await ws.recv())["kind"] not in {"response.end", "ws.close"}:
                 pass
-            await asyncio.wait_for(ws.wait_closed(), timeout=0.6)
+            # Once the request is done, the plain silence window closes the tunnel, well before the
+            # request window would.
+            await asyncio.wait_for(ws.wait_closed(), timeout=1.5)
             checked.set()
             return
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(1.0)
         if protected:
             assert not cancelled.is_set()
             assert not pong_cancelled.is_set()
@@ -4351,7 +4355,7 @@ async def test_application_silence_preserves_connection_owned_requests(
             while json.loads(await ws.recv())["kind"] not in {"response.end", "ws.close"}:
                 pass
         else:
-            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await asyncio.wait_for(cancelled.wait(), timeout=budget(10))
         checked.set()
         await ws.close()
 
@@ -4368,9 +4372,9 @@ async def test_application_silence_preserves_connection_owned_requests(
             )
         )
         try:
-            await asyncio.wait_for(checked.wait(), timeout=3)
+            await asyncio.wait_for(checked.wait(), timeout=budget(10))
             if finishes:
-                await asyncio.wait_for(task, timeout=2)
+                await asyncio.wait_for(task, timeout=budget(10))
             else:
                 with pytest.raises(ConnectionError, match="application ping timeout"):
                     await task

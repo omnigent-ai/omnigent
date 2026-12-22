@@ -257,8 +257,6 @@ interface ChatHeaderProps {
   rightPanelOpen: boolean;
   /** Toggle the right workspace panel. */
   onToggleRightPanel: () => void;
-  /** The open Workspace sidebar has its own Collapse button, so the header's toggle only opens it. */
-  rightPanelCollapsesItself?: boolean;
   /** Show dependency-free disabled chrome while the server session is pending. */
   pending?: boolean;
   /** Gating + handlers for the mobile session-menu FAB. */
@@ -413,7 +411,6 @@ export function ChatHeader({
   hasRailContent,
   rightPanelOpen,
   onToggleRightPanel,
-  rightPanelCollapsesItself = false,
   pending = false,
   viewToggleHidden = false,
   mobileMenu,
@@ -967,7 +964,8 @@ export function ChatHeader({
         ) : null}
         {/* Beside the right-panel toggle: both show or hide a panel on the right. */}
         {!pending && conversationId && sessionOverviewControl}
-        {conversationId && hasRailContent && !(rightPanelOpen && rightPanelCollapsesItself) && (
+        {/* Shown open or closed, after Share and the overview control; the panel's X also closes it. */}
+        {conversationId && hasRailContent && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
