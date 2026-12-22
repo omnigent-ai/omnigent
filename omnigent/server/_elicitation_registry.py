@@ -12,7 +12,7 @@ resolving another's parked Future.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -61,6 +61,13 @@ class _ParkedHarnessElicitation:
         re-park only adopts the verdict for the SAME logical question
         (harness ids can be reused across distinct requests). ``None``
         when the caller supplied no params to fingerprint.
+    :param joined_retries: Hook retries with this id waiting on this prompt,
+        e.g. ``1``. The wait outlives its own request while one is attached.
+    :param retry_left: Set each time a joined retry stops waiting.
+    :param ended: Set when the wait ends, after ``verdict`` is recorded.
+    :param verdict: The web verdict the wait settled on, e.g.
+        ``ElicitationResult(action="accept")``, or ``None`` when it ended
+        without one.
     """
 
     session_id: str
@@ -68,6 +75,10 @@ class _ParkedHarnessElicitation:
     tool_input: dict[str, Any] | None
     resolved_elsewhere: asyncio.Event
     request_fingerprint: str | None = None
+    joined_retries: int = 0
+    retry_left: asyncio.Event = field(default_factory=asyncio.Event)
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
+    verdict: ElicitationResult | None = None
 
 
 @dataclass(frozen=True)

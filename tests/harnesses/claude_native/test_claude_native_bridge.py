@@ -18362,9 +18362,10 @@ async def test_pi_extension_ui_relay_path_proxies_to_session_hook(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/hook/pi/extension-ui", "/policies/evaluate"])
 @pytest.mark.parametrize("extra_bytes", [False, True])
-async def test_pi_dialog_disconnect_cancels_upstream_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool
+async def test_parked_relay_request_disconnect_cancels_upstream_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool, path: str
 ) -> None:
     """Client EOF or pipelined bytes release the upstream wait without spinning."""
     started, cancelled = asyncio.Event(), asyncio.Event()
@@ -18387,7 +18388,7 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         body = json.dumps({"elicitation_id": "cancel-check", "request": {"method": "confirm"}})
         writer.write(
             (
-                "POST /hook/pi/extension-ui HTTP/1.1\r\n"
+                f"POST {path} HTTP/1.1\r\n"
                 f"Host: {url.netloc}\r\nAuthorization: Bearer {info['token']}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}"
             ).encode()
@@ -18404,6 +18405,52 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         writer.close()
         with suppress(ConnectionResetError):
             await writer.wait_closed()
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_keeps_a_waiting_hook_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native hook waiting quietly on ``/policies/evaluate`` still gets its verdict."""
+    from omnigent.native.native_policy_hook import (
+        post_evaluate_with_retry,
+        relay_policy_evaluate_url,
+    )
+
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class SlowClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def post(self, url, json):
+            self.calls += 1
+            # Several of the relay's disconnect checks pass while the card waits.
+            await asyncio.sleep(0.5)
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    policy_client = SlowClient()
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+    try:
+        response, error = await asyncio.to_thread(
+            post_evaluate_with_retry,
+            relay_policy_evaluate_url(info["url"]),
+            {"Authorization": f"Bearer {info['token']}"},
+            _PRE_TOOL_USE_PAYLOAD,
+            15.0,
+            "evaluate-policy hook",
+        )
+        assert error is None
+        assert response is not None and response.json() == verdict
+        assert policy_client.calls == 1
+    finally:
         relay.close()
 
 

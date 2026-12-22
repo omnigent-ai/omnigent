@@ -10118,7 +10118,8 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
-            self._proxy_parked_request(payload, "/policies/evaluate")
+            # A hook that gave up re-POSTs at once; drop its abandoned upstream.
+            self._proxy_parked_request(payload, "/policies/evaluate", watch_disconnect=True)
 
         def _handle_pi_extension_ui(self, payload: _JsonObject) -> None:
             self._proxy_parked_request(payload, "/hooks/pi-extension-ui", watch_disconnect=True)
@@ -10137,7 +10138,7 @@ def _tool_relay_handler_factory(
                     deadline = time.monotonic() + 86400.0
                     while not future.done():
                         if time.monotonic() >= deadline:
-                            raise TimeoutError("Dialog wait expired")
+                            raise TimeoutError("Parked request wait expired")
                         try:
                             readable, _, _ = select.select([self.connection], [], [], 0.1)
                             if readable:
@@ -10150,7 +10151,7 @@ def _tool_relay_handler_factory(
                 self._send_policy_proxy_error(exc)
                 return
             finally:
-                # Closing a dialog releases the upstream parked card.
+                # A client that left releases the upstream parked card.
                 future.cancel()
             raw = resp.content
             self.send_response(resp.status_code)

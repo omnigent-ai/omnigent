@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -709,8 +710,10 @@ async def _publish_and_wait_for_harness_elicitation(
                 session_id,
                 event_payload,
             )
+        # A retry joined to this prompt keeps the wait open after this
+        # request's own client leaves (see _join_parked_harness_elicitation).
         disconnect_task = asyncio.create_task(
-            _poll_request_disconnect(request),
+            _wait_for_last_waiter_disconnect(request, parked),
         )
         resolved_elsewhere_task = asyncio.create_task(parked.resolved_elsewhere.wait())
         race_tasks = (disconnect_task, resolved_elsewhere_task)
@@ -722,31 +725,7 @@ async def _publish_and_wait_for_harness_elicitation(
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
-            for race_task in race_tasks:
-                if not race_task.done():
-                    race_task.cancel()
-                    # Bounded: a cancellation swallowed inside the race
-                    # task (e.g. coalesced into an anyio cancel-scope
-                    # unwind) must not convert this cleanup into
-                    # an unbounded wait — that wedged the whole request
-                    # for the gate's timeout. ``asyncio.wait`` absorbs
-                    # the CancelledError outcome; an unreaped task is
-                    # logged and abandoned to die with the request.
-                    # Resolve through the facade so a test's
-                    # monkeypatch of this constant is honored here.
-                    from omnigent.server.routes import sessions as _facade
-
-                    _reaped, still_pending = await asyncio.wait(
-                        {race_task},
-                        timeout=_facade._RACE_TASK_REAP_TIMEOUT_S,
-                    )
-                    if still_pending:
-                        _logger.warning(
-                            "Race task %r for elicitation %s survived its "
-                            "cancellation (swallowed cancel); abandoning it.",
-                            race_task.get_coro(),
-                            elicitation_id,
-                        )
+            await _reap_race_tasks(race_tasks, elicitation_id)
         # Only an actual web verdict yields a result; a terminal-side
         # resolution, disconnect, or timeout returns None (fail-ask).
         # Checking ``future in done`` (not ``future.done()``) avoids
@@ -755,6 +734,7 @@ async def _publish_and_wait_for_harness_elicitation(
             settled = True
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
+            parked.verdict = verdict
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         return None
@@ -766,6 +746,8 @@ async def _publish_and_wait_for_harness_elicitation(
             _harness_elicitation_owners.pop(elicitation_id, None)
         if _harness_parked_elicitations.get(elicitation_id) is parked:
             _harness_parked_elicitations.pop(elicitation_id, None)
+        # Joined retries read ``parked.verdict`` once this is set.
+        parked.ended.set()
         delivery = getattr(params, "native_delivery", None)
         if published_request and (
             not settled or (delivery is not None and settled_action is not None)
@@ -788,6 +770,124 @@ async def _publish_and_wait_for_harness_elicitation(
                     elicitation_id,
                     settled_action,
                 )
+
+
+async def _reap_race_tasks(race_tasks: tuple[asyncio.Task[Any], ...], elicitation_id: str) -> None:
+    """
+    Cancel and reap the tasks an elicitation wait raced against its verdict.
+
+    Bounded: a cancellation swallowed inside a race task (e.g. coalesced
+    into an anyio cancel-scope unwind) must not turn this cleanup into an
+    unbounded wait, which wedged the whole request for the gate's timeout.
+    An unreaped task is logged and abandoned to die with the request.
+
+    :param race_tasks: The wait's race tasks; finished ones are skipped.
+    :param elicitation_id: The prompt's id, for the warning, e.g.
+        ``"elicit_evaluate_0f3a..."``.
+    :returns: None.
+    """
+    # Resolve through the facade so a test's monkeypatch of this constant
+    # is honored here.
+    from omnigent.server.routes import sessions as _facade
+
+    for race_task in race_tasks:
+        if race_task.done():
+            continue
+        race_task.cancel()
+        # ``asyncio.wait`` absorbs the CancelledError outcome.
+        _reaped, still_pending = await asyncio.wait(
+            {race_task},
+            timeout=_facade._RACE_TASK_REAP_TIMEOUT_S,
+        )
+        if still_pending:
+            _logger.warning(
+                "Race task %r for elicitation %s survived its "
+                "cancellation (swallowed cancel); abandoning it.",
+                race_task.get_coro(),
+                elicitation_id,
+            )
+
+
+async def _wait_for_last_waiter_disconnect(
+    request: Request, parked: _ParkedHarnessElicitation
+) -> None:
+    """
+    Return once a parked prompt's request and every retry joined to it have left.
+
+    :param request: The request that parked the prompt.
+    :param parked: The prompt's parked state, whose ``joined_retries`` count
+        the retries still waiting on it.
+    :returns: None.
+    """
+    await _poll_request_disconnect(request)
+    while parked.joined_retries:
+        parked.retry_left.clear()
+        await parked.retry_left.wait()
+
+
+@dataclass(frozen=True)
+class _JoinedHarnessElicitation:
+    """
+    The outcome a hook retry got by joining a prompt already parked for its id.
+
+    :param verdict: The parked prompt's web verdict, e.g.
+        ``ElicitationResult(action="decline")``, or ``None`` when the retry's
+        own client left first.
+    """
+
+    verdict: ElicitationResult | None
+
+
+async def _join_parked_harness_elicitation(
+    request: Request,
+    *,
+    session_id: str,
+    elicitation_id: str,
+    params: ElicitationRequestParams,
+) -> _JoinedHarnessElicitation | None:
+    """
+    Wait on the prompt a hook retry's id already parked, instead of asking again.
+
+    A hook that gives up on a long-poll re-POSTs the same id while its first
+    request may still be parked, holding the ASK gate lock. Joining that
+    prompt lets one answer settle every attempt. The first request keeps
+    applying the verdict's side effects; a joined retry only reads it.
+
+    :param request: The retry's request, to notice its client leaving.
+    :param session_id: Session the retry evaluates for, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The retry's id, e.g. ``"elicit_evaluate_0f3a..."``.
+    :param params: The prompt the retry would publish; it joins only a prompt
+        with the same fingerprint.
+    :returns: The joined outcome, or ``None`` when nothing joinable is parked
+        or the prompt ended without a verdict, so the caller asks as usual.
+    """
+    if params.target_session_id is not None:
+        params = params.model_copy(update={"target_session_id": None})
+    parked = _harness_parked_elicitations.get(elicitation_id)
+    if (
+        parked is None
+        or parked.ended.is_set()
+        or parked.session_id != session_id
+        or _harness_elicitation_owners.get(elicitation_id) != session_id
+        or parked.request_fingerprint != _harness_elicitation_request_fingerprint(params)
+    ):
+        return None
+    parked.joined_retries += 1
+    race_tasks = (
+        asyncio.create_task(_poll_request_disconnect(request)),
+        asyncio.create_task(parked.ended.wait()),
+    )
+    try:
+        await asyncio.wait(race_tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        parked.joined_retries -= 1
+        parked.retry_left.set()
+        await _reap_race_tasks(race_tasks, elicitation_id)
+    if not parked.ended.is_set():
+        return _JoinedHarnessElicitation(verdict=None)
+    if parked.verdict is None:
+        return None
+    return _JoinedHarnessElicitation(verdict=parked.verdict)
 
 
 def _schedule_deferred_elicitation_clear(
@@ -3444,6 +3544,28 @@ def _spawn_native_blocked_notice_forward(
     task.add_done_callback(_native_popup_forward_tasks.discard)
 
 
+def _native_ask_elicitation_params(
+    phase: Phase, data: dict[str, Any] | str, result: PolicyResult
+) -> ElicitationRequestParams:
+    """
+    Build the approval prompt a native ASK gate publishes.
+
+    :param phase: Enforcement phase being gated, e.g. :attr:`Phase.TOOL_CALL`.
+    :param data: The proto event ``data``, e.g.
+        ``{"name": "Bash", "arguments": {"command": "ls"}}``.
+    :param result: The ASK result, which carries the reason and deciding policy.
+    :returns: The prompt's params.
+    """
+    return ElicitationRequestParams(
+        mode="form",
+        message=result.reason or "Approval required",
+        requestedSchema={},
+        phase=phase.value,
+        policy_name=result.deciding_policy or "unknown",
+        content_preview=json.dumps(data)[:1024],
+    )
+
+
 async def _hold_native_ask_gate(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -3518,14 +3640,7 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
-    params = ElicitationRequestParams(
-        mode="form",
-        message=result.reason or "Approval required",
-        requestedSchema={},
-        phase=phase.value,
-        policy_name=result.deciding_policy or "unknown",
-        content_preview=json.dumps(data)[:1024],
-    )
+    params = _native_ask_elicitation_params(phase, data, result)
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
     # Use the caller-supplied id when present (hook retries re-attach to

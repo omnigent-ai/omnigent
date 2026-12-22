@@ -34,7 +34,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.policies.types import EvaluationContext
+from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
     get_agent_cache,
@@ -108,6 +108,8 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
+    _join_parked_harness_elicitation,
+    _native_ask_elicitation_params,
     _publish_and_wait_for_harness_elicitation,
     _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
@@ -396,6 +398,50 @@ async def _write_policy_state_serialized(
     :param args: Positional arguments for ``write``.
     """
     await _build_policy_engine_serialized(session_id, write, *args)
+
+
+def _native_ask_verdict_response(
+    phase: Phase,
+    result: PolicyResult,
+    *,
+    approved: bool,
+    decline_reason: str | None = None,
+) -> Response:
+    """
+    Return a native hook's ALLOW / DENY for an ASK a human answered.
+
+    :param phase: The gated phase, e.g. :attr:`Phase.TOOL_CALL`.
+    :param result: The ASK result, for the reason and the deciding policy.
+    :param approved: Whether the human accepted.
+    :param decline_reason: The reason for an explicit decline, e.g.
+        ``"Approve running Bash?"`` (``""`` uses a default); ``None`` when
+        the human didn't decline.
+    :returns: The JSON verdict response.
+    """
+    body: dict[str, Any]
+    if decline_reason is not None:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": decline_reason or "Approval was declined.",
+        }
+        gate = "declined"
+    elif approved:
+        body = {"result": "POLICY_ACTION_ALLOW"}
+        gate = "ask"
+    else:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": result.reason or "Approval was not granted.",
+        }
+        gate = "ask"
+    add_audit_attrs(
+        policy_verdict=body["result"],
+        policy_phase=phase.value,
+        policy_reason=body.get("reason"),
+        policy_gate=gate,
+        policy_workspace_id=result.deciding_policy_workspace_id,
+    )
+    return Response(content=json.dumps(body), media_type="application/json")
 
 
 def _no_policy_allow_body(
@@ -1473,6 +1519,31 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                if hook_elicitation_id is not None:
+                    # A retry of a call whose card is still up waits on that
+                    # card. Queuing on the lock behind its own first attempt
+                    # would show the card again once the first is answered.
+                    joined = await _join_parked_harness_elicitation(
+                        request,
+                        session_id=session_id,
+                        elicitation_id=hook_elicitation_id,
+                        params=_native_ask_elicitation_params(phase, data, result),
+                    )
+                    if joined is not None:
+                        # The first attempt applies the side effects and the
+                        # decline's interrupt; this one only returns the verdict.
+                        verdict = joined.verdict
+                        add_audit_attrs(policy_ask_joined=True)
+                        return _native_ask_verdict_response(
+                            phase,
+                            result,
+                            approved=verdict is not None and verdict.action == "accept",
+                            decline_reason=(
+                                result.reason or ""
+                                if verdict is not None and verdict.action == "decline"
+                                else None
+                            ),
+                        )
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
@@ -1508,41 +1579,10 @@ def register_hooks_routes(
                                 get_server_runner_router(),
                                 {"type": "interrupt"},
                             )
-                            decline_body = {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": exc.args[0] or "Approval was declined.",
-                            }
-                            add_audit_attrs(
-                                policy_verdict="POLICY_ACTION_DENY",
-                                policy_phase=phase.value,
-                                policy_reason=decline_body["reason"],
-                                policy_gate="declined",
-                                policy_workspace_id=result.deciding_policy_workspace_id,
+                            return _native_ask_verdict_response(
+                                phase, result, approved=False, decline_reason=exc.args[0]
                             )
-                            return Response(
-                                content=json.dumps(decline_body),
-                                media_type="application/json",
-                            )
-                        approval_body: dict[str, Any] = (
-                            {"result": "POLICY_ACTION_ALLOW"}
-                            if approved
-                            else {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": result.reason or "Approval was not granted.",
-                            }
-                        )
-                        add_audit_attrs(
-                            policy_verdict=approval_body["result"],
-                            policy_phase=phase.value,
-                            policy_gate="ask",
-                            policy_workspace_id=result.deciding_policy_workspace_id,
-                        )
-                        if approval_body.get("reason"):
-                            add_audit_attrs(policy_reason=approval_body["reason"])
-                        return Response(
-                            content=json.dumps(approval_body),
-                            media_type="application/json",
-                        )
+                        return _native_ask_verdict_response(phase, result, approved=approved)
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
                 # below with the rebuilt engine and updated result.
