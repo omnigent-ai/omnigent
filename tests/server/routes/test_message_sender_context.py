@@ -20,6 +20,7 @@ from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
 from omnigent.inner.claude_native_executor import _content_to_text
+from omnigent.inner.codex_goal_command import GOAL_OBJECTIVE_MAX_CHARS
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runtime import pending_inputs
@@ -43,7 +44,7 @@ from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 
-def with_notice(content: list[dict[str, Any]], sender: str) -> list[dict[str, Any]]:
+def with_notice(content: list[dict[str, Any]], sender: str | None) -> list[dict[str, Any]]:
     """What the model gets: the typed content, then the server's sender notice."""
     return [*content, framework_text_notice_block(sender_notice(sender))]
 
@@ -353,20 +354,30 @@ def test_only_harness_commands_skip_the_sender(
     assert framework_notices(content) == [sender_notice(BOB)]
 
 
+def test_bounded_codex_commands_skip_the_sender() -> None:
+    for content in (
+        [{"type": "input_text", "text": "/goal " + "x" * (2 * GOAL_OBJECTIVE_MAX_CHARS)}],
+        [{"type": "input_text", "text": "/go"}, {"type": "text", "text": "al ship it"}],
+        [{"type": "input_text", "text": ""}] * (GOAL_OBJECTIVE_MAX_CHARS + 7),
+    ):
+        assert runner_message_content(content, None, "codex") is content
+
+
 def test_large_codex_message_does_not_copy_text_for_classification() -> None:
     typed = [{"type": "input_text", "text": "x" * (4 << 20)} for _ in range(2)]
-    runner_message_content([{"type": "input_text", "text": "warmup"}], BOB, "codex")
-    tracemalloc.start()
-    try:
-        baseline, _ = tracemalloc.get_traced_memory()
-        tracemalloc.reset_peak()
-        content = runner_message_content(typed, BOB, "codex")
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    for sender in (BOB, None):
+        runner_message_content([{"type": "input_text", "text": "warmup"}], sender, "codex")
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            content = runner_message_content(typed, sender, "codex")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
-    assert content == with_notice(typed, BOB)
-    assert peak - baseline < 64 * 1024, peak - baseline
+        assert content == with_notice(typed, sender)
+        assert peak - baseline < 64 * 1024, (sender, peak - baseline)
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "codex"])

@@ -13,6 +13,7 @@ from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender
 # context, Claude through prompt hooks, and the Codex SDK through additionalContext.
 # Others would drop the block or reject it, so they get the message as typed.
 _NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native", "codex"})
+_CODEX_INSPECTION_BUDGET = GOAL_OBJECTIVE_MAX_CHARS + len("/goal ")
 
 
 def _notice_harness(harness: str | None) -> str | None:
@@ -28,7 +29,7 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
     Codex omits notices when bounded inspection cannot rule out a command.
     """
     if harness == "codex":
-        budget = GOAL_OBJECTIVE_MAX_CHARS + len("/goal ")
+        budget = _CODEX_INSPECTION_BUDGET
         if len(content) > budget:
             return True
         parts: list[str] = []
@@ -86,8 +87,10 @@ def runner_message_content(
     harness = _notice_harness(harness)
     if (
         harness not in _NOTICE_HARNESSES
-        or not names_sender(content, sender)
         or _is_harness_command(content, harness)
+        or not names_sender(
+            content, sender, max_chars=_CODEX_INSPECTION_BUDGET if harness == "codex" else None
+        )
     ):
         return content
     return [*content, framework_text_notice_block(sender_notice(sender))]

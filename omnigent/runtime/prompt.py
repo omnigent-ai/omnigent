@@ -38,22 +38,39 @@ async def sender_context_enabled(factory: Any, conversation: Any) -> bool:
 _SENDER_PREFIX = "Message sender: "
 
 
-def names_sender(content: list[dict[str, Any]], sender: str | None) -> bool:
+def names_sender(
+    content: list[dict[str, Any]], sender: str | None, *, max_chars: int | None = None
+) -> bool:
     """Whether a user message gets a sender line: not for unauthored ``[System: …]`` notices.
 
     Runtime markers such as the Stop and interruption notices are stored without an
     author, and the model is told to read that shape as status. A stored author is
     always named, whatever else the row says, so typing ``[System:`` or storing an
     origin can't skip the sender line.
+
+    A bounded inspection omits the notice when the runtime prefix is ambiguous.
     """
     if sender is not None:
         return True
-    text = "".join(
-        block["text"]
-        for block in content
-        if block.get("type") in {"input_text", "text"} and isinstance(block.get("text"), str)
+    parts: list[str] = []
+    remaining = max_chars
+    blocks = content if max_chars is None else content[:max_chars]
+    for block in blocks:
+        text = block.get("text")
+        if block.get("type") not in {"input_text", "text"} or not isinstance(text, str):
+            continue
+        if remaining is not None:
+            text = text[:remaining]
+            remaining -= len(text)
+        parts.append(text)
+        if remaining == 0:
+            break
+    text = "".join(parts).lstrip()
+    return not text.startswith("[System:") and not (
+        max_chars is not None
+        and (remaining == 0 or len(content) > max_chars)
+        and "[System:".startswith(text)
     )
-    return not text.lstrip().startswith("[System:")
 
 
 def sender_notice(sender: str | None) -> str:

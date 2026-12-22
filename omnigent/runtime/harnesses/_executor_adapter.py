@@ -1877,7 +1877,9 @@ def _extract_injection_content(
             else:
                 visible.append(block)
         if notices:
-            return [{"type": "input_text", "text": _join_text_blocks(visible)}, *notices]
+            text = _join_text_blocks(visible)
+            if text:
+                return [{"type": "input_text", "text": text}, *notices]
     if isinstance(content, str):
         return content
     return _join_text_blocks(content) if isinstance(content, list) else ""

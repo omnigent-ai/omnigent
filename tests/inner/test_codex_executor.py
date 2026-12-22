@@ -4945,14 +4945,6 @@ for line in sys.stdin:
             skills_filter="none",
             cli_owns_config=True,
         )
-        if not sender_context and user_agent != "custom-client/0.178.0-alpha.1 (client/0.1)":
-            try:
-                await session.start()
-                assert session._supports_direct_tool_namespaces is direct_tools
-                assert session._supports_additional_context is sender_context
-            finally:
-                await session.close()
-            return
         executor = CodexExecutor(
             codex_path=sys.executable,
             model="fixture-model",
@@ -4962,6 +4954,7 @@ for line in sys.stdin:
         adapter = ExecutorAdapter(lambda: executor, session_key="sender-session")
         events: asyncio.Queue = asyncio.Queue()
         context = TurnContext("sender-response", events, asyncio.Event())
+        consumed: list[str] = []
 
         async def run(history: list[dict[str, Any]], ctx: TurnContext) -> None:
             await adapter.run_turn(
@@ -4978,6 +4971,28 @@ for line in sys.stdin:
             await poll_until_async(lambda: session.active_turn_id is not None or task.done())
             if task.done():
                 await task
+            requests = [json.loads(line) for line in capture.read_text().splitlines()]
+            thread = next(
+                request["params"] for request in requests if request["method"] == "thread/start"
+            )
+            assert thread["config"]["features.unified_exec"] is False
+            key = "features.code_mode.direct_only_tool_namespaces"
+            assert thread["config"].get(key) == (["functions"] if direct_tools else None)
+            assert session._supports_direct_tool_namespaces is direct_tools
+            assert session._supports_additional_context is sender_context
+            if not sender_context and user_agent != "custom-client/0.178.0-alpha.1 (client/0.1)":
+                return
+            if sender_context:
+                context._push_injection(
+                    CreateResponseRequest(
+                        model="fixture-agent",
+                        input=[
+                            {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+                            framework_text_notice_block(bob),
+                        ],
+                        injection_id="attachment-only",
+                    )
+                )
             for injection_id, content in [
                 (
                     "sender",
@@ -4997,8 +5012,9 @@ for line in sys.stdin:
                 while True:
                     event = await asyncio.wait_for(events.get(), timeout=5)
                     if event.type == "injection.consumed":
-                        assert event.injection_id == injection_id
-                        break
+                        consumed.append(event.injection_id)
+                        if event.injection_id == injection_id:
+                            break
             await task
             await run(messages[-1:], TurnContext("next", asyncio.Queue(), asyncio.Event()))
             command_history = [*messages, {"role": "user", "content": "/goal ship it"}]
@@ -5009,17 +5025,13 @@ for line in sys.stdin:
             await executor.close()
 
         requests = [json.loads(line) for line in capture.read_text().splitlines()]
-        thread = next(
-            request["params"] for request in requests if request["method"] == "thread/start"
-        )
-        assert thread["config"]["features.unified_exec"] is False
-        key = "features.code_mode.direct_only_tool_namespaces"
-        assert thread["config"].get(key) == (["functions"] if direct_tools else None)
         turns = [
             request["params"]
             for request in requests
             if request["method"] in {"turn/start", "turn/steer"}
         ]
+        assert sum(request["method"] == "turn/steer" for request in requests) == 2
+        assert consumed == ["sender", "clear"]
         if sender_context:
             replay = turns[0]["additionalContext"]["sender"]["value"]
             assert f"Message 1 (user):\n{bob}" in replay
