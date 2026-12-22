@@ -980,6 +980,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # The local-Ollama listener owner-check mode; the runner prewarms provider detection.
+        "OMNIGENT_OLLAMA_LISTENER_CHECK",
         # Opt-in that puts Git's own message back into workspace git failure
         # details; the runner-side reads honor it too.
         "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
