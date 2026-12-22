@@ -351,7 +351,7 @@ export function FactoryShareDialog({
                   }
                   trailing={
                     <>
-                      {grantableLevels.includes(share.level) ? (
+                      {grantableLevels.length > 0 ? (
                         <Select
                           value={share.level}
                           onValueChange={(next) =>
@@ -371,7 +371,7 @@ export function FactoryShareDialog({
                           >
                             <SelectValue />
                           </SelectTrigger>
-                          <LevelOptions levels={grantableLevels} />
+                          <LevelOptions levels={grantableLevels} current={share.level} />
                         </Select>
                       ) : (
                         <span
@@ -495,11 +495,19 @@ function SelfChangeAlert({
   );
 }
 
-function LevelOptions({ levels }: { levels: readonly FactoryShareLevel[] }) {
+/** The grantable levels, plus a stored level above them shown disabled, so it can be lowered. */
+function LevelOptions({
+  levels,
+  current,
+}: {
+  levels: readonly FactoryShareLevel[];
+  current?: FactoryShareLevel;
+}) {
+  const shown = current !== undefined && !levels.includes(current) ? [...levels, current] : levels;
   return (
     <SelectContent>
-      {levels.map((level) => (
-        <SelectItem key={level} value={level}>
+      {shown.map((level) => (
+        <SelectItem key={level} value={level} disabled={!levels.includes(level)}>
           {FACTORY_SHARE_LEVEL_LABELS[level]}
         </SelectItem>
       ))}

@@ -2534,6 +2534,13 @@ it.each<{ levels?: FactoryShareLevel[] }>([
     expect(
       within(dialog).getByText("Only read-only sharing is available for this project."),
     ).toBeVisible();
+    // A stored Editor share can still be lowered in place to an allowed level.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }));
+    expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+    await waitFor(() =>
+      expect(server.shares).toEqual([{ user_id: PERSON, level: "viewer", factory_enabled: true }]),
+    );
   }
   fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
   await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
