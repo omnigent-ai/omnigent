@@ -145,6 +145,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
 @pytest.mark.parametrize(
     "feature",
     [
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -343,15 +344,6 @@ def test_comparison_patch_diffs_is_an_on_by_default_frontend_feature() -> None:
 
     assert not flags.enabled(Feature.COMPARISON_PATCH_DIFFS)
     assert flags.frontend_dict()["comparison_patch_diffs"] is False
-
-
-def test_automation_random_minute_is_an_on_by_default_frontend_feature() -> None:
-    assert resolve_feature_flags({}).frontend_dict()["automation_random_minute"] is True
-
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: "-automation_random_minute"})
-
-    assert not flags.enabled(Feature.AUTOMATION_RANDOM_MINUTE)
-    assert flags.frontend_dict()["automation_random_minute"] is False
 
 
 def test_terminal_theme_colors_is_an_opt_in_frontend_feature() -> None:
