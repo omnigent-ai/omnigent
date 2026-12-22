@@ -3505,12 +3505,13 @@ async def _persist_external_permission_mode_change(
     """
     Persist a pane-observed claude-native permission mode as a session label.
 
-    A pane report is not an owner action. It may update the displayed mode,
+    For ordinary sessions a pane report is not an owner action. It may update the displayed mode,
     report ``unknown`` after the debounce, and persist a downgrade to a safe
     mode (``default``/``plan``). It never writes the owner launch memory or an
     approval-skipping launch mode, which only an authenticated owner action
     grants. A failed revision compare-and-set raises a conflict so the forwarder
     retries, and the launch-args write re-reads the row first.
+    Identity roles also persist observed approval-asking modes for their next launch.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
@@ -3536,6 +3537,7 @@ async def _persist_external_permission_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_MODE_LABEL_KEY,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
@@ -3580,17 +3582,24 @@ async def _persist_external_permission_mode_change(
                 )
             _publish_permission_mode(session_id, mode)
         return
-    # An observed mode may update the displayed mode and persist a downgrade to a
-    # safe mode. Owner launch memory and approval-skipping launch args are never
-    # written from a pane observation.
+    # Ordinary observations persist only safe downgrades. Identity roles retain
+    # every validated approval-asking mode for their next launch.
     merged_args = _merge_claude_permission_launch_args(
         conv.terminal_launch_args,
         mode,
         add_if_missing=not initial_observation,
     )
+    identity_role = (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
+    )
+    if identity_role:
+        merged_args = role_permission_args("claude-native", mode)
     labels_to_set: dict[str, str] = {
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
     }
+    if identity_role:
+        labels_to_set[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = mode
+        labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
     if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
         labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = mode
     changed = await asyncio.to_thread(
@@ -3650,16 +3659,26 @@ async def _persist_external_codex_approval_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
         role_codex_report_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
     )
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
     is_role = role_requires_approval(conv.labels)
     if is_role and raw_mode is not None:
         role_permission_args("codex-native", raw_mode)
+        if (
+            raw_args is None
+            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+            and conv.parent_conversation_id is None
+        ):
+            raw_args = role_permission_args("codex-native", raw_mode)
 
+    terminal_launch_args = conv.terminal_launch_args
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(
@@ -3691,7 +3710,20 @@ async def _persist_external_codex_approval_mode_change(
                 session_id,
                 terminal_launch_args=terminal_launch_args,
             )
+    identity_role = (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
+    )
+    launch_labels = {}
+    if identity_role and ROLE_PERMISSION_CONFIG_LABEL_KEY in conv.labels and raw_args is not None:
+        for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items():
+            if canonical == terminal_launch_args:
+                launch_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
+                break
     if raw_mode is None:
+        if launch_labels and any(
+            conv.labels.get(key) != value for key, value in launch_labels.items()
+        ):
+            await asyncio.to_thread(conversation_store.set_labels, session_id, launch_labels)
         return
     if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
         raise OmnigentError(
@@ -3699,12 +3731,14 @@ async def _persist_external_codex_approval_mode_change(
             f"{sorted(CODEX_NATIVE_PERMISSION_VALUES)}; got {raw_mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
-    if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode:
+    if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode and all(
+        conv.labels.get(key) == value for key, value in launch_labels.items()
+    ):
         return
     await asyncio.to_thread(
         conversation_store.set_labels,
         session_id,
-        {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode},
+        {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode, **launch_labels},
     )
     _publish_codex_approval_mode(session_id, raw_mode)
 
@@ -12723,7 +12757,14 @@ def _reject_server_reserved_label_seed(
         )
     # Permission state is server-owned: a copied value on create grants nothing,
     # and a client may not set it on an existing session.
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+    )
+
     server_permission_keys = (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     )

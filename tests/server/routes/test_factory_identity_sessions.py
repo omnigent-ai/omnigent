@@ -4382,6 +4382,14 @@ async def test_role_launch_permission_mode(
     assert role.status_code == 200, role.text
     assert role.json()["effective_permission_mode"] == expected
     assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][expected]
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+    )
+
+    applied = json.loads(session.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+    assert applied["harness"] == "claude-native"
+    assert session.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == expected
 
 
 async def _project_without_agents(

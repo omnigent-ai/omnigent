@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import math
 import os
@@ -1710,6 +1711,11 @@ class FactoryRuntime:
         launch_settings = identity_launch_settings(project, identity, managed=managed)
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
+        from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
+
+        fields["labels"][ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
+            {"configured_mode": launch_settings.get("permission_mode")}
+        )
         agent = None
         if "agent_id" not in explicit:
             agent = resolved_agent(self, project, identity.agent_id)
