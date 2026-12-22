@@ -2,13 +2,14 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   type DefaultWorkspaceTab,
+  defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
-  readPinnedWorkspaceTabs,
   writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
 
 import {
   parseAppliedTabSettings,
+  readWorkspaceTabSettings,
   setPinnedForEverySession,
   tabSettingsChange,
 } from "./workspaceTabSettings";
@@ -154,28 +155,28 @@ describe("setPinnedForEverySession", () => {
   afterEach(() => window.localStorage.clear());
 
   const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+  const pinned = () => readWorkspaceTabSettings().pinned;
 
   it("stores what Settings stores for the same pages, in Settings order", () => {
-    writePinnedWorkspaceTabs(["files", "tasks"]);
     writePinnedWorkspaceTabs(["files", "subagents", "tasks"]);
     const fromSettings = stored();
     writePinnedWorkspaceTabs(["files", "tasks"]);
     setPinnedForEverySession("subagents", true);
     expect(stored()).toBe(fromSettings);
-    expect(readPinnedWorkspaceTabs()).toEqual(["files", "subagents", "tasks"]);
+    expect(pinned()).toEqual(["files", "subagents", "tasks"]);
   });
 
   it("adds only the chosen page to the stored list", () => {
     writePinnedWorkspaceTabs(["changes"]);
     setPinnedForEverySession("tasks", true);
-    expect(stored()).toBe(JSON.stringify(["changes", "tasks"]));
+    expect(pinned()).toEqual(["changes", "tasks"]);
   });
 
-  it("unpins one page and keeps the others", () => {
+  it("unpins one page and keeps the others, then pins it back", () => {
+    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
     setPinnedForEverySession("changes", false);
-    expect(readPinnedWorkspaceTabs()).toEqual(["files", "github", "subagents", "tasks"]);
-    // Pinning it back is the product default again, which Settings stores as no value.
+    expect(pinned()).toEqual(["files", "github", "subagents", "tasks"]);
     setPinnedForEverySession("changes", true);
-    expect(stored()).toBeNull();
+    expect(pinned()).toEqual([...defaultWorkspaceTabs]);
   });
 });
