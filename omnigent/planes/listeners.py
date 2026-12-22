@@ -21,7 +21,11 @@ from omnigent.planes.handlers import (
     create_session_plane_app,
     create_ticket_write_plane_app,
 )
-from omnigent.planes.http_client import HttpTicketActivity, HttpTicketWrites, HttpTurnDelivery
+from omnigent.planes.http_client import (
+    HttpTicketWrites,
+    HttpTurnDelivery,
+    LazyHttpTicketActivity,
+)
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 
@@ -70,15 +74,19 @@ def wire_ticket_activity_peer(
     app: Any, stack: contextlib.ExitStack, transport: ChildTransport
 ) -> None:
     """Send the project plane's ticket hints to the session plane's internal socket."""
-    client = stack.enter_context(
-        httpx.Client(
+
+    def build_client() -> httpx.Client:
+        # Built on the first send, off the event loop; httpx loads its CA bundle here.
+        return httpx.Client(
             base_url="http://session-plane",
             headers={PLANE_TOKEN_HEADER: transport.token},
             transport=httpx.HTTPTransport(uds=transport.internal_socket),
             trust_env=False,
         )
-    )
-    app.state.ticket_activity_peer = HttpTicketActivity(client)
+
+    peer = LazyHttpTicketActivity(build_client)
+    stack.callback(peer.close)
+    app.state.ticket_activity_peer = peer
 
 
 async def serve(

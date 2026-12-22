@@ -17,7 +17,7 @@ from starlette.testclient import TestClient
 from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
-from omnigent.planes.api import PLANE_TOKEN_HEADER
+from omnigent.planes.api import PLANE_TOKEN_HEADER, TicketActivityRequest
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.planes.listeners import wire_ticket_activity_peer
@@ -202,7 +202,9 @@ def test_the_project_plane_forwards_its_writes_and_stops_at_shutdown(
     assert closes == [1]
 
 
-def test_the_project_plane_wires_a_ticket_activity_peer(tmp_path: Path) -> None:
+def test_the_project_plane_wires_a_ticket_activity_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     transport = ChildTransport(
         token=PLANE_TOKEN,
         internal_socket=str(tmp_path / "internal.sock"),
@@ -210,10 +212,30 @@ def test_the_project_plane_wires_a_ticket_activity_peer(tmp_path: Path) -> None:
         parent_fd=0,
         public_fd=None,
     )
+    built: list[str] = []
+    paths: list[str] = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200)
+
+    def mock_transport(uds: str) -> httpx.MockTransport:
+        built.append(uds)
+        return httpx.MockTransport(route)
+
+    monkeypatch.setattr("httpx.HTTPTransport", mock_transport)
     app = FastAPI()
     with contextlib.ExitStack() as stack:
         wire_ticket_activity_peer(app, stack, transport)
-    assert isinstance(app.state.ticket_activity_peer, HttpTicketActivity)
+        assert built == []  # the client is built by the first send, not at wiring
+        app.state.ticket_activity_peer.send(
+            "project-a", TicketActivityRequest(workspace_id=1, ticket_ids=None)
+        )
+    assert built == [transport.internal_socket]
+    assert paths == ["/internal/v1/projects/project-a/ticket-activity"]
+    with contextlib.ExitStack() as idle_stack:
+        wire_ticket_activity_peer(FastAPI(), idle_stack, transport)
+    assert built == [transport.internal_socket]  # closing with nothing built builds nothing
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")

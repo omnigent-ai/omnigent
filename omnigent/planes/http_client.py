@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Self
@@ -668,3 +669,36 @@ class HttpTicketActivity:
             raise TicketActivityProjectUnavailable("The peer does not serve this project")
         if response.status_code != 200:
             raise RuntimeError(f"Ticket activity was refused ({response.status_code})")
+
+
+class LazyHttpTicketActivity:
+    """Build the HTTP client on the first send, so its transport loads off the event loop.
+
+    Nothing is built until a hint is sent. :meth:`close` closes only a client that was built,
+    and a send after close builds nothing.
+    """
+
+    def __init__(self, build_client: Callable[[], httpx.Client]) -> None:
+        self._build_client = build_client
+        self._lock = threading.Lock()
+        self._peer: HttpTicketActivity | None = None
+        self._client: httpx.Client | None = None
+        self._closed = False
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._peer is None:
+                self._client = self._build_client()
+                self._peer = HttpTicketActivity(self._client)
+            peer = self._peer
+        peer.send(project_id, request)
+
+    def close(self) -> None:
+        with self._lock:
+            client, self._client = self._client, None
+            self._peer = None
+            self._closed = True
+        if client is not None:
+            client.close()
