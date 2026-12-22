@@ -6287,8 +6287,19 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
     assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
 
 
+@pytest.mark.parametrize(
+    "readiness",
+    [
+        pytest.param({"claude-native": True, "codex-native": False}, id="unavailable"),
+        pytest.param({"claude-native": True, "codex-native": "needs-auth"}, id="needs-auth"),
+        pytest.param(
+            {"claude-native": True, "codex-native": "cli-unresponsive"}, id="unresponsive"
+        ),
+        pytest.param({}, id="no-report"),
+    ],
+)
 async def test_lead_prefers_codex_on_a_shared_host_for_new_sessions_only(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, readiness: dict[str, Any]
 ) -> None:
     monkeypatch.setitem(
         AGENT_SPECS, uuid.uuid4().hex, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
@@ -6306,7 +6317,7 @@ async def test_lead_prefers_codex_on_a_shared_host_for_new_sessions_only(
     lead = await client.get(f"{url}/identities/orchestrator", headers=HEADERS)
     assert lead.json()["effective_harness"] == "codex-native"
 
-    hosts.update_harness_readiness(host_id, {"claude-native": True, "codex-native": False})
+    hosts.update_harness_readiness(host_id, readiness)
     store = app.state.factory.conversation_store
     first = await _start(client, project_id, "orchestrator")
     assert first.status_code == 200, first.text

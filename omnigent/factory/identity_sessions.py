@@ -326,18 +326,17 @@ def default_project_agent(
             cache[name] = factory.agent_store.get_by_name(name) if factory.agent_store else None
         return cache[name]
 
+    readiness = configured_harnesses if host_id else None
     unavailable = []
     candidates = (
         sorted(NATIVE_CODING_AGENTS, key=lambda native: native.harness != "codex-native")
-        if is_lead
+        if is_lead and harness_launch_availability("codex-native", readiness)[0] is True
         else NATIVE_CODING_AGENTS
     )
     for native in candidates:
         if native.agent_name in suppressed:
             continue
-        available, _ = harness_launch_availability(
-            native.harness, configured_harnesses if host_id else None
-        )
+        available, _ = harness_launch_availability(native.harness, readiness)
         if available is False:
             unavailable.append(native)
             continue
