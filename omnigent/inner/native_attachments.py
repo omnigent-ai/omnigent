@@ -766,6 +766,19 @@ def framework_text_notice_block(text: str) -> dict[str, object]:
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "context": text}
 
 
+def framework_context_ids(content: object) -> tuple[str, ...]:
+    """Read delivery identities carried beside transient context."""
+    if not isinstance(content, list):
+        return ()
+    return tuple(
+        block["context_id"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+        and isinstance(block.get("context_id"), str)
+    )
+
+
 def framework_notices(content: object, *, written: bool = True) -> list[str]:
     """Extract transient framework notices from structured content.
 

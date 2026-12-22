@@ -545,6 +545,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, ExecutorError):
+                        ctx.framework_context_injected = event.framework_context_injected
                         _turn_outcome = "error"
                         log_input_event(
                             _logger,
@@ -896,6 +897,8 @@ class ExecutorAdapter(HarnessApp):
                 continue
             if ctx.cancelled.is_set():
                 return
+            # Set when the harness may hold the message without confirming it.
+            unconfirmed = False
             try:
                 with (
                     input_delivery_scope(
@@ -912,9 +915,15 @@ class ExecutorAdapter(HarnessApp):
                             self._session_key, content
                         )
                         outcome = "executor_accepted" if accepted else "executor_refused"
-                    except InjectionDeliveryAmbiguous:
+                    except InjectionDeliveryAmbiguous as exc:
                         # The harness may already hold the message; resending could duplicate it.
-                        accepted, outcome = True, "executor_ambiguous"
+                        # Its text can quote the harness's screen, so only its type is logged.
+                        _logger.warning(
+                            "Live message delivery is ambiguous (%s); not resending: %s",
+                            type(exc).__name__,
+                            "executor_ambiguous",
+                        )
+                        accepted, outcome, unconfirmed = True, "executor_ambiguous", True
                     except BaseException as exc:
                         log_input_event(
                             _logger,
@@ -951,6 +960,7 @@ class ExecutorAdapter(HarnessApp):
                     InjectionConsumedEvent(
                         type="injection.consumed",
                         injection_id=injection_id,
+                        delivery_unconfirmed=unconfirmed,
                     )
                 )
 
@@ -1457,6 +1467,8 @@ class ExecutorAdapter(HarnessApp):
             # Capture provider-reported usage for the response.completed payload.
             _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
+            ctx.framework_context_injected = event.framework_context_injected
+            ctx.framework_context_ids = event.framework_context_ids
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

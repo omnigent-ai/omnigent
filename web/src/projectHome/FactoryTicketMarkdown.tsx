@@ -43,7 +43,7 @@ import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
 import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
-import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { ActivityMediaOpensViewer, FactoryTicketMedia } from "./FactoryTicketMedia";
 import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
@@ -178,7 +178,15 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
     />
   );
 }
-const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMarkdownLink };
+// A linked preview already has an action supplied by its author.
+function TicketMediaLink(props: ComponentProps<"a">) {
+  return (
+    <ActivityMediaOpensViewer.Provider value={false}>
+      <TicketMarkdownLink {...props} />
+    </ActivityMediaOpensViewer.Provider>
+  );
+}
+const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMediaLink };
 // Without a project, only links change, so ordinary images render as before.
 const TICKET_LINK_COMPONENTS = { a: TicketMarkdownLink };
 

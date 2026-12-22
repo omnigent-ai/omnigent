@@ -7,6 +7,7 @@ import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
+import type * as HostFilesystemModule from "@/hooks/useHostFilesystem";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
@@ -46,7 +47,8 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   getFactorySettings: mocks.getFactorySettings,
 }));
 
-vi.mock("@/hooks/useHostFilesystem", () => ({
+vi.mock("@/hooks/useHostFilesystem", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostFilesystemModule>()),
   useCreateHostDirectory: () => ({
     mutateAsync: mocks.createDirectory,
     isPending: false,
@@ -121,6 +123,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  localStorage.clear();
   mocks.createProject.mockReset();
   mocks.onCreated.mockReset();
   mocks.setFactoryEnabled.mockReset().mockResolvedValue({ enabled: true });
@@ -603,20 +606,20 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it.each([true, false])(
-    "creates a project from a label-only legacy project (feature enabled: %s)",
+    "rejects an existing project name (feature enabled: %s)",
     async (enabled) => {
       mocks.serverInfo = {
         ...projectServerInfo,
         features: { project_repository_creation: enabled },
       };
-      mocks.projects = [{ id: null, name: "Garden" }];
+      mocks.projects = [{ id: "Garden", name: "Garden" }];
       renderButton([laptop]);
 
       nameProject("Garden");
       fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
-      expect(mocks.createProject.mock.calls[0][0].name).toBe("Garden");
+      expect(mocks.createProject).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent("already exists");
     },
   );
 

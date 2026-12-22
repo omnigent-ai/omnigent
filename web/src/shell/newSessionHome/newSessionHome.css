@@ -275,7 +275,8 @@
   height: 100%;
   flex-direction: column;
   align-items: flex-start;
-  justify-content: space-between;
+  /* The copy sits a fixed gap under the icons; a taller card's spare room goes below it. */
+  justify-content: flex-start;
   gap: 24px;
   border: 1px solid transparent;
   border-radius: 12px;

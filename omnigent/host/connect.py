@@ -1024,6 +1024,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Non-secret boolean kill switch read by the runner's sys_terminal tools,
         # so it must survive both hops.
         "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
