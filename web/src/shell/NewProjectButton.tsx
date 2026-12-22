@@ -617,8 +617,9 @@ export const NewProjectButton = memo(function NewProjectButton({
         {
           isCurrent,
           onCreated: (project, factory) => {
-            // Remember a folder the user picked, not one made for this project's name.
+            // Remember a Factory project's picked folder, not one made for its name.
             if (
+              factory &&
               workingDirectoryRequired &&
               !createWorkspaceFolder &&
               workspacePicked &&
