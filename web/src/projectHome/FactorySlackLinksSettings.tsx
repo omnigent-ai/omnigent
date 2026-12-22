@@ -267,19 +267,22 @@ function EnabledSlackLinksSettings({
         <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
           Slack channels <Badge variant="outline">Beta</Badge>
         </h3>
-        <p className="text-muted-foreground text-sm">
-          {canManage
-            ? "Each project can link one Slack channel, and each channel can belong to one project. Unlink the current channel to switch. Linking sets up a private Slack watcher; unlinking stops it. Changes save immediately."
-            : "Channels linked to this project are answered by its Lead. Your project role has read-only access to these connection details."}
-        </p>
+        {canLink && (
+          <p className="text-muted-foreground text-sm">Link a Slack channel to this project.</p>
+        )}
+        {canManage && currentLinks.length > 0 && (
+          <p className="text-muted-foreground text-sm">
+            Unlink this channel to connect a different one.
+          </p>
+        )}
+        {!canManage && (
+          <p className="text-muted-foreground text-sm">
+            Channels linked to this project are answered by its Lead. Your project role has
+            read-only access to these connection details.
+          </p>
+        )}
       </div>
 
-      {canManage && (
-        <p className="text-muted-foreground text-sm">
-          Manage the watcher here. Open watcher shows its status and history. Start the Lead to
-          receive requests.
-        </p>
-      )}
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
           <Spinner className="size-4" /> Loading linked channels…
