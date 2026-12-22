@@ -74,10 +74,12 @@ export function FactoryTeamOverview({
           let environment = "Unknown";
           if (session?.sandbox_status) {
             environment = `Sandbox (${session.sandbox_status})`;
+          } else if (session?.is_sandbox && (!session.host_id || !hostsById.has(session.host_id))) {
+            environment = "Sandbox";
           } else if (session && session.host_id !== undefined) {
             environment =
               session.host_id && !hostsById.has(session.host_id)
-                ? "Connected host"
+                ? "Remote host"
                 : sessionLocationLabel(session, hostsById);
           }
           const values = [

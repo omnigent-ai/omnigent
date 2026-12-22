@@ -19,7 +19,7 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
-from omnigent.factory.identity_sessions import start_identity_session
+from omnigent.factory.identity_sessions import start_identity_session, unbound_sandbox_start
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
@@ -170,7 +170,9 @@ _ROSTER_SESSION_LABEL_KEYS = (
 )
 
 
-def _session_metadata(session: Conversation, spec: AgentSpec | None) -> dict[str, Any]:
+def _session_metadata(
+    session: Conversation, spec: AgentSpec | None, sandbox_placement: bool
+) -> dict[str, Any]:
     """Describe the bound session from persisted fields and an already cached spec."""
     harness = session.harness_override
     if not harness or harness == "auto":
@@ -185,7 +187,8 @@ def _session_metadata(session: Conversation, spec: AgentSpec | None) -> dict[str
     ):
         model = spec.executor.model
     sandbox_status = None
-    if session.host_id is None and session.labels.get(REQUESTED_HOST_ID_LABEL_KEY):
+    is_sandbox = sandbox_placement or bool(session.labels.get(REQUESTED_HOST_ID_LABEL_KEY))
+    if unbound_sandbox_start(session, sandbox_placement=is_sandbox):
         sandbox_status = "failed" if session.labels.get(STARTUP_LABEL) == "failed" else "starting"
     return {
         "host_id": session.host_id,
@@ -194,6 +197,7 @@ def _session_metadata(session: Conversation, spec: AgentSpec | None) -> dict[str
         "harness_uses_agent_default": session.harness_override is None,
         "model_uses_agent_default": session.model_override is None,
         "sandbox_status": sandbox_status,
+        "is_sandbox": is_sandbox,
     }
 
 
@@ -204,6 +208,7 @@ def _include_active_sessions(
     rows: list[dict[str, Any]],
     loaded_sessions: dict[str, Conversation | None],
     cached_agent_specs: dict[str, AgentSpec],
+    sandbox_placements: dict[str, bool],
 ) -> None:
     """Attach readable, live project sessions with at most one bounded bulk read."""
     active_ids = [
@@ -240,7 +245,11 @@ def _include_active_sessions(
                 "pending_elicitations_count": session.pending_elicitation_count or 0,
                 "blocked_on": session.blocked_on,
                 "updated_at": session.updated_at,
-                **_session_metadata(session, cached_agent_specs.get(session.agent_id or "")),
+                **_session_metadata(
+                    session,
+                    cached_agent_specs.get(session.agent_id or ""),
+                    sandbox_placements.get(row["id"], False),
+                ),
             }
             if session is not None and session.id in readable
             else None
@@ -277,6 +286,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
         cached_agent_specs: dict[str, AgentSpec] = {}
+        sandbox_placements: dict[str, bool] = {}
         result = await run(
             request,
             caller,
@@ -285,6 +295,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             after=after,
             limit=limit,
             cached_agent_specs=cached_agent_specs if include_sessions else None,
+            sandbox_placements=sandbox_placements if include_sessions else None,
         )
         result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
@@ -333,6 +344,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 result["data"],
                 loaded_sessions,
                 cached_agent_specs,
+                sandbox_placements,
             )
         return result
 

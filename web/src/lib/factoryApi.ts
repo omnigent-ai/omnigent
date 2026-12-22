@@ -1321,6 +1321,7 @@ export interface ProjectIdentity {
     harness_uses_agent_default?: boolean;
     model_uses_agent_default?: boolean;
     sandbox_status?: "starting" | "failed" | null;
+    is_sandbox?: boolean;
   } | null;
   session_started_by?: string;
   session_stopped_by?: string;

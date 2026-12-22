@@ -105,6 +105,7 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
         ...base.active_session!,
         host_id: null,
         sandbox_status: "starting",
+        is_sandbox: true,
       },
     },
     {
@@ -115,6 +116,7 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
         ...base.active_session!,
         host_id: null,
         sandbox_status: "failed",
+        is_sandbox: true,
         state: "error",
       },
     },
@@ -138,6 +140,17 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
       active_session: {
         ...base.active_session!,
         host_id: "unlisted-host",
+        is_sandbox: false,
+      },
+    },
+    {
+      ...base,
+      id: "shared-sandbox",
+      name: "Shared sandbox role",
+      active_session: {
+        ...base.active_session!,
+        host_id: "unlisted-sandbox",
+        is_sandbox: true,
       },
     },
   ];
@@ -169,6 +182,7 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
     "Failed sandbox role",
     "Default role",
     "Remote role",
+    "Shared sandbox role",
     "Former role",
   ]);
   expect(rows[0]).toHaveTextContent("Developer laptop");
@@ -198,9 +212,14 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
   expect(rows[8]).toHaveTextContent("Sandbox (failed)");
   expect(rows[8]).not.toHaveTextContent("Local machine");
   expect(within(rows[9]).getAllByText("Agent default")).toHaveLength(2);
-  expect(rows[10]).toHaveTextContent("Connected host");
+  expect(rows[10]).toHaveTextContent("Remote host");
   expect(rows[10]).not.toHaveTextContent("unlisted-host");
-  expect(rows[11]).toHaveTextContent("Retired");
+  expect(rows[11]).toHaveAccessibleDescription(
+    "Harness: codex. Model: build-model. Environment: Sandbox. Status: Running",
+  );
+  expect(rows[11]).not.toHaveTextContent("unlisted-sandbox");
+  expect(rows[11]).not.toHaveTextContent("Remote host");
+  expect(rows[12]).toHaveTextContent("Retired");
   expect(screen.queryByText("hidden-saved-model")).not.toBeInTheDocument();
   expect(screen.queryByText("hidden-saved-host")).not.toBeInTheDocument();
   await userEvent.click(rows[1]);

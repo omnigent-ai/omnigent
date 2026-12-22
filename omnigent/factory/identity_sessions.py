@@ -90,6 +90,24 @@ _PENDING_RETRY_BASE_S = 1.0
 _PENDING_RETRY_MAX_S = 60.0
 
 
+def unbound_sandbox_start(
+    session: Conversation,
+    *,
+    sandbox_placement: bool,
+    launch_pending: Callable[[], bool] | None = None,
+) -> bool:
+    """Whether a sandbox role is starting or failed before its host and runner bind."""
+    return (
+        session.host_id is None
+        and session.runner_id is None
+        and sandbox_placement
+        and (
+            session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
+            or (launch_pending is not None and launch_pending())
+        )
+    )
+
+
 class _IdentityLifecycleLock:
     """Let Starts share their create flight; replacements wait for exclusive use."""
 
@@ -523,14 +541,14 @@ async def replace_identity_session(
                 code=ErrorCode.CONFLICT,
             )
         if (
-            session.host_id is None
-            and session.runner_id is None
-            and request.app.state.sandbox_config is not None
+            request.app.state.sandbox_config is not None
             and request.app.state.sandbox_config.managed_launch_supported
-            and uses_sandbox_placement(target.session_overrides, project.config)
-            and (
-                session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
-                or request.app.state.managed_launches.get(session.id) is not None
+            and unbound_sandbox_start(
+                session,
+                sandbox_placement=uses_sandbox_placement(target.session_overrides, project.config),
+                launch_pending=lambda: (
+                    request.app.state.managed_launches.get(session.id) is not None
+                ),
             )
         ):
             return project, target, session

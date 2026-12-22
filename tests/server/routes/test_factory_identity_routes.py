@@ -216,6 +216,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
                 "harness_uses_agent_default": True,
                 "model_uses_agent_default": True,
                 "sandbox_status": None,
+                "is_sandbox": True,
             }
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
@@ -388,25 +389,28 @@ async def test_roster_uses_only_cached_agent_defaults(
 
 
 @pytest.mark.parametrize("startup", ["pending", "failed"])
+@pytest.mark.parametrize(
+    ("requested_host", "sandbox_placement"),
+    [(False, True), (True, True), (False, False), (True, False)],
+)
 async def test_roster_identifies_a_sandbox_before_its_host_binds(
-    board: Any, db_uri: str, startup: str
+    board: Any, db_uri: str, startup: str, requested_host: bool, sandbox_placement: bool
 ) -> None:
     client, app, project_id = board
     role = app.state.factory.identities.create_identity(
-        project_id, actor_user_id=ALICE, name="Builder"
+        project_id,
+        actor_user_id=ALICE,
+        name="Builder",
+        session_overrides={} if sandbox_placement else {"host_id": uuid.uuid4().hex},
     )
     session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_conversation_project(session_id, project_id)
     conversations.clear_host_binding(session_id)
-    conversations.set_labels(
-        session_id,
-        {
-            PROJECT_IDENTITY_LABEL_KEY: role.id,
-            REQUESTED_HOST_ID_LABEL_KEY: uuid.uuid4().hex,
-            STARTUP_LABEL: startup,
-        },
-    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: role.id, STARTUP_LABEL: startup}
+    if requested_host:
+        labels[REQUESTED_HOST_ID_LABEL_KEY] = uuid.uuid4().hex
+    conversations.set_labels(session_id, labels)
     assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
     response = await client.get(
         _url(project_id), params={"include_sessions": True}, headers=AS_ALICE
@@ -416,7 +420,56 @@ async def test_roster_identifies_a_sandbox_before_its_host_binds(
         "active_session"
     ]
     assert summary["host_id"] is None
-    assert summary["sandbox_status"] == ("failed" if startup == "failed" else "starting")
+    assert summary["is_sandbox"] is (sandbox_placement or requested_host)
+    assert summary["sandbox_status"] == (
+        ("failed" if startup == "failed" else "starting")
+        if sandbox_placement or requested_host
+        else None
+    )
+
+
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_MANAGE])
+@pytest.mark.parametrize("sandbox", [False, True])
+async def test_shared_roster_reports_the_owner_session_environment(
+    board: Any, db_uri: str, level: int, sandbox: bool
+) -> None:
+    client, app, project_id = board
+    _share(db_uri, project_id, level)
+    host_id = uuid.uuid4().hex
+    hosts = HostStore(db_uri)
+    if sandbox:
+        hosts.register_managed_host(
+            host_id=host_id,
+            name="Build sandbox",
+            user_id=ALICE,
+            token="test-token",
+            provider="modal",
+            sandbox_id="sandbox-1",
+            token_expires_at=2**31 - 1,
+        )
+    else:
+        hosts.upsert_on_connect(host_id, "Build host", ALICE)
+    role = app.state.factory.identities.create_identity(
+        project_id,
+        actor_user_id=ALICE,
+        name="Builder",
+        session_overrides={} if sandbox else {"host_id": host_id},
+    )
+    session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(session_id, project_id)
+    conversations.set_host_id(session_id, host_id, workspace="/work/project")
+    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_BOB
+    )
+    assert response.status_code == 200, response.text
+    row = next(row for row in response.json()["data"] if row["id"] == role.id)
+    assert "host_id" not in row["session_overrides"]
+    assert row["active_session"]["host_id"] == host_id
+    assert row["active_session"]["is_sandbox"] is sandbox
+    assert row["active_session"]["sandbox_status"] is None
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
