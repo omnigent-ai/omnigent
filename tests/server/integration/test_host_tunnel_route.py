@@ -701,6 +701,7 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
         # A bad window hook uses the 90 s default rather than stopping the pings.
         (120.0, _raise_runtime_error, 45.0),
         (120.0, lambda: 0, 45.0),
+        (120.0, lambda: 10**400, 45.0),
     ],
     ids=[
         "under-the-ceiling",
@@ -713,6 +714,7 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
         "floor-last",
         "window-raises",
         "window-zero",
+        "window-too-large-for-a-float",
     ],
 )
 def test_host_ping_interval_is_at_most_half_the_window_inside_the_fixed_window(

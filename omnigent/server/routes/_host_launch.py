@@ -21,6 +21,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -214,8 +215,8 @@ def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int 
 
     Every reader of ``create_app(host_liveness_ttl_s=...)`` goes through here, so
     they agree on one window. A hook that raises, or returns a value that is not
-    positive after ``int()``, logs a warning and counts as unset, so a bad hook
-    can't fail a request or stop the ping loop.
+    positive after ``int()`` or is too large for a float, logs a warning and counts
+    as unset, so a bad hook can't fail a request or stop the ping loop.
 
     :param resolver: The deployment's hook, e.g. ``app.state.host_liveness_ttl_s``,
         or ``None`` when unset.
@@ -229,7 +230,7 @@ def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int 
     except Exception:  # A deployment hook must not fail a request or the ping loop.
         _logger.warning("host_liveness_ttl_s raised; using the default", exc_info=True)
         return None
-    if ttl_s <= 0:
+    if ttl_s <= 0 or ttl_s > sys.float_info.max:  # The ping cadence halves it as a float.
         _logger.warning("host_liveness_ttl_s returned %r; using the default", ttl_s)
         return None
     return ttl_s

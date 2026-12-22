@@ -195,8 +195,9 @@ def host_liveness_window_s(app_state: object) -> int:
     The same window the host list and the offline check apply
     (``create_app(host_liveness_ttl_s=...)``), read live through the same
     validation (:func:`~omnigent.server.routes._host_launch.resolve_host_liveness_window_s`):
-    a hook that raises, or returns a value that is not positive after ``int()``,
-    falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook can't stop the ping loop.
+    a hook that raises, or returns a value that is not positive after ``int()`` or
+    is too large for a float, falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook
+    can't stop the ping loop.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The window in seconds, e.g. ``90``.
