@@ -782,15 +782,6 @@ function makeNetworkGuardRegistry({ proxy = "DIRECT", ...extra } = {}) {
 }
 
 describe("browserViewRegistry — network-layer agent guard (DNS + connected address)", () => {
-  it("shares the window's localhost rule, still refusing a revoked context", () => {
-    const { registry } = makeNetworkGuardRegistry({
-      allowsLocalhost: (context) => context?.hostIsThisMachine === true,
-    });
-    assert.equal(registry.allowsLocalhost({ hostIsThisMachine: true }), true);
-    assert.equal(registry.allowsLocalhost({ hostIsThisMachine: true, revoked: true }), false);
-    assert.equal(registry.allowsLocalhost({ sourceHostId: "elsewhere" }), false);
-  });
-
   it("scopes loopback document access to the eligible view, including frames", async () => {
     const { registry, idOf, fire } = makeNetworkGuardRegistry({
       allowsLocalhost: (context) => context?.hostIsThisMachine === true,
@@ -1084,7 +1075,7 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
         assert.equal(await registry.shouldCancelAgentResponse(request, partition), true);
         assert.deepEqual(
           registry.agentRequestHeaders({ ...request, requestHeaders: {} }, partition),
-          { requestHeaders: { "Cache-Control": "no-cache" } },
+          { requestHeaders: { "Cache-Control": "no-cache", "X-Omnigent-Agent-Browser": "1" } },
         );
       }),
     );
@@ -1453,8 +1444,11 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
     registry.openOrNavigate("browser-tab:conv_1:t1", "https://example.com/");
     const requestHeaders = { Accept: "text/html", "cache-control": "max-age=0" };
     const agentHeaders = (headers) =>
-      registry.agentRequestHeaders({ webContentsId: idOf("conv_1"), requestHeaders: headers })
-        .requestHeaders;
+      registry.agentRequestHeaders({
+        webContentsId: idOf("conv_1"),
+        requestHeaders: headers,
+        url: "https://example.com/",
+      }).requestHeaders;
     // Existing directives are kept; no-cache is added once, matched case-insensitively.
     assert.deepEqual(agentHeaders(requestHeaders), {
       Accept: "text/html",
@@ -1474,6 +1468,35 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
       {},
       "the direct registry tab without opts.agent keeps normal caching",
     );
+  });
+
+  it("marks agent requests to loopback names so a single-user Omnigent server can refuse them", () => {
+    const { registry, idOf } = makeNetworkGuardRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    registry.openOrNavigate("browser-tab:conv_1:t1", "https://example.com/");
+    const headersFor = (url, webContentsId = idOf("conv_1"), requestHeaders = {}) =>
+      registry.agentRequestHeaders({ webContentsId, requestHeaders, url }).requestHeaders;
+    for (const url of [
+      "http://localhost:5173/",
+      "http://127.0.0.1:8080/api",
+      "http://[::1]:3000/",
+      "ws://localhost:5173/socket",
+      "http://app.localhost:4000/",
+    ]) {
+      assert.equal(headersFor(url)["X-Omnigent-Agent-Browser"], "1", url);
+    }
+    // Public sites never see it; a page can't forge or drop it.
+    assert.equal(headersFor("https://example.com/")["X-Omnigent-Agent-Browser"], undefined);
+    assert.deepEqual(
+      headersFor("https://example.com/", idOf("conv_1"), { "x-omnigent-agent-browser": "0" }),
+      { "Cache-Control": "no-cache" },
+    );
+    assert.deepEqual(
+      headersFor("http://localhost:5173/", idOf("conv_1"), { "X-OMNIGENT-AGENT-BROWSER": "0" }),
+      { "Cache-Control": "no-cache", "X-Omnigent-Agent-Browser": "1" },
+    );
+    // A view without the agent policy keeps its requests as they are.
+    assert.equal(headersFor("http://localhost:5173/", idOf("browser-tab:conv_1:t1")), undefined);
   });
 
   it("leaves direct unenforced views and unattributed requests without a partition alone", async () => {

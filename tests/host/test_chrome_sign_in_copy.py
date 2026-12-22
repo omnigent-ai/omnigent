@@ -54,6 +54,7 @@ from omnigent.host.chrome_sign_in_copy import (
     snapshot_cookie_files,
     valid_profile_name,
 )
+from omnigent.host.frames import MAX_REPORTED_COPY_SITES
 from omnigent.runner.chrome_browser import CdpCommandError
 from tests._helpers.polling import poll_until_async
 
@@ -612,7 +613,7 @@ _SOURCE_COOKIES = [
     _cookie("app.example.com", "sid", value="host-value"),
     _cookie(".example.com", "sso", value="parent-value", samesite=0),
     _cookie("app.example.com", "session", value="session-value", expires=0),
-    _cookie("evilexample.com", "look-alike"),
+    _cookie("example.com.evil.test", "look-alike"),
 ]
 
 
@@ -651,6 +652,38 @@ async def test_domains_chosen_for_one_copy_replace_the_settings(tmp_path: Path) 
     result = await _copier(root, _FakeCdp())[0].copy("session-a", ["Example.com"])
 
     assert (result.status, result.copied, result.domains) == ("ok", 3, ("example.com",))
+
+
+async def test_every_site_is_copied_when_all_are_asked_for(tmp_path: Path) -> None:
+    root = _everyday_chrome(tmp_path / "Chrome", _SOURCE_COOKIES)
+    cdp = _FakeCdp()
+
+    # The listed sites are ignored: every site the everyday Chrome has comes over.
+    result = await _copier(root, cdp)[0].copy("session-a", ["unrelated.test"], all_sites=True)
+
+    assert (result.status, result.copied) == ("ok", 4)
+    assert result.domains == ("app.example.com", "example.com", "example.com.evil.test")
+    assert result.domains_copied == result.domains
+    assert result.domains_without_cookies == ()
+    assert {name for _domain, name, _path in cdp.jar} == {"sid", "sso", "session", "look-alike"}
+
+
+async def test_a_copy_of_every_site_reports_totals_and_names_a_page_of_sites(
+    tmp_path: Path,
+) -> None:
+    many = [
+        _cookie(f"site{index:03}.example", "sid") for index in range(MAX_REPORTED_COPY_SITES + 30)
+    ]
+    root = _everyday_chrome(tmp_path / "Chrome", many)
+
+    result = await _copier(root, _FakeCdp())[0].copy("session-a", all_sites=True)
+
+    assert (result.status, result.copied) == ("ok", MAX_REPORTED_COPY_SITES + 30)
+    assert (result.sites_total, result.sites_copied_total) == (
+        MAX_REPORTED_COPY_SITES + 30,
+        MAX_REPORTED_COPY_SITES + 30,
+    )
+    assert len(result.domains) == len(result.domains_copied) == MAX_REPORTED_COPY_SITES
 
 
 async def test_a_cookie_chrome_refuses_is_reported_and_the_rest_still_copied(

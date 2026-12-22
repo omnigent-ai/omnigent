@@ -168,10 +168,24 @@ describe("chromeBrowserSetupApi", () => {
   });
 
   it("reads which menu items the host offers", async () => {
-    answer(200, { status: "idle", sign_in_available: true, copy_sign_ins_available: true });
-    expect(await chromeBrowserMenuOptions("conv_1")).toEqual({ signIn: true, copySignIns: true });
-    answer(200, { status: "idle" });
-    expect(await chromeBrowserMenuOptions("conv_1")).toEqual({ signIn: false, copySignIns: false });
+    answer(200, {
+      status: "idle",
+      sign_in_available: true,
+      copy_sign_ins_available: true,
+      copy_all_sign_ins_available: true,
+    });
+    expect(await chromeBrowserMenuOptions("conv_1")).toEqual({
+      signIn: true,
+      copySignIns: true,
+      copyAllSites: true,
+    });
+    // An older server or host doesn't say it can import every site: chosen sites only.
+    answer(200, { status: "idle", copy_sign_ins_available: true });
+    expect(await chromeBrowserMenuOptions("conv_1")).toEqual({
+      signIn: false,
+      copySignIns: true,
+      copyAllSites: false,
+    });
   });
 
   it("previews and copies sign-ins on the session's host", async () => {

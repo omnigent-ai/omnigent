@@ -978,6 +978,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # linux_bwrap's relative-grant kill switch; the runner that resolves the
         # sandbox policy must see a host-set value.
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The non-secret switch that gives sandboxed goose, qwen and kimi a private copy of
+        # their CLI state. The runner that spawns those harnesses reads it, so it must
+        # survive the host filter.
+        "OMNIGENT_PRIVATE_HARNESS_HOME",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
         # Opt-in that puts Git's own message back into workspace git failure
@@ -986,6 +990,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Antigravity's hidepid refusal switch; the runner runs the agy
         # launch check, so a host-set value must reach it.
         "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
+        # The opencode-native relay-only policy switch, a non-secret boolean. The
+        # runner reads it at launch, so a host that set it must reach the runner or
+        # the fallback bearer is still provisioned.
+        "OMNIGENT_OPENCODE_POLICY_RELAY_ONLY",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
@@ -1002,12 +1010,18 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Non-secret switches for runner downloads, read by the runner: "0"
+        # turns off the policy mask check, "1" restores path-based opens.
+        "OMNIGENT_DOWNLOAD_MASK_CHECK",
+        "OMNIGENT_DOWNLOAD_PATH_OPEN",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
@@ -4630,7 +4644,9 @@ class HostProcess:
                 ),
             )
         result = await (
-            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+            copier.preview()
+            if frame.preview
+            else copier.copy(frame.session_id, frame.domains, all_sites=frame.all_sites)
         )
         return HostChromeCopySignInsResultFrame(
             request_id=frame.request_id,
@@ -4644,6 +4660,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:

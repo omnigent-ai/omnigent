@@ -770,7 +770,14 @@ def _parse_sandbox_config(
             f"Unsupported container_runtime {raw_runtime!r}; "
             f"expected one of {sorted(SandboxConfig.ALLOWED_RUNTIMES)}."
         )
-    return SandboxConfig(container_image=image, container_runtime=runtime)
+    raw_uv_project = raw.get("uv_project")
+    if raw_uv_project is not None and (
+        not isinstance(raw_uv_project, str) or not os.path.isabs(raw_uv_project)
+    ):
+        raise ValueError("tools.sandbox.uv_project must be an absolute path")
+    return SandboxConfig(
+        container_image=image, container_runtime=runtime, uv_project=raw_uv_project
+    )
 
 
 def _parse_builtin_tools(
@@ -3294,6 +3301,7 @@ def _parse_inline_mcp_servers(
                 env=env,
                 databricks_profile=databricks_profile,
                 tools=_parse_mcp_tool_allowlist(name, val, "inline MCP server"),
+                cwd=str(raw_cwd) if transport == "stdio" and (raw_cwd := val.get("cwd")) else None,
             )
         )
     return servers
@@ -3415,6 +3423,9 @@ def _parse_registry_mcp_server(name: str, raw: dict, source: str) -> MCPServerCo
             f"Registry MCP {name!r} cannot override its server configuration: {source}",
             code=ErrorCode.INVALID_INPUT,
         )
+    if "cwd" in raw:
+        # Only a stdio server has a working directory; older bundles may carry the key.
+        _log.warning("Registry MCP %r: ignoring 'cwd': %s", name, source)
     return MCPServerConfig(
         name=name,
         transport="registry",
@@ -3458,6 +3469,9 @@ def _parse_http_mcp_server(
         disallowed=("command", "args", "env", "sandbox"),
         transport_name="http",
     )
+    if "cwd" in raw:
+        # Only a stdio server has a working directory.
+        _log.warning("MCP server %r (transport='http'): ignoring 'cwd': %s", name, yaml_file)
     url = raw.get("url")
     if url is None:
         raise OmnigentError(
@@ -3572,6 +3586,14 @@ def _parse_stdio_mcp_server(
             f"per-MCP outbound-host allowlist with a different schema.",
             code=ErrorCode.INVALID_INPUT,
         )
+    raw_cwd = raw.get("cwd")
+    if raw_cwd is not None and not isinstance(raw_cwd, str):
+        # A relative or ``~`` path is resolved when the server starts; RunnerMcpManager decides
+        # whether a declared cwd is allowed.
+        _log.warning(
+            "MCP server %r (transport='stdio'): ignoring non-string 'cwd': %s", name, yaml_file
+        )
+        raw_cwd = None
     raw_description = raw.get("description")
     return MCPServerConfig(
         name=str(name),
@@ -3579,6 +3601,7 @@ def _parse_stdio_mcp_server(
         command=str(command),
         args=[str(a) for a in raw_args],
         env=env,
+        cwd=raw_cwd,
         description=str(raw_description) if raw_description is not None else None,
         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
         timeout=(

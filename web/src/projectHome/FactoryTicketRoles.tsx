@@ -1,3 +1,4 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // One card per role or session on a ticket, with what it did here, its status as a
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
@@ -14,7 +15,6 @@ import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
   factoryKeys,
-  listIdentities,
   listTicketSessions,
   type IdentityPage,
   type ProjectIdentity,
@@ -37,8 +37,7 @@ const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
 /** The project's roles, from the same query the Team dialog reads. */
 export function useFactoryIdentities(projectId: string) {
   return useQuery({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
+    ...factoryIdentitiesOptions(projectId),
   });
 }
 

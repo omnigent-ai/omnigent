@@ -1,14 +1,12 @@
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { sharingUnsupported } from "./FactoryShareDialog";
+import { FACTORY_SHARE_LEVEL_LABELS, sharingUnsupported } from "./FactoryShareDialog";
 import { Button } from "@/components/ui/button";
 import {
   factoryKeys,
   factorySharesKey,
   listFactoryShares,
-  listIdentities,
   type FactorySettings,
-  type FactoryLandingProfile,
 } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
@@ -59,21 +57,13 @@ function Section({
     </section>
   );
 }
-function profile(value: FactoryLandingProfile | null | undefined, unified: boolean) {
-  if (value === undefined) return "Not available yet";
-  if (value === null) return "Not configured; no landing allowance is configured";
-  if (unified) return value.allowed ? "Allowed" : "Not allowed";
-  return `${value.allowed ? "Allowed" : "Not allowed"}; configured requirements: ${value.requires.join(", ")}`;
-}
-
-/** Existing settings plus bounded roster/share pages; never a resolved policy engine. */
+/** Existing settings plus bounded share pages; never a resolved policy engine. */
 export function FactoryRulesOverview({
   projectId,
   settings,
   owner,
   active,
   onMandate,
-  onTeam,
   onStages,
   onShare,
   onSettings,
@@ -84,7 +74,6 @@ export function FactoryRulesOverview({
   owner: boolean;
   active: boolean;
   onMandate: () => void;
-  onTeam: () => void;
   onStages?: () => void;
   onShare: () => void;
   onSettings?: () => void;
@@ -107,7 +96,6 @@ export function FactoryRulesOverview({
     initialData: null,
     gcTime: Infinity,
   });
-  const identitiesKey = [...factoryKeys.identities(projectId), "rules"] as const;
   const manage = settings.permission_level >= LEVEL_MANAGE;
   const pendingProposals = usePendingMandateProposals(
     projectId,
@@ -120,44 +108,24 @@ export function FactoryRulesOverview({
     () => client.getQueryState(factoryKeys.identities(projectId))?.error,
     () => undefined,
   );
-  async function read<T>(fetch: () => Promise<T>, sharing = false): Promise<T> {
-    try {
-      return await fetch();
-    } catch (error) {
-      if (!sharing && denied(error)) client.setQueryData(refusalKey, true);
-      throw error;
-    }
-  }
   const options = {
     retry: false,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   } as const;
-  const identities = useInfiniteQuery({
-    ...options,
-    queryKey: identitiesKey,
-    queryFn:
-      active && !refusal.data
-        ? ({ pageParam, signal }) =>
-            read(() => listIdentities(projectId, { after: pageParam, signal }))
-        : skipToken,
-    initialPageParam: null as string | null,
-    getNextPageParam: (page, _pages, _last, cursors) =>
-      page.next_cursor && !cursors.includes(page.next_cursor) ? page.next_cursor : undefined,
-  });
   const shares = useInfiniteQuery({
     ...options,
     queryKey: factorySharesKey(projectId),
     queryFn:
       active && manage && !refusal.data && !sharesRefusal.data
-        ? ({ pageParam }) => read(() => listFactoryShares(projectId, pageParam), true)
+        ? ({ pageParam }) => listFactoryShares(projectId, pageParam)
         : skipToken,
     initialPageParam: null as string | null,
     getNextPageParam: (page, _pages, _last, cursors) =>
       page.next_cursor && !cursors.includes(page.next_cursor) ? page.next_cursor : undefined,
   });
-  const refused = refusal.data || denied(identities.error) || denied(teamError);
+  const refused = refusal.data || denied(teamError);
   const shareUnsupported = manage && sharingUnsupported(shares.error);
   const shareDenied = manage && denied(shares.error) && !shareUnsupported;
   useEffect(() => {
@@ -177,22 +145,11 @@ export function FactoryRulesOverview({
   }, [refused, client, projectId]);
   if (refused)
     return active ? (
-      <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+      <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
-  const pages = identities.isError ? [] : (identities.data?.pages ?? []);
-  const roles = [
-    ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
-  ];
-  const head = pages[0];
-  const name = (id: string) => roles.find((role) => role.id === id)?.name ?? id;
-  const reviewers =
-    head?.reviewer_identity_ids ??
-    (head?.reviewer_identity_id ? [head.reviewer_identity_id] : undefined);
-  const work =
-    settings.work_rules?.format === 1 || settings.work_rules?.format === 2
-      ? settings.work_rules
-      : undefined;
-  const approvals = work?.approvals ?? settings.approval_defaults;
+  const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
+  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
       pathname,
@@ -246,11 +203,11 @@ export function FactoryRulesOverview({
         >
           <ol className="divide-y divide-border/60">
             {settings.stages.stages.map((stage) => (
-              <li key={stage.id} className="flex gap-3 py-4 first:pt-0 last:pb-0">
-                <StageIcon stage={stage} className="mt-1 size-5" />
+              <li key={stage.id} className="py-4 first:pt-0 last:pb-0">
                 <div className="min-w-0 flex-1 space-y-2">
                   <div className="flex flex-wrap items-center gap-2 font-medium">
-                    {stage.name}
+                    <StageIcon stage={stage} className="size-5" />
+                    <span>{stage.name}</span>
                     {stage.id === settings.review_stage && (
                       <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
                         Review stage
@@ -262,7 +219,7 @@ export function FactoryRulesOverview({
                       </span>
                     )}
                   </div>
-                  <p className="whitespace-pre-wrap break-words text-muted-foreground">
+                  <p className="pl-7 whitespace-pre-wrap break-words text-muted-foreground">
                     {stage.instructions}
                   </p>
                 </div>
@@ -276,18 +233,8 @@ export function FactoryRulesOverview({
       <div hidden={selected !== "kinds"} className="space-y-4">
         <Section title="Ticket kinds">
           <p className="text-muted-foreground">
-            Configured values only. This view does not calculate filing permissions, landing
-            decisions or the effective sign-off policy for a ticket.
+            Classify tickets and give agents optional instructions. Tickets can have no kind.
           </p>
-          {owner && work && !settings.work_rules_error && (
-            <FactoryWorkRulesEditor
-              key={projectId}
-              projectId={projectId}
-              rules={work}
-              unified={approvals !== undefined}
-              active={active && selected === "kinds"}
-            />
-          )}
           {!work ? (
             <p>
               {settings.work_rules_error
@@ -297,119 +244,42 @@ export function FactoryRulesOverview({
                 : "Work rules are not available on this server."}
             </p>
           ) : (
-            work.kinds.map((kind) => (
-              <div key={kind.id} className="space-y-1 border-t pt-3">
-                <h4 className="font-medium">
-                  {kind.name} <span className="font-normal text-muted-foreground">({kind.id})</span>
-                </h4>
-                <p>
-                  Filing:{" "}
-                  {kind.file_by === "owner"
-                    ? "Owner"
-                    : kind.file_by === "existing_editors"
-                      ? "Existing Editors"
-                      : "Not available yet"}
-                </p>
-                <p className="whitespace-pre-wrap">
-                  {kind.start?.instructions === undefined
-                    ? "Start guidance: Not available yet"
-                    : kind.start.instructions || "No start guidance configured."}
-                </p>
-                <p>Owner landing profile (configured): {profile(kind.land?.owner, !!approvals)}</p>
-                <p>
-                  Non-owner landing profile (configured):{" "}
-                  {profile(kind.land?.non_owner, !!approvals)}
-                </p>
-              </div>
-            ))
+            <FactoryWorkRulesEditor
+              key={projectId + String(manage)}
+              projectId={projectId}
+              rules={work}
+              canEdit={(owner || manage) && !!settings.work_rules_fingerprint}
+              limitReached={settings.kind_limit_reached}
+              slots={settings.kind_slots_available}
+              fingerprint={settings.work_rules_fingerprint}
+            />
           )}
         </Section>
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Approvals</h3>
-        {work && approvals ? (
-          <Section title="Approval rules">
+        <Section title="Approvals">
+          {work && approvals ? (
             <FactoryApprovalRules
-              key={projectId}
+              key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
-              defaults={settings.approval_defaults ?? []}
+              template={settings.software_template}
+              limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
             />
-          </Section>
-        ) : (
-          <p className="text-muted-foreground">
-            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
-          </p>
-        )}
-        <Section
-          title="Reviewers, roles and routing"
-          edit={manage ? { label: "Edit team and routing", open: onTeam } : undefined}
-        >
-          {identities.isError ? (
-            <p role="status">
-              Roles are not available.{" "}
-              <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
-                Retry roles
-              </Button>
-            </p>
-          ) : identities.isPending ? (
-            <p role="status">Loading roles…</p>
           ) : (
-            <>
-              <p>Loaded roles only; additional pages may contain more names.</p>
-              <ul className="list-inside list-disc">
-                {roles.map((role) => (
-                  <li key={role.id}>
-                    {role.name}
-                    {role.is_lead ? " · Lead" : ""}
-                    {role.retired ? " · Retired" : ""}
-                  </li>
-                ))}
-              </ul>
-              <p>
-                Router:{" "}
-                {head?.router_identity_id === undefined
-                  ? "Not available yet"
-                  : head.router_identity_id === null
-                    ? "Not configured"
-                    : name(head.router_identity_id)}
-              </p>
-              <p>
-                Ordered reviewers:{" "}
-                {reviewers
-                  ? reviewers.map(name).join(" → ") || "None configured"
-                  : head?.reviewer_identity_id === null
-                    ? "None configured"
-                    : "Not available yet"}
-              </p>
-              {identities.hasNextPage && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={!active || identities.isFetching}
-                  onClick={() => void identities.fetchNextPage()}
-                >
-                  Load more roles
-                </Button>
-              )}
-            </>
-          )}
-          <p className="text-muted-foreground">
-            Full role instructions stay in Team. Owners and Managers can change reviewers.
-          </p>
-          {!manage && (
-            <Button variant="outline" size="sm" onClick={onTeam}>
-              Open Team
-            </Button>
+            <p className="text-muted-foreground">
+              Effective sign-off policy: Not available yet. Check the ticket for current
+              requirements.
+            </p>
           )}
         </Section>
       </div>
       <div hidden={selected !== "people"} className="space-y-4">
         <Section
           title="Ownership & access"
-          edit={manage ? { label: "Edit access", open: onShare } : undefined}
+          edit={manage ? { label: "Share", open: onShare } : undefined}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-medium">Sharing</h4>
@@ -446,23 +316,28 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>The owner has implicit access and is not listed here.</p>
-              {shares.data?.pages.some((page) => page.data.length > 0) ? (
-                <>
-                  <p>Explicit shared-access grants:</p>
-                  <ul>
-                    {shares.data.pages
-                      .flatMap((page) => page.data)
-                      .map((share) => (
-                        <li key={share.user_id}>
-                          {share.user_id} · {share.level}
-                        </li>
-                      ))}
-                  </ul>
-                </>
+              {sharedPeople.length > 0 ? (
+                <ul
+                  aria-label="People with access"
+                  className="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-lg border border-border/60 p-3"
+                >
+                  {sharedPeople.map((share) => (
+                    <li
+                      key={share.user_id}
+                      className="flex items-center justify-between gap-2 text-sm"
+                    >
+                      <span className="truncate">{share.user_id}</span>
+                      <span className="shrink-0 text-muted-foreground">
+                        {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
               ) : (
                 <p>
-                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
+                  {shares.hasNextPage
+                    ? "Sharing details are incomplete."
+                    : "Not shared with anyone."}
                 </p>
               )}
               {shares.hasNextPage && (

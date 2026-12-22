@@ -396,7 +396,7 @@ export function ProjectFileList({
   canEdit?: boolean;
 }) {
   return (
-    <ul className="divide-y rounded-lg border">
+    <ul>
       {files.map((file) => (
         <ProjectFileRow key={file.id} file={file} onOpen={onOpen} canEdit={canEdit}>
           {canEdit && file.type !== "link" && (
@@ -428,13 +428,18 @@ export function ProjectFileRow({
   const name = isLink ? projectLinkName(file.link_url, file.title) : file.title || file.filename;
   const destination = isLink ? projectLinkHref(file.link_url) : null;
   return (
-    <li className="flex items-center gap-3 p-3">
+    <li data-file-list-row className="flex items-center gap-3 p-3">
       {destination ? (
-        <div className="flex min-w-0 flex-1 items-center gap-3">
-          <LinkIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-2">
+        <div data-file-list-content className="flex min-w-0 flex-1 items-center gap-3">
+          <LinkIcon
+            data-file-list-icon
+            aria-hidden
+            className="size-4 shrink-0 text-muted-foreground"
+          />
+          <span data-file-list-link-label className="min-w-0 flex-1">
+            <span data-file-list-link-title className="flex min-w-0 items-center gap-2">
               <button
+                data-file-list-name
                 type="button"
                 title={name}
                 className="min-w-0 truncate text-left text-sm font-medium hover:underline"
@@ -453,20 +458,21 @@ export function ProjectFileRow({
                 <ExternalLinkIcon aria-hidden className="size-3" />
               </a>
             </span>
-            <span className="block truncate text-xs text-muted-foreground">
+            <span data-file-list-metadata className="block truncate text-xs text-muted-foreground">
               Link · <SessionUpdatedLabel updatedAt={file.created_at} />
             </span>
           </span>
         </div>
       ) : (
         <button
+          data-file-list-content
           type="button"
           title={name}
           className="flex min-w-0 flex-1 items-center gap-3 text-left hover:underline"
           onClick={() => onOpen(file.id, isLink ? "details" : "view")}
         >
           {isLink ? (
-            <LinkIcon className="size-4 shrink-0 text-muted-foreground" />
+            <LinkIcon data-file-list-icon className="size-4 shrink-0 text-muted-foreground" />
           ) : (
             <WorkspaceFileIcon
               path={file.filename}
@@ -474,11 +480,13 @@ export function ProjectFileRow({
               className="size-4 shrink-0"
             />
           )}
-          <span className="min-w-0 flex-1 break-words text-sm">{name}</span>
-          <span className="shrink-0 text-xs text-muted-foreground">
+          <span data-file-list-name className="min-w-0 flex-1 break-words text-sm">
+            {name}
+          </span>
+          <span data-file-list-metadata className="shrink-0 text-xs text-muted-foreground">
             {isLink ? "Link" : formatBytes(file.bytes)}
           </span>
-          <span className="hidden text-xs text-muted-foreground sm:inline">
+          <span data-file-list-metadata className="hidden text-xs text-muted-foreground sm:inline">
             <SessionUpdatedLabel updatedAt={file.created_at} />
           </span>
         </button>
