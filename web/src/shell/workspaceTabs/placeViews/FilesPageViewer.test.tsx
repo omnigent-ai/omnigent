@@ -688,6 +688,26 @@ describe("FilesPageViewer", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  it("doesn't start a handed comment for a reader", () => {
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "const a = 1;\n") },
+      {
+        permissionLevel: 1,
+        commentSelection: {
+          id: "reader",
+          path: "src/app.ts",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+          text: "const a = 1;\n",
+        },
+      },
+    );
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
   it("keeps the editor as it is and reports a handed selection whose text has moved", () => {
     vi.mocked(toast.error).mockClear();
     renderViewer(

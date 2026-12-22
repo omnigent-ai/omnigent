@@ -387,8 +387,8 @@ function TextFile({
   // The text a new comment is on, which the comment box beside the editor takes.
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
   const pendingBodyRef = useRef("");
-  // A comment being written stays until it's posted or cleared: what would replace or leave it
-  // shows it instead.
+  // A comment being written stays until it's posted or cleared: a new selection, or a thread
+  // opened from here, shows it instead. Leaving the file drops it, as in the app's viewer.
   const keepsDraft = useCallback(() => {
     if (!pendingBodyRef.current.trim()) return false;
     onCommentsOpenChange(true);
@@ -407,7 +407,7 @@ function TextFile({
   useCommentSelectionRequest(
     commentSelection,
     path,
-    settled && !dirty ? content : null,
+    settled && !dirty && canEdit ? content : null,
     startComment,
   );
   // Saved edits can move the words a new comment is on: it follows them, or is dropped. Once
