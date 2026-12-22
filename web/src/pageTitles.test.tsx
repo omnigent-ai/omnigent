@@ -35,9 +35,19 @@ const PAGES: { path: string; route: string; Page: ComponentType; title: string }
   { path: "/space/new", route: "/space/new", Page: SpaceStartPage, title: "New space" },
   { path: "/usage", route: "/usage", Page: UsagePage, title: "Usage" },
   { path: "/missing", route: "*", Page: NotFoundPage, title: "Page not found" },
-  { path: "/login", route: "/login", Page: LoginPage, title: "Sign in" },
-  { path: "/register", route: "/register", Page: RegisterPage, title: "Create your account" },
-  { path: "/setup", route: "/setup", Page: SetupPage, title: "Create the admin account" },
+  { path: "/login", route: "/login", Page: LoginPage, title: "Sign in · Omnigent" },
+  {
+    path: "/register",
+    route: "/register",
+    Page: RegisterPage,
+    title: "Create your account · Omnigent",
+  },
+  {
+    path: "/setup",
+    route: "/setup",
+    Page: SetupPage,
+    title: "Create the admin account · Omnigent",
+  },
   {
     path: "/approve/s1/e1",
     route: "/approve/:sessionId/:elicitationId",

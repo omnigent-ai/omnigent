@@ -205,7 +205,8 @@ export function settingsNavGroups(
 
 /** A Settings section's tab title, e.g. "Appearance · Settings" or "Members · Admin settings". */
 export function settingsSectionTitle(section: SettingsSectionId): string {
-  // Every section is on here, so each id finds its label and group.
+  // Every flag is on except isSingleUser (the fourth), which hides Members and Sharing,
+  // so each id finds its label and group.
   const groups = settingsNavGroups(
     true,
     true,

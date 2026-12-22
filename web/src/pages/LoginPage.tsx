@@ -25,7 +25,7 @@
  * reach the deploy.
  */
 
-import { useDocumentTitle } from "@/lib/documentTitle";
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useSearchParams } from "@/lib/routing";
 import { useAppName } from "@/lib/branding";
@@ -57,8 +57,8 @@ function rememberUsername(value: string): void {
 }
 
 export function LoginPage() {
-  useDocumentTitle("Sign in");
   const appName = useAppName();
+  useDocumentTitle(joinTitle("Sign in", appName));
   const loginV2 = useLoginV2();
   const [params] = useSearchParams();
   // `return_to` is set by both identity.ts (on 401 redirect) and the

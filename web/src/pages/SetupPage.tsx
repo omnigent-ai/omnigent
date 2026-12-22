@@ -22,7 +22,8 @@
  * form lowercases on input so a mixed-case value can't be rejected.
  */
 
-import { useDocumentTitle } from "@/lib/documentTitle";
+import { useAppName } from "@/lib/branding";
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -32,7 +33,7 @@ import { withBasePath } from "@/lib/basePath";
 const MIN_PASSWORD_LENGTH = 8;
 
 export function SetupPage() {
-  useDocumentTitle("Create the admin account");
+  useDocumentTitle(joinTitle("Create the admin account", useAppName()));
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
