@@ -497,7 +497,10 @@ def create_projects_router(
                         raise OmnigentError("Session archive failed", code=ErrorCode.CONFLICT)
                 # Once all members are archived, the original member represents the family.
                 if not await asyncio.to_thread(
-                    conversation_store.set_conversation_project, members[0].id, None
+                    conversation_store.set_conversation_project,
+                    members[0].id,
+                    None,
+                    expected_project_id=project_id,
                 ):
                     raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
                 for member in members:
