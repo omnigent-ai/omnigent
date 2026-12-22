@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
@@ -50,7 +51,7 @@ from omnigent.factory.identity_store import (
     api_identity_id,
     identity_key,
 )
-from omnigent.factory.intake import FileTicket, file_ticket
+from omnigent.factory.intake import FileTicket, PreparedIntake, file_ticket, prepare_intake
 from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY, tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
@@ -67,8 +68,15 @@ from omnigent.factory.ticket_routes import (
     handle_ticket_writes,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
-from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
+from omnigent.factory.work_rules import project_work_rules
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.planes.api import (
+    TicketCommentRequest,
+    TicketCreateRequest,
+    TicketIntakeRequest,
+    TicketUpdateRequest,
+)
+from omnigent.planes.ticket_writes import dispatch_ticket_write, ticket_write_actor
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
@@ -369,17 +377,45 @@ def _write_receipt(result: Any) -> Any:
     return {key: result[key] for key in _RECEIPT_TICKET_KEYS}
 
 
-def _receipted(action: Callable[..., Any], *names: str, include_ask: bool = False) -> _Run:
+def _opener_item_id(
+    request: Request | None, user_id: str | None, opener: str | None
+) -> str | None:
+    if request is not None and opener is not None and opener == user_id:
+        return request.headers.get("X-Omnigent-Turn-Item-Id")
+    return None
+
+
+def _ask_receipt(result: Any) -> dict[str, Any] | None:
+    """The open ask an update receipt reports: its reason and who it routes to, or null."""
+    ask = result["ask"]
+    return {key: ask[key] for key in ("reason", "responders")} if ask is not None else None
+
+
+def _receipted(
+    action: Callable[..., Any],
+    request_model: type[TicketCreateRequest | TicketUpdateRequest | TicketCommentRequest],
+    *names: str,
+    include_ask: bool = False,
+) -> _Run:
     run = _in_thread(action, *names)
 
     async def receipt(call: _Call, arguments: BaseModel) -> Any:
-        result = await run(call, arguments)
-        written = _write_receipt(result)
-        if include_ask:
-            ask = result["ask"]
-            written["ask"] = (
-                {key: ask[key] for key in ("reason", "responders")} if ask is not None else None
+        async def prepare() -> TicketCreateRequest | TicketUpdateRequest | TicketCommentRequest:
+            return request_model(
+                workspace_id=current_workspace_id(),
+                project_id=call.caller.project.id,
+                actor=ticket_write_actor(call.conversation, call.caller.user_id),
+                opener_item_id=_opener_item_id(call.request, call.caller.user_id, call.opener),
+                **arguments.model_dump(exclude_unset=True),
             )
+
+        remote = await dispatch_ticket_write(call.factory, prepare)
+        if remote is not None:
+            return remote
+        local = await run(call, arguments)
+        written = _write_receipt(local)
+        if include_ask:
+            written["ask"] = _ask_receipt(local)
         return written
 
     return receipt
@@ -439,11 +475,10 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
-    if WORK_RULES_SETTING in settings:
-        rules = project_work_rules(settings)
-        result["work_rules"] = rules.document()
-        if rules.error:
-            result["work_rules_error"] = rules.error
+    rules = project_work_rules(settings)
+    result["work_rules"] = rules.document()
+    if rules.error:
+        result["work_rules_error"] = rules.error
     return result
 
 
@@ -451,6 +486,13 @@ async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, StageEdit)
 
     def edit() -> dict[str, Any]:
+        project = call.caller.project
+        asker = call.factory.project_level(project, call.caller.user_id, known_active=True)
+        if asker is None or asker < LEVEL_MANAGE:
+            raise OmnigentError(
+                "Changing the project's stages needs a Manager or the owner to ask",
+                code=ErrorCode.FORBIDDEN,
+            )
         with call.factory.bounded_session_reads(COORDINATION_LABEL_KEYS):
             return set_stages(call.factory, call.caller, arguments, conversation=call.conversation)
 
@@ -790,7 +832,8 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "stages_set",
-        "Replace this project's ordered stages (Editor). Read project_get first and "
+        "Replace this project's ordered stages when a Manager or the owner asks (Editor). "
+        "Read project_get first and "
         "send the full list, keeping existing ids where possible. For each removed stage "
         "that holds tickets, pass moves from its id to a remaining stage's id. "
         f"An edit can move at most {STAGE_EDIT_TICKET_MAX} tickets. "
@@ -863,7 +906,7 @@ TOOLS: tuple[_Tool, ...] = (
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
         "last_position. ticket_get reads the whole ticket." + _SCOPE,
         TicketCreate,
-        _receipted(tickets.create_ticket),
+        _receipted(tickets.create_ticket, TicketCreateRequest),
     ),
     _Tool(
         "ticket_update",
@@ -877,7 +920,7 @@ TOOLS: tuple[_Tool, ...] = (
         "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,
         _TicketUpdate,
-        _receipted(tickets.update_ticket, "ticket_id", include_ask=True),
+        _receipted(tickets.update_ticket, TicketUpdateRequest, "ticket_id", include_ask=True),
     ),
     _Tool(
         "ticket_comment",
@@ -888,7 +931,7 @@ TOOLS: tuple[_Tool, ...] = (
         "last_position, and the comment's id, position and kind. ticket_get reads the whole "
         "ticket." + _SCOPE,
         _TicketComment,
-        _receipted(tickets.comment_on_ticket, "ticket_id"),
+        _receipted(tickets.comment_on_ticket, TicketCommentRequest, "ticket_id"),
     ),
     _Tool(
         "ticket_link_session",
@@ -1145,13 +1188,42 @@ class FactoryTools:
 
                 try:
                     if isinstance(parsed, FileTicket):
-                        payload = await to_thread_joined(
-                            file_ticket,
-                            self._factory,
-                            conversation,
-                            actor,
-                            parsed,
-                        )
+                        prepared: PreparedIntake | None = None
+
+                        async def prepare() -> TicketIntakeRequest:
+                            nonlocal prepared
+                            prepared = await to_thread_joined(
+                                prepare_intake,
+                                self._factory,
+                                conversation,
+                                actor,
+                                parsed.project_id,
+                            )
+                            return TicketIntakeRequest(
+                                workspace_id=current_workspace_id(),
+                                ingress="mcp",
+                                source_project_id=prepared.source.project_id or "",
+                                actor=ticket_write_actor(
+                                    prepared.source, (prepared.actor or {}).get("run_as")
+                                ),
+                                opener_item_id=_opener_item_id(
+                                    request,
+                                    (prepared.actor or {}).get("run_as"),
+                                    (actor or {}).get(OPENER_PROOF_ACTOR_KEY),
+                                ),
+                                **parsed.model_dump(),
+                            )
+
+                        payload = await dispatch_ticket_write(self._factory, prepare)
+                        if payload is None:
+                            payload = await to_thread_joined(
+                                file_ticket,
+                                self._factory,
+                                prepared.source if prepared else conversation,
+                                prepared.actor if prepared else actor,
+                                parsed,
+                                projects=prepared.projects if prepared else None,
+                            )
                     else:
                         payload = await to_thread_joined(
                             read_board,

@@ -8,7 +8,13 @@ import {
   projectFileScopeId,
 } from "./projectFileViewerScope";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
-import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
+import {
+  useParams,
+  useSearchParams,
+  useRebasePath,
+  useLocation,
+  useReplaceSearchParams,
+} from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
 import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
@@ -126,8 +132,8 @@ function useProjectFileRouteGuard(
 ) {
   const context = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
-  const current = useRef({ leaveGuard, writePending });
-  current.current = { leaveGuard, writePending };
+  const current = useRef({ leaveGuard, writePending, location });
+  current.current = { leaveGuard, writePending, location };
   const accepted = useRef({ url: window.location.href, state: window.history.state });
   useLayoutEffect(() => {
     accepted.current = { url: window.location.href, state: window.history.state };
@@ -179,8 +185,19 @@ function useProjectFileRouteGuard(
       ask(attempt);
     };
     const push: typeof navigator.push = (...args) => run(() => originalPush.apply(navigator, args));
-    const replace: typeof navigator.replace = (...args) =>
-      run(() => originalReplace.apply(navigator, args));
+    const replace: typeof navigator.replace = (...args) => {
+      const { pathname, search, hash } = current.current.location;
+      const href = `${pathname}${search}${hash}`;
+      const cleaned = projectHrefWithoutSliceKey(new URL(href, document.baseURI), href);
+      const [to] = args;
+      const target =
+        typeof to === "string"
+          ? to
+          : `${to.pathname ?? pathname}${to.search ?? ""}${to.hash ?? ""}`;
+      // Removing an arrival key keeps the same document, including any unsaved draft.
+      if (cleaned !== href && target === cleaned) originalReplace.apply(navigator, args);
+      else run(() => originalReplace.apply(navigator, args));
+    };
     const go: typeof navigator.go = (...args) => run(() => originalGo.apply(navigator, args));
     navigator.push = push;
     navigator.replace = replace;
@@ -871,6 +888,13 @@ export function ProjectFileViewerHost({
     return unsubscribe;
   }, [client, projectId, owner]);
   const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  const replaceSearch = useReplaceSearchParams();
+  useEffect(() => {
+    const href = `${location.pathname}${location.search}${location.hash}`;
+    const cleaned = projectHrefWithoutSliceKey(new URL(href, document.baseURI), location.search);
+    if (cleaned !== location.search) replaceSearch(cleaned);
+  }, [location, replaceSearch]);
   const id = search.get("artifact");
   const [displayedId, setDisplayedId] = useState(id);
   const authorizedScope = useRef<{
@@ -947,6 +971,7 @@ export function ProjectFileViewerHost({
         next.delete("artifact");
         next.delete("comment");
         next.delete("full");
+        next.delete(SLICE_KEY_PARAM);
         return next;
       },
       { replace: true },

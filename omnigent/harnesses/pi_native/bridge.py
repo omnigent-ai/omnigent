@@ -394,8 +394,10 @@ def write_extension_files(
         register via ``pi.registerTool``. Each tool's ``execute`` round-trips
         the call through ``POST /v1/sessions/{id}/mcp`` (the same MCP proxy the
         runner uses), so the Pi agent can invoke Omnigent ``sys_*`` tools with
-        centralized server-side policy enforcement. ``None``/empty registers no
-        tools (Pi falls back to its own built-in tool surface only).
+        centralized server-side policy enforcement. Factory tools go through
+        the runner's tool relay instead, which reaches the Factory MCP.
+        ``None``/empty registers no tools (Pi falls back to its own built-in
+        tool surface only).
     :param usage_baseline: Server-recorded own-session cumulative usage,
         excluding child sessions; ``None`` retains local-only restoration.
     :returns: ``(extension_path, config_path)``.

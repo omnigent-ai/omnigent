@@ -149,6 +149,7 @@ def check_session_access(
     *,
     label_keys: tuple[str, ...] | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
+    max_ancestors: int | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -174,6 +175,8 @@ def check_session_access(
         authorization.
     :param ancestry: Request-scoped rows to reuse and populate during parent
         delegation. Grants and admin status are still checked live.
+    :param max_ancestors: Optional maximum sessions in a parent walk; cycles and
+        incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
     allowed = _check_session_access(
@@ -185,6 +188,7 @@ def check_session_access(
         conversation,
         label_keys=label_keys,
         ancestry=ancestry,
+        max_ancestors=max_ancestors,
     )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
@@ -201,6 +205,7 @@ def _check_session_access(
     *,
     label_keys: tuple[str, ...] | None,
     ancestry: dict[str, Conversation | None] | None,
+    max_ancestors: int | None,
 ) -> bool:
     if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
@@ -208,7 +213,12 @@ def _check_session_access(
     if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
         return True
 
+    visited: set[str] = set()
     while True:
+        if max_ancestors is not None:
+            if conversation_id in visited or len(visited) >= max_ancestors:
+                return False
+            visited.add(conversation_id)
         if conversation is not None:
             conv = conversation
         elif ancestry is not None and conversation_id in ancestry:

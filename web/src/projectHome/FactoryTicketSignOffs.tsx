@@ -3,8 +3,10 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
 import { TicketAttentionCard } from "./FactoryTicketDecisionPanel";
 import { readFactorySettings } from "./useFactoryProject";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import {
+  describeApprovers,
   factoryKeys,
   getTicketSignOffs,
   writeErrorMessage,
@@ -18,7 +20,9 @@ const SIGN_OFF_KEY = /^(product-ok|risk-ok|[0-9a-f]{32})$/;
 
 function signable(requirement: TicketSignOffs["pending"][number]): boolean {
   return (
-    requirement.eligible && requirement.action === "approve" && SIGN_OFF_KEY.test(requirement.key)
+    requirement.eligible &&
+    requirement.action === "approve" &&
+    (SIGN_OFF_KEY.test(requirement.key) || "approvers" in requirement)
   );
 }
 
@@ -57,6 +61,7 @@ export function FactoryTicketSignOffs({
     refetchOnWindowFocus: false,
   });
   const [signedSnapshot, setSignedSnapshot] = useState<string | null>(null);
+  const [commitInput, setCommitInput] = useState<{ snapshot: string; key: string; sha: string }>();
   const data = query.data;
   const ahead = data !== undefined && data.last_position > ticket.last_position;
   useEffect(() => {
@@ -101,16 +106,45 @@ export function FactoryTicketSignOffs({
       ) : data?.approvals ? (
         data.approvals.map((row) => {
           const commit = data.stored_commits.find((stored) => stored.key === row.key);
+          const needsCommit = row.scope === "commit" && row.action === "approve";
+          const sha =
+            commitInput?.snapshot === data.snapshot && commitInput.key === row.key
+              ? commitInput.sha
+              : "";
           return (
             <div key={row.key} className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0 break-words">
                 <strong>{row.name}</strong> ·{" "}
                 {commit ? "Commit recorded" : row.recorded ? "Approved" : "Pending"}
+                {row.approvers && (
+                  <p className="text-xs text-muted-foreground">
+                    Approvers · {describeApprovers(row.approvers)}
+                  </p>
+                )}
+                {row.recorded && row.approvers && (
+                  <p>Approved by {row.approved_by ?? "Project owner"}</p>
+                )}
+                {needsCommit && (
+                  <Input
+                    aria-label={row.name + " commit SHA"}
+                    placeholder="Full commit SHA"
+                    value={sha}
+                    onChange={(event) =>
+                      setCommitInput({
+                        snapshot: data.snapshot,
+                        key: row.key,
+                        sha: event.target.value.trim(),
+                      })
+                    }
+                  />
+                )}
                 <p className="text-xs text-muted-foreground">
                   {!row.applies
                     ? "No longer applies"
                     : row.required
-                      ? "Required to land"
+                      ? row.ask_at === "start"
+                        ? "Before starting"
+                        : "Before completing"
                       : "Informational"}
                   {commit ? (
                     <span className="break-all">
@@ -126,12 +160,15 @@ export function FactoryTicketSignOffs({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!ready || approve.isPending}
+                  disabled={
+                    !ready || approve.isPending || (needsCommit && !/^[a-f0-9]{40}$/.test(sha))
+                  }
                   aria-label={`${row.action === "withdraw" ? "Withdraw" : "Approve"} ${row.name}`}
                   onClick={() =>
                     approve.mutate(
                       {
                         key: row.key,
+                        ...(needsCommit ? { sha } : {}),
                         snapshot: data.snapshot,
                         ...(row.action === "withdraw" ? { withdraw: true } : {}),
                       },

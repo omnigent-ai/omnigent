@@ -9,9 +9,20 @@ import httpx
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
 
-# Reserved label key that stores project membership (see
-# ``sqlalchemy_store.list_projects`` and ``web/src/lib/sessionListCache.ts``).
-_PROJECT_LABEL_KEY = "omni_project"
+
+def project_id_for_name(base_url: str, name: str) -> str:
+    """Reuse or create a real project row for browser fixture sessions."""
+    projects = (
+        httpx.get(f"{base_url}/v1/sessions/projects", timeout=10.0).raise_for_status().json()
+    )
+    existing = next((project["id"] for project in projects if project["name"] == name), None)
+    if existing is not None:
+        return existing
+    return (
+        httpx.post(f"{base_url}/v1/projects", json={"name": name}, timeout=10.0)
+        .raise_for_status()
+        .json()["id"]
+    )
 
 
 def seed_archived_session(base_url: str, *, title: str, project: str | None) -> str:
@@ -31,9 +42,9 @@ def seed_archived_session(base_url: str, *, title: str, project: str | None) -> 
     session_id = create_resp.json()["session_id"]
 
     body: dict[str, object] = {"title": title, "archived": True}
-    if project is not None:
-        body["labels"] = {_PROJECT_LABEL_KEY: project}
     try:
+        if project is not None:
+            body["project_id"] = project_id_for_name(base_url, project)
         httpx.patch(
             f"{base_url}/v1/sessions/{session_id}",
             json=body,
@@ -48,6 +59,40 @@ def seed_archived_session(base_url: str, *, title: str, project: str | None) -> 
 
 def delete_sessions(base_url: str, session_ids: list[str]) -> None:
     """Best-effort cleanup so seeded sessions don't leak into other tests."""
+    project_ids: set[str] = set()
     for session_id in session_ids:
         with contextlib.suppress(httpx.HTTPError):
-            httpx.delete(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)
+            session = (
+                httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)
+                .raise_for_status()
+                .json()
+            )
+            if session.get("project_id"):
+                project_ids.add(session["project_id"])
+        with contextlib.suppress(httpx.HTTPError):
+            httpx.delete(f"{base_url}/v1/sessions/{session_id}", timeout=10.0).raise_for_status()
+    for project_id in project_ids:
+        with contextlib.suppress(httpx.HTTPError):
+            project = (
+                httpx.get(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
+                .raise_for_status()
+                .json()
+            )
+            remaining = (
+                httpx.get(
+                    f"{base_url}/v1/sessions",
+                    params={
+                        "visibility": "mine",
+                        "project": project["name"],
+                        "include_archived": "true",
+                        "limit": 1,
+                    },
+                    timeout=10.0,
+                )
+                .raise_for_status()
+                .json()
+            )
+            if not remaining["data"]:
+                httpx.delete(
+                    f"{base_url}/v1/projects/{project_id}", timeout=10.0
+                ).raise_for_status()
