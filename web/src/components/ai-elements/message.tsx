@@ -6,7 +6,6 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { copyText } from "@/lib/clipboard";
 import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { getEmbedRoot } from "@/lib/host";
-import { hasOpenCodeFence } from "@/lib/markdownFences";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { cn } from "@/lib/utils";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
@@ -367,6 +366,24 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
 
 const LocalReviewCommentRendererContext =
   createContext<MessageResponseProps["renderLocalReviewComment"]>(undefined);
+
+// Up to three spaces of indent; a tab counts as four columns, so it never does.
+const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)/;
+
+/**
+ * Whether the text ends inside a code fence. A closing fence repeats the opening
+ * character at least as many times, with only whitespace after it.
+ */
+export function hasOpenCodeFence(text: string): boolean {
+  let open: string | null = null;
+  for (const line of text.split("\n")) {
+    const [, fence, rest = ""] = FENCE_LINE.exec(line) ?? [];
+    if (fence === undefined) continue;
+    if (open === null) open = fence;
+    else if (fence[0] === open[0] && fence.length >= open.length && rest.trim() === "") open = null;
+  }
+  return open !== null;
+}
 
 const StreamingTextContext = createContext(false);
 

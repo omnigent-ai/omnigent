@@ -30,9 +30,16 @@ const ask = (question: string) =>
   `Next up.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: Owners\n\`\`\`\n`;
 const TEAM = '```factory-team\n{"roles": [{"id": "orchestrator", "summary": "Leads"}]}\n```';
 
+const quoted = (markdown: string) => markdown.replace(/^/gm, "> ");
+const listed = (markdown: string) => `- ${markdown.replace(/\n(?=.)/g, "\n  ")}`;
+
 describe("openFactoryQuestion", () => {
-  it("reads the question the newest reply ends on, past its turn markers", () => {
-    const blocks = [user("/setup-project"), marker("response_start"), text(ask("Who is it for?"))];
+  it.each([
+    ["at the top level", ask("Who is it for?")],
+    ["in a quote", quoted(ask("Who is it for?"))],
+    ["in a list item", listed(ask("Who is it for?"))],
+  ])("reads the question the newest reply ends on %s, past its turn markers", (_case, reply) => {
+    const blocks = [user("/setup-project"), marker("response_start"), text(reply)];
     expect(openFactoryQuestion([...blocks, marker("response_end")], 0)).toEqual({
       kind: "question",
       question: "Who is it for?",
@@ -63,8 +70,11 @@ describe("openFactoryQuestion", () => {
     ],
     ["the turn was interrupted", [text(ask("Who?"), { interrupted: true })], 0],
     ["the native preview is missing output", [text(ask("Who?"), { previewInterrupted: true })], 0],
-    ["the reply ends on another block", [text(TEAM)], 0],
+    ["the reply ends on another block", [text(`${ask("Who?")}\n${TEAM}`)], 0],
     ["the block doesn't parse", [text("```factory-question\nWho?\n```")], 0],
+    ["the block never closes", [text("```factory-question\nQuestion: Who?\n")], 0],
+    ["the block is in an unclosed HTML comment", [text(`<!--\n${ask("Who?")}`)], 0],
+    ["the block is inside a longer fence", [text(`\`\`\`\`markdown\n${ask("Who?")}\`\`\`\``)], 0],
     ["there's no reply", [], 0],
   ])("is null when %s", (_case, blocks, pending) => {
     expect(openFactoryQuestion(blocks, pending)).toBeNull();

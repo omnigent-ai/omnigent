@@ -10545,13 +10545,13 @@ describe("Composer Factory question tray", () => {
     );
   }
 
-  it("shows the question above the workspace bar and outlines the composer until the owner sends", () => {
+  it("shows the question above the workspace bar and outlines the composer until an answer is pending", () => {
     renderLead();
     expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
     expect(tray()?.nextElementSibling).toBe(screen.getByTestId("composer-workspace-controls"));
     expect(composerCard()).toHaveClass("ring-brand-accent");
 
-    // A send shows its bubble at once, before the server takes it.
+    // A sent answer is pending until the server takes it; SideChatPane's test sends one for real.
     act(() =>
       useChatStore.setState({
         pendingUserMessages: [

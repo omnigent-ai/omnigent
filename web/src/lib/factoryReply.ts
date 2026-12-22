@@ -1,8 +1,20 @@
 // The Factory blocks (`factoryFences.ts`) in a chat's newest assistant reply, for surfaces
 // beside the transcript, such as the composer's question tray.
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+import { isUnclosedFence, remarkFindUnclosedFences } from "@/components/charts/unclosedFences";
 import { type AnyBlock, LIVE_ITEM_PREFIX, type TextDone } from "@/lib/blocks";
 import { type FactoryFence, parseFactoryFence, type QuestionFence } from "@/lib/factoryFences";
-import { scanCodeFences } from "@/lib/markdownFences";
+
+/** The parts of a parsed tree this reads. */
+interface MarkdownNode {
+  type: string;
+  lang?: string | null;
+  value?: string;
+  data?: Record<string, unknown>;
+  children?: MarkdownNode[];
+}
 
 /** A reply's Factory blocks in order, and the one it ends on, if any. */
 export interface ReplyFactoryFences {
@@ -11,23 +23,49 @@ export interface ReplyFactoryFences {
   trailing: FactoryFence | null;
 }
 
+// The transcript's parser and closed-fence rule, so a block counts here only when it draws as
+// a card there, with quotes, lists and raw HTML read as CommonMark reads them.
+const parser = unified().use(remarkParse).use(remarkGfm).use([remarkFindUnclosedFences]);
+// Every Factory block's info string has this; text without it skips the parse.
+const FACTORY_FENCE_MARK = /factory-/i;
+
 // Turn markers, which show nothing the agent did after its text.
 const TURN_MARKERS = new Set<AnyBlock["type"]>(["response_start", "response_end"]);
 
-const parsedTexts = new WeakMap<TextDone, ReplyFactoryFences>();
+// Parsed texts by content, so a re-created block or a rerender reuses its parse. The tray
+// reads one ending text per chat, so a few entries cover every open composer.
+const parsedTexts = new Map<string, ReplyFactoryFences>();
+const PARSED_TEXTS_MAX = 16;
+
+/** The Factory block a node draws as, when it's a closed fenced code block. */
+function closedFence(node: MarkdownNode): FactoryFence | null {
+  if (node.type !== "code" || isUnclosedFence(node)) return null;
+  return parseFactoryFence((node.lang ?? "").toLowerCase(), node.value ?? "");
+}
+
+/** The node a parsed text ends on, at any depth: the last child's last child, and so on. */
+function lastNode(node: MarkdownNode): MarkdownNode {
+  const last = node.children?.at(-1);
+  return last === undefined ? node : lastNode(last);
+}
 
 function textFences(block: TextDone): ReplyFactoryFences {
-  const cached = parsedTexts.get(block);
+  const text = block.fullText;
+  const cached = parsedTexts.get(text);
   if (cached) return cached;
-  const fences: FactoryFence[] = [];
-  let trailing: FactoryFence | null = null;
-  for (const { language, body, endsText } of scanCodeFences(block.fullText).fences) {
-    const fence = parseFactoryFence(language, body);
-    if (fence !== null) fences.push(fence);
-    if (endsText) trailing = fence;
+  const parsed: ReplyFactoryFences = { fences: [], trailing: null };
+  if (FACTORY_FENCE_MARK.test(text)) {
+    const tree = parser.parse(text) as MarkdownNode;
+    const visit = (node: MarkdownNode) => {
+      const fence = closedFence(node);
+      if (fence !== null) parsed.fences.push(fence);
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(tree);
+    parsed.trailing = closedFence(lastNode(tree));
   }
-  const parsed = { fences, trailing };
-  parsedTexts.set(block, parsed);
+  if (parsedTexts.size >= PARSED_TEXTS_MAX) parsedTexts.delete(parsedTexts.keys().next().value!);
+  parsedTexts.set(text, parsed);
   return parsed;
 }
 
