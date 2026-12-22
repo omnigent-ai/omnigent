@@ -944,7 +944,7 @@ browser.
   sessions from ticket detail. In narrow layouts, role and linked-session rows show
   the status on the name's line, with the description below. Wide layouts use name,
   description, and right-aligned status columns. **Needs response** means a real
-  question or approval is waiting for the viewer; **May need input** means a wait
+  question or approval is waiting; **May need input** means a wait
   inferred only from the terminal. Clicking the whole row opens the full session
   page at every screen size; browser Back returns to the selected ticket. A
   `?ticket=<ticket-id>&chat=<session-id>` URL opens the project side pane; Escape or
