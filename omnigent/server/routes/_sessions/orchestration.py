@@ -457,6 +457,7 @@ from omnigent.server.routes._sessions.helpers import (
     reconcile_orphaned_running_status,
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.runtime_compatibility import runner_supports_codex_sender_context
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -9954,9 +9955,13 @@ async def _forward_event_to_runner(
     if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
         from omnigent.server.message_sender import runner_message_content
 
-        runner_body["content"] = runner_message_content(
-            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
-        )
+        harness = canonicalize_harness(_effective_harness or _resolve_harness(conv))
+        if harness != "codex" or runner_supports_codex_sender_context(
+            conv, get_server_runner_router()
+        ):
+            runner_body["content"] = runner_message_content(
+                runner_body["content"], created_by, harness
+            )
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
         forwarded_ids.append(persisted_items[0].id)

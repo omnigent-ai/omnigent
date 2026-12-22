@@ -67,7 +67,10 @@ from omnigent.inner.model_egress import FrozenModelRoute
 from omnigent.inner.model_signer import SignerLaunchConfig, SubprocessModelSigner
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.native import _native_forwarder_health as native_forwarder_health
+from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.runtime.prompt import sender_notice
+from omnigent.server.schemas import CreateResponseRequest
 from tests._helpers.polling import poll_until_async
 
 
@@ -4942,37 +4945,56 @@ for line in sys.stdin:
             skills_filter="none",
             cli_owns_config=True,
         )
+        executor = CodexExecutor(
+            codex_path=sys.executable,
+            model="fixture-model",
+            cwd=str(tmp_path),
+            app_session_factory=lambda **_kwargs: session,
+        )
+        adapter = ExecutorAdapter(lambda: executor, session_key="sender-session")
+        events: asyncio.Queue = asyncio.Queue()
+        context = TurnContext("sender-response", events, asyncio.Event())
 
-        async def run(history: list[dict[str, Any]]) -> list[Any]:
-            return [
-                event
-                async for event in session.run_turn(
-                    messages=history,
+        async def run(history: list[dict[str, Any]], ctx: TurnContext) -> None:
+            await adapter.run_turn(
+                CreateResponseRequest(
+                    model="fixture-agent",
+                    input=[{"type": "message", **message} for message in history],
                     tools=[{"name": "snapshot", "description": "Screenshot", "parameters": {}}],
-                    system_prompt="",
-                    model="fixture-model",
-                    cwd=str(tmp_path),
-                    sandbox="workspace-write",
-                )
-            ]
+                ),
+                ctx,
+            )
 
-        task = asyncio.create_task(run(messages))
+        task = asyncio.create_task(run(messages, context))
         try:
             await poll_until_async(lambda: session.active_turn_id is not None or task.done())
             if task.done():
                 await task
-            assert await session.enqueue_message(
-                [{"type": "input_text", "text": typed}, framework_text_notice_block(bob)]
-            )
-            assert await session.enqueue_message("finish")
-            assert isinstance((await task)[-1], TurnComplete)
-            assert isinstance((await run(messages[-1:]))[-1], TurnComplete)
+            for injection_id, content in [
+                (
+                    "sender",
+                    [{"type": "input_text", "text": typed}, framework_text_notice_block(bob)],
+                ),
+                ("clear", [{"type": "input_text", "text": "finish"}]),
+            ]:
+                context._push_injection(
+                    CreateResponseRequest(
+                        model="fixture-agent", input=content, injection_id=injection_id
+                    )
+                )
+                while True:
+                    event = await asyncio.wait_for(events.get(), timeout=5)
+                    if event.type == "injection.consumed":
+                        assert event.injection_id == injection_id
+                        break
+            await task
+            await run(messages[-1:], TurnContext("next", asyncio.Queue(), asyncio.Event()))
             command_history = [*messages, {"role": "user", "content": "/goal ship it"}]
-            assert isinstance((await run(command_history))[-1], TurnComplete)
+            await run(command_history, TurnContext("command", asyncio.Queue(), asyncio.Event()))
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            await session.close()
+            await executor.close()
 
         requests = [json.loads(line) for line in capture.read_text().splitlines()]
         thread = next(

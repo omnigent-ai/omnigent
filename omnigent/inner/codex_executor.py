@@ -5770,6 +5770,9 @@ class CodexExecutor(Executor):
     def supports_live_message_queue(self) -> bool:
         return True
 
+    def preserves_injected_framework_notices(self) -> bool:
+        return True
+
     def resumes_after_interrupt(self) -> bool:
         return True
 

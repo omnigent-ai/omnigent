@@ -887,6 +887,9 @@ class ExecutorAdapter(HarnessApp):
             content = _extract_injection_content(
                 injection.input,
                 preserve_content_blocks=executor.preserves_message_content_blocks(),
+                preserve_framework_notices=getattr(
+                    executor, "preserves_injected_framework_notices", lambda: False
+                )(),
             )
             if not content:
                 _logger.warning(
@@ -1845,6 +1848,7 @@ def _extract_injection_content(
     input_value: str | list[dict[str, Any]],
     *,
     preserve_content_blocks: bool,
+    preserve_framework_notices: bool = False,
 ) -> str | list[dict[str, Any]]:
     """Extract only the newest user input, preserving blocks for capable executors."""
     content: Any = input_value
@@ -1859,7 +1863,16 @@ def _extract_injection_content(
         )
         # A textless newest message must never replay an older user request.
         content = newest_user.get("content") if newest_user is not None else None
-    if preserve_content_blocks:
+    if preserve_content_blocks or (
+        preserve_framework_notices
+        and isinstance(content, list)
+        and any(
+            isinstance(block, dict)
+            and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+            and isinstance(block.get("context"), str)
+            for block in content
+        )
+    ):
         return _normalize_message_content(content, preserve_content_blocks=True)
     if isinstance(content, str):
         return content

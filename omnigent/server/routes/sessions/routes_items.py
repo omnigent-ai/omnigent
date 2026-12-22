@@ -68,6 +68,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _child_session_summaries_from_conversations,
     _settle_orphaned_running_rows,
 )
+from omnigent.server.runtime_compatibility import runner_supports_codex_sender_context
 from omnigent.server.schemas import (
     AgentCostList,
     ChildSessionList,
@@ -269,7 +270,14 @@ def register_items_routes(
                 )
             )
             # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
+            if (
+                harness not in {None, "auto"}
+                and not is_native_harness(harness)
+                and (
+                    harness != "codex"
+                    or runner_supports_codex_sender_context(conv, get_server_runner_router())
+                )
+            ):
                 for item in data:
                     content = item.get("content", [])
                     if item.get("type") != "message" or item.get("role") != "user":

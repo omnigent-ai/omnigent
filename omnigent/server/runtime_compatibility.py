@@ -6,7 +6,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+from omnigent.host.frames import CAP_CODEX_SENDER_CONTEXT, CAP_MCP_REGISTRY, CAP_TCP_EGRESS
 from omnigent.inner.datamodel import OSEnvSpec
 
 if TYPE_CHECKING:
@@ -21,6 +21,17 @@ if TYPE_CHECKING:
 
 class RuntimeSupportError(OmnigentError):
     """Runtime requirements could not be verified for a saved session."""
+
+
+def runner_supports_codex_sender_context(
+    conversation: Conversation, runner_router: RunnerRouter | None
+) -> bool:
+    """Check the bound runner's live hello without loading any stored metadata."""
+    return (
+        runner_router is not None
+        and conversation.runner_id is not None
+        and runner_router.runner_has_capability(conversation.runner_id, CAP_CODEX_SENDER_CONTEXT)
+    )
 
 
 def registry_services(spec: AgentSpec | None) -> set[str]:

@@ -37,6 +37,7 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import register_test_runner
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
@@ -56,6 +57,8 @@ async def sender_session(
     project = SqlAlchemyProjectStore(db_uri).create("c" * 32, "Board", ALICE)
     _set_opt_in(db_uri, project.id, enabled=True)
     store.set_conversation_project(session_id, project.id)
+    register_test_runner(app, "sender-runner", capabilities=["codex_sender_context"])
+    store.replace_runner_id(session_id, "sender-runner")
     conv = store.get_conversation(session_id)
     assert conv is not None
     sent: list[Any] = []
@@ -73,6 +76,54 @@ async def sender_session(
     finally:
         pending_inputs.reset_for_tests()
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("delivery", ["live", "history"])
+async def test_codex_legacy_runner_gets_no_sender_context(
+    sender_session: Any, delivery: str
+) -> None:
+    app, store, conv, runner, sent = sender_session
+    register_test_runner(app, "sender-runner", capabilities=[])
+    conv.harness_override = "codex"
+    store.update_conversation(conv.id, harness_override="codex")
+    typed = [{"type": "input_text", "text": "hello"}]
+    if delivery == "live":
+        await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(type="message", data={"role": "user", "content": typed}),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=BOB,
+            sender_context=True,
+            factory=None,
+        )
+        assert sent[-1]["content"] == typed
+    else:
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="turn",
+                    created_by=BOB,
+                    data=MessageData(role="user", content=typed),
+                )
+            ],
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            response = await client.get(
+                f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            )
+        assert response.status_code == 200, response.text
+        [item] = response.json()["data"]
+        assert item["content"] == typed
+        assert "agent_content" not in item
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-native", "codex", "codex-native"])
