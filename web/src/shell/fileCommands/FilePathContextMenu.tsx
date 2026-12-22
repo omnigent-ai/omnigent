@@ -27,17 +27,35 @@ function hasTextSelection(selection: Selection | null): boolean {
   return selection !== null && !selection.isCollapsed && selection.toString().trim() !== "";
 }
 
-// One document listener serves every path menu; each re-renders only when the answer flips.
-function subscribeToSelection(onChange: () => void) {
-  document.addEventListener("selectionchange", onChange);
-  return () => document.removeEventListener("selectionchange", onChange);
+// Read at the press, before macOS selects the word under a right-click, so only a selection
+// the reader made keeps the native menu. One capture listener serves every path menu.
+let selectedAtPress = false;
+const pressListeners = new Set<() => void>();
+function recordPress() {
+  const selected = hasTextSelection(document.getSelection());
+  if (selected === selectedAtPress) return;
+  selectedAtPress = selected;
+  for (const listener of pressListeners) listener();
+}
+function subscribeToPress(onChange: () => void) {
+  if (pressListeners.size === 0) document.addEventListener("pointerdown", recordPress, true);
+  pressListeners.add(onChange);
+  return () => {
+    pressListeners.delete(onChange);
+    if (pressListeners.size === 0) document.removeEventListener("pointerdown", recordPress, true);
+  };
 }
 
-/** Whether text is selected anywhere in the page, so a right-click should copy the selection. */
-function useTextSelected(): boolean {
+// The path menu took this right-click, so a word the browser selected for it isn't the reader's.
+function clearRightClickSelection() {
+  document.getSelection()?.removeAllRanges();
+}
+
+/** Whether text was selected when the pointer last went down, so the native menu should copy it. */
+function useTextSelectedAtPress(): boolean {
   return useSyncExternalStore(
-    subscribeToSelection,
-    () => hasTextSelection(document.getSelection()),
+    subscribeToPress,
+    () => selectedAtPress,
     () => false,
   );
 }
@@ -46,10 +64,12 @@ function useTextSelected(): boolean {
 export function useOutputFilePathMenu() {
   const { root, home } = useWorkspacePaths();
   const [selected, setSelected] = useState<{ path: string; x: number; y: number } | null>(null);
+  // Subscribed so the press is recorded; the handler reads it as the menu opens.
+  useTextSelectedAtPress();
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
     // A selection keeps the native menu, so Copy copies what was selected.
-    if (hasTextSelection(event.target.ownerDocument.getSelection())) return;
+    if (selectedAtPress) return;
     if (
       event.target.closest(
         "a, button, input, textarea, [contenteditable=true], [role=menu], [data-streamdown=inline-code]",
@@ -96,6 +116,7 @@ export function useOutputFilePathMenu() {
     if (!path) return;
     event.preventDefault();
     event.stopPropagation();
+    clearRightClickSelection();
     setSelected({ path, x: event.clientX, y: event.clientY });
   };
   const citation = selected ? splitWorkspaceFileCitation(selected.path) : null;
@@ -122,9 +143,9 @@ export function FilePathContextMenu({
   children: ReactElement;
 }) {
   // While text is selected the trigger stands down, so the native menu copies the selection.
-  const textSelected = useTextSelected();
+  const textSelected = useTextSelectedAtPress();
   return (
-    <ContextMenu>
+    <ContextMenu onOpenChange={(open) => open && clearRightClickSelection()}>
       <ContextMenuTrigger asChild disabled={textSelected}>
         {children}
       </ContextMenuTrigger>

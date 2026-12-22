@@ -1509,48 +1509,58 @@ describe("file path menus across chat output", () => {
     },
   );
 
-  it("keeps the native menu over a selection, so Copy copies what was selected", () => {
-    renderMarkdown("Created docs/notes.md");
-    const output = screen.getByText("Created docs/notes.md");
-    const selected = document.createRange();
-    selected.selectNodeContents(output);
-    document.getSelection()!.removeAllRanges();
-    document.getSelection()!.addRange(selected);
-    Object.defineProperty(document, "caretPositionFromPoint", {
-      configurable: true,
-      value: () => ({ offsetNode: output.firstChild!, offset: 12 }),
-    });
-    try {
-      expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(true);
-      expect(screen.queryByRole("menu")).toBeNull();
-    } finally {
-      document.getSelection()!.removeAllRanges();
-      Reflect.deleteProperty(document, "caretPositionFromPoint");
-    }
-  });
-
-  it("keeps the native menu on an inline-code path inside a selection", async () => {
-    renderMarkdown("Edit `src/app.ts` now");
-    const code = screen.getByText("src/app.ts");
-    const selected = document.createRange();
-    selected.selectNodeContents(code.parentElement!);
+  /** Select `node`'s text as the reader would, or as macOS does on a right-click. */
+  function selectText(node: Node | null) {
     act(() => {
       document.getSelection()!.removeAllRanges();
-      document.getSelection()!.addRange(selected);
-      document.dispatchEvent(new Event("selectionchange"));
+      if (node) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        document.getSelection()!.addRange(range);
+      }
     });
-    try {
-      expect(fireEvent.contextMenu(code)).toBe(true);
-      expect(screen.queryByRole("menu")).toBeNull();
-    } finally {
-      act(() => {
-        document.getSelection()!.removeAllRanges();
-        document.dispatchEvent(new Event("selectionchange"));
+  }
+
+  function rightPress(element: Element) {
+    act(() => {
+      fireEvent.pointerDown(element, { button: 2, clientX: 30, clientY: 40 });
+    });
+  }
+
+  describe.each(["output", "inline code"] as const)("a right-click on a %s path", (surface) => {
+    const markdown = surface === "output" ? "Created docs/notes.md" : "Edit `docs/notes.md` now";
+    const target = () =>
+      surface === "output"
+        ? screen.getByText("Created docs/notes.md")
+        : screen.getByText("docs/notes.md", { selector: "code" });
+
+    beforeEach(() => {
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: target().firstChild!, offset: surface === "output" ? 12 : 4 }),
       });
-    }
-    // Without a selection the same span offers Copy path again.
-    fireEvent.contextMenu(code);
-    expect(await screen.findByRole("menuitem", { name: "Copy path" })).toBeVisible();
+    });
+    afterEach(() => {
+      selectText(null);
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    });
+
+    it("keeps the native menu over the reader's selection, so Copy copies it", () => {
+      renderMarkdown(markdown);
+      selectText(target().parentElement);
+      rightPress(target());
+      expect(fireEvent.contextMenu(target(), { clientX: 30, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+
+    it("still offers Copy path when macOS selects the word under the right-click", async () => {
+      renderMarkdown(markdown);
+      rightPress(target());
+      // macOS selects the clicked word after the press and before the menu opens.
+      selectText(target().firstChild);
+      expect(fireEvent.contextMenu(target(), { clientX: 30, clientY: 40 })).toBe(false);
+      expect(await screen.findByRole("menuitem", { name: "Copy path" })).toBeVisible();
+    });
   });
 
   it.each(["local", "ssh"] as const)(
