@@ -178,6 +178,7 @@ import {
 } from "./recentPullRequestRow";
 import { useRecentPullRequestFacts } from "./useRecentPullRequestFacts";
 import { shellLabelList } from "./useTabsShellClose";
+import { commentSelectionLines } from "@/shell/commentSelectionHandoff";
 import { FileTypeIcon } from "@/shell/FileTypeIcon";
 import { WorkspaceHistoryChevrons } from "./WorkspaceHistoryChevrons";
 import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from "./placeTitle";
@@ -1551,6 +1552,19 @@ function WorkspaceTabsPanelImpl({
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
                 onReveal?.();
               }}
+              onCommentOnFile={
+                isEditorLevel(permissionLevel)
+                  ? (request) => {
+                      void openWorkspaceLink(
+                        conversationId,
+                        { place: { kind: "files", path: request.path } },
+                        { opener: "user" },
+                        { commentSelection: request, position: commentSelectionLines(request) },
+                      ).then(reportRefusal);
+                      onReveal?.();
+                    }
+                  : undefined
+              }
               files={{
                 sort: filesPanelSort,
                 onSortChange,
@@ -1559,6 +1573,7 @@ function WorkspaceTabsPanelImpl({
                 permissionLevel,
               }}
               position={session.fileRequest(tab.id)?.position}
+              commentSelection={session.fileRequest(tab.id)?.commentSelection}
               landing={store.landing(tab.id)}
               registerLeaveGuard={leaveGuardRegistrar(tab.id)}
             />
