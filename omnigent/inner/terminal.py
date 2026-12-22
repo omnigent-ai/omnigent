@@ -1260,6 +1260,10 @@ class TerminalInstance:
         the first tmux client attaches to the session.
     :param running: Whether the tmux server is currently expected to
         be alive.
+    :param agent_accessible: Whether the model-facing ``sys_terminal_*``
+        tools may reach this terminal. Only terminals the agent launched or
+        that a client created from the agent spec's declarations are; runner
+        panes such as the REPL are not.
     """
 
     name: str
@@ -1290,6 +1294,7 @@ class TerminalInstance:
     model_access: ClaudeModelAccess | None = field(default=None, repr=False)
     scrollback: int = 10000
     tmux_allow_passthrough: bool = False
+    agent_accessible: bool = False
     tmux_start_on_attach: bool = False
     # Keep the private tmux server alive after the pane's inner process exits
     # (``remain-on-exit`` / ``exit-empty off``). Opt-in per terminal because it

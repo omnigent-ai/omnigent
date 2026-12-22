@@ -60,7 +60,7 @@ from omnigent.native.input_diagnostics import (
     input_delivery_scope,
     log_input_event,
 )
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -896,6 +896,8 @@ class ExecutorAdapter(HarnessApp):
                 continue
             if ctx.cancelled.is_set():
                 return
+            # Set when the harness may hold the message without confirming it.
+            unconfirmed = False
             try:
                 with (
                     input_delivery_scope(
@@ -912,9 +914,15 @@ class ExecutorAdapter(HarnessApp):
                             self._session_key, content
                         )
                         outcome = "executor_accepted" if accepted else "executor_refused"
-                    except InjectionDeliveryAmbiguous:
+                    except InjectionDeliveryAmbiguous as exc:
                         # The harness may already hold the message; resending could duplicate it.
-                        accepted, outcome = True, "executor_ambiguous"
+                        # Its text can quote the harness's screen, so only its type is logged.
+                        _logger.warning(
+                            "Live message delivery is ambiguous (%s); not resending: %s",
+                            type(exc).__name__,
+                            "executor_ambiguous",
+                        )
+                        accepted, outcome, unconfirmed = True, "executor_ambiguous", True
                     except BaseException as exc:
                         log_input_event(
                             _logger,
@@ -951,6 +959,7 @@ class ExecutorAdapter(HarnessApp):
                     InjectionConsumedEvent(
                         type="injection.consumed",
                         injection_id=injection_id,
+                        delivery_unconfirmed=unconfirmed,
                     )
                 )
 
@@ -1222,7 +1231,7 @@ class ExecutorAdapter(HarnessApp):
         ctx = self._current_ctx
         if ctx is None:
             # Orphaned callback — fail closed for tool-call phases; ALLOW for advisory ones.
-            fail_closed = phase in FAIL_CLOSED_PHASES
+            fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
             action = "POLICY_ACTION_DENY" if fail_closed else "POLICY_ACTION_ALLOW"
             self._orphan_callback_count += 1
             _logger.error(

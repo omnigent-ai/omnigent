@@ -184,7 +184,6 @@ vi.mock("@/hooks/useConversations", async () => {
   // on "Load more" re-renders with more rows (as the real hook would).
   const { useState } = await import("react");
   return {
-    PROJECT_LABEL_KEY: "omni_project",
     // The Archived view drives the visible list from this hook; filter on the
     // fourth (`project`) arg so the mock mirrors the server-side ?project=
     // scoping.
@@ -206,9 +205,7 @@ vi.mock("@/hooks/useConversations", async () => {
         !searchQuery || (c.title ?? "").toLowerCase().includes(searchQuery.toLowerCase());
       // A failed fetch keeps the pages already loaded, as useInfiniteQuery does.
       const pages = source.slice(0, shown).map((rows) => ({
-        data: rows.filter(
-          (c) => (!project || c.labels?.["omni_project"] === project) && matches(c),
-        ),
+        data: rows.filter((c) => (!project || c.project_id === `project-${project}`) && matches(c)),
       }));
       return {
         data: mocks.listLoading ? undefined : { pages },
@@ -2487,11 +2484,17 @@ describe("SettingsPage", () => {
   it("scopes the archived list to the project picked in the filter", () => {
     mocks.projectNames = ["Alpha", "Beta"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
       conv("conv_b", {
         archived: true,
         title: "Beta chat",
-        labels: { omni_project: "Beta" },
+        project_id: "project-Beta",
+        labels: {},
         owner: "bob",
       }),
       conv("conv_active"),
@@ -2552,7 +2555,12 @@ describe("SettingsPage", () => {
   it("shows a project-scoped empty state when the picked project has no rows", () => {
     mocks.projectNames = ["Alpha"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
     ];
     renderPage("/settings/archived");
 
@@ -2580,8 +2588,8 @@ describe("SettingsPage", () => {
   it("treats a project literally named __all__ as a real project, not the clear-filter sentinel", () => {
     mocks.projectNames = ["Other", "__all__"];
     mocks.conversations = [
-      conv("x1", { archived: true, title: "Edge chat", labels: { omni_project: "__all__" } }),
-      conv("o1", { archived: true, title: "Other chat", labels: { omni_project: "Other" } }),
+      conv("x1", { archived: true, title: "Edge chat", project_id: "project-__all__", labels: {} }),
+      conv("o1", { archived: true, title: "Other chat", project_id: "project-Other", labels: {} }),
     ];
     renderPage("/settings/archived");
 
@@ -2659,7 +2667,12 @@ describe("SettingsPage", () => {
   it("names the query when nothing matches and restores the list on clear", async () => {
     mocks.projectNames = ["Alpha"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
       conv("conv_b", { archived: true, title: "Beta chat" }),
     ];
     renderPage("/settings/archived");

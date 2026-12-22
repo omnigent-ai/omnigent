@@ -9,8 +9,8 @@ A sign-off is a label that lets a ticket go ahead:
   for an owner or Manager, naming the commit reviewed.
 
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
-access to edit labels, since it can only hold a ticket back. The labels that decide
-which sign-offs a ticket owes are guarded too: removing or changing ``risk`` needs
+access to edit labels, since it can only hold a ticket back. Approval filters do not change
+label permissions. Removing or changing ``risk`` needs
 what ``risk-ok`` needs, or the reviewer's session, and changing ``kind`` after filing
 needs a Manager in person, or the session of the router or the reviewer.
 """
@@ -33,6 +33,7 @@ from omnigent.factory.work_rules import (
     project_work_rules,
 )
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 
 NEEDS_HUMAN_LABEL = "needs-human"
 KIND_LABEL = "kind"
@@ -81,8 +82,23 @@ def applies(
         )
         and condition.requester in requesters
         and (condition.risk is None or condition.risk == (RISK_LABEL in values))
+        and all(label.matches(values) for label in condition.labels or ())
         for condition in rule.when
     )
+
+
+def current_decisions(
+    rules: WorkRules, membership: str | None, payload: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Filter the latest trusted approval event against current policy and membership."""
+    if not membership or payload.get("membership") != membership:
+        return {}
+    decisions = {}
+    for rule in rules.approvals:
+        decision = payload.get("decisions", {}).get(rule.key)
+        if rule.approvers and decision and decision["revision"] == rule.approvers.revision:
+            decisions[rule.key] = decision
+    return decisions
 
 
 def pending_sign_offs(
@@ -100,7 +116,9 @@ def pending_sign_offs(
     required = {
         rule.key
         for rule in rules.approval_rules()
-        if rule.required and applies(rules, rule, values, requested_by, owner)
+        if not rule.approvers
+        and rule.required
+        and applies(rules, rule, values, requested_by, owner)
     }
     # Landing blocks, review and commit matching never change a human ask's routing.
     return [key for key in GATE_LABELS if key in required and key not in values]
@@ -131,6 +149,15 @@ def given_sign_offs(
     """
     old, new = label_values(before), label_values(after)
     given = [key for key in SIGN_OFFS if key in new and new[key] != old.get(key)]
+    if given:
+        from omnigent.factory.project_settings import factory_settings
+
+        rules = project_work_rules(factory_settings(caller.project.config))
+        if (not isinstance(rules, WorkRules) and APPROVAL_MEMBERSHIP in caller.project.config) or (
+            isinstance(rules, WorkRules)
+            and any(rule.approvers and rule.key in given for rule in rules.approvals)
+        ):
+            raise _forbidden("Use the ticket approval action instead of adding a sign-off label")
     person = caller.source_session_id is None
     owner_in_person = person and caller.is_owner
     manager_in_person = person and caller.level >= LEVEL_MANAGE
@@ -183,11 +210,13 @@ def land_gate(
     owner: str | None,
     sha: str | None = None,
     grants: Iterable[str] = (),
+    approval_event: Mapping[str, Any] | None = None,
+    membership: str | None = None,
     settings: Mapping[str, Any] | None = None,
 ) -> LandDecision:
     """Whether a ticket with *labels*, in *stage*, may land commit *sha* (or its approved one).
 
-    The labels are trusted as written, since each write checks who gives a sign-off.
+    Only the latest server-written ticket approval event can satisfy delegated rules.
     """
     values = label_values(labels)
     approved = values.get(APPROVED_LABEL)
@@ -207,6 +236,19 @@ def land_gate(
         for rule in rules.approval_rules()
         if rule.required and applies(rules, rule, values, requested_by, owner)
     }
+    decisions = current_decisions(rules, membership, approval_event or {})
+    for rule in rules.approvals:
+        if rule.approvers and rule.key == APPROVED_LABEL:
+            commit = sha or decisions.get(APPROVED_LABEL, {}).get("sha")
+    for rule in rules.approvals:
+        if rule.approvers and rule.key in required:
+            decision = decisions.get(rule.key)
+            name = required.pop(rule.key)
+            if decision is None or (
+                rule.key in (APPROVED_LABEL, OWNER_OK_LABEL)
+                and (not commit or decision["sha"] != commit)
+            ):
+                reasons.append(f"Missing approval: {name}")
     # Preserve the default diagnostic order and wording for existing projects.
     if APPROVED_LABEL in required:
         if not approved:
