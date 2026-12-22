@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires /usr/bin/en
 @pytest.fixture
 def config(monkeypatch, tmp_path):
     cfg = {"harness": {}}
-    monkeypatch.setattr(startup, "load_global_config", lambda: cfg)
+    monkeypatch.setattr(startup, "load_global_config", lambda **_: cfg)
     monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
     monkeypatch.setattr("omnigent._platform._cli_fallback_dirs", lambda: [tmp_path])
     for key in ("OMNIGENT_CLAUDE_PATH", "OMNIGENT_CODEX_PATH", "OMNIGENT_RUNNER_ENV_PASSTHROUGH"):

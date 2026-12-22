@@ -56,10 +56,7 @@ def _local(plugin_path: Path | None) -> PortableConfiguration:
             if raw is not None
             else PluginOptOuts(opted_out=[], disable_all=False)
         )
-    # Strict: an unreadable config must not be published as an empty one.
-    return PortableConfiguration.from_config(
-        load_global_config(strict=True), plugin_opt_outs=plugins
-    )
+    return PortableConfiguration.from_config(load_global_config(), plugin_opt_outs=plugins)
 
 
 async def _request(

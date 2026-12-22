@@ -215,12 +215,11 @@ def test_set_github_account_preference_clear(tmp_path: Path) -> None:
 def test_unreadable_config_reads_as_absent(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, loader
 ) -> None:
-    """A config under an untraversable directory must not raise.
+    """A read-only caller can run without a config under an untraversable directory.
 
     ``Path.exists()`` raises ``PermissionError`` rather than answering when a
     parent directory denies traversal, so a container that runs the CLI as a
-    uid with no access to ``$HOME`` crashed every command that reads config,
-    including one whose real work had already succeeded.
+    uid with no access to ``$HOME`` crashed every command that reads config.
     """
     locked = tmp_path / "locked"
     locked.mkdir()
@@ -228,7 +227,9 @@ def test_unreadable_config_reads_as_absent(
     _os.chmod(locked, 0)
     try:
         with caplog.at_level("WARNING"):
-            assert loader(cfg) == {}
+            assert loader(cfg, tolerate_unreadable=True) == {}
+            with pytest.raises(PermissionError):
+                loader(cfg)
     finally:
         _os.chmod(locked, 0o755)
 
@@ -236,6 +237,7 @@ def test_unreadable_config_reads_as_absent(
     assert str(cfg) in caplog.text
 
 
+@pytest.mark.skipif(hasattr(_os, "geteuid") and _os.geteuid() == 0, reason="root reads anything")
 def test_unreadable_config_warns_once_per_path(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -247,8 +249,8 @@ def test_unreadable_config_warns_once_per_path(
     _os.chmod(locked, 0)
     try:
         with caplog.at_level("WARNING"):
-            load_global_config(cfg)
-            load_global_config(cfg)
+            load_global_config(cfg, tolerate_unreadable=True)
+            load_global_config(cfg, tolerate_unreadable=True)
     finally:
         _os.chmod(locked, 0o755)
         _config_module._unreadable_warned.discard(cfg)
@@ -436,10 +438,10 @@ def test_cli_and_runtime_preserve_legacy_resolution(monkeypatch):
         },
     }
     local = {"model": "project", "harness": {"codex-native": {"args": []}}}
-    monkeypatch.setattr(cli, "_load_global_config", lambda: global_cfg)
-    monkeypatch.setattr(cli, "_load_local_config", lambda: local)
-    monkeypatch.setattr(_config_module, "load_global_config", lambda: global_cfg)
-    monkeypatch.setattr(_config_module, "load_local_config", lambda path=None: local)
+    monkeypatch.setattr(cli, "_load_global_config", lambda **_: global_cfg)
+    monkeypatch.setattr(cli, "_load_local_config", lambda **_: local)
+    monkeypatch.setattr(_config_module, "load_global_config", lambda **_: global_cfg)
+    monkeypatch.setattr(_config_module, "load_local_config", lambda path=None, **_: local)
     expected = _merge_effective_config(global_cfg, local)
     assert cli._load_effective_config() == expected
     assert load_effective_config() == expected
@@ -548,16 +550,12 @@ def test_github_pull_request_metadata_limits_keep_only_positive_integers(tmp_pat
 
 
 @pytest.mark.skipif(hasattr(_os, "geteuid") and _os.geteuid() == 0, reason="root reads anything")
-def test_strict_load_raises_for_an_unreadable_config(tmp_path: Path) -> None:
-    """A caller about to rewrite the config learns it couldn't read it."""
+def test_writers_never_replace_a_config_they_cannot_read(tmp_path: Path) -> None:
+    """A write-only config raises in every writer and is left as it was."""
     cfg = tmp_path / "config.yaml"
     cfg.write_text("theme: dark\n")
     _os.chmod(cfg, 0o200)
     try:
-        assert load_global_config(cfg) == {}
-        with pytest.raises(PermissionError):
-            load_global_config(cfg, strict=True)
-        # The runtime writers raise too, rather than replacing the unread config.
         with pytest.raises(PermissionError):
             save_global_config({"server": "https://example.com"}, path=cfg)
         with pytest.raises(PermissionError):
@@ -565,3 +563,25 @@ def test_strict_load_raises_for_an_unreadable_config(tmp_path: Path) -> None:
     finally:
         _os.chmod(cfg, 0o600)
     assert cfg.read_text() == "theme: dark\n"
+
+
+def test_a_failed_read_never_drops_other_github_accounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient read failure in the runner's preference save loses no other account."""
+    cfg = tmp_path / "config.yaml"
+    set_github_account_preference("/work/one", "octocat", cfg)
+    real_open = Path.open
+    failures = iter([OSError(24, "Too many open files")])
+
+    def open_failing_once(self: Path, *args: object, **kwargs: object):
+        if self == cfg and (error := next(failures, None)) is not None:
+            raise error
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_failing_once)
+    with pytest.raises(OSError, match="Too many open files"):
+        set_github_account_preference("/work/two", "hubot", cfg)
+
+    assert github_account_preference("/work/one", cfg) == "octocat"
+    assert github_account_preference("/work/two", cfg) is None

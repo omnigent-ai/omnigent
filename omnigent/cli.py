@@ -195,7 +195,9 @@ def _resolve_server_configuration(
         # or <data_dir>/config.yaml); the user config only fills in
         # session_title_instructions when the server config leaves it unset.
         resolved_server_config = dict(load_server_config())
-        title_instructions = _load_global_config().get(SESSION_TITLE_INSTRUCTIONS_KEY)
+        title_instructions = _load_global_config(tolerate_unreadable=True).get(
+            SESSION_TITLE_INSTRUCTIONS_KEY
+        )
         if title_instructions is not None:
             resolved_server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)
         # Pass the dict even when empty so create_app doesn't re-read the file.
@@ -898,7 +900,9 @@ def _display_config_path(path: Path) -> str:
     return _display_path(path)
 
 
-def _load_global_config() -> dict[str, Any]:  # type: ignore[explicit-any]
+def _load_global_config(  # type: ignore[explicit-any]
+    *, tolerate_unreadable: bool = False
+) -> dict[str, Any]:
     """
     Load the global omnigent config from ``~/.omnigent/config.yaml``.
 
@@ -915,19 +919,28 @@ def _load_global_config() -> dict[str, Any]:  # type: ignore[explicit-any]
     :returns: Parsed YAML as a dict, e.g.
         ``{"default_agent": "examples/hello_world.yaml",
         "auth": {"type": "databricks", "profile": "oss"}}``.
+    :param tolerate_unreadable: Read an unreadable file as absent; only for
+        callers that never write back what they read.
     """
-    return load_global_config(_effective_global_config_path())
+    return load_global_config(
+        _effective_global_config_path(), tolerate_unreadable=tolerate_unreadable
+    )
 
 
-def _load_local_config() -> dict[str, Any]:  # type: ignore[explicit-any]
+def _load_local_config(  # type: ignore[explicit-any]
+    *, tolerate_unreadable: bool = False
+) -> dict[str, Any]:
     """
     Load the project-level config from ``.omnigent/config.yaml`` in cwd.
 
     Returns an empty dict when the file does not exist or is empty.
 
+    :param tolerate_unreadable: See :func:`_load_global_config`.
     :returns: Parsed YAML as a dict.
     """
-    return load_local_config(Path.cwd() / _LOCAL_CONFIG_RELPATH)
+    return load_local_config(
+        Path.cwd() / _LOCAL_CONFIG_RELPATH, tolerate_unreadable=tolerate_unreadable
+    )
 
 
 def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
@@ -940,7 +953,11 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
 
     :returns: Merged config dict.
     """
-    return resolve_effective_config(_load_global_config(), _load_local_config()).config
+    # Read-only: a command can run without a config it can't read.
+    return resolve_effective_config(
+        _load_global_config(tolerate_unreadable=True),
+        _load_local_config(tolerate_unreadable=True),
+    ).config
 
 
 def _peek_default_agent_harness(target: str) -> str | None:
@@ -1265,9 +1282,7 @@ def _save_global_config(  # type: ignore[explicit-any]
         it, e.g. ``("providers",)`` to add one provider entry without
         dropping the rest.
     """
-    # Strict: rewriting a config that couldn't be read would replace it with
-    # only *settings*, so an unreadable one raises instead of reading as empty.
-    cfg = load_global_config(_effective_global_config_path(), strict=True)
+    cfg = _load_global_config()
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)
@@ -1356,8 +1371,7 @@ def _save_local_config(
         e.g. ``("harness",)``.
     """
     path = Path.cwd() / _LOCAL_CONFIG_RELPATH
-    # Strict for the same reason as :func:`_save_global_config`.
-    cfg = load_local_config(path, strict=True)
+    cfg = _load_local_config()
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)
@@ -15581,10 +15595,8 @@ def _remember_default_server(server: str) -> None:
     """
     from omnigent.util.server_url import display_server_url
 
-    # The grant is already stored and usable by the time this runs, so a
-    # config the process cannot write is a lost convenience, not a failed
-    # login: say which path and what to pass instead, and leave the exit
-    # status alone.
+    # The grant is already stored, so a config the process can't write costs
+    # only the memo: warn with the path and leave the exit status alone.
     try:
         _save_global_config({"server": server})
     except OSError as exc:
@@ -15626,7 +15638,7 @@ def login(server_url: str) -> None:
     (the ``server`` key in ``~/.omnigent/config.yaml``), so a bare
     ``omnigent`` afterwards targets it instead of whatever default
     ``setup`` baked in. That file is ``$OMNIGENT_CONFIG_HOME/config.yaml``
-    when set; ``OMNIGENT_DATA_DIR`` moves only the token file, not it.
+    when set; ``OMNIGENT_DATA_DIR`` does not move config.yaml.
 
     \b
     Example:

@@ -45,23 +45,24 @@ def global_config_path(default_path: Path | None = None) -> Path:
     return default_path or _GLOBAL_CONFIG_PATH
 
 
-def _read_config_file(resolved_path: Path, *, strict: bool = False) -> _Config:
+def _read_config_file(resolved_path: Path, *, tolerate_unreadable: bool = False) -> _Config:
     """
-    Read one config file, treating an unreadable path as an absent one.
+    Read one config file, returning an empty mapping when it is absent.
 
     A directory the process cannot traverse makes ``exists()`` raise instead
-    of answering, so a locked-down ``$HOME`` would otherwise crash every
-    command that reads config rather than running without one. Warned once
-    per path so a misconfigured permission is visible without flooding a
-    long-lived process. Malformed YAML still raises: the file was readable
-    and its contents are wrong, which is not the same as having no config.
+    of answering. That raises by default, so nothing rewrites or publishes a
+    config built from a read that failed. Read-only startup paths pass
+    *tolerate_unreadable* to run without the file instead, warned once per path
+    so the permission problem shows without flooding a long-lived process.
+    Malformed YAML always raises.
 
     :param resolved_path: Config file to read, e.g.
         ``~/.omnigent/config.yaml``.
-    :param strict: Raise instead when the path can't be read, for a caller that
-        rewrites the file and must not replace a config it never saw.
-    :returns: The parsed mapping, or an empty one when absent or unreadable.
-    :raises OSError: When *strict* and the path can't be read.
+    :param tolerate_unreadable: Read an unreadable path as absent, for a caller
+        that only reads the config and never writes back what it read.
+    :returns: The parsed mapping, or an empty one when absent (or unreadable
+        and tolerated).
+    :raises OSError: When the path can't be read and that isn't tolerated.
     """
     try:
         if not resolved_path.exists():
@@ -69,7 +70,7 @@ def _read_config_file(resolved_path: Path, *, strict: bool = False) -> _Config:
         with resolved_path.open() as config_file:
             raw: _Config = yaml.safe_load(config_file) or {}
     except OSError as exc:
-        if strict:
+        if not tolerate_unreadable:
             raise
         if resolved_path not in _unreadable_warned:
             _unreadable_warned.add(resolved_path)
@@ -82,23 +83,24 @@ def _read_config_file(resolved_path: Path, *, strict: bool = False) -> _Config:
     return raw
 
 
-def load_global_config(path: Path | None = None, *, strict: bool = False) -> _Config:
+def load_global_config(path: Path | None = None, *, tolerate_unreadable: bool = False) -> _Config:
     """
     Load the user-level config, returning an empty mapping when absent.
 
     :param path: Config file to read; defaults to :func:`global_config_path`.
-    :param strict: Raise when the file exists but can't be read, rather than
-        reading it as absent; a caller about to rewrite it passes ``True``.
+    :param tolerate_unreadable: Read an unreadable file as absent; only for
+        read-only callers (see :func:`_read_config_file`).
     """
-    return _read_config_file(path or global_config_path(), strict=strict)
+    return _read_config_file(path or global_config_path(), tolerate_unreadable=tolerate_unreadable)
 
 
-def load_local_config(path: Path | None = None, *, strict: bool = False) -> _Config:
+def load_local_config(path: Path | None = None, *, tolerate_unreadable: bool = False) -> _Config:
     """
     Load the project-level config, returning an empty mapping when absent.
 
     :param path: Config file to read; defaults to ``.omnigent/config.yaml`` in cwd.
-    :param strict: Raise when the file can't be read; see :func:`load_global_config`.
+    :param tolerate_unreadable: Read an unreadable file as absent; see
+        :func:`load_global_config`.
     """
     global _cwd_missing_warned
     if path is None:
@@ -112,7 +114,7 @@ def load_local_config(path: Path | None = None, *, strict: bool = False) -> _Con
             return {}
     else:
         resolved_path = path
-    return _read_config_file(resolved_path, strict=strict)
+    return _read_config_file(resolved_path, tolerate_unreadable=tolerate_unreadable)
 
 
 # Keys that name something to launch or a credential to use. A cloned repository
@@ -303,8 +305,8 @@ def load_effective_config(
     """
     local_path = Path(workspace) / _LOCAL_CONFIG_RELPATH if workspace is not None else None
     return resolve_effective_config(
-        load_global_config(),
-        load_local_config(local_path),
+        load_global_config(tolerate_unreadable=True),
+        load_local_config(local_path, tolerate_unreadable=True),
         preference_context=preference_context,
         preference_layers=preference_layers,
     ).config
@@ -331,8 +333,7 @@ def save_global_config(
     :param path: Config path override (defaults to :func:`global_config_path`).
     """
     resolved = path or global_config_path()
-    # Strict, so a config that can't be read is never replaced by *settings* alone.
-    cfg = load_global_config(resolved, strict=True)
+    cfg = load_global_config(resolved)
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)

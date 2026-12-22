@@ -240,6 +240,7 @@ def test_saving_without_plugin_file_keeps_existing_plugin_preferences(
         assert result.exit_code == 0, result.output
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
 def test_saving_an_unreadable_config_fails_instead_of_publishing_it_empty(tmp_path, monkeypatch):
     import omnigent.configuration_commands as commands
 
