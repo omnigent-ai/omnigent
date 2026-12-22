@@ -111,7 +111,6 @@ vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
 }));
 
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
-  // Keep the real module (PROJECT_LABEL_KEY, the mutation hooks) — only the
   // list/projects queries the header + sidebar read are replaced. useProjects
   // returns an empty set so the breadcrumb resolves no project folder.
   ...(await importOriginal<typeof UseConversationsModule>()),
@@ -404,7 +403,7 @@ vi.mock("./TerminalsPanel", () => ({
   ),
 }));
 
-import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
+import { useConversations, useProjects } from "@/hooks/useConversations";
 import { factoryKeys } from "@/lib/factoryApi";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import {
@@ -1202,8 +1201,8 @@ describe("AppShell header", () => {
           harness: "codex-native",
           projectId,
           permissionLevel,
+          project_id: "Old Factory",
           labels: {
-            [PROJECT_LABEL_KEY]: "Old Factory",
             "omnigent.project_identity_id":
               role === "Lead" ? "00000000000000000000000000000001" : "designer",
           },
@@ -1345,8 +1344,7 @@ describe("AppShell header", () => {
               id: "shared-session",
               permission_level: 1,
               project_id: projectId,
-              labels:
-                deniedResource === "ordinary" ? {} : { [PROJECT_LABEL_KEY]: "Private Factory" },
+              labels: {},
             },
           ],
     );
@@ -4925,6 +4923,19 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
   });
 
+  it("closes from the panel's own X and reopens from the header's toggle", () => {
+    writeSessionWorkspaceState("conv_close_x", { open: true });
+    mockConversations([{ id: "conv_close_x", permission_level: null }]);
+    renderShell("/c/conv_close_x");
+    const header = document.querySelector<HTMLElement>("header.chat-header")!;
+
+    const panel = screen.getByRole("complementary", { name: "Workspace" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Close right panel" }));
+    expect(railOpenState()).toBe("closed");
+    fireEvent.click(within(header).getByRole("button", { name: "Expand right panel" }));
+    expect(railOpenState()).toBe("open");
+  });
+
   it("keeps the pane mounted and transitions its width target to zero", () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: false, root: null, home: null },
@@ -4938,7 +4949,11 @@ describe("Right workspace card visibility", () => {
     const panelWidth = Number.parseFloat(panel.style.width);
     const headerGroup = panel.parentElement;
     expect(headerGroup?.querySelector("header")).not.toBeNull();
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe(`${panelWidth}px`);
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe(`${panelWidth}px`);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
     const exiting = document.querySelector('aside[aria-label="Workspace"]');
@@ -4948,7 +4963,11 @@ describe("Right workspace card visibility", () => {
     expect(exiting).toHaveClass("workspace-panel-motion", "md:overflow-hidden");
     expect(exiting).toHaveStyle({ width: "0px" });
     expect(headerGroup).toHaveAttribute("data-workspace-panel-animate", "true");
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe("0px");
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe("0px");
   });
 
   it("restores a different session width without visibility motion", () => {

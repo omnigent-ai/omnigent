@@ -21,8 +21,10 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import math
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
@@ -106,6 +108,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
+from omnigent.runner.transports.ws_tunnel.registry import tenant_scope_workspace_id
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import (
     CHROME_BROWSER_PROFILE_SETUP_GATE,
@@ -122,8 +125,9 @@ from omnigent.server.host_registry import (
     deliver_workspace_reply,
     update_harness_accounts,
 )
+from omnigent.server.routes._host_launch import resolve_host_liveness_window_s
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostNameConflictError, HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -134,6 +138,74 @@ _logger = logging.getLogger(__name__)
 SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
+
+
+def host_ping_interval_s(app_state: object) -> float:
+    """The host tunnel's ping cadence, from the optional ``host_ping_interval_s`` hook.
+
+    A deployment may set ``app.state.host_ping_interval_s`` to a callable returning
+    seconds. It is read before every ping to every host, so it must be cheap and must
+    not block, and a change applies without a restart. A hook that raises, or returns
+    a value that is not positive or whose ``PING_MISS_THRESHOLD`` multiple is not
+    finite, logs a warning and uses ``PING_INTERVAL_S``.
+
+    Each ping also writes the host's durable heartbeat, so the cadence stays inside
+    two bounds:
+
+    - The hook can only slow pings. A value below ``PING_INTERVAL_S`` pings every
+      ``PING_INTERVAL_S``, so no setting pings, or writes, more often than the default.
+    - Pings are at most half the liveness window apart (:func:`host_liveness_window_s`,
+      read on each call), so a connected host's row is rewritten at least twice per
+      window. They are also at most ``HOST_LIVENESS_TTL_S`` minus ``PING_INTERVAL_S``
+      apart, because every other liveness check keeps that fixed window.
+
+    The floor applies last. A window shorter than twice ``PING_INTERVAL_S`` still pings
+    every ``PING_INTERVAL_S``, so it can't be kept within half the window; configure
+    at least twice the interval. The ping timeout allows the intervals of the last
+    ``PING_MISS_THRESHOLD`` pings (:class:`_PingSilenceWindow`).
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :returns: The interval in seconds, e.g. ``30.0``, or ``45.0`` for a 120 s hook
+        with the default 90 s window.
+    """
+    interval_fn = getattr(app_state, "host_ping_interval_s", None)
+    if interval_fn is None:
+        return PING_INTERVAL_S
+    try:
+        interval_s = float(interval_fn())
+    except Exception:  # A deployment hook must not stop the ping loop.
+        _logger.warning("host_ping_interval_s raised; using the default", exc_info=True)
+        return PING_INTERVAL_S
+    # Not a slow cadence but a broken hook: no number, or one too large to sum.
+    if not math.isfinite(interval_s * PING_MISS_THRESHOLD) or interval_s <= 0:
+        _logger.warning("host_ping_interval_s returned %r; using the default", interval_s)
+        return PING_INTERVAL_S
+    # The hook can only slow pings, so no setting sends more of them than the default.
+    if interval_s <= PING_INTERVAL_S:
+        return PING_INTERVAL_S
+    # Each ping writes the heartbeat: two per window keep the row fresh, and the
+    # fixed window bounds it for every liveness check that doesn't take the setting.
+    ceiling_s = min(host_liveness_window_s(app_state) / 2, HOST_LIVENESS_TTL_S - PING_INTERVAL_S)
+    return max(min(interval_s, ceiling_s), PING_INTERVAL_S)
+
+
+def host_liveness_window_s(app_state: object) -> int:
+    """The host-liveness window, from the optional ``host_liveness_ttl_s`` hook.
+
+    The same window the host list and the offline check apply
+    (``create_app(host_liveness_ttl_s=...)``), read live through the same
+    validation (:func:`~omnigent.server.routes._host_launch.resolve_host_liveness_window_s`):
+    a hook that raises, or returns a value that is not positive after ``int()`` or
+    is too large for a float, falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook
+    can't stop the ping loop.
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :returns: The window in seconds, e.g. ``90``.
+    """
+    ttl_s = resolve_host_liveness_window_s(getattr(app_state, "host_liveness_ttl_s", None))
+    return HOST_LIVENESS_TTL_S if ttl_s is None else ttl_s
+
+
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
@@ -466,6 +538,9 @@ def create_host_tunnel_router(
 
             stage = "duplicate_host"
             # Server-provisioned sandboxes are replaced by the server itself.
+            # An idle host only sends frames in reply to pings, so the registered
+            # host is live for as long as its own ping loop allows; the current
+            # cadence covers one whose loop hasn't published a window yet.
             newer = (
                 None
                 if managed_token is not None
@@ -473,7 +548,7 @@ def create_host_tunnel_router(
                     host_id,
                     frame,
                     tunnel_owner,
-                    max_silence_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                    max_silence_s=host_ping_interval_s(ws.app.state) * PING_MISS_THRESHOLD,
                 )
             )
             if newer is not None:
@@ -567,10 +642,14 @@ def create_host_tunnel_router(
                     )
                 )
             stage = "connected"
+            ping_interval_s = host_ping_interval_s(ws.app.state)
+            ping_window = _PingSilenceWindow(ping_interval_s)
+            conn.liveness_window_s = ping_window.window_s
+            conn.ping_gap_s = ping_window.gap_s
             conn.diagnostics.settings.update(
                 tunnel_side="server",
-                app_ping_interval_s=PING_INTERVAL_S,
-                app_silence_timeout_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                app_ping_interval_s=ping_interval_s,
+                app_silence_timeout_s=conn.liveness_window_s,
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             conn.diagnostics.frame_received()
@@ -623,7 +702,7 @@ def create_host_tunnel_router(
                     name=f"host-heartbeat:{host_id}",
                 )
                 ping_task = asyncio.create_task(
-                    _ping_loop(ws, conn, host_id, heartbeat_requested),
+                    _ping_loop(ws, conn, host_id, heartbeat_requested, ping_window),
                     name=f"host-ping:{host_id}",
                 )
                 receive_task = asyncio.create_task(
@@ -1210,7 +1289,11 @@ async def _receive_loop(
             # here is why" to the client still waiting for the runner to connect.
             if runner_exit_reports is not None:
                 runner_exit_reports.record(
-                    frame.runner_id, frame.error, conn.owner, had_connected=frame.had_connected
+                    frame.runner_id,
+                    frame.error,
+                    conn.owner,
+                    had_connected=frame.had_connected,
+                    workspace_id=tenant_scope_workspace_id(conn.workspace_id),
                 )
             if on_runner_exited is None:
                 log_runner_exited(host_id, frame.runner_id, frame.error)
@@ -1752,13 +1835,63 @@ async def _heartbeat_loop(
             last_failure_log_at = 0.0
 
 
+class _PingSilenceWindow:
+    """How long a host may stay silent: the intervals of its last few pings.
+
+    The host is dead once it has answered none of its last ``PING_MISS_THRESHOLD``
+    pings, so the window spans those pings' intervals, the current tick's sleep
+    included. After a cadence change, a pong paced by the old cadence still fits.
+    """
+
+    def __init__(self, ping_interval_s: float) -> None:
+        """Start from a steady cadence, since no ping has gone out yet.
+
+        :param ping_interval_s: The cadence when the host connects, e.g. ``30.0``.
+        """
+        self._intervals_s: deque[float] = deque(
+            [ping_interval_s] * PING_MISS_THRESHOLD, maxlen=PING_MISS_THRESHOLD
+        )
+
+    @property
+    def interval_s(self) -> float:
+        """The latest tick's cadence, or the connect cadence before one, e.g. ``30.0``."""
+        return self._intervals_s[-1]
+
+    @property
+    def gap_s(self) -> float:
+        """How long a healthy host goes without a frame, less one ping's round trip.
+
+        The longer of the latest tick's sleep and the one before it: until the
+        latest ping's answer arrives, the host's last frame answered the ping
+        before it. A cadence cut therefore applies once a ping at the new cadence
+        has gone out, e.g. ``30.0``.
+        """
+        return max(list(self._intervals_s)[-2:])
+
+    @property
+    def window_s(self) -> float:
+        """The silence allowed now in seconds, e.g. ``90.0``."""
+        # fsum keeps a steady cadence's window exactly PING_MISS_THRESHOLD intervals.
+        return math.fsum(self._intervals_s)
+
+    def next_tick(self, ping_interval_s: float) -> float:
+        """Add one ping tick's interval and return the window that tick allows.
+
+        :param ping_interval_s: The tick's sleep before its check, e.g. ``30.0``.
+        :returns: The silence the tick allows in seconds, e.g. ``90.0``.
+        """
+        self._intervals_s.append(ping_interval_s)
+        return self.window_s
+
+
 async def _ping_loop(
     ws: WebSocket,
     conn: HostConnection,
     host_id: str,
     heartbeat_requested: asyncio.Event,
+    window: _PingSilenceWindow,
 ) -> None:
-    """Send pings every PING_INTERVAL_S; declare dead after misses.
+    """Send pings every ping interval; declare dead after misses.
 
     Heartbeat persistence is signalled to a separate connection-owned worker,
     so a slow or failing store cannot delay application pings or tear down the
@@ -1769,11 +1902,21 @@ async def _ping_loop(
     :param conn: Host connection for timing checks.
     :param host_id: Host id for logging.
     :param heartbeat_requested: Event consumed by the heartbeat writer.
+    :param window: The connection's silence window, started when it connected.
     """
     while True:
-        await asyncio.sleep(PING_INTERVAL_S)
+        ping_interval_s = host_ping_interval_s(ws.app.state)
+        silence_timeout_s = window.next_tick(ping_interval_s)
+        conn.liveness_window_s = silence_timeout_s
+        conn.ping_gap_s = window.gap_s
+        # Timeout diagnostics report the cadence and window this tick actually uses.
+        conn.diagnostics.settings.update(
+            app_ping_interval_s=ping_interval_s,
+            app_silence_timeout_s=silence_timeout_s,
+        )
+        await asyncio.sleep(ping_interval_s)
         elapsed = time.monotonic() - conn.last_frame_monotonic
-        if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
+        if elapsed > silence_timeout_s:
             conn.close_requested_code = 4003
             conn.close_requested_reason = "ping timeout"
             # A sleeping or offline machine is expected; a stall of this

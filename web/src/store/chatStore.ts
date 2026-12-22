@@ -163,7 +163,6 @@ import {
   insertNewRowsIntoPages,
   markRecentlyCreated,
   overlayTitleIntoCaches,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
@@ -374,7 +373,7 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pr
  * disables per-row mutations until it's rekeyed to the real id.
  */
 export interface LocalConversationProject {
-  id: string | null;
+  id: string;
   name: string;
 }
 
@@ -390,7 +389,7 @@ function makeConvRow(
     title: null,
     created_at: now,
     updated_at: now,
-    labels: project?.id === null ? { [PROJECT_LABEL_KEY]: project.name } : {},
+    labels: {},
     permission_level: null,
     ...(project?.id ? { project_id: project.id } : {}),
     ...(provisional ? { provisional: true } : {}),
@@ -11054,9 +11053,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     case "session_permission_mode":
       // Pane-driven (in-TUI shift+tab) or UI-driven; either way the server
-      // has confirmed this is the session's live mode.
+      // has confirmed this is the session's live mode. "unknown" (the
+      // unreadable-footer debounce) maps to the unavailable state a reload shows.
       applyToNamedConversation(event.conversationId, {
-        claudePermissionMode: event.permissionMode,
+        claudePermissionMode: event.permissionMode === "unknown" ? "" : event.permissionMode,
       });
       return;
     case "session_collaboration_mode":

@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
@@ -1279,7 +1280,9 @@ export function VirtualBubbleList({
     estimateSize: () => 280,
     getItemKey,
     gap: ROW_GAP_PX,
-    overscan: 6,
+    // Each row mounted beyond the viewport is a full markdown render on every session open,
+    // and assistant rows often outgrow the viewport, so two rows each side cover a scroll.
+    overscan: 2,
     scrollMargin,
     scrollToFn: (offset, options, instance) => {
       if (scrollEl && options.adjustments !== undefined && instance.scrollElement === scrollEl) {
@@ -1499,6 +1502,19 @@ export function VirtualBubbleList({
   const totalSize = virtualizer.getTotalSize();
   const virtualItems = virtualizer.getVirtualItems();
   const range = virtualizer.range;
+
+  // The handoff offset comes from estimated heights. When the rows measure shorter than the
+  // viewport the browser keeps scrollTop where it was and fires no scroll event, so the range
+  // would stay at that estimated bottom and leave rows at the top of the viewport unmounted.
+  const [, rerange] = useReducer((revision: number) => revision + 1, 0);
+  useLayoutEffect(() => {
+    if (!scrollEl || disableVirtualization) return;
+    const offset = virtualizer.scrollOffset;
+    if (offset === null || offset <= scrollEl.scrollTop) return;
+    if (scrollEl.scrollHeight - scrollEl.clientHeight > 1) return;
+    virtualizer.scrollOffset = scrollEl.scrollTop;
+    rerange();
+  }, [conversationId, totalSize, scrollEl, disableVirtualization, virtualizer]);
 
   // The user turn owning the viewport midpoint, from the virtualizer's model —
   // NOT the windowed DOM. `getVirtualItemForOffset` maps a scroll offset to a
