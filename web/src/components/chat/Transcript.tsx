@@ -46,6 +46,7 @@ import {
   PinnedFactoryCards,
   useFactoryCardPins,
 } from "@/components/blocks/FactoryCardPins";
+import { hasUncommittedUserBubble } from "@/lib/factoryCardPins";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -83,7 +84,6 @@ import {
   stripPendingElicitations,
   userMessageOrigin,
   buildRateLimitedBubbles,
-  hasUncommittedUserBubble,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";

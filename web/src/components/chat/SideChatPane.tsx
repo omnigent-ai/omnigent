@@ -7,6 +7,7 @@ import {
   PinnedFactoryCards,
   useFactoryCardPins,
 } from "@/components/blocks/FactoryCardPins";
+import { hasUncommittedUserBubble } from "@/lib/factoryCardPins";
 import { SideChatSettings } from "./SideChatSettings";
 import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
@@ -53,7 +54,6 @@ import {
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
   buildRateLimitedBubbles,
-  hasUncommittedUserBubble,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import {

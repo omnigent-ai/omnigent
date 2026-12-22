@@ -1,6 +1,12 @@
-// What keeps a pinned team card (`FactoryCardPins.tsx`) unpinned: a key for each team, and the
-// team each chat's viewer unpinned in this browser.
+// What keeps a Factory card (`FactoryCardPins.tsx`) in its reply: a newer message the chat shows,
+// a key for each team, and the team each chat's viewer unpinned in this browser.
 import type { TeamFence } from "@/lib/factoryFences";
+import type { Bubble } from "@/lib/renderItems";
+
+/** Whether *bubbles* show a user message the transcript doesn't hold yet: sending, failed or queued. */
+export function hasUncommittedUserBubble(bubbles: readonly Bubble[]): boolean {
+  return bubbles.some((bubble) => bubble.kind === "user" && bubble.pending === true);
+}
 
 /** What a team block shows, so the same team stays unpinned once its text commits or reloads. */
 export function teamPinKey(fence: TeamFence): string {
