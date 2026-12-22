@@ -233,7 +233,26 @@ async def test_model_probe_interrupt_terminates_wrapper_children(
     monkeypatch.setattr(
         claude_native, "_claude_model_probe_invocation", lambda *_args, **_kwargs: invocation
     )
-    monkeypatch.setattr(claude_native, "_CLAUDE_MODEL_PROBE_TIMEOUT_S", 60.0 if cancel else 1.0)
+    # Arm the timeout-variant deadline only after the wrapper publishes its
+    # child, so a loaded machine cannot reap the wrapper before it is ready.
+    # The gate is keyed on the probe's own timeout value; the module's asyncio
+    # binding is swapped wholesale so the real asyncio module stays untouched.
+    real_timeout = asyncio.timeout
+
+    @contextlib.asynccontextmanager
+    async def deadline_after_readiness(delay: float):
+        if delay != 0.5:
+            async with real_timeout(delay):
+                yield
+            return
+        await poll_until_async(child_pid_path.exists, timeout_s=3)
+        async with real_timeout(delay):
+            yield
+
+    probe_asyncio = SimpleNamespace(**vars(asyncio))
+    probe_asyncio.timeout = deadline_after_readiness
+    monkeypatch.setattr(claude_native, "asyncio", probe_asyncio)
+    monkeypatch.setattr(claude_native, "_CLAUDE_MODEL_PROBE_TIMEOUT_S", 60.0 if cancel else 0.5)
     task = asyncio.create_task(
         claude_native._run_claude_model_probe(None, stream_input=False)
         if probe == "enumeration"

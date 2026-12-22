@@ -46,6 +46,7 @@ from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
+from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES, claude_sdk_permission_mode
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses._harness_zygote_client import (
@@ -507,6 +508,7 @@ class _SubprocessEntry:
         model: str | None = None,
         acp_config: dict[str, str] | None = None,
         os_env_config: str | None = None,
+        claude_sdk_preapproved: bool = False,
     ) -> None:
         self.process = process
         self.client = client
@@ -515,6 +517,7 @@ class _SubprocessEntry:
         self.model = model
         self.acp_config = acp_config or {}
         self.os_env_config = os_env_config
+        self.claude_sdk_preapproved = claude_sdk_preapproved
         self.last_used_at: float = 0.0
 
 
@@ -1107,6 +1110,16 @@ class HarnessProcessManager:
         """
         return conversation_id in self._entries
 
+    def claude_sdk_preapproved(self, conversation_id: str, client: httpx.AsyncClient) -> bool:
+        """Read the live worker's launch setting, which can differ from the current spec."""
+        entry = self._entries.get(conversation_id)
+        return (
+            entry is not None
+            and entry.client is client
+            and entry.process.returncode is None
+            and entry.claude_sdk_preapproved
+        )
+
     def registered_client(self, conversation_id: str) -> httpx.AsyncClient | None:
         """Snapshot the registered client without spawning or refreshing its lease.
 
@@ -1468,6 +1481,8 @@ class HarnessProcessManager:
                 model=(env or {}).get(_model_env_key(harness)),
                 acp_config=_acp_startup_config(env) if harness == "acp" else None,
                 os_env_config=effective_env.get(_os_env_key(harness)),
+                claude_sdk_preapproved=harness == "claude-sdk"
+                and claude_sdk_permission_mode(effective_env) in CLAUDE_PREAPPROVED_MODES,
             )
         except BaseException:
             # From spawn onward the process must have exactly one owner:

@@ -343,10 +343,12 @@ export function useResizableInlinePanel(
 
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", stop);
+    window.addEventListener("blur", stop);
     return () => {
       if (frame !== 0) cancelAnimationFrame(frame);
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", stop);
+      window.removeEventListener("blur", stop);
       // Unmounted mid-drag (panel closed via tab switch): reset the cursor and
       // drop the overlay so it can't swallow later clicks.
       document.body.style.cursor = "";
