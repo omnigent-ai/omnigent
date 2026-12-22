@@ -1918,7 +1918,9 @@ async def test_role_backlog_note_and_router_grace(
         session = created.json()["id"]
         store.update_conversation(
             session,
-            harness_override="claude-sdk" if scenario == "sdk-blocked" else "openai-agents",
+            harness_override="claude-sdk"
+            if scenario in ("behind-session", "sdk-blocked")
+            else "openai-agents",
         )
         store.set_conversation_project(session, board.project)
         store.set_labels(session, {PROJECT_IDENTITY_LABEL_KEY: identity})

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -13,6 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
@@ -24,7 +26,7 @@ from omnigent.inner.claude_native_executor import _content_to_text
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
-from omnigent.runtime import pending_inputs
+from omnigent.runtime import get_artifact_store, pending_inputs
 from omnigent.runtime.prompt import (
     sender_notice,
 )
@@ -41,7 +43,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import register_test_runner
+from tests.server.helpers import build_agent_bundle, register_test_runner
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
@@ -273,14 +275,40 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
 
 
-@pytest.mark.parametrize("first_enabled", [False, True])
-@pytest.mark.parametrize("workflow_run", [False, True])
+@pytest.mark.parametrize(
+    "first_enabled,workflow_run,harness_source",
+    [
+        pytest.param(False, False, "override", id="False-False"),
+        pytest.param(True, False, "override", id="False-True"),
+        pytest.param(False, True, "override", id="True-False"),
+        pytest.param(True, True, "override", id="True-True"),
+        pytest.param(True, False, "agent-role", id="agent-declared-role"),
+        pytest.param(False, False, "agent-session", id="agent-declared-session"),
+    ],
+)
 async def test_retry_does_not_persist_derived_context(
-    sender_session: Any, first_enabled: bool, workflow_run: bool
+    sender_session: Any, first_enabled: bool, workflow_run: bool, harness_source: str
 ) -> None:
-    _app, store, conv, runner, sent = sender_session
+    app, store, conv, runner, sent = sender_session
     conv.harness_override = "openai-agents"
     from omnigent.stores.session_journal_store import SessionJournalStore
+
+    inherited = harness_source != "override"
+    if inherited:
+        agent = app.state.agent_store.get(conv.agent_id)
+        assert agent is not None
+        artifacts = get_artifact_store()
+        assert artifacts is not None
+        artifacts.put(
+            agent.bundle_location,
+            build_agent_bundle(
+                "sender-worker",
+                executor={"type": "omnigent", "config": {"harness": "openai-agents"}},
+            ),
+        )
+        conv.harness_override = None
+        if harness_source == "agent-role":
+            conv.labels[PROJECT_IDENTITY_LABEL_KEY] = "role_example"
 
     run_id = None
     if workflow_run:
@@ -303,20 +331,41 @@ async def test_retry_does_not_persist_derived_context(
             "stable_id": "a" * 32,
         },
     )
-    ids = [
-        await _forward_event_to_runner(
-            conv.id,
-            conv,
-            body,
-            store,
-            runner,
-            created_by=BOB,
-            sender_context=enabled,
-            user_authored=not workflow_run,
-            factory=None,
-        )
-        for enabled in (first_enabled, not first_enabled)
-    ]
+    agent_reads: list[int] = []
+    loop_thread = threading.get_ident()
+    engine = sa.engine.Engine
+
+    def record(_connection, _cursor, statement, parameters, _context, _many):
+        if "FROM agents" in statement:
+            agent_reads.append(threading.get_ident())
+
+    ids = []
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        for enabled in (first_enabled, not first_enabled):
+            agent_reads.clear()
+            ids.append(
+                await _forward_event_to_runner(
+                    conv.id,
+                    conv,
+                    body,
+                    store,
+                    runner,
+                    created_by=BOB,
+                    sender_context=enabled,
+                    user_authored=not workflow_run,
+                    factory=app.state.factory if inherited else None,
+                    factory_live=inherited,
+                )
+            )
+            if inherited:
+                assert loop_thread not in agent_reads
+                assert len(agent_reads) == int(enabled or harness_source == "agent-role")
+                assert sent[-1]["content"] == (
+                    with_notice(body.data["content"], BOB) if enabled else body.data["content"]
+                )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
     [saved] = store.list_items(conv.id, type="message").data
     assert ids == [saved.id, saved.id]
     assert saved.created_by == BOB

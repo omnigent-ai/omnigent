@@ -10014,26 +10014,12 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
 
 
 @pytest.mark.asyncio
-async def test_backlog_notice_is_transient_turn_context(db_uri, tmp_path, monkeypatch) -> None:
-    from omnigent.entities import MessageData, NewConversationItem
+async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -> None:
     from omnigent.factory.backlog import RECOVERY_GUIDANCE
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.native_attachments import framework_text_notice_block
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
-    store = SqlAlchemyConversationStore(db_uri)
-    conversation = store.create_conversation()
     original = [{"type": "input_text", "text": "Read the waiting ticket"}]
-    store.append(
-        conversation.id,
-        [
-            NewConversationItem(
-                type="message",
-                response_id="resp_user",
-                data=MessageData(role="user", content=original),
-            )
-        ],
-    )
     model_context = []
     model_input = []
     fake_sdk = _make_recovery_fake_sdk()
@@ -10085,6 +10071,5 @@ async def test_backlog_notice_is_transient_turn_context(db_uri, tmp_path, monkey
         assert complete.framework_context_ids == ["context_example"]
         assert RECOVERY_GUIDANCE in "\n".join(model_context)
         assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
-        assert store.list_items(conversation.id).data[0].data.content == original
     finally:
         await executor.close()

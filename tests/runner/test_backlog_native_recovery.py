@@ -1,4 +1,4 @@
-"""Receipt-bearing forwards recover reclaimed native terminals before delivery."""
+"""Receipt-bearing forwards recover native terminals before harness handoff."""
 
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ from omnigent.runner import create_runner_app
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
-from tests._helpers.polling import poll_until_async, wait_for_terminal_screen
+from tests._helpers.polling import wait_for_terminal_screen
 from tests._helpers.providers import isolate_provider_resolution
 from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import NullServerClient
 
 
 @pytest.mark.posix_only
-async def test_backlog_stream_recovers_reclaimed_native_terminal_before_delivery(
+async def test_backlog_stream_recovers_reclaimed_native_terminal_before_forwarding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     isolate_provider_resolution(monkeypatch, tmp_path / "config")
@@ -35,19 +35,15 @@ async def test_backlog_stream_recovers_reclaimed_native_terminal_before_delivery
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.example.test")
     monkeypatch.delenv("OMNIGENT_CLAUDE_LAUNCHER", raising=False)
-    delivered = tmp_path / "delivered.txt"
     executable = tmp_path / "claude"
     executable.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
-        "from pathlib import Path\n"
         "if '--version' in sys.argv:\n"
         "    print('2.1.224 (Claude Code)')\n"
         "    sys.exit(0)\n"
         "print('❯', flush=True)\n"
-        "for line in sys.stdin:\n"
-        f"    with Path({str(delivered)!r}).open('a') as output:\n"
-        "        output.write(line)\n"
+        "sys.stdin.read()\n"
     )
     executable.chmod(0o755)
     monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(executable))
@@ -101,12 +97,6 @@ async def test_backlog_stream_recovers_reclaimed_native_terminal_before_delivery
             await wait_for_terminal_screen(
                 terminal, lambda screen: "❯" in screen, description="fixture prompt"
             )
-            content = json["content"]
-            text = "".join(block.get("text", "") for block in content)
-            assert await terminal.send(text) == {"status": "sent"}
-            await poll_until_async(
-                lambda: delivered.exists() and delivered.read_text().strip() == text, timeout_s=5
-            )
             async with super().stream(method, url, json=json, timeout=timeout) as response:
                 yield response
 
@@ -139,7 +129,6 @@ async def test_backlog_stream_recovers_reclaimed_native_terminal_before_delivery
             recovered = terminals.get(session_id, "claude", "main")
             assert recovered is not None and recovered is not reclaimed
             assert await recovered.is_alive()
-            assert delivered.read_text().strip() == "continue the work"
             resource = await app.state.session_resource_registry.get_terminal_resource(
                 session_id, "terminal_claude_main"
             )

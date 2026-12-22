@@ -10248,24 +10248,24 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
-    if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
-        from omnigent.server.message_sender import runner_message_content
+    if body.type == "message" and isinstance(runner_body.get("content"), list):
+        role_backlog = (
+            factory.backlog
+            if factory_live and factory is not None and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            else None
+        )
+        if sender_context or role_backlog is not None:
+            context_harness = _effective_harness or await asyncio.to_thread(_resolve_harness, conv)
+            if sender_context:
+                from omnigent.server.message_sender import runner_message_content
 
-        runner_body["content"] = runner_message_content(
-            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
-        )
-    if (
-        factory_live
-        and factory is not None
-        and body.type == "message"
-        and isinstance(runner_body.get("content"), list)
-    ):
-        runner_body["content"] = await factory.backlog.content(
-            conv,
-            runner_body["content"],
-            waiting_inputs,
-            _effective_harness or _resolve_harness(conv),
-        )
+                runner_body["content"] = runner_message_content(
+                    runner_body["content"], created_by, context_harness
+                )
+            if role_backlog is not None:
+                runner_body["content"] = await role_backlog.content(
+                    conv, runner_body["content"], waiting_inputs, context_harness
+                )
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
         forwarded_ids.append(persisted_items[0].id)

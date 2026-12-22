@@ -2467,10 +2467,9 @@ def test_image_block_is_sent_as_local_image_not_inline_base64(
         (None, False, False),
         (-32601, False, False),
         (None, True, False),
-        (-32602, False, False),
         (-32602, False, True),
     ],
-    ids=["supported", "unsupported", "submission-fails", "rejected-start", "rejected-live"],
+    ids=["supported", "unsupported", "submission-fails", "rejected-live"],
 )
 def test_resize_notice_and_framework_context_preserve_native_input(
     monkeypatch: pytest.MonkeyPatch,

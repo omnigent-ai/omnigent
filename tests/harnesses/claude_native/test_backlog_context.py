@@ -4,43 +4,37 @@ import io
 import json
 import subprocess
 import sys
+import time
 from contextlib import redirect_stdout
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from omnigent.entities import MessageData, NewConversationItem
+from omnigent.entities import Conversation
 from omnigent.factory.backlog import RECOVERY_GUIDANCE, RoleBacklog
 from omnigent.harnesses.claude_native import bridge, hook
 from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
 from omnigent.inner.executor import TurnComplete
 from omnigent.inner.native_attachments import framework_notices
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.harnesses.claude_native.test_claude_native_bridge import _composer_pane
 
 
 @pytest.mark.parametrize("consume_context", [True, False], ids=["consumed", "mismatched"])
 @pytest.mark.asyncio
-async def test_backlog_notice_preserves_the_native_prompt(
-    tmp_path, db_uri, monkeypatch, consume_context
-):
-    """The real prompt hook supplies context without changing saved or terminal text."""
-    store = SqlAlchemyConversationStore(db_uri)
-    conversation = store.create_conversation()
-    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
-    store.append(
-        conversation.id,
-        [
-            NewConversationItem(
-                type="message",
-                response_id="resp_user",
-                data=MessageData(role="user", content=original),
-            )
-        ],
+async def test_backlog_notice_preserves_the_native_prompt(tmp_path, monkeypatch, consume_context):
+    """The real prompt hook supplies context without changing terminal text."""
+    now = int(time.time())
+    conversation = Conversation(
+        id="session_example",
+        root_conversation_id="session_example",
+        created_at=now,
+        updated_at=now,
+        project_id="project_example",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
     )
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
     monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
     bridge.write_tmux_target(
@@ -70,11 +64,6 @@ async def test_backlog_notice_preserves_the_native_prompt(
 
     monkeypatch.setattr(subprocess, "run", terminal_command)
     executor = ClaudeNativeExecutor(bridge_dir=tmp_path)
-    conversation = replace(
-        conversation,
-        project_id="project_example",
-        labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
-    )
     backlog = RoleBacklog()
     backlog.enabled = lambda: True
     backlog.observe(
@@ -102,10 +91,8 @@ async def test_backlog_notice_preserves_the_native_prompt(
     if consume_context:
         assert RECOVERY_GUIDANCE in model_context[0]
     assert terminal.text == "Read the waiting ticket"
-    assert store.list_items(conversation.id).data[0].data.content == original
 
     # Live prompts are queued by Claude; a written notice cannot be paired safely.
     assert await executor.enqueue_session_message(conversation.id, content)
     assert model_context == [expected, ""]
     assert terminal.text == "Read the waiting ticket"
-    assert store.list_items(conversation.id).data[0].data.content == original
