@@ -1016,6 +1016,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # turns off the policy mask check, "1" restores path-based opens.
         "OMNIGENT_DOWNLOAD_MASK_CHECK",
         "OMNIGENT_DOWNLOAD_PATH_OPEN",
+        # Non-secret boolean kill switch read by the runner's sys_terminal tools,
+        # so it must survive both hops.
+        "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
