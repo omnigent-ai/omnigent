@@ -2618,9 +2618,17 @@ describe("Factory project navigation", () => {
       name: "Edit mandate, 1 proposal waiting",
     });
     expect(within(edit).getByTestId("attention-count")).toHaveTextContent("1");
-    expect(
-      await screen.findByRole("button", { name: "Mandate, 1 proposal waiting" }),
-    ).toBeInTheDocument();
+    const mandateButton = await screen.findByRole("button", {
+      name: "Mandate, 1 proposal waiting",
+    });
+    expect(mandateButton.querySelector("svg")?.parentElement).toHaveClass(
+      "size-8",
+      "rounded-full",
+      "bg-primary/15",
+      "text-primary",
+      "group-hover/button:bg-primary/20",
+      "group-active/button:bg-primary/20",
+    );
   });
 
   it("keeps the ticket draft and related link through Rules and side chat navigation", async () => {
@@ -6994,7 +7002,14 @@ describe("Factory project tools", () => {
     });
     renderHome(true, undefined, { title: true });
     const teamButton = await screen.findByRole("button", { name: "Team: No reviewer set" });
-    expect(teamButton).toHaveClass("bg-primary/15!", "text-primary!", "hover:bg-primary/20!");
+    expect(teamButton.querySelector("svg")?.parentElement).toHaveClass(
+      "size-8",
+      "rounded-full",
+      "bg-primary/15",
+      "text-primary",
+      "group-hover/button:bg-primary/20",
+      "group-active/button:bg-primary/20",
+    );
     const trigger = screen.getByRole("button", { name: "Project actions for Payments" });
     expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(trigger, { button: 0 });

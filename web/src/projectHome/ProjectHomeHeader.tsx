@@ -730,8 +730,8 @@ function ProjectHomeActionsMenu({
     canCreateSession ? openComposer : null,
   );
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
-  // Keep the attention tint visible over the shared mobile button reset.
-  const attentionButtonClass = cn(buttonClass, "bg-primary/15! text-primary! hover:bg-primary/20!");
+  const attentionIconClass =
+    "flex size-8 items-center justify-center rounded-full bg-primary/15 text-primary group-hover/button:bg-primary/20 group-active/button:bg-primary/20";
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
   // A shared project's members still read its mandate, and its Editors edit its stages;
@@ -764,10 +764,12 @@ function ProjectHomeActionsMenu({
           variant="ghost"
           size="icon-sm"
           aria-label={`Team: ${teamNeeds}`}
-          className={attentionButtonClass}
+          className={buttonClass}
           onClick={openTeam}
         >
-          <UsersIcon className={iconClass} />
+          <span className={attentionIconClass}>
+            <UsersIcon className={iconClass} />
+          </span>
         </MobileHeaderButton>
       )}
       {isMobile && pendingProposals > 0 && (
@@ -777,10 +779,12 @@ function ProjectHomeActionsMenu({
           variant="ghost"
           size="icon-sm"
           aria-label={`Mandate${pendingProposalsLabel(pendingProposals)}`}
-          className={attentionButtonClass}
+          className={buttonClass}
           onClick={openMandate}
         >
-          <ScrollTextIcon className={iconClass} />
+          <span className={attentionIconClass}>
+            <ScrollTextIcon className={iconClass} />
+          </span>
         </MobileHeaderButton>
       )}
       {/* Non-modal on phones, as in the session header: a modal menu leaves itself the only touch target. */}
