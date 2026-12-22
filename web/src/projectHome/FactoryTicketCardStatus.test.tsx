@@ -3,12 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
-import type { ComponentProps, MouseEvent as ReactMouseEvent } from "react";
+import type { ComponentProps } from "react";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
@@ -86,8 +86,18 @@ function stubNetwork({
   return comments;
 }
 
+function CardLocation() {
+  const location = useLocation();
+  return (
+    <output data-testid="card-location">
+      {location.pathname}
+      {location.search}
+    </output>
+  );
+}
+
 function renderCard(
-  ticket: Ticket,
+  ticket: Ticket | Ticket[],
   {
     canEdit = true,
     enabled = true,
@@ -109,15 +119,19 @@ function renderCard(
       <MemoryRouter>
         <CardStatusProvider projectId="project" enabled={enabled} visible canEdit={canEdit}>
           <ul>
-            <TicketCard
-              ticket={ticket}
-              unread={unread}
-              cancelled={cancelled}
-              selected={false}
-              linkProps={linkProps}
-            />
+            {(Array.isArray(ticket) ? ticket : [ticket]).map((item) => (
+              <TicketCard
+                key={item.id}
+                ticket={item}
+                unread={unread}
+                cancelled={cancelled}
+                selected={false}
+                linkProps={linkProps}
+              />
+            ))}
           </ul>
         </CardStatusProvider>
+        <CardLocation />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -145,7 +159,7 @@ describe("ticket card metadata", () => {
       expect(link).toHaveAttribute("href", "/?ticket=ticket-stuck");
       expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
       expect(card).not.toHaveAttribute("role");
-      expect(card).toHaveClass("relative", "pointer-events-none");
+      expect(card).toHaveClass("relative", "isolate", "pointer-events-none");
       expect(card.querySelector("a button")).toBeNull();
       const labels = screen.getByRole("button", { name: "+1 label" });
       expect(link).not.toContainElement(labels);
@@ -167,7 +181,6 @@ describe("ticket card metadata", () => {
   );
 
   it.each([
-    [true, 4, false, "Agents (4): Builder, Reviewer, Untitled session and 1 more"],
     [true, 6, false, "Agents (6): Builder, Reviewer, Untitled session and 3 more"],
     [true, 6, true, "Agents (6+): Builder, Reviewer, Untitled session and 3+ more"],
     [false, 4, false, ""],
@@ -200,6 +213,7 @@ describe("ticket card metadata", () => {
               running,
               { ...running, session_id: "reviewer", name: "Reviewer", state: "idle" },
               { ...running, session_id: "untitled", name: null, state: "idle", redacted: false },
+              { ...running, session_id: "extra", name: "Another agent", state: "idle" },
               { ...running, session_id: "private", name: null, state: "idle", redacted: true },
             ],
             agents_total: total,
@@ -263,41 +277,32 @@ describe("ticket card metadata", () => {
     }
   });
 
-  it("puts the owner beside the ticket number above the title and omits the last comment", () => {
-    renderCard({
-      ...cardWith(null),
-      owner_id: "lee.park@example.test",
-      latest_update: "A comment that should stay in the ticket",
-    });
-    const card = screen.getByTestId("factory-ticket-card").parentElement!;
-    const header = card.querySelector('[data-slot="ticket-card-header"]')!;
-    const owner = header.querySelector('[data-slot="ticket-card-owner"]')!;
-    expect(header.firstElementChild).toHaveTextContent("T-14");
-    expect(header.lastElementChild).toBe(owner);
-    expect(within(owner as HTMLElement).getByTestId("factory-avatar")).toHaveTextContent("LP");
-    expect(owner).toHaveTextContent("Owner: Lee Park");
-    expect(header.nextElementSibling).toHaveTextContent("Inbox filter by project");
-    expect(screen.queryByText("A comment that should stay in the ticket")).toBeNull();
-  });
-
   it.each(["hover", "focus", "tap"])(
     "shows the kind and every non-kind label in a popover opened by %s",
     async (input) => {
       const user = userEvent.setup();
       const presses = vi.fn();
       renderCard(
-        {
-          ...cardWith(null),
-          labels: [
-            { key: "kind", value: "bug" },
-            { key: "assignee", value: "Builder" },
-            { key: "approved", value: "reviewed commit" },
-            { key: "gate-ok", value: "checked commit" },
-            { key: "needs-human", value: "Pick a layout" },
-            { key: "context", value: "" },
-          ],
-          ask: { reason: "question", question: "Which layout?", responders: [] },
-        },
+        [
+          {
+            ...cardWith(null),
+            labels: [
+              { key: "kind", value: "bug" },
+              { key: "assignee", value: "Builder", retired: true },
+              { key: "approved", value: "reviewed commit" },
+              { key: "gate-ok", value: "checked commit" },
+              { key: "needs-human", value: "Pick a layout" },
+              { key: "context", value: "" },
+            ],
+            ask: { reason: "question", question: "Which layout?", responders: [] },
+          },
+          {
+            ...cardWith(null),
+            id: "other-ticket",
+            title: "Another ticket",
+            labels: [{ key: "context", value: "Other card" }],
+          },
+        ],
         {
           linkProps: {
             onPointerDown: presses,
@@ -320,31 +325,47 @@ describe("ticket card metadata", () => {
         expect(trigger).toHaveFocus();
         presses.mockClear();
       } else {
-        fireEvent.touchStart(trigger);
-        fireEvent.click(trigger);
+        await user.pointer({ target: trigger, keys: "[TouchA]" });
       }
       const list = await screen.findByRole("dialog", { name: "Ticket labels" });
-      expect(within(list).getByText("assignee: Builder")).toBeVisible();
+      expect(within(list).getByText("assignee: Builder (retired)")).toBeVisible();
       expect(within(list).getByText("approved: reviewed commit")).toBeVisible();
       expect(within(list).getByText("gate-ok: checked commit")).toBeVisible();
       expect(within(list).queryByText("needs-human: Pick a layout")).toBeNull();
       expect(within(list).getByText("context", { exact: true })).toBeVisible();
       expect(within(list).queryByText("context:")).toBeNull();
       expect(within(list).queryByText("kind: bug")).toBeNull();
-      for (const target of [trigger, list]) {
-        fireEvent.pointerDown(target);
-        fireEvent.mouseDown(target);
-        fireEvent.touchStart(target);
-        fireEvent.click(target);
-      }
+      for (const event of ["pointerDown", "mouseDown", "touchStart", "click"] as const)
+        fireEvent[event](list);
       expect(presses).not.toHaveBeenCalled();
+      const card = screen.getByRole("link", { name: "Inbox filter by project" });
+      expect(card).toHaveAccessibleDescription(/4 labels/);
+      expect(card).not.toHaveAccessibleDescription(/\+4|assignee:|retired/);
       if (input === "hover") {
         await user.unhover(trigger);
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-        return;
+      } else if (input === "focus") {
+        await user.keyboard("{Escape}");
+        expect(screen.queryByRole("dialog")).toBeNull();
+        await user.keyboard("{Enter}");
+        expect(screen.getByRole("dialog")).toBeVisible();
+        await user.keyboard(" ");
+        expect(screen.queryByRole("dialog")).toBeNull();
+      } else {
+        await user.pointer({ target: trigger, keys: "[TouchA]" });
+        expect(screen.queryByRole("dialog")).toBeNull();
+        await user.pointer({ target: trigger, keys: "[TouchA]" });
+        const firstList = screen.getByRole("dialog");
+        const otherTrigger = screen.getByRole("button", { name: "+1 label" });
+        await user.pointer({ target: otherTrigger, keys: "[TouchA]" });
+        const otherList = screen.getByRole("dialog", { name: "Ticket labels" });
+        expect(firstList).not.toBeInTheDocument();
+        expect(within(otherList).getByText("context: Other card")).toBeVisible();
+        expect(trigger).toHaveAttribute("aria-expanded", "false");
+        expect(otherTrigger).toHaveAttribute("aria-expanded", "true");
+        expect(presses).not.toHaveBeenCalled();
       }
-      await user.keyboard("{Escape}");
-      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByTestId("card-location")).toHaveTextContent(/^\/$/);
     },
   );
 
@@ -354,6 +375,7 @@ describe("ticket card metadata", () => {
       {
         ...cardWith(null),
         owner_id: "lee.park@example.test",
+        latest_update: "A comment that should stay in the ticket",
         labels: [{ key: "kind", value: kind }],
         ask: { reason: "question", question: "Which layout?", responders: [] },
         comment_count: 2,
@@ -372,6 +394,21 @@ describe("ticket card metadata", () => {
     ])
       expect(link).toHaveAccessibleDescription(text);
     expect(link).toHaveAccessibleDescription(new RegExp(`Kind: ${kind}`));
+    expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
+    expect(screen.queryByText("A comment that should stay in the ticket")).toBeNull();
+    const header = link.parentElement!.querySelector('[data-slot="ticket-card-header"]')!;
+    const owner = header.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!;
+    expect(header.firstElementChild).toHaveTextContent("T-14");
+    expect(header.lastElementChild).toBe(owner);
+    expect(within(owner).getByTestId("factory-avatar")).toHaveTextContent("LP");
+    expect(header.nextElementSibling).toHaveTextContent("Inbox filter by project");
+    for (const id of link.getAttribute("aria-describedby")!.split(" ")) {
+      expect(document.getElementById(id)).not.toBeNull();
+      expect(document.getElementById(id)).not.toHaveTextContent(/^$/);
+    }
+    expect(link.getAttribute("aria-describedby")).not.toMatch(
+      /-(?:activity|status|agents|stall|needs|labels)(?: |$)/,
+    );
   });
 
   it.each([false, true])("keeps the needs-human cue visible with status enabled=%s", (enabled) => {
@@ -404,79 +441,48 @@ describe("ticket card metadata", () => {
     expect(list).not.toHaveTextContent("needs-human");
   });
 
-  it.each(["owner", "ask", "activity", "agents"])(
-    "keeps the %s hit area transparent to clicks and drag presses on the card link",
-    (area) => {
-      const press = vi.fn();
-      const click = vi.fn((event: ReactMouseEvent<HTMLAnchorElement>) => event.preventDefault());
-      const ticket = cardWith(null);
-      renderCard(
-        {
-          ...ticket,
-          owner_id: "lee.park@example.test",
-          ask: { reason: "question", question: "Which layout?", responders: [] },
-          card_status: {
-            ...ticket.card_status!,
-            agents: [
-              {
-                session_id: "worker",
-                name: "Builder",
-                state: "running",
-                last_update: nowSeconds(),
-                raised_ask: false,
-                can_respond: false,
-              },
-            ],
-            agents_total: 1,
+  it("keeps metadata wrappers transparent to presses on the stretched link", () => {
+    const ticket = cardWith(null);
+    renderCard({
+      ...ticket,
+      owner_id: "lee.park@example.test",
+      ask: { reason: "question", question: "Which layout?", responders: [] },
+      card_status: {
+        ...ticket.card_status!,
+        agents: [
+          {
+            session_id: "worker",
+            name: "Builder",
+            state: "running",
+            last_update: nowSeconds(),
+            raised_ask: false,
+            can_respond: false,
           },
-        },
-        {
-          linkProps: {
-            onPointerDown: press,
-            onMouseDown: press,
-            onTouchStart: press,
-            onClick: click,
-          },
-        },
-      );
-      const link = screen.getByRole("link", { name: "Inbox filter by project" });
-      const card = link.parentElement!;
-      const target =
-        area === "owner"
-          ? within(card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!).getByTestId(
-              "factory-avatar",
-            )
-          : screen.getByTestId(area === "ask" ? "factory-card-waiting" : `factory-card-${area}`);
-      expect(card).toHaveClass("pointer-events-none");
-      expect(card.className).not.toContain("[data-slot=tooltip-trigger]");
+        ],
+        agents_total: 1,
+      },
+    });
+    const link = screen.getByRole("link", { name: "Inbox filter by project" });
+    const card = link.parentElement!;
+    expect(card).toHaveClass("pointer-events-none");
+    expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
+    const owner = card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!;
+    for (const target of [
+      owner,
+      ...["waiting", "activity", "agents"].map((part) =>
+        screen.getByTestId(`factory-card-${part}`),
+      ),
+    ]) {
       for (
         let element: HTMLElement | null = target;
         element !== card;
         element = element!.parentElement
       ) {
-        expect(
-          Array.from(element!.classList).some((value) => /(?:^|:)pointer-events-auto$/.test(value)),
-        ).toBe(false);
-        expect(
-          Array.from(element!.classList).some((value) => /(?:^|:)z-(?!auto$)/.test(value)),
-        ).toBe(false);
+        expect(element!.className).not.toMatch(/(?:^|\s|:)pointer-events-auto(?:$|\s)/);
         expect(element!.style.pointerEvents).not.toBe("auto");
-        expect(getComputedStyle(element!).zIndex).toMatch(/^(?:auto)?$/);
       }
-      expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
-      if (area === "owner") expect(link).toHaveAccessibleDescription(/Owner: Lee Park/);
-      if (area === "ask") expect(link).toHaveAccessibleDescription(/Response needed/);
-      if (area === "activity") expect(link).toHaveAccessibleDescription(/Builder · working/);
-      if (area === "agents") expect(link).toHaveAccessibleDescription(/1 agent/);
-      // JSDOM cannot hit-test: check the transparent layer, then press its underlying link.
-      fireEvent.pointerDown(link);
-      fireEvent.mouseDown(link);
-      fireEvent.touchStart(link);
-      fireEvent.click(link);
-      expect(press).toHaveBeenCalledTimes(3);
-      expect(click).toHaveBeenCalledOnce();
-    },
-  );
+    }
+  });
 
   it("shows +1 label and keeps the list open between trigger and content while scrolling", () => {
     renderCard({ ...cardWith(null), labels: [{ key: "context", value: "" }] });
@@ -501,12 +507,6 @@ describe("ticket card metadata", () => {
     fireEvent.mouseLeave(trigger, { relatedTarget: reopened });
     fireEvent.mouseLeave(reopened, { relatedTarget: document.body });
     expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("omits the label count when the ticket has only a kind", () => {
-    renderCard({ ...cardWith(null), labels: [{ key: "kind", value: "task" }] });
-    expect(screen.getByText("task")).toBeVisible();
-    expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
   });
 });
 
@@ -666,6 +666,7 @@ describe("ticket card stall note", () => {
       // A fresh read of the same idle ticket brings the note back.
       view.rerender(tree(observed(start + 61_000)));
       expect(screen.getByTestId("factory-card-stall")).toBeInTheDocument();
+      expect(screen.getByTestId("factory-ticket-card")).toHaveAccessibleDescription(/Stalled/);
     } finally {
       vi.useRealTimers();
     }

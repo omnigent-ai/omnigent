@@ -323,7 +323,7 @@ function StalledNote({
                   : "This router's name can't be mentioned in a comment"
           }
           onClick={(event) => {
-            // Keep this action separate from ticket navigation.
+            // Keep the press from reaching card-level handlers.
             event.preventDefault();
             event.stopPropagation();
             if (!canEdit || sent.current || routerName === null || !mentionable) return;
@@ -441,19 +441,22 @@ function activityLabel(activity: CardActivity | null): string | undefined {
     .join(". ");
 }
 
-/** The native card hover summary, aged by the board's existing clock and read from its row. */
-export function useCardHoverTitle(
+/** The link's hover summary and rendered status descriptions, aged by the board's clock. */
+export function useCardLinkMetadata(
   ownerId: string | null | undefined,
   status: TicketCardStatus | null | undefined,
   activityMark: boolean,
   ask?: TicketAsk | null,
-): string | undefined {
+): { title: string | undefined; statusParts: string[] } {
   const { enabled, viewerId } = useCardStatus();
   const now = useContext(CardStatusClock);
   const activity =
     enabled && status && activityMark ? activityLabel(cardActivity(status, now)) : null;
-  const names = enabled ? status?.agents?.flatMap((agent) => sessionName(agent) ?? []) : undefined;
-  const total = status?.agents_total ?? names?.length ?? 0;
+  const readableNames = enabled
+    ? status?.agents?.flatMap((agent) => sessionName(agent) ?? [])
+    : undefined;
+  const names = readableNames?.slice(0, 3);
+  const total = status?.agents_total ?? readableNames?.length ?? 0;
   const capped = status?.agents_total_capped === true;
   const remaining = Math.max(0, total - (names?.length ?? 0));
   const more =
@@ -474,7 +477,13 @@ export function useCardHoverTitle(
   const lines = [ownerId ? `Owner: ${personName(ownerId)}` : null, activity, wait, agents].filter(
     Boolean,
   );
-  return lines.length ? lines.join("\n") : undefined;
+  const statusParts = [
+    activity && "activity",
+    enabled && status?.wait && !(status.wait.kind === "person" && ask) && "status",
+    enabled && stalledFor(status, now) !== null && "stall",
+    enabled && status?.agents_total != null && status.agents_total > 0 && "agents",
+  ].filter((part): part is string => typeof part === "string");
+  return { title: lines.length ? lines.join("\n") : undefined, statusParts };
 }
 
 /** The linked sessions' activity mark; its label is also in the card's description and title. */

@@ -871,52 +871,79 @@ describe("Expanded Factory ticket", () => {
     viewport.phone = false;
   });
 
-  it("uses the phone page width and returns Back to the mounted board context", async () => {
-    viewport.phone = true;
-    vi.mocked(useProjectFolderMenu).mockReturnValue({
-      actions: {},
-      dialogs: null,
-    } as unknown as ReturnType<typeof useProjectFolderMenu>);
-    serve({ owned: true, level: LEVEL_READ });
-    renderHome(true);
-    const board = await screen.findByTestId("factory-ticket-board");
-    const card = await within(board).findByRole("link", { name: /Fix the login redirect/ });
-    const scroller = screen.getByTestId("factory-lane-open").lastElementChild!;
-    fireEvent.pointerDown(scroller);
-    scroller.scrollTop = 160;
-    fireEvent.scroll(scroller);
-    act(() => card.focus());
-    fireEvent.click(card);
-    const panel = await screen.findByTestId("factory-ticket-panel");
-    expect(board).not.toBeVisible();
-    scroller.scrollTop = 0;
-    fireEvent.scroll(scroller);
-    const aside = screen.getByRole("complementary", { name: "Ticket" });
-    expect(aside).toHaveClass("w-full", "flex-1");
-    expect(aside).not.toHaveClass("pr-4", "pl-4");
-    expect(aside).toHaveFocus();
-    expect(await within(panel).findByRole("button", { name: "Copy link to ticket" })).toBeVisible();
-    const reading = screen.getByTestId("factory-ticket-main");
-    fireEvent.pointerDown(reading);
-    reading.scrollTop = 200;
-    fireEvent.scroll(reading);
-    const back = within(panel).getByRole("link", { name: "Back to board" });
-    expect(back).toHaveAttribute("href", "/projects/Payments");
-    back.focus();
-    fireEvent.click(back);
-    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
-    expect(board).toBeVisible();
-    expect(screen.getByRole("tab", { selected: true })).toHaveTextContent("Open");
-    expect(scroller.scrollTop).toBe(160);
-    expect(card).toHaveFocus();
-    fireEvent.click(screen.getByRole("button", { name: "Back once" }));
-    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
-    expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
-    fireEvent.click(card);
-    await screen.findByRole("button", { name: "Copy link to ticket" });
-    expect(screen.getByTestId("factory-ticket-main").scrollTop).toBe(200);
-    viewport.phone = false;
-  });
+  it.each([false, true])(
+    "uses the phone page width and returns Back to the mounted board context (search=%s)",
+    async (search) => {
+      viewport.phone = true;
+      vi.mocked(useProjectFolderMenu).mockReturnValue({
+        actions: {},
+        dialogs: null,
+      } as unknown as ReturnType<typeof useProjectFolderMenu>);
+      serve({
+        owned: true,
+        level: LEVEL_READ,
+        override: (_method, path) => {
+          if (path.endsWith("/tickets/search"))
+            return [
+              200,
+              {
+                data: [{ ...ticket(), match: { field: "title", snippet: "" } }],
+                next_cursor: null,
+              },
+            ];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const board = await screen.findByTestId("factory-ticket-board");
+      if (search) {
+        act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+        await screen.findByTestId("factory-ticket-search-result");
+      }
+      const card = await within(board).findByRole("link", { name: /Fix the login redirect/ });
+      const scroller = search
+        ? screen.getByTestId("factory-ticket-search-results")
+        : screen.getByTestId("factory-lane-open").lastElementChild!;
+      fireEvent.pointerDown(scroller);
+      scroller.scrollTop = 160;
+      fireEvent.scroll(scroller);
+      act(() => card.focus());
+      fireEvent.click(card);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      expect(board).not.toBeVisible();
+      if (!search) {
+        scroller.scrollTop = 0;
+        fireEvent.scroll(scroller);
+      }
+      const aside = screen.getByRole("complementary", { name: "Ticket" });
+      expect(aside).toHaveClass("w-full", "flex-1");
+      expect(aside).not.toHaveClass("pr-4", "pl-4");
+      expect(aside).toHaveFocus();
+      expect(
+        await within(panel).findByRole("button", { name: "Copy link to ticket" }),
+      ).toBeVisible();
+      const reading = screen.getByTestId("factory-ticket-main");
+      fireEvent.pointerDown(reading);
+      reading.scrollTop = 200;
+      fireEvent.scroll(reading);
+      const back = within(panel).getByRole("link", { name: "Back to board" });
+      expect(back).toHaveAttribute("href", "/projects/Payments");
+      back.focus();
+      fireEvent.click(back);
+      expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+      expect(board).toBeVisible();
+      if (!search) expect(screen.getByRole("tab", { selected: true })).toHaveTextContent("Open");
+      expect(scroller.scrollTop).toBe(160);
+      expect(card).toHaveFocus();
+      fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+      expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+      fireEvent.click(card);
+      await screen.findByRole("button", { name: "Copy link to ticket" });
+      expect(screen.getByTestId("factory-ticket-main").scrollTop).toBe(200);
+      viewport.phone = false;
+    },
+  );
 
   it("keeps an existing side chat and its input mounted when resizing to a phone", async () => {
     vi.mocked(useProjectFolderMenu).mockReturnValue({
@@ -12350,7 +12377,6 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
         wait: null,
         agents: [
           agent("role", "Builder", roleId),
-          agent("named", "Claude Code"),
           // An older server's row leaves out the role, so its initials stand.
           { ...agent("legacy", "Pat Lee"), identity_id: undefined },
           // A session the viewer can read that has no title, agent or role name.
@@ -12383,12 +12409,11 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
   expect(within(chips).getByText("PL")).toHaveStyle({ backgroundColor: userColor("Pat Lee") });
   // A session without a role gets a neutral placeholder, not initials made up from its name.
   expect(within(chips).getAllByTestId("factory-session-placeholder")).toHaveLength(1);
-  expect(card).toHaveAccessibleDescription(/Claude Code: idle/);
   expect(card).toHaveAccessibleDescription(/Untitled session: idle/);
   expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
   expect(card).toHaveAttribute(
     "title",
-    "Owner: Lee Park\nAgents (6): Builder, Claude Code, Pat Lee, Untitled session and 2 more",
+    "Owner: Lee Park\nAgents (6): Builder, Pat Lee, Untitled session and 3 more",
   );
   await userEvent.setup().hover(card);
   expect(recorded.some(({ path }) => path.includes("names=true"))).toBe(false);

@@ -26,7 +26,7 @@ import {
   TicketCardStall,
   TicketCardStatusLine,
   useCardStatus,
-  useCardHoverTitle,
+  useCardLinkMetadata,
 } from "./FactoryTicketCardStatus";
 import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -223,23 +223,6 @@ export function TicketCard({
   const [searchParams] = useSearchParams();
   const descriptionId = useId();
   const metadataId = (part: string) => `${descriptionId}-${part}`;
-  const describedBy = [
-    "number",
-    "owner",
-    "cancelled",
-    "activity",
-    "ask",
-    "status",
-    "kind",
-    "needs",
-    "labels",
-    "stall",
-    "updated",
-    "agents",
-    "comments",
-  ]
-    .map(metadataId)
-    .join(" ");
   const statusContext = useCardStatus();
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
@@ -260,7 +243,7 @@ export function TicketCard({
     <div
       data-slot="ticket-card"
       className={cn(
-        "pointer-events-none relative flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs transition-colors",
+        "pointer-events-none relative isolate flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs transition-colors",
         "[&_button]:pointer-events-auto [&_button]:relative [&_button]:z-10",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
         "has-[>a:focus-visible]:border-primary/60 has-[>a:focus-visible]:bg-primary/5",
@@ -279,7 +262,19 @@ export function TicketCard({
         linkRef={linkRef}
         to={projectTicketPanelSearch(ticket.id, searchParams)}
         aria-label={ticket.title}
-        aria-describedby={describedBy}
+        descriptionId={descriptionId}
+        descriptionParts={[
+          ticket.number != null && "number",
+          Boolean(ticket.owner_id) && "owner",
+          cancelled && "cancelled",
+          chipAsk && "ask",
+          ticket.labels.some((label) => label.key === "kind") && "kind",
+          !chipAsk && ticket.labels.some((label) => label.key === NEEDS_HUMAN_LABEL) && "needs",
+          ticket.labels.some((label) => label.key !== "kind" && label.key !== NEEDS_HUMAN_LABEL) &&
+            "labels",
+          "updated",
+          (ticket.comment_count > 0 || unread) && "comments",
+        ].filter((part): part is string => typeof part === "string")}
         aria-current={selected ? "true" : undefined}
         data-testid="factory-ticket-card"
         data-ticket-id={ticket.id}
@@ -396,14 +391,32 @@ function TicketCardLink({
   ticket,
   activityMark,
   linkRef,
+  descriptionId,
+  descriptionParts,
   ...props
 }: Omit<ComponentProps<typeof Link>, "ref" | "title"> & {
   ticket: Ticket;
   activityMark: boolean;
   linkRef: TicketCardProps["linkRef"];
+  descriptionId: string;
+  descriptionParts: string[];
 }) {
-  const title = useCardHoverTitle(ticket.owner_id, ticket.card_status, activityMark, ticket.ask);
-  return <Link {...props} ref={linkRef} title={title} />;
+  const { title, statusParts } = useCardLinkMetadata(
+    ticket.owner_id,
+    ticket.card_status,
+    activityMark,
+    ticket.ask,
+  );
+  return (
+    <Link
+      {...props}
+      ref={linkRef}
+      title={title}
+      aria-describedby={[...descriptionParts, ...statusParts]
+        .map((part) => `${descriptionId}-${part}`)
+        .join(" ")}
+    />
+  );
 }
 
 /** Card metadata uses only the list row; detail label controls remain independent. */
@@ -442,9 +455,14 @@ function TicketCardChips({
           {needsHuman.value && <span className="sr-only">: {needsHuman.value}</span>}
         </span>
       )}
-      <span id={`${descriptionId}-labels`} className="contents">
-        {labels.length > 0 && <TicketCardLabels labels={labels} />}
-      </span>
+      {labels.length > 0 && (
+        <>
+          <span id={`${descriptionId}-labels`} className="sr-only">
+            {labels.length} {labels.length === 1 ? "label" : "labels"}
+          </span>
+          <TicketCardLabels labels={labels} />
+        </>
+      )}
     </span>
   );
 }
@@ -452,6 +470,7 @@ function TicketCardChips({
 function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const openBeforePress = useRef(false);
   const contentId = useId();
   function leave(event: MouseEvent<HTMLElement>) {
     const next = event.relatedTarget;
@@ -474,11 +493,15 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
           onMouseLeave={leave}
           onFocus={() => setOpen(true)}
           onKeyDown={(event) => event.stopPropagation()}
-          // Focus can open the list before the click; a tap should leave it open.
+          onPointerDown={(event) => {
+            event.stopPropagation();
+            openBeforePress.current = open;
+          }}
+          // Focus opens before click; toggle from the state before the press.
           onClick={(event) => {
             event.stopPropagation();
             event.preventDefault();
-            setOpen(true);
+            setOpen(event.detail === 0 ? !open : !openBeforePress.current);
           }}
           className="pointer-events-auto relative z-10 shrink-0 rounded-full border px-2 py-0.5 text-xs outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
         >
@@ -502,6 +525,7 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
           {labels.map((label) => (
             <li key={label.key} className="whitespace-pre-wrap wrap-anywhere">
               {label.value ? `${label.key}: ${label.value}` : label.key}
+              {label.retired && " (retired)"}
             </li>
           ))}
         </ul>
