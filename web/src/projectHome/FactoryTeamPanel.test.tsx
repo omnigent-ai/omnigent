@@ -5,7 +5,7 @@ import {
   QueryObserver,
   type QueryKey,
 } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -34,6 +34,19 @@ const REVIEWER: ProjectIdentity = {
   router: false,
   reviewer: true,
   retired: null,
+};
+const LEAD: ProjectIdentity = {
+  ...REVIEWER,
+  id: "orchestrator",
+  name: "Lead",
+  is_lead: true,
+  active_session_id: null,
+};
+const WRITER: ProjectIdentity = {
+  ...REVIEWER,
+  id: "writer",
+  name: "Writer",
+  active_session_id: null,
 };
 
 // Only the browser transports are replaced; the update socket, cache and panel run together.
@@ -167,6 +180,7 @@ const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
 
 it("shows no pin controls or pin preference reads while Factory is off", async () => {
   const reads = vi.spyOn(Storage.prototype, "getItem");
+  setMembers([LEAD, REVIEWER]);
   setSession({ status: "idle" });
   renderTeam();
   await act(async () => {
@@ -174,6 +188,8 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   });
   expect(getCurrentUserId()).toBe("viewer@example.test");
   expect(reviewer()).toBeVisible();
+  expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByText("No session").closest("button")).not.toHaveClass("pointer-coarse:pr-9");
   expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
   expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
     [],
@@ -181,22 +197,18 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   reads.mockRestore();
 });
 
-it("overlays pin actions and moves pinned roles under Pinned without losing keyboard focus", async () => {
-  setMembers([
-    { ...REVIEWER, id: "orchestrator", name: "Lead", is_lead: true, active_session_id: null },
-    REVIEWER,
-    { ...REVIEWER, id: "writer", name: "Writer", active_session_id: null },
-  ]);
+it("reserves pin width only on coarse pointers for rows with and without sessions", async () => {
+  setMembers([LEAD, REVIEWER, WRITER]);
   setSession({ status: "idle" });
   renderTeam(true);
   const pin = screen.getByRole("button", { name: "Pin Reviewer" });
   await waitFor(() => expect(pin).toBeEnabled());
   const leadPin = screen.getByRole("button", { name: "Pin Lead" });
-  const pinnedHeading = screen.getByRole("heading", { name: "Pinned" }).closest("li")!;
-  expect(pinnedHeading.nextElementSibling).toContainElement(leadPin);
-  expect(
-    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
-  ).toContainElement(pin);
+  const noSessionRow = within(leadPin.closest("li")!).getByText("No session").closest("button")!;
+  for (const row of [reviewer(), noSessionRow]) {
+    expect(row).toHaveClass("w-full", "px-2", "pointer-coarse:pr-9");
+    expect(row).not.toHaveClass("pr-9");
+  }
   expect(pin).toHaveClass(
     "absolute",
     "right-1",
@@ -216,7 +228,21 @@ it("overlays pin actions and moves pinned roles under Pinned without losing keyb
   expect(pin).toHaveAttribute("aria-pressed", "false");
   await userEvent.hover(pin);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
-  reviewer().focus();
+});
+
+it("keeps focus on the same role pin after keyboard moves into and out of Pinned", async () => {
+  setMembers([LEAD, REVIEWER, WRITER]);
+  setSession({ status: "idle" });
+  renderTeam(true);
+  const pin = screen.getByRole("button", { name: "Pin Reviewer" });
+  await waitFor(() => expect(pin).toBeEnabled());
+  const leadPin = screen.getByRole("button", { name: "Pin Lead" });
+  const pinnedHeading = screen.getByRole("heading", { name: "Pinned" }).closest("li")!;
+  expect(pinnedHeading.nextElementSibling).toContainElement(leadPin);
+  expect(
+    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
+  ).toContainElement(pin);
+  act(() => reviewer().focus());
   await userEvent.tab();
   expect(pin).toHaveFocus();
   await userEvent.keyboard("{Enter}");
@@ -229,6 +255,7 @@ it("overlays pin actions and moves pinned roles under Pinned without losing keyb
   await userEvent.hover(pin);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Unpin from sidebar");
   await userEvent.keyboard(" ");
+  expect(screen.getByRole("button", { name: "Pin Reviewer" })).toBe(pin);
   expect(pin).toHaveFocus();
   expect(pin).toHaveAttribute("aria-pressed", "false");
   expect(

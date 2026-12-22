@@ -33,6 +33,7 @@ import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
+import { cn } from "@/lib/utils";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -334,6 +335,7 @@ export function FactoryTeamPanel({
                 <li key={`member:${identity.id}`} className="group/team-member relative">
                   <TeamMemberRow
                     identity={identity}
+                    hasPinButton={featureOn}
                     listed={
                       identity.active_session_id ? rows.get(identity.active_session_id) : undefined
                     }
@@ -382,11 +384,13 @@ export function FactoryTeamPanel({
 
 function TeamMemberRow({
   identity,
+  hasPinButton,
   listed,
   onOpenInTeam,
   onOpenSession,
 }: {
   identity: ProjectIdentity;
+  hasPinButton: boolean;
   listed: Conversation | null | undefined;
   onOpenInTeam: () => void;
   onOpenSession: () => void;
@@ -394,6 +398,12 @@ function TeamMemberRow({
   const sessionId = identity.active_session_id;
   const status = useTeamSessionStatus(sessionId, listed);
   const statusId = useId();
+  const rowClassName = cn(
+    ROW_CLASS,
+    ROW_ACTION_CLASS,
+    "min-w-0 w-full",
+    hasPinButton && "pointer-coarse:pr-9",
+  );
   const name = (
     <>
       <FactoryAvatar name={identity.name} colorKey={identity.id} />
@@ -403,11 +413,7 @@ function TeamMemberRow({
   // With no session to open, the row opens the member in the full editor, where it starts.
   if (!sessionId) {
     return (
-      <button
-        type="button"
-        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 w-full text-left`}
-        onClick={onOpenInTeam}
-      >
+      <button type="button" className={`${rowClassName} text-left`} onClick={onOpenInTeam}>
         {name}
         <span className="shrink-0 text-xs text-muted-foreground">No session</span>
       </button>
@@ -422,7 +428,7 @@ function TeamMemberRow({
   return (
     <Link
       to={`/c/${encodeURIComponent(sessionId)}`}
-      className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 w-full`}
+      className={rowClassName}
       aria-label={identity.name}
       aria-describedby={statusId}
       title="Open session"

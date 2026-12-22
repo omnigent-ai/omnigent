@@ -321,7 +321,7 @@ function renderSharedProjects(
 }
 
 it.each(["shared", "owned"] as const)(
-  "pins %s team roles from the panel, persists an unpinned Lead, and opens sidebar sessions",
+  "persists %s role pins and an unpinned Lead across remount and opens the pinned session",
   async (scope) => {
     const { other, namesake, mine, sharing, remount } = renderSharedProjects(
       "all",
@@ -427,7 +427,16 @@ it.each(["shared", "owned"] as const)(
     fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
     expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
     fireEvent.click(team.getByRole("button", { name: "Pin Writer" }));
+    expect(team.getByRole("button", { name: "Pin Writer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     expect(within(folder).queryByText("Writer session")).toBeNull();
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     fireEvent.click(team.getByRole("button", { name: "Pin Lead" }));
     await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
     remount();
@@ -441,8 +450,17 @@ it.each(["shared", "owned"] as const)(
       "aria-pressed",
       "false",
     );
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await within(folder).findByText("Reviewer session");
+    expect(
+      within(folder).getByRole("button", {
+        name: scope === "shared" ? `Collapse shared project ${other.name}` : namesake.name,
+      }),
+    ).toHaveAttribute("aria-expanded", "true");
     expect(within(folder).queryByText("Lead session")).toBeNull();
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
     act(() =>
       client.setQueryData(factoryKeys.identities(projectId), {
         data: roster.map((member) =>
@@ -777,7 +795,7 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
 });
 
 it.each([false, true, "legacy"] as const)(
-  "shows awaiting Factory roles without extra indent (folder: %s)",
+  "flattens Factory role families and matches ordinary spacing inside project folders (%s)",
   async (folder) => {
     const { namesake, own, mine, sharing } = renderSharedProjects("all", true);
     const projectId = folder ? namesake.id : "f".repeat(32);

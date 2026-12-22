@@ -271,8 +271,9 @@ the header menu), and each place is a separate entry point.
   and modified-click actions. Pinned roles appear first under **Pinned**, with the
   remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
   Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
-  focus; it reserves no column or extra row width while hidden. On touch it stays
-  at the right edge over the status area. Its tooltip says **Pin to sidebar**
+  focus; desktop rows reserve no column or extra width while it is hidden. On touch it stays
+  at the right edge, with padding keeping it clear of the status, including **No session**.
+  Its tooltip says **Pin to sidebar**
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
