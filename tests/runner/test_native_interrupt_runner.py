@@ -401,16 +401,20 @@ async def test_antigravity_interrupt_reports_a_failed_bridge_lookup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arrives_during", ["label-lookup", "rpc-read"])
+@pytest.mark.parametrize("arrives_during", ["label-lookup", "rpc-read", "idle-rpc-read"])
 async def test_antigravity_interrupt_rechecks_for_a_turn_just_before_pressing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrives_during: str
 ) -> None:
-    """A turn arriving before the RPC cancellation owns the bridge instead."""
+    """A turn arriving before the RPC cancellation, or during an idle read, owns the bridge."""
     isolate_native_bridge_roots(tmp_path, monkeypatch)
     _seed_agy_bridge(antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"))
     live_checks: list[str] = []
     newer_turn = {"started": False}
-    methods = _install_agy_rpc(monkeypatch, on_read=lambda: newer_turn.update(started=True))
+    methods = _install_agy_rpc(
+        monkeypatch,
+        outcome="idle" if arrives_during == "idle-rpc-read" else "stopped",
+        on_read=lambda: newer_turn.update(started=True),
+    )
 
     def has_live_turn(conv_id: str) -> bool:
         live_checks.append(conv_id)

@@ -142,6 +142,9 @@ def _stop_with_lock(
                 and not cancel_sent
                 and _running_root_cascade_id(summaries) is None
             ):
+                # An input that registered during the RPC may still run, so idle is not a stop.
+                if should_cancel is not None and not should_cancel():
+                    return None
                 # An empty result distinguishes already idle from a cancelled cascade.
                 return ""
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
