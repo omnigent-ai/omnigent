@@ -388,7 +388,7 @@ function TextFile({
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
   // The comment being typed, as the panel writes it; whether it has text decides the leave guard.
   const [hasDraft, setHasDraft] = useState(false);
-  const pendingBodyRef = useMemo(() => {
+  const [pendingBodyRef] = useState(() => {
     let body = "";
     return {
       get current() {
@@ -399,7 +399,7 @@ function TextFile({
         setHasDraft(next.trim() !== "");
       },
     };
-  }, []);
+  });
   // A comment being written stays until it's posted or discarded: what would replace it shows it.
   const keepsDraft = useCallback(() => {
     if (!pendingBodyRef.current.trim()) return false;
