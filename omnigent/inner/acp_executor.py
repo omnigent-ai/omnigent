@@ -1071,6 +1071,9 @@ class AcpExecutor(Executor):
         # Set when session/new carried the system prompt through the extension's
         # ``_meta``, so the first turn does not fold it in again.
         self._system_prompt_in_session: bool = False
+        # The system prompt ``session/new`` may carry in ``_meta``, set by ``run_turn``
+        # so subclasses can override ``_ensure_session`` without arguments.
+        self._session_new_system_prompt: str = ""
         # Model ids the agent listed in ``session/new.models.availableModels``.
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
@@ -1495,14 +1498,14 @@ class AcpExecutor(Executor):
         await self._authenticate(method_id)
         return await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
 
-    async def _ensure_session(self, system_prompt: str = "") -> str:
+    async def _ensure_session(self) -> str:
         """Create (or reuse) an ACP session, returning the session id.
 
         In ``server`` mode we send only ``cwd`` + ``mcpServers`` and adopt the id
         the agent returns. In ``client`` mode we generate the id and send it.
         ``mcpServers`` carries Omnigent's builtin tools (via the shared serve-mcp
         relay) unless disabled — see :class:`OmnigentAcpMcp`. When the extension
-        can carry *system_prompt* in ``session/new`` ``_meta``, it goes there.
+        can carry the turn's system prompt in ``session/new`` ``_meta``, it goes there.
         """
         if self._session_id is not None:
             return self._session_id
@@ -1520,6 +1523,7 @@ class AcpExecutor(Executor):
         if self._config.send_model_in_session_new and self._config.model:
             params["model"] = self._config.model
         prompt_meta = self._extension.system_prompt_meta
+        system_prompt = self._session_new_system_prompt
         session_meta = (
             prompt_meta(self._auth_advertisement, system_prompt)
             if prompt_meta is not None and system_prompt and self._config.inject_system_prompt
@@ -2753,7 +2757,8 @@ class AcpExecutor(Executor):
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             await self._ensure_initialized()
-            session_id = await self._ensure_session(system_prompt)
+            self._session_new_system_prompt = system_prompt
+            session_id = await self._ensure_session()
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
             raise
         except Exception as exc:  # noqa: BLE001
