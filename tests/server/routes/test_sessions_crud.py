@@ -1,3 +1,4 @@
+# Project summary responses include Factory eligibility without changing folder membership.
 """Tests for Sessions API CRUD endpoints (list, get, delete, patch).
 
 Exercises the core session management routes through the ``client``

@@ -1,4 +1,4 @@
-"""Factory's routes: one gate for every route, the opt-in, settings and stage edits."""
+"""Factory routes guard rollout, settings permissions and Factory-only new board readers."""
 
 from __future__ import annotations
 
@@ -915,6 +915,35 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
     assert disabled.json()["enabled"] is False
     # With Factory off, the view carries no helper limit.
     assert "max_concurrent_helpers" not in disabled.json()
+
+
+@pytest.mark.asyncio
+async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
+    server: Any, db_uri: str
+) -> None:
+    """Only newly added readable projects must have Factory enabled."""
+    client, _, app = await server("factory")
+    project = await _project(client, db_uri)
+    reader = await _project(client, db_uri, opted_in=False)
+    url = f"/v1/projects/{project}/factory/settings"
+    refused = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "invalid_input"
+    assert refused.json()["error"]["message"] == (
+        f"{reader} isn't a Factory project, so it has no Lead to read this board"
+    )
+    settings = app.state.factory.settings
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": True})
+    missing = uuid.uuid4().hex
+    saved = await client.patch(url, json={"board_readers": [reader, missing]}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": False})
+    retained = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert retained.status_code == 200, retained.text
+    assert retained.json()["board_readers"] == [reader]
+    summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+    markers = {item["id"]: item["factory_enabled"] for item in summaries}
+    assert markers[project] is True and markers[reader] is False
 
 
 @pytest.mark.asyncio

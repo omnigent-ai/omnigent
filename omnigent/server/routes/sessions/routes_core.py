@@ -365,7 +365,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
@@ -3441,6 +3441,7 @@ def register_core_routes(
                             name=proj.name,
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
+                            factory_enabled=factory_config_enabled(proj.config),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
