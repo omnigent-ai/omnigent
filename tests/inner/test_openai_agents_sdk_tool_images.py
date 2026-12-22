@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -162,20 +161,36 @@ async def _wire(
         assert responses, f"unexpected extra request to {request.url.path}"
         return responses.pop(0)
 
-    setting = {"HARNESS_OPENAI_AGENTS_IMAGE_TOOL_MODELS": enabled} if enabled else {}
-    with patch.dict(os.environ, setting, clear=True):
-        harness = _build_harness_spawn_env({"HARNESS_OPENAI_AGENTS_MODEL": model})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http_client:
         client = AsyncOpenAI(
             api_key="test-key", base_url=base_url, max_retries=0, http_client=http_client
         )
         with (
-            patch.dict(os.environ, harness, clear=True),
+            pytest.MonkeyPatch.context() as settings,
             patch(
                 "omnigent.inner.openai_agents_sdk_executor._get_openai_async_client",
                 return_value=client,
             ),
         ):
+            for suffix in (
+                "DATABRICKS_PROFILE",
+                "GATEWAY_HOST",
+                "GATEWAY_BASE_URL",
+                "GATEWAY_AUTH_COMMAND",
+                "USE_RESPONSES",
+                "REASONING_ITEM_ID_POLICY",
+                "API_KEY",
+            ):
+                settings.delenv(f"HARNESS_OPENAI_AGENTS_{suffix}", raising=False)
+            image_models = "HARNESS_OPENAI_AGENTS_IMAGE_TOOL_MODELS"
+            if enabled:
+                settings.setenv(image_models, enabled)
+            else:
+                settings.delenv(image_models, raising=False)
+            model_key = "HARNESS_OPENAI_AGENTS_MODEL"
+            harness = _build_harness_spawn_env({model_key: model})
+            assert harness.get(image_models) == (enabled or None)
+            settings.setenv(model_key, harness[model_key])
             executor = _build_openai_agents_sdk_executor()
         assert isinstance(executor, OpenAIAgentsSDKExecutor)
         yield executor, captured
