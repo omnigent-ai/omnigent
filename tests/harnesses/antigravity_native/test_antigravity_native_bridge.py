@@ -2370,11 +2370,15 @@ def test_inject_user_message_via_tui_redelivers_while_account_verifying(
     [
         ("before-paste", 0, 0),
         ("while-waiting-for-agy", 0, 0),
+        ("during-empty-composer-wait", 0, 0),
+        ("during-load-buffer", 0, 0),
         ("after-paste", 1, 0),
         ("during-liveness-probe-before-enter", 1, 0),
         ("after-rejected-submit", 1, 1),
         ("during-enter-retries", 1, 1),
+        ("during-enter-retry-pane-probe", 1, 1),
         ("before-steer-fallback", 1, 1),
+        ("during-steer-fallback-pane-probe", 1, 1),
     ],
 )
 def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
@@ -2396,16 +2400,31 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
     content = "do the thing"
-    footer = "esc to cancel" if stop_at == "before-steer-fallback" else "? for shortcuts"
-    tui = {"pane": "Loading..." if stop_at == "while-waiting-for-agy" else f"> \n{footer}"}
+    footer = (
+        "esc to cancel"
+        if stop_at in ("before-steer-fallback", "during-steer-fallback-pane-probe")
+        else "? for shortcuts"
+    )
+    initial_pane = (
+        "> old message\n? for shortcuts"
+        if stop_at == "during-empty-composer-wait"
+        else f"> \n{footer}"
+    )
+    tui = {"pane": "Loading..." if stop_at == "while-waiting-for-agy" else initial_pane}
     stop = threading.Event()
     typed: list[list[str]] = []
     probes_after_paste: list[list[str]] = []
+    pane_reads = 0
+    if stop_at == "during-steer-fallback-pane-probe":
+        monkeypatch.setattr(_mod, "_STEER_VERIFY_TIMEOUT_S", 0.0)
+    if stop_at == "during-enter-retry-pane-probe":
+        monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.0)
     if stop_at == "before-paste":
         stop.set()
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """agy answers the first submit with its account-verification notice."""
+        nonlocal pane_reads
         del kwargs
         if "has-session" in cmd:
             if any("paste-buffer" in typed_cmd for typed_cmd in typed):
@@ -2415,19 +2434,43 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
                 stop.set()
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
-            if stop_at == "while-waiting-for-agy":
+            pane_reads += 1
+            stop_during_capture = (
+                stop_at == "while-waiting-for-agy"
+                or (stop_at == "during-empty-composer-wait" and pane_reads == 2)
+                or (
+                    stop_at == "during-steer-fallback-pane-probe"
+                    and any(typed_cmd[-1] == _mod._AGY_STEER_KEY for typed_cmd in typed)
+                )
+                or (
+                    stop_at == "during-enter-retry-pane-probe"
+                    and any(typed_cmd[-1] == "Enter" for typed_cmd in typed)
+                )
+            )
+            if stop_during_capture:
                 stop.set()
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         typed.append(cmd)
+        if "load-buffer" in cmd and stop_at == "during-load-buffer":
+            stop.set()
         if "paste-buffer" in cmd:
             tui["pane"] = f"> {content}\n{footer}"
             if stop_at == "after-paste":
                 stop.set()
         if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY):
             # The draft stays in the composer when agy folds the key into the paste.
-            if stop_at not in ("during-enter-retries", "before-steer-fallback"):
+            if stop_at not in (
+                "during-enter-retries",
+                "during-enter-retry-pane-probe",
+                "before-steer-fallback",
+                "during-steer-fallback-pane-probe",
+            ):
                 tui["pane"] = _VERIFYING_PANE
-            if stop_at != "after-paste":
+            if stop_at not in (
+                "after-paste",
+                "during-enter-retry-pane-probe",
+                "during-steer-fallback-pane-probe",
+            ):
                 stop.set()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -2445,8 +2488,15 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
     assert time.monotonic() - began < 5.0
     assert sum("paste-buffer" in cmd for cmd in typed) == pastes_before_stop
     assert len([cmd for cmd in typed if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY)]) == submits
-    if stop_at in ("before-paste", "while-waiting-for-agy"):
-        assert typed == []
+    if stop_at in (
+        "before-paste",
+        "while-waiting-for-agy",
+        "during-empty-composer-wait",
+        "during-load-buffer",
+    ):
+        assert not any(
+            "paste-buffer" in cmd or cmd[-1] in ("Enter", _mod._AGY_STEER_KEY) for cmd in typed
+        )
 
 
 def test_inject_user_message_via_tui_stops_waiting_for_a_terminal_agy_has_not_advertised(

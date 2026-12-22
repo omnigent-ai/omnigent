@@ -2459,6 +2459,7 @@ def _pane_after_paste(
                 no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
                 pasted=pasted,
             )
+            _raise_if_stopped(stop)
         except _AgyInputBoxHiddenError:
             if not draft_seen:
                 raise
@@ -3135,6 +3136,7 @@ def _wait_for_agy_prompt_ready(
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline and not (stop is not None and stop.is_set()):
         pane = _capture_pane(socket_path, tmux_target)
+        _raise_if_stopped(stop)
         if pane is None:
             time.sleep(_TMUX_POLL_INTERVAL_S)
             continue
@@ -3153,11 +3155,14 @@ def _draft_left_composer(
     baseline_region: str,
     extra_needles: tuple[str, ...],
     timeout_s: float,
+    stop: threading.Event | None = None,
 ) -> bool:
     """Poll until the submitted draft is gone from agy's composer, up to *timeout_s*."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        _raise_if_stopped(stop, submitted=True)
         pane = _capture_pane(socket_path, tmux_target)
+        _raise_if_stopped(stop, submitted=True)
         if pane and not _draft_in_input_region(
             pane, needle, baseline_region, extra_needles=extra_needles
         ):
@@ -3246,7 +3251,9 @@ def _submit_and_verify(
         attempts.
     """
     with _before_submit():
-        if not _session_alive(socket_path, tmux_target):
+        alive = _session_alive(socket_path, tmux_target)
+        _raise_if_stopped(stop)
+        if not alive:
             raise RuntimeError(
                 "the agy terminal exited before the message could be submitted; "
                 "restart the session"
@@ -3287,6 +3294,7 @@ def _submit_and_verify(
             baseline_region=baseline_region,
             extra_needles=extra_needles,
             timeout_s=_STEER_VERIFY_TIMEOUT_S,
+            stop=stop,
         ):
             return
         # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
@@ -3299,7 +3307,9 @@ def _submit_and_verify(
             no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
             pasted=pasted,
         )
+        _raise_if_stopped(stop, submitted=True)
         if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+            _raise_if_stopped(stop, submitted=True)
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
     # Only a screen read after the latest Enter shows what agy did with it.
@@ -3309,7 +3319,9 @@ def _submit_and_verify(
         # now, every capture fails and the draft never clears — so fail
         # fast with the real cause instead of spinning the full budget and then
         # blaming paste-coalescing.
-        if not _session_alive(socket_path, tmux_target):
+        alive = _session_alive(socket_path, tmux_target)
+        _raise_if_stopped(stop, submitted=attempt > 0)
+        if not alive:
             # Before the first Enter, agy cannot have recorded the message.
             exited = AgyMessageNotSentError if attempt == 0 else RuntimeError
             raise exited(
@@ -3326,22 +3338,27 @@ def _submit_and_verify(
                 no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
                 pasted=pasted,
             )
+            _raise_if_stopped(stop, submitted=True)
             if not _draft_in_input_region(
                 pane, needle, baseline_region, extra_needles=extra_needles
             ):
                 return  # agy took the earlier Enter just after the last look
+            _raise_if_stopped(stop, submitted=True)
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         else:
             _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter", stop=stop)
         seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
-            if not _session_alive(socket_path, tmux_target):
+            alive = _session_alive(socket_path, tmux_target)
+            _raise_if_stopped(stop, submitted=True)
+            if not alive:
                 raise RuntimeError(
                     "the agy terminal exited before the message could be submitted; "
                     "restart the session"
                 )
             pane = _capture_pane(socket_path, tmux_target)
+            _raise_if_stopped(stop, submitted=True)
             if pane:
                 seen_after_enter = pane
                 if not _draft_in_input_region(
@@ -3535,7 +3552,12 @@ def _quote_draft_opening(rows: list[str]) -> str:
 
 
 def _pane_with_empty_input_box(
-    bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    pane: str,
+    *,
+    stop: threading.Event | None = None,
 ) -> str:
     """
     Return agy's pane once its input box shows no draft, without typing anything.
@@ -3556,6 +3578,7 @@ def _pane_with_empty_input_box(
     """
     deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
+        _raise_if_stopped(stop)
         draft_rows = _agy_draft_candidate_lines(_agy_input_box_rows(pane) or "")
         if not draft_rows:
             return pane
@@ -3566,6 +3589,7 @@ def _pane_with_empty_input_box(
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
         pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+        _raise_if_stopped(stop)
 
 
 def _paste_draft(
@@ -3591,8 +3615,10 @@ def _paste_draft(
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
     pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    _raise_if_stopped(stop)
     # No clearing keys: agy's chat view binds Ctrl+K to approving a waiting sub-agent's step.
-    empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane)
+    empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane, stop=stop)
+    _raise_if_stopped(stop)
     baseline_region = _agy_input_region(empty_pane)
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
@@ -3604,7 +3630,9 @@ def _paste_draft(
             paste_path = paste_file.name
             # Trailing newline absorbs any trailing backslash so it can't escape Enter.
             paste_file.write(_paste_payload_bytes(content + "\n"))
+        _raise_if_stopped(stop)
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
+        _raise_if_stopped(stop)
         _type_into_agy(
             bridge_dir,
             socket_path,
@@ -3620,6 +3648,8 @@ def _paste_draft(
         if paste_path is not None:
             with contextlib.suppress(OSError):
                 os.unlink(paste_path)
+    if stop is not None and stop.is_set():
+        raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
     # Wait until the paste is visibly committed to the input box before Enter, so
     # the submit is not folded into the paste burst (see _submit_and_verify). This
     # runs for EVERY message — including short ones with no stable needle — so a
@@ -3636,6 +3666,8 @@ def _paste_draft(
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
     mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target) or "")
+    if stop is not None and stop.is_set():
+        raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
     draft_seen = False
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
@@ -3644,6 +3676,8 @@ def _paste_draft(
             # The paste was typed, so the message may sit in agy's box even if not yet shown.
             raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         commit_pane = _capture_pane(socket_path, tmux_target)
+        if stop is not None and stop.is_set():
+            raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         last_commit_pane = commit_pane or last_commit_pane
         if commit_pane is not None and _draft_in_input_region(
             commit_pane, needle, baseline_region, extra_needles=extra_needles
