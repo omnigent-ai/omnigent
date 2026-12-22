@@ -105,7 +105,8 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
-  | "inbox_subagent_read_only";
+  | "inbox_subagent_read_only"
+  | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;

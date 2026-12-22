@@ -12,8 +12,10 @@ from sqlalchemy import event, select, text
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversationItem, SqlConversationLabel, workspace_scope
+from omnigent.db.enum_codecs import encode_item_status, encode_item_type
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -23,6 +25,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.factory_delivery import receipt_bucket
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import recorded_statements
 
 
@@ -937,3 +940,139 @@ def test_transition_with_known_created_at_matches_and_writes_by_full_key(db_uri,
         created_at=item.created_at + 1,
     )
     assert [pending.id for pending in store.list_pending_inputs(session.id)] == [item.id]
+
+
+def _seed_pending_rows(
+    store: SqlAlchemyConversationStore,
+    conversation_id: str,
+    rows: list[tuple[str, int, int]],
+    *,
+    workspace_id: int = 0,
+) -> None:
+    """Insert pending rows directly for ties, repeated ids, or queues above the cap."""
+    payload = store._encode_item_data(
+        '{"role":"user","content":[{"type":"input_text","text":"x"}]}'
+    )
+    with Session(store._conv_engine) as session, session.begin():
+        session.add_all(
+            [
+                SqlConversationItem(
+                    workspace_id=workspace_id,
+                    conversation_id=conversation_id,
+                    id=item_id,
+                    created_at=created_at,
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    status=encode_item_status("in_progress"),
+                    position=position,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for item_id, position, created_at in rows
+            ]
+        )
+
+
+@pytest.mark.parametrize("count", [0, 1, 5, MAX_PENDING_INPUTS])
+def test_bounded_pending_inputs_read_matches_legacy_and_uses_index_order(db_uri, count):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    bystander = store.create_conversation()
+    store.append(bystander.id, [_input("other session")])
+    with workspace_scope(7):
+        other_ws = store.create_conversation()
+        store.append(other_ws.id, [_input("other workspace")])
+
+    saved = []
+    for index in range(count):
+        saved.extend(store.append(session.id, [_input(f"input {index}")]))
+        if index % 10 == 0:
+            store.append(
+                session.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="turn",
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "ordinary"}]
+                        ),
+                    )
+                ],
+            )
+
+    with serving_features(set()) as active:
+        legacy_all = store.list_pending_inputs(session.id)
+        with recorded_statements(engines=[store._conv_engine]) as off_stmts:
+            legacy_page = store.list_pending_inputs_page(session.id, after=0, limit=10)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        bounded_all = store.list_pending_inputs(session.id)
+        assert bounded_all == legacy_all
+        assert [item.id for item in bounded_all] == [item.id for item in saved]
+
+        with recorded_statements(engines=[store._conv_engine]) as on_stmts:
+            bounded_page = store.list_pending_inputs_page(session.id, after=0, limit=10)
+        assert bounded_page == legacy_page
+
+        for after in (None, -1, 0, count // 2, count * 2):
+            for limit in (1, 40, MAX_PENDING_INPUTS):
+                active.discard(Feature.BOUNDED_STORE_READS)
+                expected = store.list_pending_inputs_page(session.id, after=after, limit=limit)
+                active.add(Feature.BOUNDED_STORE_READS)
+                actual = store.list_pending_inputs_page(session.id, after=after, limit=limit)
+                assert actual == expected
+
+    [off_sql] = [s for s in off_stmts if "FROM conversation_items" in s]
+    assert "ORDER BY conversation_items.position" in off_sql
+    assert "conversation_items.position >" in off_sql
+
+    [on_sql] = [s for s in on_stmts if "FROM conversation_items" in s]
+    assert "ORDER BY conversation_items.id" in on_sql
+    assert "LIMIT" in on_sql
+    assert "position" not in on_sql.split("WHERE", 1)[1]
+
+
+def test_bounded_pending_inputs_read_handles_tied_positions_and_repeated_ids(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    repeated_id = uuid4().hex
+    rows = [
+        (uuid4().hex, pos, 1_700_000_000 + index)
+        for index, pos in enumerate([10, 10, 10, 20, 20, 30, 5, 5])
+    ]
+    rows.extend([(repeated_id, 40 + offset, 1_700_100_000 + offset) for offset in range(4)])
+    _seed_pending_rows(store, session.id, rows)
+
+    with serving_features(set()) as active:
+        for after in (None, 4, 5, 10, 20, 41, 100):
+            for limit in (1, 2, 5, MAX_PENDING_INPUTS):
+                active.discard(Feature.BOUNDED_STORE_READS)
+                expected = store.list_pending_inputs_page(session.id, after=after, limit=limit)
+                active.add(Feature.BOUNDED_STORE_READS)
+                actual = store.list_pending_inputs_page(session.id, after=after, limit=limit)
+                assert actual == expected
+
+
+def test_bounded_pending_inputs_read_rejects_queue_over_cap(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    _seed_pending_rows(
+        store,
+        session.id,
+        [
+            (f"{index + 1:032x}", index, 1_700_000_000 + index)
+            for index in range(MAX_PENDING_INPUTS + 1)
+        ],
+    )
+
+    with serving_features(set()) as active:
+        assert len(store.list_pending_inputs(session.id)) == MAX_PENDING_INPUTS + 1
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        for call in (
+            lambda: store.list_pending_inputs(session.id),
+            lambda: store.list_pending_inputs_page(session.id, after=50, limit=10),
+        ):
+            with pytest.raises(OmnigentError) as raised:
+                call()
+            assert raised.value.code == ErrorCode.CONFLICT
