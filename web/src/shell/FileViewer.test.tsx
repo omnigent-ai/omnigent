@@ -106,6 +106,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection,
     addressCount,
     addressFileCount,
+    pendingBodyRef,
   }: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onClickComment?: (comment: any) => void;
@@ -117,6 +118,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection?: { comment_id?: string } | null;
     addressCount?: number;
     addressFileCount?: number;
+    pendingBodyRef?: { current: string };
   }) => (
     <div
       data-testid="comments-panel"
@@ -125,6 +127,12 @@ vi.mock("./CommentsPanel", () => ({
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
+      <textarea
+        aria-label="Draft comment"
+        onChange={(event) => {
+          if (pendingBodyRef) pendingBodyRef.current = event.target.value;
+        }}
+      />
       {[...(comments ?? []), ...(addressedComments ?? [])].map((c: { id: string }) => (
         <button
           key={c.id}
@@ -717,6 +725,35 @@ describe("FileViewer mobile keyboard inset", () => {
 });
 
 describe("FileViewer comments panel open/close semantics", () => {
+  it("keeps a comment being written when another handed selection arrives", () => {
+    vi.mocked(toast.error).mockClear();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      const handed = (id: string, start: number, anchor: string) => ({
+        id,
+        path: "file1.py",
+        start_index: start,
+        end_index: start + anchor.length,
+        anchor_content: anchor,
+        text: "hello world",
+      });
+      const props = { open: true, path: "file1.py", commentSelection: handed("a", 0, "hello") };
+      const { rerender } = renderViewer(props);
+      const first = JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-selection", first);
+      fireEvent.change(screen.getByLabelText("Draft comment"), { target: { value: "Draft" } });
+      rerender(viewerTree({ ...props, commentSelection: handed("b", 6, "world") }));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-selection", first);
+      expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/comment you're writing/));
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
   it("opens the thread of a comment a handed selection exactly covers", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
     const mockFile = vi.mocked(useFileContent);

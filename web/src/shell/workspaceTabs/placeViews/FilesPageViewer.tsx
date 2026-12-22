@@ -38,6 +38,7 @@ import {
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent } from "@/hooks/useFileContent";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
+import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
@@ -50,6 +51,7 @@ import { classifyAndRemapComments } from "@/shell/commentAnchoring";
 import {
   COMMENT_SELECTION_MOVED,
   type CommentSelectionRequest,
+  FINISH_COMMENT_FIRST,
   resolveCommentSelection,
   useCommentSelectionRequest,
 } from "@/shell/commentSelectionHandoff";
@@ -226,6 +228,7 @@ export function FilesPageViewer({
           settled={!file.isFetching}
           position={position}
           commentSelection={commentSelection}
+          active={active}
           commentsOpen={commentsOpen}
           onCommentsOpenChange={setCommentsOpen}
           canEdit={isEditorLevel(permissionLevel ?? null)}
@@ -344,6 +347,7 @@ function TextFile({
   settled,
   position,
   commentSelection,
+  active,
   commentsOpen,
   onCommentsOpenChange,
   canEdit,
@@ -361,6 +365,8 @@ function TextFile({
   settled: boolean;
   position?: FilePosition;
   commentSelection?: CommentSelectionRequest;
+  /** The tab is selected and the sidebar is open. */
+  active: boolean;
   /** The file's comments show beside the editor. */
   commentsOpen: boolean;
   onCommentsOpenChange: (open: boolean) => void;
@@ -429,6 +435,11 @@ function TextFile({
   // Once shown, the comments stay mounted while hidden, so a comment being written survives.
   const [commentsMounted, setCommentsMounted] = useState(commentsOpen);
   if (commentsOpen && !commentsMounted) setCommentsMounted(true);
+  // Comments on screen are read, as the app's viewer counts them for the inbox.
+  useEffect(() => {
+    if (!active || !commentsOpen) return;
+    markCommentsSeen([...fileComments.open, ...fileComments.addressed].map((c) => c.id));
+  }, [active, commentsOpen, fileComments.open, fileComments.addressed]);
   const commentOptions = useMemo(
     () => ({
       comments,
@@ -505,7 +516,6 @@ function TextFile({
   );
 }
 
-const FINISH_COMMENT_FIRST = "Post or clear the comment you're writing first.";
 const COMMENT_NOT_ADDED = "Couldn't add the comment. Try again.";
 
 interface TextFileCommentsProps {

@@ -63,6 +63,9 @@ export function commentSelectionLines(request: CommentSelectionRequest): FilePos
 export const COMMENT_SELECTION_MOVED =
   "The selected text has changed since; select it again to comment.";
 
+/** Why a new selection didn't replace the comment being written. */
+export const FINISH_COMMENT_FIRST = "Post or clear the comment you're writing first.";
+
 // Taken requests, so a view that remounts, or the next one to show the file, never reapplies one.
 const takenRequests = new WeakSet<CommentSelectionRequest>();
 

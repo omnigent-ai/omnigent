@@ -6,6 +6,7 @@ import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Comment } from "@/hooks/useComments";
+import { getSeenCommentIds } from "@/hooks/useSeenComments";
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import {
   downloadWorkspaceFile,
@@ -552,6 +553,48 @@ describe("FilesPageViewer", () => {
     act(() => captured.editor!.onSaveStatusChange!("saved"));
     expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
     expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    // Nor when its words go: the draft is the user's to post or clear.
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "let a = 1;\n"),
+    } as FileResult);
+    act(() => captured.editor!.onSaveStatusChange!("saving"));
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+  });
+
+  it("marks the comments read while they're on screen in a shown tab", async () => {
+    sessionComments.data = [
+      {
+        id: "seen-here",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const { rerender, onClose } = renderViewer("src/app.ts", {
+      data: file("src/app.ts", "const a = 1;\n"),
+    });
+    const tab = (active: boolean) => (
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active={active}
+        onClose={onClose}
+      />
+    );
+    rerender(tab(false));
+    await userEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(getSeenCommentIds().has("seen-here")).toBe(false);
+    rerender(tab(true));
+    expect(getSeenCommentIds().has("seen-here")).toBe(true);
   });
 
   it("moves a new comment's selection with saved edits, or drops it when its words go", () => {

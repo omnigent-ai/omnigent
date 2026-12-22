@@ -18,6 +18,7 @@ import {
 import { anchorStartIn } from "./commentAnchoring";
 import {
   type CommentSelectionRequest,
+  FINISH_COMMENT_FIRST,
   useCommentSelectionRequest,
 } from "./commentSelectionHandoff";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
@@ -1648,7 +1649,9 @@ function FileViewerBody({
       setCommentLinkFileView(true);
       commentsInitializedRef.current = true;
       setCommentsOpen(true);
-      setActiveSelection(withMatchingComment(selection, openComments));
+      // A comment being written keeps its selection; it shows, with why the new one didn't.
+      if (pendingBodyRef.current.trim()) toast.error(FINISH_COMMENT_FIRST);
+      else setActiveSelection(withMatchingComment(selection, openComments));
     },
   );
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
