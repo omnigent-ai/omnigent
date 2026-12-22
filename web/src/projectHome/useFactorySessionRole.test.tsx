@@ -171,8 +171,19 @@ it.each([true, false])(
     await waitFor(() => expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]));
     const awaitingRole = roster.find((identity) => identity.id === "question")!;
     act(() => pinControls.result.current.togglePin(projectId, awaitingRole));
-    expect(ids().filter((id) => id === "question")).toHaveLength(1);
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
     act(() => pinControls.result.current.togglePin(projectId, awaitingRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    const idleRole = roster.find((identity) => identity.id === "idle")!;
+    act(() => pinControls.result.current.togglePin(projectId, idleRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "idle", "ordinary"]);
+    act(() => pinControls.result.current.togglePin(projectId, idleRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    const leadRole = roster.find((identity) => identity.is_lead)!;
+    act(() => pinControls.result.current.togglePin(projectId, leadRole));
+    expect(ids()).toEqual(["question", "approval", "ordinary"]);
+    act(() => pinControls.result.current.togglePin(projectId, leadRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
     for (const row of result.current) {
       expect(row.family).toBeUndefined();
       expect(row.parent_session_id ?? null).toBeNull();

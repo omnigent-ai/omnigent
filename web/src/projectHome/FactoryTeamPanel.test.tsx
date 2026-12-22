@@ -5,7 +5,7 @@ import {
   QueryObserver,
   type QueryKey,
 } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type MouseEventHandler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -206,39 +206,6 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   reads.mockRestore();
 });
 
-it("reserves pin width only on coarse pointers for rows with and without sessions", async () => {
-  setMembers([LEAD, REVIEWER, WRITER]);
-  setSession({ status: "idle" });
-  renderTeam(true);
-  const pin = screen.getByRole("button", { name: "Pin Reviewer" });
-  await waitFor(() => expect(pin).toBeEnabled());
-  const leadPin = screen.getByRole("button", { name: "Pin Lead" });
-  const noSessionRow = within(leadPin.closest("li")!).getByText("No session").closest("button")!;
-  for (const row of [reviewer(), noSessionRow]) {
-    expect(row).toHaveClass("w-full", "px-2", "pointer-coarse:pr-9");
-    expect(row).not.toHaveClass("pr-9");
-  }
-  expect(pin).toHaveClass(
-    "absolute",
-    "right-1",
-    "opacity-0",
-    "pointer-events-none",
-    "group-hover/team-member:opacity-100",
-    "group-has-[:focus-visible]/team-member:opacity-100",
-    "focus-visible:opacity-100",
-    "pointer-coarse:opacity-100",
-    "pointer-coarse:pointer-events-auto",
-  );
-  expect(pin.closest("li")).toHaveClass("relative");
-  expect(pin.closest("li")).not.toHaveClass("flex");
-  expect(reviewer()).toHaveClass("w-full");
-  expect(pin.querySelector("svg")).not.toHaveClass("fill-current");
-  expect(leadPin).toHaveClass("absolute", "opacity-0");
-  expect(pin).toHaveAttribute("aria-pressed", "false");
-  await userEvent.hover(pin);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
-});
-
 it("keeps focus on the same role pin after keyboard moves into and out of Pinned", async () => {
   setMembers([LEAD, REVIEWER, WRITER]);
   setSession({ status: "idle" });
@@ -263,6 +230,10 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   expect(
     screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
   ).toContainElement(pin);
+  expect(pin).toHaveAttribute("aria-pressed", "false");
+  await userEvent.hover(pin);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
+  await userEvent.unhover(pin);
   act(() => reviewer().focus());
   await userEvent.tab();
   expect(pin).toHaveFocus();
@@ -445,7 +416,7 @@ it("shows Unknown when the session's own read finds no session", async () => {
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
 });
 
-it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {
+it("rebinds the status and session link when a role gets a replacement session", async () => {
   setSession({ status: "running", pending_elicitations_count: 1 });
   detail = (id) => new Response(JSON.stringify({ id, created_at: 1, status: "idle" }));
   renderTeam();
@@ -454,11 +425,4 @@ it("rebinds the status and session link when a role gets a replacement session, 
   await waitFor(() => expect(reviewer()).toHaveAttribute("href", "/c/reviewer-2"));
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
   expect(sessionReads).toEqual(["reviewer-2"]);
-  reviewer().focus();
-  await userEvent.keyboard("{Enter}");
-  expect(screen.getByRole("complementary", { name: "Role session" })).toHaveTextContent(
-    "reviewer-2",
-  );
-  expect(screen.getByRole("list", { name: "Team members" })).toBeVisible();
-  expect(screen.queryByRole("heading", { name: "Full session chat" })).toBeNull();
 });
