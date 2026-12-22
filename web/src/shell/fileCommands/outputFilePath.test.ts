@@ -49,6 +49,15 @@ describe("outputFilePathAtOffset", () => {
     expect(outputFilePathAtOffset(text, text.length + 1)).toBeNull();
   });
 
+  it.each([
+    ['{"error": "/home/u/x.txt: permission denied"}', "x.txt", "/home/u/x.txt"],
+    ['{"error": "/home/u/x.txt: permission denied"}', "permission", null],
+    ['"/tmp/out.txt was written"', "out.txt", "/tmp/out.txt"],
+    ['"/tmp/out.txt was written"', "written", null],
+  ])("in the quoted message %s, the pointer on %s copies %s", (text, word, expected) => {
+    expect(outputFilePathAtOffset(text, text.indexOf(word) + 1)).toBe(expected);
+  });
+
   it("recognizes a quoted path when the pointer is on its last word", () => {
     const text = 'Created "/tmp/Design Notes.md"';
     expect(outputFilePathAtOffset(text, text.indexOf("Notes"))).toBe("/tmp/Design Notes.md");
@@ -99,6 +108,11 @@ describe("isOutputFilePath", () => {
     ["/tmp/name:part.ts", true],
     ["/report:final.ts", true],
     ["/notes.md:12", true],
+    // Commands and messages after an absolute path aren't part of it.
+    ["/usr/bin/env python3", false],
+    ["/opt/app/bin/server --port 8080", false],
+    ["/home/u/x.txt: permission denied", false],
+    ["/tmp/out.txt was written", false],
   ])("recognizes %s as a path: %s", (text, expected) => {
     expect(isOutputFilePath(text)).toBe(expected);
   });

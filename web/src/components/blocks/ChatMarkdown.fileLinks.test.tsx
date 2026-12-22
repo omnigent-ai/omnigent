@@ -1500,6 +1500,37 @@ describe("file path menus across chat output", () => {
     },
   );
 
+  it.each([
+    ["x.txt", true],
+    ["permission", false],
+  ])("in a JSON error, the pointer on %s offers Copy path: %s", async (word, offers) => {
+    copyTextMock.mockClear();
+    renderMarkdown('{"error": "/home/u/x.txt: permission denied"}');
+    const output = screen.getByText((_, element) => element?.tagName === "P");
+    const textNode = output.firstChild!;
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(word) + 1 }),
+    });
+    try {
+      const opened = !fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
+      expect(opened).toBe(offers);
+      if (offers) {
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+        expect(copyTextMock).toHaveBeenCalledWith("/home/u/x.txt");
+      }
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it("keeps the native menu on an inline-code command that starts with a path", () => {
+    renderMarkdown("Run `/usr/bin/env python3` first");
+    expect(fireEvent.contextMenu(screen.getByText("/usr/bin/env python3"))).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("resolves a path across rendered text nodes with the range-based caret API", async () => {
     renderMarkdown("Created docs/**notes.md** successfully");
     const output = screen.getByText("notes.md");

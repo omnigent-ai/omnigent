@@ -56,6 +56,9 @@ export function isOutputFilePath(text: string): boolean {
   // Dotfiles are lowercase (`.gitignore`, `.env`), which keeps prose like `.NET 8` out.
   const dotfile = /^\.[a-z][\w.-]*$/.test(name);
   const fileName = dotfile || /^[^.].*\.[A-Za-z][\w-]*$/.test(name);
+  // A path with spaces still ends in a file name; `/usr/bin/env python3` and
+  // `/tmp/x.txt: permission denied` are a command and a message, not paths.
+  if (/\s/.test(path) && !fileName) return false;
   if (path.startsWith("/") || path.startsWith("~/")) {
     return segments.filter(Boolean).length >= 2 || fileName;
   }
