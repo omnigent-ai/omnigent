@@ -103,7 +103,7 @@ it.each([
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  const card = screen.getByTestId("factory-ticket-card");
+  const card = screen.getByTestId("factory-ticket-card").parentElement!;
   const detail = screen.getByRole("region", { name: title });
   expect(card).toHaveTextContent(title);
   expect(within(card).getByRole("img", { name: title })).toBeInTheDocument();
@@ -330,10 +330,12 @@ it("retains the ask after a comment until the server clears it, then removes att
   rendered.rerender(view(null));
   expect(screen.queryByRole("region")).toBeNull();
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(screen.getByTestId("factory-ticket-card")).not.toHaveClass("border-brand-accent/60!");
+  expect(screen.getByTestId("factory-ticket-card").parentElement).not.toHaveClass(
+    "border-brand-accent/60!",
+  );
   rendered.rerender(view(undefined));
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
+  expect(screen.getByRole("button", { name: "+1 labels" })).toBeVisible();
 });
 
 // Following See the full ask links the page to the ask's position, as the ticket panel does.

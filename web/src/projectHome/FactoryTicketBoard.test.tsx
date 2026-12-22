@@ -1268,9 +1268,11 @@ describe("Expanded Factory ticket", () => {
       renderHome(true);
       const card = await screen.findByTestId("factory-ticket-card");
       if (number === undefined)
-        expect(within(card).queryByTestId("factory-ticket-number")).toBeNull();
+        expect(within(card.parentElement!).queryByTestId("factory-ticket-number")).toBeNull();
       else
-        expect(within(card).getByTestId("factory-ticket-number")).toHaveTextContent(`T-${number}`);
+        expect(within(card.parentElement!).getByTestId("factory-ticket-number")).toHaveTextContent(
+          `T-${number}`,
+        );
     },
   );
 
@@ -3168,18 +3170,18 @@ describe("Factory ticket board levels", () => {
       });
       renderHome(true);
       const unreadCard = await screen.findByRole("link", { name: /Fix the login redirect/ });
-      expect(unreadCard).toHaveTextContent("Unread");
+      expect(unreadCard.parentElement).toHaveTextContent("Unread");
       // New activity shows on the comment count, in the highlight color with a dot.
-      expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveAttribute(
-        "data-unread",
-      );
-      expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveClass(
+      expect(
+        within(unreadCard.parentElement!).getByTestId("factory-card-comments"),
+      ).toHaveAttribute("data-unread");
+      expect(within(unreadCard.parentElement!).getByTestId("factory-card-comments")).toHaveClass(
         "text-brand-accent",
       );
       if (comments === 0)
-        expect(within(unreadCard).getByTestId("factory-card-comments")).toHaveTextContent(
-          /^Unread$/,
-        );
+        expect(
+          within(unreadCard.parentElement!).getByTestId("factory-card-comments"),
+        ).toHaveTextContent(/^Unread$/);
       const panel = await openTicketCard();
       expect(await within(panel).findByText("Seen on staging too.")).toBeInTheDocument();
       // A Viewer sees the ticket's pull requests and their live state too.
@@ -3206,15 +3208,15 @@ describe("Factory ticket board levels", () => {
       const lane = screen.getByRole("region", { name: "Open" });
       await waitFor(() =>
         expect(
-          within(lane).getByRole("link", { name: /Fix the login redirect/ }),
+          within(lane).getByRole("link", { name: /Fix the login redirect/ }).parentElement,
         ).not.toHaveTextContent("Unread"),
       );
       const readCard = within(lane).getByRole("link", { name: /Fix the login redirect/ });
       if (comments === 0) {
-        expect(within(readCard).queryByTestId("factory-card-comments")).toBeNull();
+        expect(within(readCard.parentElement!).queryByTestId("factory-card-comments")).toBeNull();
         return;
       }
-      const readComments = within(readCard).getByTestId("factory-card-comments");
+      const readComments = within(readCard.parentElement!).getByTestId("factory-card-comments");
       expect(readComments).not.toHaveAttribute("data-unread");
       expect(readComments).not.toHaveClass("text-brand-accent");
     },
@@ -4663,12 +4665,14 @@ describe("Factory board cursor and draft handling", () => {
     await screen.findByText("Couldn’t search more tickets.");
     expect(screen.getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
     expect(
-      within(screen.getByRole("link", { name: /Fix the login redirect/ })).getByText("T-309"),
+      within(screen.getByRole("link", { name: /Fix the login redirect/ }).parentElement!).getByText(
+        "T-309",
+      ),
     ).toBeVisible();
     moreFailed = false;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     const legacyResult = await screen.findByRole("link", { name: /Other login redirect/ });
-    expect(within(legacyResult).queryByTestId("factory-ticket-number")).toBeNull();
+    expect(within(legacyResult.parentElement!).queryByTestId("factory-ticket-number")).toBeNull();
     expect(screen.queryByText("No matching tickets yet")).toBeNull();
     expect(recorded.map((request) => request.path)).toContain(
       `/v1/projects/${PROJECT_ID}/tickets/search?q=login+redirect&after=search-next`,
@@ -8545,8 +8549,8 @@ describe("Factory board groups", () => {
       name: /Dropped ticket/,
     });
     expect(card).toHaveAttribute("data-cancelled");
-    expect(card.querySelector(".lucide-tag")).toBeNull();
-    expect(within(card).queryByRole("img")).toBeNull();
+    expect(card.parentElement!.querySelector(".lucide-tag")).toBeNull();
+    expect(within(card.parentElement!).queryByRole("img")).toBeNull();
   });
 
   it("folds end stages into Finished in every lane, reading none of their cells until opened", async () => {
@@ -9425,7 +9429,7 @@ describe("Factory board retained state", () => {
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
 
-  it("removes generic tag chips from compact cards, keeps attention and detail labels, and isolates tooltips", async () => {
+  it("collapses card labels, keeps attention and detail labels, and isolates tooltips", async () => {
     const viewer = "owner@example.com";
     identity.owner = viewer;
     const labels = [
@@ -9482,8 +9486,8 @@ describe("Factory board retained state", () => {
     renderHome(true);
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
     const mine = await screen.findByRole("link", { name: /Pick the phone layout/ });
-    expect(card).toHaveAccessibleName(/1 comment/);
-    expect(card).toHaveAccessibleName(/Needs a person: Choose a release window/);
+    expect(card.parentElement).toHaveTextContent(/1 comment/);
+    expect(within(card.parentElement!).getByRole("button", { name: "+5 labels" })).toBeVisible();
     // A press, drag or click on any card tooltip stays off the card under it.
     const staysOffCard = async (trigger: HTMLElement, text: string, owner: HTMLElement) => {
       fireEvent.pointerMove(trigger, { pointerType: "mouse" });
@@ -9503,35 +9507,44 @@ describe("Factory board retained state", () => {
       expect(owner).not.toHaveAttribute("aria-current", "true");
       fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
     };
-    expect(card.querySelector(".lucide-tag")).toBeNull();
-    expect(within(card).queryByRole("img", { name: /priority|context/ })).toBeNull();
-    expect(within(card).getByRole("img", { name: "assignee: Builder" })).toBeInTheDocument();
-    await staysOffCard(within(card).getByRole("img", { name: "Approved" }), "Approved", card);
-    await staysOffCard(
-      within(card).getByRole("img", { name: "Needs a person: Choose a release window" }),
-      "Needs a person: Choose a release window",
-      card,
-    );
-    const owner = within(card)
+    expect(card.parentElement!.querySelector(".lucide-tag")).toBeNull();
+    expect(within(card.parentElement!).queryByRole("img", { name: /priority|context/ })).toBeNull();
+    expect(
+      within(card.parentElement!).queryByRole("img", { name: "assignee: Builder" }),
+    ).toBeNull();
+    expect(within(card.parentElement!).queryByRole("img", { name: "Approved" })).toBeNull();
+    const labelsTrigger = within(card.parentElement!).getByRole("button", { name: "+5 labels" });
+    fireEvent.mouseEnter(labelsTrigger);
+    const labelsList = await screen.findByRole("dialog", { name: "Ticket labels" });
+    expect(within(labelsList).getByText("assignee: Builder")).toBeVisible();
+    expect(within(labelsList).getByText("needs-human: Choose a release window")).toBeVisible();
+    fireEvent.pointerDown(labelsList);
+    fireEvent.mouseDown(labelsList);
+    fireEvent.touchStart(labelsList);
+    fireEvent.click(labelsList);
+    expect(card).not.toHaveAttribute("aria-current", "true");
+    fireEvent.keyDown(labelsList, { key: "Escape" });
+    const owner = within(card.parentElement!)
       .getAllByTestId("factory-avatar")
       .find((avatar) => avatar.textContent === "LP")!;
     await staysOffCard(owner, "Owner: Lee Park", card);
     await staysOffCard(
-      within(card).getByTestId("factory-card-agents"),
+      within(card.parentElement!).getByTestId("factory-card-agents"),
       "2 agentsBuilderReviewer",
       card,
     );
     await staysOffCard(
-      within(card).getByTestId("factory-card-activity"),
+      within(card.parentElement!).getByTestId("factory-card-activity"),
       "Reviewer · working",
       card,
     );
     await staysOffCard(
-      within(mine).getByTestId("factory-card-needs-you"),
+      within(mine.parentElement!).getByTestId("factory-card-needs-you"),
       "Question for you",
       mine,
     );
-    fireEvent.click(card);
+    act(() => card.focus());
+    await userEvent.setup().keyboard("{Enter}");
     expect(card).toHaveAttribute("aria-current", "true");
     const panel = await screen.findByTestId("factory-ticket-panel");
     expect(
@@ -9539,16 +9552,16 @@ describe("Factory board retained state", () => {
     ).toBeVisible();
     expect(within(panel).getByText("context", { exact: true })).toBeVisible();
     expect(within(panel).getByRole("button", { name: "Add or remove labels" })).toBeVisible();
-    expect(card).toHaveClass("bg-muted");
+    expect(card.parentElement).toHaveClass("bg-muted");
     expect(mine).not.toHaveAttribute("aria-current");
-    expect(mine).toHaveClass(
+    expect(mine.parentElement).toHaveClass(
       "border-brand-accent/60!",
       "bg-brand-accent/5!",
       "ring-brand-accent/15",
     );
     fireEvent.click(mine);
     expect(mine).toHaveAttribute("aria-current", "true");
-    expect(mine).toHaveClass(
+    expect(mine.parentElement).toHaveClass(
       "border-brand-accent/60!",
       "bg-brand-accent/5!",
       "ring-brand-accent/15",
@@ -9729,7 +9742,7 @@ describe("Factory board retained state", () => {
         },
         clientHeight: { configurable: true, value: 600 },
       });
-      expect(first).not.toHaveTextContent("Unread");
+      expect(first.parentElement).not.toHaveTextContent("Unread");
       expect(within(lane).queryByRole("button", { name: "Load more" })).toBeNull();
       const pageRequests = () =>
         recorded.filter(({ path }) => path.includes("/tickets?") && path.includes("after="));
@@ -9771,9 +9784,9 @@ describe("Factory board retained state", () => {
         releaseRefresh!();
         await refresh;
       });
-      expect(await within(lane).findByRole("link", { name: /Second card/ })).toHaveTextContent(
-        "Unread",
-      );
+      expect(
+        (await within(lane).findByRole("link", { name: /Second card/ })).parentElement,
+      ).toHaveTextContent("Unread");
       expect(within(lane).getByRole("link", { name: /First card/ })).toBe(first);
       expect(
         recorded.filter(
@@ -10066,9 +10079,9 @@ describe("Factory board retained state", () => {
         },
       });
       const client = renderHome(true, "/projects/Payments", { sideChat: true });
-      expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
-        "Unread",
-      );
+      expect(
+        (await screen.findByRole("link", { name: /Fix the login redirect/ })).parentElement,
+      ).toHaveTextContent("Unread");
       if (view === "aborted") {
         holdReadState = true;
         void client.invalidateQueries({
@@ -10133,9 +10146,9 @@ describe("Factory board retained state", () => {
       const initialDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
       expect(initialDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
       await waitFor(() =>
-        expect(screen.getByRole("link", { name: /Fix the login redirect/ })).not.toHaveTextContent(
-          "Unread",
-        ),
+        expect(
+          screen.getByRole("link", { name: /Fix the login redirect/ }).parentElement,
+        ).not.toHaveTextContent("Unread"),
       );
       fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
         target: { value: "Half-typed" },
@@ -10415,7 +10428,7 @@ describe("Factory end stages", () => {
     const cancelled = await screen.findByRole("region", { name: "Cancelled" });
     const card = await within(cancelled).findByRole("link", { name: /Fix the login redirect/ });
     expect(card).toHaveAttribute("data-cancelled");
-    expect(card).toHaveTextContent("Cancelled");
+    expect(card.parentElement).toHaveTextContent("Cancelled");
     const merged = screen.getByRole("region", { name: "Merged" });
     // One control folds the group, and focus moves to it from the strip it replaced.
     const fold = within(merged).getByRole("button", { name: "Fold finished stages" });
@@ -10793,7 +10806,7 @@ describe("Factory board controls", () => {
       fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
       fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
     });
-    expect(card).toHaveClass("opacity-40");
+    expect(card.parentElement).toHaveClass("opacity-40");
     await act(async () => {
       fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
     });
@@ -10817,7 +10830,7 @@ describe("Factory board controls", () => {
       "link",
       { name: /Fix the login redirect/ },
     );
-    expect(returned).not.toHaveClass("opacity-40");
+    expect(returned.parentElement).not.toHaveClass("opacity-40");
     expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([returned]);
     expect(screen.getByRole("button", { name: "Collapse Open" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Finished:/ })).toBeInTheDocument();
@@ -10874,7 +10887,7 @@ describe("Factory board controls", () => {
     await act(async () => {
       fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
     });
-    expect(result).not.toHaveClass("opacity-40");
+    expect(result.parentElement).not.toHaveClass("opacity-40");
     expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([result]);
     await act(async () => {
       fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
@@ -10916,8 +10929,9 @@ describe("Factory board controls", () => {
     });
     renderHome(true);
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
-    expect(within(card).getByText("priority: Before release")).toBeVisible();
-    expect(within(card).queryByRole("img")).toBeNull();
+    expect(within(card.parentElement!).getByRole("button", { name: "+1 labels" })).toBeVisible();
+    expect(within(card.parentElement!).queryByText("priority: Before release")).toBeNull();
+    expect(within(card.parentElement!).queryByRole("img")).toBeNull();
     expect(
       within(screen.getByRole("tablist", { name: "Lanes" }))
         .getAllByRole("tab")
@@ -11937,9 +11951,11 @@ it.each([
     },
   });
   renderHome(true);
-  const card = within(await screen.findByRole("link", { name: /Fix the login redirect/ }));
+  const card = within(
+    (await screen.findByRole("link", { name: /Fix the login redirect/ })).parentElement!,
+  );
   if (!asked) {
-    expect(card.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
+    expect(card.getByRole("button", { name: "+1 labels" })).toBeVisible();
     expect(card.getByTestId("factory-card-status")).toHaveTextContent("Waiting on Pat");
   } else {
     expect(card.getByRole("img", { name: "Question · Waiting on Pat" })).toBeInTheDocument();
@@ -12099,7 +12115,8 @@ async function renderCardStatuses() {
   const client = renderHome(true);
   await screen.findByText("Older server");
   const board = within(screen.getByTestId("factory-ticket-board"));
-  const card = (title: string) => within(board.getByText(title, { exact: true }).closest("a")!);
+  const card = (title: string) =>
+    within(board.getByText(title, { exact: true }).closest('[data-slot="ticket-card"]')!);
   const activity = (title: string) => card(title).queryByTestId("factory-card-activity");
   const lists = () =>
     recorded.filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)
@@ -12228,7 +12245,7 @@ it("shows card status waits and session activity only with beta enabled", async 
   const gatedClient = renderHome(true);
   await screen.findByText("Gated running");
   const gatedBoard = within(screen.getByTestId("factory-ticket-board"));
-  expect(gatedBoard.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
+  expect(gatedBoard.getByRole("button", { name: "+1 labels" })).toBeInTheDocument();
   expect(gatedBoard.queryByRole("img", { name: "Needs you" })).toBeNull();
   expect(gatedBoard.queryByRole("img", { name: "Question for you" })).toBeNull();
   expect(screen.queryByTestId("factory-card-status")).toBeNull();
@@ -12407,12 +12424,12 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
   renderHome(true);
   const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
   // The owner, not the requester, is the card's one person.
-  expect(card).toHaveAccessibleName(/Owner: Lee Park/);
-  expect(card).not.toHaveAccessibleName(/Requested by/);
-  expect(card).toHaveAccessibleName(/6 agents/);
-  expect(within(card).queryByText("Lee Park")).toBeNull();
-  expect(within(card).queryByText("6 agents")).toBeNull();
-  const chips = within(card).getByTestId("factory-card-agents");
+  expect(card.parentElement).toHaveTextContent(/Owner: Lee Park/);
+  expect(card.parentElement).not.toHaveTextContent(/Requested by/);
+  expect(card.parentElement).toHaveTextContent(/6 agents/);
+  expect(within(card.parentElement!).queryByText("Lee Park")).toBeNull();
+  expect(within(card.parentElement!).queryByText("6 agents")).toBeNull();
+  const chips = within(card.parentElement!).getByTestId("factory-card-agents");
   // Only the role's session has initials, in the role's color as everywhere else.
   expect(
     within(chips)
@@ -12423,8 +12440,8 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
   expect(within(chips).getByText("PL")).toHaveStyle({ backgroundColor: userColor("Pat Lee") });
   // A session without a role gets a neutral placeholder, not initials made up from its name.
   expect(within(chips).getAllByTestId("factory-session-placeholder")).toHaveLength(1);
-  expect(card).toHaveAccessibleName(/Claude Code: idle/);
-  expect(card).toHaveAccessibleName(/Untitled session: idle/);
+  expect(card.parentElement).toHaveTextContent(/Claude Code: idle/);
+  expect(card.parentElement).toHaveTextContent(/Untitled session: idle/);
   const hover = async (target: HTMLElement, text: string) => {
     fireEvent.pointerMove(target, { pointerType: "mouse" });
     await waitFor(() =>
@@ -12448,7 +12465,7 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
     ),
   );
   fireEvent.pointerLeave(chips, { pointerType: "mouse" });
-  const people = within(card)
+  const people = within(card.parentElement!)
     .getAllByTestId("factory-avatar")
     .filter((avatar) => !chips.contains(avatar));
   expect(people.map((avatar) => avatar.textContent)).toEqual(["LP"]);

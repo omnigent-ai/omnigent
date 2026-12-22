@@ -1,5 +1,6 @@
 // Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -122,6 +123,130 @@ const WAKE_TEXT =
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+describe("ticket card metadata", () => {
+  it.each(["Meta", "Control", "middle"])(
+    "keeps the native stretched link and href for %s-click",
+    (modifier) => {
+      renderCard({
+        ...cardWith(null),
+        labels: [{ key: "context", value: "Example label" }],
+      });
+      const link = screen.getByRole("link", { name: "Inbox filter by project" });
+      const card = link.parentElement!;
+      expect(link.tagName).toBe("A");
+      expect(link).toHaveAttribute("href", "/?ticket=ticket-stuck");
+      expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
+      expect(card).not.toHaveAttribute("role");
+      expect(card).toHaveClass("relative", "pointer-events-none");
+      expect(card.querySelector("a button")).toBeNull();
+      const labels = screen.getByRole("button", { name: "+1 labels" });
+      expect(link).not.toContainElement(labels);
+      expect(labels).toHaveClass("relative", "z-10", "pointer-events-auto");
+      if (modifier === "middle") {
+        expect(
+          fireEvent(
+            link,
+            new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }),
+          ),
+        ).toBe(true);
+      } else {
+        expect(
+          fireEvent.click(link, { metaKey: modifier === "Meta", ctrlKey: modifier === "Control" }),
+        ).toBe(true);
+      }
+      expect(screen.getByRole("link", { name: "Inbox filter by project" })).toBe(link);
+    },
+  );
+
+  it("puts the owner beside the ticket number above the title and omits the last comment", () => {
+    renderCard({
+      ...cardWith(null),
+      owner_id: "lee.park@example.test",
+      latest_update: "A comment that should stay in the ticket",
+    });
+    const card = screen.getByTestId("factory-ticket-card").parentElement!;
+    const header = card.querySelector('[data-slot="ticket-card-header"]')!;
+    const owner = header.querySelector('[data-slot="ticket-card-owner"]')!;
+    expect(header.firstElementChild).toHaveTextContent("T-14");
+    expect(header.lastElementChild).toBe(owner);
+    expect(within(owner as HTMLElement).getByTestId("factory-avatar")).toHaveTextContent("LP");
+    expect(owner).toHaveTextContent("Owner: Lee Park");
+    expect(header.nextElementSibling).toHaveTextContent("Inbox filter by project");
+    expect(screen.queryByText("A comment that should stay in the ticket")).toBeNull();
+  });
+
+  it.each(["hover", "focus", "tap"])(
+    "shows the kind and every non-kind label in a popover opened by %s",
+    async (input) => {
+      const user = userEvent.setup();
+      const presses = vi.fn();
+      renderCard(
+        {
+          ...cardWith(null),
+          labels: [
+            { key: "kind", value: "bug" },
+            { key: "assignee", value: "Builder" },
+            { key: "approved", value: "reviewed commit" },
+            { key: "gate-ok", value: "checked commit" },
+            { key: "needs-human", value: "Pick a layout" },
+          ],
+          ask: { reason: "question", question: "Which layout?", responders: [] },
+        },
+        {
+          linkProps: {
+            onPointerDown: presses,
+            onMouseDown: presses,
+            onTouchStart: presses,
+            onClick: presses,
+            onKeyDown: presses,
+          },
+        },
+      );
+      expect(screen.getByText("bug")).toBeVisible();
+      expect(screen.queryByTestId("factory-label-assignee")).toBeNull();
+      expect(screen.queryByTestId("factory-label-approved")).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      const trigger = screen.getByRole("button", { name: "+4 labels" });
+      if (input === "hover") await user.hover(trigger);
+      else if (input === "focus") {
+        await user.tab();
+        await user.tab();
+        expect(trigger).toHaveFocus();
+        presses.mockClear();
+      } else {
+        fireEvent.touchStart(trigger);
+        fireEvent.click(trigger);
+      }
+      const list = await screen.findByRole("dialog", { name: "Ticket labels" });
+      expect(within(list).getByText("assignee: Builder")).toBeVisible();
+      expect(within(list).getByText("approved: reviewed commit")).toBeVisible();
+      expect(within(list).getByText("gate-ok: checked commit")).toBeVisible();
+      expect(within(list).getByText("needs-human: Pick a layout")).toBeVisible();
+      expect(within(list).queryByText("kind: bug")).toBeNull();
+      for (const target of [trigger, list]) {
+        fireEvent.pointerDown(target);
+        fireEvent.mouseDown(target);
+        fireEvent.touchStart(target);
+        fireEvent.click(target);
+      }
+      expect(presses).not.toHaveBeenCalled();
+      if (input === "hover") {
+        await user.unhover(trigger);
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        return;
+      }
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
+
+  it("omits the label count when the ticket has only a kind", () => {
+    renderCard({ ...cardWith(null), labels: [{ key: "kind", value: "task" }] });
+    expect(screen.getByText("task")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
+  });
 });
 
 describe("ticket card stall note", () => {

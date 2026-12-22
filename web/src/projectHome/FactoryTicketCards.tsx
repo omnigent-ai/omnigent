@@ -11,10 +11,12 @@ import {
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { HandIcon, MessageSquareIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { Ticket } from "@/lib/factoryApi";
+import type { Ticket, TicketLabel } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import {
   TicketCardActivity,
@@ -25,9 +27,9 @@ import {
 } from "./FactoryTicketCardStatus";
 import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
+import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
-import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
+import { personName } from "./factoryTicketLabels";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 export interface TicketCardsProps {
@@ -217,12 +219,8 @@ export function TicketCard({
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
-  // A routed ask has its own attention badge instead of a second label chip.
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
-  const labels = chipAsk
-    ? ticket.labels.filter((label) => label.key !== NEEDS_HUMAN_LABEL)
-    : ticket.labels;
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -237,41 +235,54 @@ export function TicketCard({
     };
   }, [ticket.id, onHover, onFocus]);
   return (
-    <Link
-      {...linkProps}
-      ref={linkRef}
-      to={projectTicketPanelSearch(ticket.id, searchParams)}
-      aria-current={selected ? "true" : undefined}
-      data-testid="factory-ticket-card"
-      data-cancelled={cancelled ? "" : undefined}
-      data-related-highlight={related || undefined}
-      onMouseEnter={() => onHover?.(relationOf(ticket))}
-      onMouseLeave={() => onHover?.(releasing(ticket.id))}
-      onFocus={() => onFocus?.(relationOf(ticket))}
-      onBlur={() => onFocus?.(releasing(ticket.id))}
+    <div
+      data-slot="ticket-card"
       className={cn(
-        "flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
+        "pointer-events-none relative flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs transition-colors",
+        "[&_[data-slot=tooltip-trigger]]:pointer-events-auto [&_[data-slot=tooltip-trigger]]:relative [&_[data-slot=tooltip-trigger]]:z-10",
+        "[&_button]:pointer-events-auto [&_button]:relative [&_button]:z-10",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
-        "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
+        "has-[>a:focus-visible]:border-primary/60 has-[>a:focus-visible]:bg-primary/5",
         related && "border-muted-foreground/50 bg-muted/30",
         cancelled && "bg-muted/40 text-muted-foreground",
         selected && "border-muted-foreground/50 bg-muted ring-1 ring-muted-foreground/20",
         needsYou &&
-          "border-brand-accent/60! bg-brand-accent/5! ring-1 ring-brand-accent/15 focus-visible:border-primary/60! focus-visible:bg-primary/5!",
+          "border-brand-accent/60! bg-brand-accent/5! ring-1 ring-brand-accent/15 has-[>a:focus-visible]:border-primary/60! has-[>a:focus-visible]:bg-primary/5!",
         dragging && "opacity-40",
       )}
     >
-      <span className="flex items-start gap-2">
-        <span className="min-w-0 flex-1">
-          <FactoryTicketNumberLabel number={ticket.number} className="mb-0.5" />
-          <span
-            className={cn(
-              "line-clamp-2 font-medium leading-snug break-words",
-              cancelled && "line-through decoration-muted-foreground/60",
-            )}
-          >
-            {ticket.title}
+      <Link
+        {...linkProps}
+        ref={linkRef}
+        to={projectTicketPanelSearch(ticket.id, searchParams)}
+        aria-label={ticket.title}
+        aria-current={selected ? "true" : undefined}
+        data-testid="factory-ticket-card"
+        data-ticket-id={ticket.id}
+        data-cancelled={cancelled ? "" : undefined}
+        data-related-highlight={related || undefined}
+        onMouseEnter={() => onHover?.(relationOf(ticket))}
+        onMouseLeave={() => onHover?.(releasing(ticket.id))}
+        onFocus={() => onFocus?.(relationOf(ticket))}
+        onBlur={() => onFocus?.(releasing(ticket.id))}
+        className="pointer-events-auto absolute inset-0 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+      <span className="flex items-center justify-between gap-2" data-slot="ticket-card-header">
+        <FactoryTicketNumberLabel number={ticket.number} />
+        {ticket.owner_id && (
+          <span className="ml-auto shrink-0" data-slot="ticket-card-owner">
+            <TicketOwner ownerId={ticket.owner_id} />
           </span>
+        )}
+      </span>
+      <span className="flex items-start gap-2">
+        <span
+          className={cn(
+            "min-w-0 flex-1 line-clamp-2 font-medium leading-snug break-words",
+            cancelled && "line-through decoration-muted-foreground/60",
+          )}
+        >
+          {ticket.title}
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
         {!needsYou && <TicketCardActivity status={ticket.card_status} />}
@@ -279,30 +290,19 @@ export function TicketCard({
       {chipAsk && (
         <AskAttentionMark ask={chipAsk} viewerId={statusContext.viewerId} needsYou={needsYou} />
       )}
-      {labels.length > 0 && (
-        <TicketLabelChips
-          labels={labels}
-          ask={chipAsk}
-          viewerId={statusContext.viewerId}
-          compact={desktopPresentation}
-        />
-      )}
-      {ticket.latest_update && (
-        <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
-      )}
       <TicketCardStatusLine
         status={ticket.card_status}
         ask={ticket.ask}
         // The attention badge already names the question's audience on every pointer type.
         waitChip={chipAsk ? "shown" : undefined}
       />
+      <TicketCardChips ticket={ticket} />
       <TicketCardStall ticketId={ticket.id} status={ticket.card_status} />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
-          {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
         </span>
         <span className="flex shrink-0 items-center gap-2">
           <TicketCardAgents
@@ -348,7 +348,68 @@ export function TicketCard({
           )}
         </span>
       </span>
-    </Link>
+    </div>
+  );
+}
+
+/** Card metadata uses only the list row; detail label controls remain independent. */
+function TicketCardChips({ ticket }: { ticket: Ticket }) {
+  const kind = ticket.labels.find((label) => label.key === "kind");
+  const labels = ticket.labels.filter((label) => label.key !== "kind");
+  if (!kind && !labels.length) return null;
+  return (
+    <span className="flex min-w-0 items-center gap-1.5" data-slot="ticket-card-chips">
+      {kind && (
+        <Badge variant="secondary" title={kind.value} className="min-w-0 max-w-full shrink">
+          <span className="truncate">{kind.value}</span>
+        </Badge>
+      )}
+      {labels.length > 0 && <TicketCardLabels labels={labels} />}
+    </span>
+  );
+}
+
+function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          {...CARD_TOOLTIP_GUARDS}
+          onMouseEnter={() => setOpen(true)}
+          onMouseLeave={() => setOpen(false)}
+          onFocus={() => setOpen(true)}
+          onKeyDown={(event) => event.stopPropagation()}
+          // Focus can open the list before the click; a tap should leave it open.
+          onClick={(event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            setOpen(true);
+          }}
+          className="pointer-events-auto relative z-10 shrink-0 rounded-full border px-2 py-0.5 text-xs outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          +{labels.length} labels
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        {...CARD_TOOLTIP_GUARDS}
+        aria-label="Ticket labels"
+        align="start"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onCloseAutoFocus={(event) => event.preventDefault()}
+        onKeyDown={(event) => event.stopPropagation()}
+        className="max-h-64 overflow-y-auto text-xs"
+      >
+        <ul className="space-y-1">
+          {labels.map((label) => (
+            <li key={label.key} className="whitespace-pre-wrap wrap-anywhere">
+              {label.key}: {label.value}
+            </li>
+          ))}
+        </ul>
+      </PopoverContent>
+    </Popover>
   );
 }
 
