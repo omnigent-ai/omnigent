@@ -404,8 +404,14 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     independent_writer_fired = False
 
     def record(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith(("SELECT inbox_items.", "UPDATE inbox_items")):
-            statements.append(statement.split("(")[0].strip())
+        # Recorded in full, lowercased: bound-parameter rendering differs per
+        # dialect (positional "?" vs "%(name)s"), and truncating at the first
+        # parenthesis would cut the batch UPDATE's CASE off on psycopg.
+        normalized = " ".join(statement.split()).lower()
+        if normalized.startswith("select inbox_items.") or normalized.startswith(
+            "update inbox_items"
+        ):
+            statements.append(normalized)
 
     # Fires after the batch's page read and before its write: exactly the
     # window where another client's response must survive the write.
@@ -439,16 +445,16 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
         event.remove(store._engine, "after_cursor_execute", independent_writer)
     assert independent_writer_fired
 
-    [page_read] = [s for s in statements if s.startswith("SELECT")]
-    [batch_update] = [s for s in statements if "resolution=CASE" in s]
-    assert page_read.startswith(
-        "SELECT inbox_items.id, inbox_items.created_at, "
-        "inbox_items.agent_id, inbox_items.status, inbox_items.resolution"
-    )
-    # Exactly one UPDATE, carrying the per-row CASE (the statement text stops
-    # at the first bound-parameter parenthesis).
-    assert batch_update.startswith("UPDATE inbox_items SET status=")
-    assert "resolution=CASE" in batch_update
+    # Exactly one page SELECT and one batch UPDATE. The batch's UPDATE is the
+    # only UPDATE carrying a CASE (the per-row dismissal envelopes); the
+    # independent writer's own UPDATE has none, on every dialect.
+    page_reads = [s for s in statements if s.startswith("select inbox_items.id")]
+    batch_updates = [
+        s for s in statements if s.startswith("update inbox_items") and "case" in s
+    ]
+    assert len(page_reads) == 1, page_reads
+    assert len(batch_updates) == 1, [s[:120] for s in statements]
+    assert "status=" in batch_updates[0] and "resolution=" in batch_updates[0]
 
     # Every open (unread or read) item closes with the no-reason dismissal; a
     # resolved item and another owner's item are untouched.
