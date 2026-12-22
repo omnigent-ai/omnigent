@@ -7629,7 +7629,9 @@ def _rejected_import_credential_hint(base_url: str) -> str:
             "sends instead of your `omnigent login`. Check which profile or workspace "
             "minted it, then unset it or set a token for this server."
         )
-    display = ServerUrl(api_base=base_url).display
+    from omnigent.util.server_url import display_server_url
+
+    display = display_server_url(base_url)
     return (
         "The server rejected the credential this CLI sent. Check which profile or "
         "workspace minted it: a Databricks CLI profile (DATABRICKS_CONFIG_PROFILE, "
