@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import os
+import re
 import time
 import weakref
 from collections.abc import Callable
@@ -134,6 +135,8 @@ _CLAUDE_MCP_SERVER_FILES = frozenset({".mcp.json", ".claude.json"})
 # A config-edit card waits this long, then resolves to a deny. The usual day-long wait
 # ends in Claude's TUI prompt, which an unattended run never answers.
 _CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S = 600.0
+# The antigravity bridge's ids: "elicit_agy_" + 32 hex chars.
+_ANTIGRAVITY_ELICITATION_ID_RE = re.compile(r"^elicit_agy_[0-9a-f]{32}$")
 _UNANSWERED_CONFIG_EDIT_DENIAL = (
     "Editing Claude Code configuration needs a person's approval, and nobody answered "
     "within 10 minutes. The file was not changed."
@@ -1778,6 +1781,17 @@ def register_hooks_routes(
             raise OmnigentError(
                 "Antigravity elicitation hook body must include a non-empty"
                 " 'elicitation_id' string.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # The bridge always mints this shape; anything else is a caller-chosen id.
+        if not _ANTIGRAVITY_ELICITATION_ID_RE.fullmatch(elicitation_id):
+            _logger.warning(
+                "Antigravity elicitation hook for session %s sent a malformed elicitation_id %r",
+                session_id,
+                elicitation_id,
+            )
+            raise OmnigentError(
+                "Antigravity elicitation hook 'elicitation_id' must be 'elicit_agy_' + 32 hex chars.",
                 code=ErrorCode.INVALID_INPUT,
             )
         raw_params = payload.get("params")

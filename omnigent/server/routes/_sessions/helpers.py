@@ -1289,6 +1289,33 @@ def _client_supplied_hook_elicitation_id(
     return raw
 
 
+def _refuse_foreign_harness_elicitation(elicitation_id: str, session_id: str) -> None:
+    """
+    Refuse a hook call whose ``elicitation_id`` another session has pending.
+
+    Called by the shared harness wait before it registers the id, so every hook
+    route that passes a caller-chosen id is covered. Re-parking under the same
+    session is allowed.
+
+    :param elicitation_id: The id the call would park, e.g. ``"elicit_agy_" + 32 hex``.
+    :param session_id: The calling session, e.g. ``"conv_abc123"``.
+    :raises OmnigentError: 400 when another session owns the id.
+    """
+    owner = _harness_elicitation_owners.get(elicitation_id)
+    if owner is None or owner == session_id:
+        return
+    _logger.warning(
+        "Harness elicitation hook for session %s named elicitation_id %r pending for session %s",
+        session_id,
+        elicitation_id,
+        owner,
+    )
+    raise OmnigentError(
+        "Hook 'elicitation_id' is pending for another session.",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 #: The Claude permission hook mints this id from 128 random bits for each prompt
 #: and re-sends it only for that prompt, so a verdict stored under it answers it.
 _PER_PROMPT_ELICITATION_ID_RE = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
