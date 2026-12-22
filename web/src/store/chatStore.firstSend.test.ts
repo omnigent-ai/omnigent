@@ -2737,6 +2737,37 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(real.blocks.filter((b) => b.type === "error")).toHaveLength(1);
   });
 
+  it("shows the Genie host update error when its first message is refused", async () => {
+    seedSession("conv_real");
+    const message =
+      "Update Omnigent on this host and restart it to run Genie in a permission mode. This host would run Genie with full access.";
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input) === "/v1/sessions/conv_real/events") {
+        return mockResponse(
+          { error: { code: "runner_capability_mismatch", message } },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const { tempConvId, pendingMsgTempId } = beginLocalConversation("hi", undefined)!;
+    hydrateLocalConversation(
+      tempConvId,
+      "conv_real",
+      "agent_xyz",
+      "hi",
+      undefined,
+      pendingMsgTempId,
+      null,
+      noopNavigate,
+    );
+    await settle();
+    const real = conversationRegistry.peek("conv_real")!.getState();
+    expect(real.blocks.filter((block) => block.type === "error")).toEqual([
+      expect.objectContaining({ message, code: "runner_capability_mismatch" }),
+    ]);
+  });
+
   it("B1: a policy-denied first message settles to idle", async () => {
     seedSession("conv_real");
     fetchMock.mockImplementation((input, init) => {

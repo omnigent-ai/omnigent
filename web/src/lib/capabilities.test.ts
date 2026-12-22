@@ -501,7 +501,6 @@ describe("resolveServerInfo session_search_scope", () => {
 describe.each([
   "scheduled_task_projects",
   "scheduled_task_harness_settings",
-  "genie_permission_modes",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
   "scheduled_task_subhour_new_sandbox",

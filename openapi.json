@@ -9168,11 +9168,6 @@
               }
             ]
           },
-          "genie_permission_modes": {
-            "default": true,
-            "title": "Genie Permission Modes",
-            "type": "boolean"
-          },
           "harness_install_enabled": {
             "title": "Harness Install Enabled",
             "type": "boolean"

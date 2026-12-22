@@ -3,12 +3,25 @@ import { describe, expect, it } from "vitest";
 
 import {
   canonicalNativeHarness,
+  genieCreatePermissionMode,
   harnessAccountKey,
   nativeDefaultPermissionMode,
-  genieLaunchArgs,
   nativePermissionOptions,
   permissionModeConcept,
 } from "./nativeHarnessModes";
+
+describe("genieCreatePermissionMode", () => {
+  it.each([
+    ["ask-for-approval", "ask-for-approval"],
+    ["approve-for-me", "approve-for-me"],
+    ["full-access", undefined],
+    // Codex values share the picker state; they ask rather than run with full access.
+    ["default", "ask-for-approval"],
+    ["read-only", "ask-for-approval"],
+  ])("maps %s to %s", (mode, expected) => {
+    expect(genieCreatePermissionMode(mode)).toBe(expected);
+  });
+});
 
 describe("nativePermissionOptions", () => {
   it.each([
@@ -25,7 +38,6 @@ describe("nativePermissionOptions", () => {
     ["cursor-native", ["default", "auto-review", "plan", "ask", "yolo"], "default"],
     ["antigravity-native", ["default", "skip"], "default"],
     ["devin-native", ["normal", "accept-edits", "smart", "dangerous"], "normal"],
-    // Every Genie row sends its flag, Full Access included, so an unset mode is never Full Access.
     [
       "genie",
       ["ask-for-approval", "approve-for-me", "full-access"],
@@ -87,13 +99,5 @@ describe("permissionModeConcept", () => {
   it("falls back safely for missing or future values", () => {
     expect(permissionModeConcept(null, "default")).toBe("default");
     expect(permissionModeConcept("codex-native", "future-mode")).toBe("default");
-  });
-});
-
-describe("genieLaunchArgs", () => {
-  it("sends Ask for approval for a value that isn't a Genie row, since no flag is Full Access", () => {
-    expect(genieLaunchArgs("default")).toEqual(["--genie-permission-mode", "ask-for-approval"]);
-    expect(genieLaunchArgs("read-only")).toEqual(["--genie-permission-mode", "ask-for-approval"]);
-    expect(genieLaunchArgs("full-access")).toEqual(["--genie-permission-mode", "full-access"]);
   });
 });

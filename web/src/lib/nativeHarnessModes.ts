@@ -2,9 +2,8 @@
 // new-session dialog and the fork dialog so the option lists, CLI-flag
 // mappings, and default values can't drift between the two surfaces.
 //
-// Each entry's `args` are the `terminal_launch_args` the runner passes to the
-// native CLI; a mode whose `args` are empty sends no flags (the CLI keeps its
-// own configured default). Keep in sync with each CLI's `--help`.
+// Native CLI entries map to `terminal_launch_args`; empty args keep the CLI default.
+// Genie uses typed session-create and automation fields instead.
 
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -270,9 +269,8 @@ export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   },
 ];
 
-// Genie's own `/permissions` rows, sent as launch-arg tokens the runner maps to Genie's
-// thread settings (PERMISSION_LAUNCH_ARGS["genie"] in permission_modes.py). A session
-// with no token runs in Full Access, so the picker starts there too.
+// Genie's own `/permissions` rows. A session with no mode runs in Full Access.
+// The server maps a typed create mode to launch args in permission_modes.py.
 export const GENIE_DEFAULT_PERMISSION_MODE = "full-access";
 export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
   {
@@ -295,12 +293,15 @@ export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
-/** A Genie pick's launch args; a value that isn't a Genie row asks, since no flag is Full Access. */
-export function genieLaunchArgs(mode: string): string[] {
-  const row =
-    GENIE_PERMISSION_MODES.find((option) => option.value === mode) ??
-    GENIE_PERMISSION_MODES.find((option) => option.value === "ask-for-approval");
-  return row?.args ?? ["--genie-permission-mode", "ask-for-approval"];
+/**
+ * The `permission_mode` a session create sends for a Genie pick, or undefined for Full Access.
+ * Codex shares the picker state, so a value that isn't a Genie row asks rather than widening.
+ */
+export function genieCreatePermissionMode(mode: string): string | undefined {
+  const picked = GENIE_PERMISSION_MODES.some((option) => option.value === mode)
+    ? mode
+    : "ask-for-approval";
+  return picked === GENIE_DEFAULT_PERMISSION_MODE ? undefined : picked;
 }
 
 // Conversation-label key for the DANGEROUS codex full-bypass opt-in. When

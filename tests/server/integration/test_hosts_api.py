@@ -22,7 +22,6 @@ from omnigent.host.frames import (
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
-    CAP_GENIE_PERMISSION_MODES,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -287,6 +286,7 @@ async def test_list_hosts_returns_connected_host(
     assert hosts[0]["host_id"] == _HOST_ID
     assert hosts[0]["name"] == "test-laptop"
     assert hosts[0]["status"] == "online"
+    assert "genie_permission_modes_supported" not in hosts[0]
     # A tunnel-connected (user-owned) host is not sandbox-backed; the
     # field must be present and None so clients can tell it apart from
     # server-managed hosts without a schema sniff.
@@ -352,6 +352,7 @@ async def test_get_host_returns_details(
     assert data["host_id"] == _HOST_ID
     assert data["name"] == "test-laptop"
     assert data["status"] == "online"
+    assert "genie_permission_modes_supported" not in data
     # Detail endpoint mirrors list_hosts: a tunnel-connected host is
     # not sandbox-backed, so the field is present and None.
     assert data["sandbox_provider"] is None
@@ -474,27 +475,6 @@ async def test_long_session_message_support_follows_the_live_host(
     assert detail["long_session_messages_supported"] is supported
     # A replica without the tunnel can't confirm support.
     assert unverified["long_session_messages_supported"] is False
-
-
-@pytest.mark.parametrize(
-    ("capabilities", "supported"),
-    [([CAP_GENIE_PERMISSION_MODES], True), ([], False)],
-    ids=["current-host", "older-host"],
-)
-async def test_genie_permission_mode_support_follows_the_live_host(
-    db_uri: str, capabilities: list[str], supported: bool
-) -> None:
-    """New Chat offers Genie's modes only on a host whose runners apply them."""
-    app, registry, _hs, _cs = _build_host_api_app(db_uri)
-    _comm = await _connect_host(app, registry, capabilities=capabilities)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        listed = (await client.get("/v1/hosts")).json()["hosts"][0]
-        detail = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
-
-    # An older host's runner ignores the mode and runs Genie with full access.
-    assert listed["genie_permission_modes_supported"] is supported
-    assert detail["genie_permission_modes_supported"] is supported
 
 
 @pytest.mark.parametrize(

@@ -145,9 +145,10 @@ implements them separately, so a fix for one harness does not reach the others.
   The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
   the mode at session start. A host or runner older than the modes would ignore
   them, so a session that asks isn't launched, set up or sent a turn there, and
-  the error says to update the host. Without `genie_permission_modes` on the
-  server, the automation dialog offers no Genie mode. Genie's command,
-  file-change and question cards name Genie, not Codex.
+  the error says to update the host. An automation that starts Genie sessions saves an
+  explicit mode, so a server that cannot apply it refuses the task; a continued
+  session keeps its own mode.
+  Genie's command, file-change and question cards name Genie, not Codex.
   Coverage: `tests/inner/test_genie_executor.py` (thread settings, admin policy,
   reviewer fallback), `tests/server/integration/test_tcp_egress_compatibility.py`
   (older runners), `tests/server/scheduled/test_fire.py` (automation defaults),

@@ -2721,6 +2721,26 @@ async def _upload_native_worker(
     return uploaded.json()["agent_id"]
 
 
+@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
+async def test_json_create_stores_genie_permission_mode(auth_client, peers, db_uri, mode):
+    agent_id = await _upload_native_worker(auth_client, harness="genie")
+    response = await auth_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "permission_mode": mode}
+    )
+    assert response.status_code == 201, response.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["genie"][mode]
+
+
+async def test_json_create_rejects_unsupported_genie_permission_mode(auth_client, peers):
+    agent_id = await _upload_native_worker(auth_client, harness="genie")
+    response = await auth_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "permission_mode": "read-only"}
+    )
+    assert response.status_code == 400, response.text
+    assert "not a mode of 'genie'" in response.text
+
+
 @pytest.mark.parametrize(
     ("placement", "permission_mode", "spec_config", "expected"),
     [

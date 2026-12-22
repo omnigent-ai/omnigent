@@ -161,10 +161,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Default row and receive no field.
   For Genie, New Chat offers Genie's own rows: Ask for approval, Approve for me,
   and Full Access (the default, matching a session that names no mode). The
-  picker shows on a host whose runners apply Genie's modes, or on a sandbox when
-  the server advertises `genie_permission_modes`. Elsewhere a Genie session starts
-  with full access and no picker. A running
-  Genie session keeps its mode and shows no chip.
+  picker is offered across hosts and sandboxes where harness controls are available; asking
+  modes require `session_create_permission_modes` and a saved agent. Older hosts and runners
+  reject asking modes rather than silently starting with Full Access. A running Genie
+  session keeps its mode and shows no chip.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't

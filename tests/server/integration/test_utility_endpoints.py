@@ -185,7 +185,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     # Lets automation forms accept long instructions; older servers deliver 8,000.
     assert data["session_message_max_chars"] == 32_000
     assert data["scheduled_task_harness_settings"] is True
-    assert data["genie_permission_modes"] is True
+    assert "genie_permission_modes" not in data
     # Lets sys_session_create refuse permission_mode on servers that would ignore it.
     assert data["session_create_permission_modes"] is True
     # Lets sys_session_create refuse workflow_id on servers that would ignore it.

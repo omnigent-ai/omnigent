@@ -1355,11 +1355,6 @@ function host(status: "online" | "offline", i = 1): Host {
   };
 }
 
-/** An online host whose runners apply Genie's permission modes, so New Chat offers them. */
-function genieModesHost(): Host {
-  return { ...host("online"), genie_permission_modes_supported: true };
-}
-
 function mockHosts(
   hosts: Host[] | undefined,
   queryState: Partial<ReturnType<typeof useHosts>> = {},
@@ -6619,7 +6614,7 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("sends the Genie mode the picker shows when a Default start runs Genie", async () => {
-    mockHosts([genieModesHost()]);
+    mockHosts([host("online")]);
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -6636,7 +6631,8 @@ describe("NewChatLandingScreen", () => {
     );
 
     const { body } = await submitAndReadBody();
-    expect(body.terminal_launch_args).toEqual(["--genie-permission-mode", "full-access"]);
+    expect(body.permission_mode).toBeUndefined();
+    expect(body.terminal_launch_args).toBeUndefined();
   });
 
   it.each([
@@ -6646,7 +6642,7 @@ describe("NewChatLandingScreen", () => {
   ])(
     "keeps the Genie mode a restored draft was written with over the remembered one (agents %s)",
     async (agentsState, drafted, remembered, label) => {
-      mockHosts([genieModesHost()]);
+      mockHosts([host("online")]);
       authenticatedFetchMock.mockResolvedValue({
         ok: true,
         json: async () => ({ id: "conv_new" }),
@@ -6671,19 +6667,20 @@ describe("NewChatLandingScreen", () => {
       const view = renderLanding();
       if (agentsState !== "ready") {
         mockAgents(agents);
-        view.rerenderWith({});
+        view.rerenderWith({ session_create_permission_modes: true });
       }
       expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
         `Permission mode: ${label}`,
       );
 
       const { body } = await submitAndReadBody();
-      expect(body.terminal_launch_args).toEqual(["--genie-permission-mode", drafted]);
+      expect(body.permission_mode).toBe(drafted === "full-access" ? undefined : drafted);
+      expect(body.terminal_launch_args).toBeUndefined();
     },
   );
 
   it("seeds the remembered Genie mode when a restored Codex draft switches to Genie", () => {
-    mockHosts([genieModesHost()]);
+    mockHosts([host("online")]);
     mockAgents([
       ...DEFAULT_LANDING_AGENTS,
       testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
@@ -6713,7 +6710,7 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("remembers the Genie mode a start launched with, even one from a restored draft", async () => {
-    mockHosts([genieModesHost()]);
+    mockHosts([host("online")]);
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -6734,58 +6731,100 @@ describe("NewChatLandingScreen", () => {
       },
       revision: 0,
     } as unknown as ReturnType<typeof landingDrafts.get> & object);
-    renderLanding();
+    renderLanding({ session_create_permission_modes: true });
 
     await submitAndReadBody();
     expect(readHarnessOptions("genie").mode).toBe("ask-for-approval");
   });
 
   it.each([
-    ["reports no support", { ...host("online"), genie_permission_modes_supported: false }],
-    ["predates the field", host("online")],
-  ])(
-    "offers no Genie mode on a host that %s, since its runners would ignore it",
-    async (_why, older) => {
-      authenticatedFetchMock.mockResolvedValue({
-        ok: true,
-        json: async () => ({ id: "conv_new" }),
-      } as unknown as Response);
-      // An older host runs every Genie session with full access, whatever the flag says.
-      mockHosts([older]);
-      mockAgents([
-        ...DEFAULT_LANDING_AGENTS,
-        testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
-      ]);
-      localStorage.setItem(LAST_AGENT_KEY, "g1");
-      renderLanding();
-      expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
-
-      const { body } = await submitAndReadBody();
-      expect(body.terminal_launch_args).toBeUndefined();
-    },
-  );
-
-  it.each([
-    ["supports them", true],
-    ["reports no support", false],
-    ["predates the field", undefined],
-  ])("offers Genie's modes in a sandbox only on a server that %s", async (_why, supported) => {
-    // The sandbox's runner comes from the server, which vouches for the modes.
-    mockAgents([
-      ...DEFAULT_LANDING_AGENTS,
-      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
-    ]);
+    ["Ask for approval", "ask-for-approval"],
+    ["Approve for me", "approve-for-me"],
+    ["Full Access", "full-access"],
+  ])("sends Genie %s through the typed create field", async (_label, mode) => {
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
     localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({ session_create_permission_modes: true });
+    pickPermissionOption(mode);
+    const { body } = await submitAndReadBody();
+    expect(body.permission_mode).toBe(mode === "full-access" ? undefined : mode);
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
+  it("includes the typed Genie mode in multipart initial-input metadata", async () => {
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
     renderLanding({
       managed_sandboxes_enabled: true,
-      ...(supported === undefined ? {} : { genie_permission_modes: supported }),
+      durable_initial_input: true,
+      session_create_permission_modes: true,
     });
+    pickPermissionOption("approve-for-me");
+    const file = new File(["context"], "context.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
+      target: { files: [file] },
+    });
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "ship it" },
+    });
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() =>
-      expect(screen.getByTestId("new-chat-landing-host-chip").getAttribute("aria-label")).toContain(
-        "New Sandbox",
-      ),
+      expect(authenticatedFetchMock.mock.calls.some(([url]) => url === "/v1/sessions")).toBe(true),
     );
-    expect(!!screen.queryByTestId("new-chat-landing-permission-chip")).toBe(supported === true);
+    const [, init] = authenticatedFetchMock.mock.calls.find(([url]) => url === "/v1/sessions")!;
+    const form = (init as RequestInit).body as FormData;
+    expect(form.getAll("initial_files")).toEqual([file]);
+    const metadata = JSON.parse(form.get("metadata") as string);
+    expect(metadata.permission_mode).toBe("approve-for-me");
+    expect(metadata).not.toHaveProperty("terminal_launch_args");
+  });
+
+  it("keeps a Genie asking pick when switching hosts", async () => {
+    mockHosts([host("online", 1), host("online", 2)]);
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify({ host_1: ["/work/repo"], host_2: ["/work/repo"] }),
+    );
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({ session_create_permission_modes: true });
+    pickPermissionOption("ask-for-approval");
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_2"));
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Ask for approval",
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.host_id).toBe("host_2");
+    expect(body.permission_mode).toBe("ask-for-approval");
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
+  it("blocks Genie asking modes on older servers rather than sending raw args", () => {
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    renderLanding();
+    pickPermissionOption("ask-for-approval");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "ship it" },
+    });
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+    fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+    pickPermissionOption("full-access");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
   });
 
   it("orders native built-ins together in the agent picker", () => {
@@ -11872,44 +11911,53 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     await waitFor(() => expect(screen.queryByTestId("create-agent-dialog")).toBeNull());
   }
 
-  it("sends a pending custom Genie agent's mode with its bundle", async () => {
-    // An unflagged Genie session runs with full access, so the pick must reach the create.
+  it("blocks a pending custom Genie agent's asking mode until Full Access is selected", async () => {
     const agentLabels = await import("@/lib/agentLabels");
     const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
       ...agentLabels.BRAIN_HARNESS_LABELS,
       genie: "Genie",
     });
     onTestFinished(() => catalog.mockRestore());
-    // jsdom can't gzip, so only the bundle bytes are stubbed; the create request is real.
     const agentBundle = await import("@/lib/agentBundle");
     const build = vi
       .spyOn(agentBundle, "buildAgentBundle")
       .mockResolvedValue(new File(["x"], "bundle.tar.gz"));
     onTestFinished(() => build.mockRestore());
-    mockHosts([genieModesHost()]);
+    mockHosts([host("online")]);
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new", agent_id: "ag_new" }),
-    } as unknown as Response);
-    renderLanding({ managed_sandboxes_enabled: true });
+    } as Response);
+    renderLanding({ managed_sandboxes_enabled: true, session_create_permission_modes: true });
     await createAndSelectPendingAgentOnHost("Genie");
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-permission-chip"), { button: 0 });
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Ask for approval/ }));
+    pickPermissionOption("ask-for-approval");
     fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
       target: { value: "review the release notes" },
     });
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    expect(submit).toBeDisabled();
+    fireEvent.pointerLeave(screen.getByTestId("new-chat-landing-permission-chip"), {
+      pointerType: "mouse",
+    });
+    fireEvent.pointerMove(submit.parentElement!, { pointerType: "mouse" });
+    await waitFor(() =>
+      expect(screen.getByRole("tooltip")).toHaveTextContent(
+        "Save this agent or choose Full Access to start.",
+      ),
+    );
+    fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+    pickPermissionOption("full-access");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
-
     await waitFor(() =>
       expect(authenticatedFetchMock.mock.calls.some(([url]) => url === "/v1/sessions")).toBe(true),
     );
     const [, init] = authenticatedFetchMock.mock.calls.find(([url]) => url === "/v1/sessions")!;
     const form = (init as RequestInit).body as FormData;
-    expect(form).toBeInstanceOf(FormData);
-    expect(JSON.parse(form.get("metadata") as string).terminal_launch_args).toEqual([
-      "--genie-permission-mode",
-      "ask-for-approval",
-    ]);
+    const metadata = JSON.parse(form.get("metadata") as string);
+    expect(metadata).not.toHaveProperty("terminal_launch_args");
+    expect(metadata).not.toHaveProperty("permission_mode");
   });
 
   it("disables Plan for pending custom Codex agents and drops them on a sandbox switch", async () => {

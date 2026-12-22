@@ -489,7 +489,6 @@ function render(
           ...SERVER_INFO_OFFLINE_FALLBACK,
           features: { automations_v2: true },
           scheduled_task_harness_settings: true,
-          genie_permission_modes: true,
           scheduled_task_approval_skipping_modes: true,
           scheduled_task_worktrees: true,
           scheduled_task_trigger_headers: true,
@@ -7140,6 +7139,7 @@ describe("automation harness settings", () => {
 
   it.each([
     ["codex-native", "Approve for me", ["Full Access", "Bypass approvals & sandbox"]],
+    ["genie", "Approve for me", ["Full Access"]],
     ["claude-native", "Auto", ["Bypass permissions", "Don't ask"]],
   ])(
     "hides %s modes that skip approval from a server that refuses them",
@@ -7163,6 +7163,17 @@ describe("automation harness settings", () => {
     },
   );
 
+  it("saves Genie Full Access only when the server accepts approval-skipping modes", async () => {
+    mockHarness("genie");
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
+    );
+    await choose("permission", "Full Access");
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("full-access");
+  });
+
   // Genie's too: nobody watches an automation's runs, so its reviewer approves.
   it.each(["codex-native", "genie"])(
     "starts a new %s automation on Approve for me",
@@ -7178,18 +7189,44 @@ describe("automation harness settings", () => {
     },
   );
 
-  it("sends no Genie mode to a server older than Genie's modes, which would refuse it", async () => {
+  it("sends the explicit Genie default even when harness settings are unavailable", async () => {
     mockHarness("genie");
     render(
-      <CapabilitiesProvider info={{ ...REFUSES_APPROVAL_SKIPPING, genie_permission_modes: false }}>
+      <CapabilitiesProvider
+        info={{ ...REFUSES_APPROVAL_SKIPPING, scheduled_task_harness_settings: false }}
+      >
         <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
       </CapabilitiesProvider>,
     );
     expect(screen.queryByTestId("task-permission-trigger")).toBeNull();
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("permissionMode");
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
   });
+
+  // The session runs in its own mode, so a mode the edit added could refuse to continue it.
+  it.each([null, "approve-for-me"])(
+    "leaves a continued Genie session's mode alone when editing (%s)",
+    async (mode) => {
+      const agent = mockHarness("genie");
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: agent.id,
+            permissionMode: mode,
+            sessionMode: "continue",
+            sessionId: "conv_kept",
+            hostId: "host_1",
+          })}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("permissionMode");
+    },
+  );
 
   it("saves no Codex override when the user picks Default", async () => {
     mockHarness("codex-native");

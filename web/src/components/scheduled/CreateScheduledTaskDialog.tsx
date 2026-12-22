@@ -1139,9 +1139,11 @@ function ScheduledTaskDialogContent({
       ? newAutomationPermission
       : editablePermissionMode(pickedPermission);
   const effectivePermission =
-    harnessSettings.harness !== "claude-native" && permissionChoice === "default"
-      ? ""
-      : permissionChoice;
+    harnessSettings.harness === "genie" && (!permissionChoice || permissionChoice === "default")
+      ? "approve-for-me"
+      : harnessSettings.harness !== "claude-native" && permissionChoice === "default"
+        ? ""
+        : permissionChoice;
   const sessionPermissionModesSupported =
     info !== "loading" && info.session_create_permission_modes === true;
   // A new template's workers default to the polling session's mode, except one that
@@ -2142,7 +2144,9 @@ function ScheduledTaskDialogContent({
                     reasoningEffort: pickedEffort || null,
                   }
                 : {}),
-              ...(supportsPermission ? { permissionMode: effectivePermission || null } : {}),
+              ...(supportsPermission || harnessSettings.harness === "genie"
+                ? { permissionMode: effectivePermission || null }
+                : {}),
               ...(mcpPickerShown && mcpServicesChanged ? { mcpServices: offeredMcpServices } : {}),
             };
         const updateInput = {
@@ -2197,7 +2201,8 @@ function ScheduledTaskDialogContent({
           // the create uses the agent's configured defaults.
           ...(supportsModel && pickedModel !== "" ? { modelOverride: pickedModel } : {}),
           ...(supportsModel && pickedEffort !== "" ? { reasoningEffort: pickedEffort } : {}),
-          ...(supportsPermission && effectivePermission !== ""
+          ...((supportsPermission || harnessSettings.harness === "genie") &&
+          effectivePermission !== ""
             ? { permissionMode: effectivePermission }
             : {}),
           ...(mcpPickerShown && mcpServicesChanged ? { mcpServices: offeredMcpServices } : {}),

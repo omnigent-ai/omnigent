@@ -359,7 +359,7 @@ import {
   CODEX_NATIVE_APPROVAL_MODES,
   GENIE_DEFAULT_PERMISSION_MODE,
   GENIE_PERMISSION_MODES,
-  genieLaunchArgs,
+  genieCreatePermissionMode,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
@@ -4314,13 +4314,8 @@ function NewChatLandingContent({
   );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
-  // Offer Genie's modes only when the selected host, or a sandbox's server, confirms support.
   const geniePermissionPickable =
-    isGenieAgent &&
-    !(sandboxHasModelCatalog && selectedNativeHarness === null) &&
-    (sandboxSelected
-      ? info !== "loading" && info.genie_permission_modes === true
-      : selectedHost?.genie_permission_modes_supported === true);
+    isGenieAgent && !(sandboxHasModelCatalog && selectedNativeHarness === null);
   const supportsApprovalMode =
     nativeAgentHasCapability(selectedAgent, "approvalMode") || geniePermissionPickable;
   // The agent and harness the Genie mode was last seeded for. A restored Genie draft starts
@@ -6489,6 +6484,18 @@ function NewChatLandingContent({
     message: string | null;
   } | null => {
     if (
+      isGenieAgent &&
+      !smartRoutingHarnessSelected &&
+      genieCreatePermissionMode(approvalMode) !== undefined
+    ) {
+      if (effectiveAgentId === PENDING_AGENT_ID) {
+        return { field: "other", message: "Save this agent or choose Full Access to start." };
+      }
+      if (info === "loading" || info.session_create_permission_modes !== true) {
+        return { field: "other", message: "Update the server to use this Genie permission mode." };
+      }
+    }
+    if (
       effectiveAgentId === PENDING_AGENT_ID &&
       siblingSourceId &&
       (shouldCreateWorktree || startInExistingWorktree) &&
@@ -7301,10 +7308,6 @@ function NewChatLandingContent({
         if (mcpServicesForLaunch.length) {
           metadata.mcp_registry_services = mcpServicesForLaunch;
         }
-        // An unflagged Genie session runs with full access, so the pick rides the bundle too.
-        if (geniePermissionPickable && !smartRoutingHarnessSelected) {
-          metadata.terminal_launch_args = genieLaunchArgs(approvalMode);
-        }
         // A config-seeded workspace is omitted on a `project_id` create so the
         // server default-fills it (same field semantics as the JSON path).
         if (
@@ -7451,12 +7454,15 @@ function NewChatLandingContent({
             ...(smartRoutingHarnessSelected ? {} : createLabels),
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
-          // Permission / approval / cursor mode → CLI flag pair, persisted as
-          // terminal_launch_args. Omitted for the default and non-native agents.
-          terminal_launch_args: smartRoutingHarnessSelected
-            ? undefined
-            : geniePermissionPickable
-              ? genieLaunchArgs(approvalMode)
+          ...(isGenieAgent &&
+          !smartRoutingHarnessSelected &&
+          genieCreatePermissionMode(approvalMode) !== undefined
+            ? { permission_mode: genieCreatePermissionMode(approvalMode) }
+            : {}),
+          // Native wrapper mode flags are persisted as terminal launch args.
+          terminal_launch_args:
+            smartRoutingHarnessSelected || isGenieAgent
+              ? undefined
               : agentSupportsPermissionMode &&
                   permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
                 ? ["--permission-mode", permissionMode]

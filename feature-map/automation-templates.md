@@ -441,9 +441,11 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   expand it to check that only supported settings appear, model changes
   clear unsupported effort choices, and saved selections survive reopening. A new
   automation starts Claude on Auto, and Codex and Genie on Approve for me, because
-  nobody approves an unattended run; choosing Default saves no override. Genie's
-  modes show only on a server that advertises `genie_permission_modes`. Codex also
-  offers Full Access and Bypass approvals & sandbox, and Antigravity offers Skip
+  nobody approves an unattended run; choosing Default saves no override for other
+  harnesses. A Genie automation that starts sessions always saves an explicit
+  mode, and a continued session keeps its own; the picker requires
+  `scheduled_task_harness_settings`. Codex also offers Full Access and Bypass
+  approvals & sandbox, and Antigravity offers Skip
   permissions; save one and reopen to confirm it persists. Repeat
   with a sandbox and an offline connected host; saved overrides remain readable.
 - With a provider catalog, create an automation from New automation or a template,
