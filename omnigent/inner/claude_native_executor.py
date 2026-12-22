@@ -562,7 +562,8 @@ class ClaudeNativeExecutor(Executor):
             )
             yield ExecutorError(message=describe_exception(exc))
             return
-        yield TurnComplete(response=None, framework_context_injected=bool(notices) or None)
+        # Terminal submission does not acknowledge consumption of the prompt-hook output.
+        yield TurnComplete(response=None)
 
     async def _inject(self, operation: Callable[[], None]) -> None:
         """Drain cancelled delivery workers before releasing the pane's injection lock."""

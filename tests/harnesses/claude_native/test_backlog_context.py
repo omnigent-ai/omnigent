@@ -5,23 +5,28 @@ import json
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from omnigent.entities import MessageData, NewConversationItem
-from omnigent.factory.backlog import RECOVERY_GUIDANCE
+from omnigent.factory.backlog import RECOVERY_GUIDANCE, RoleBacklog
 from omnigent.harnesses.claude_native import bridge, hook
 from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
 from omnigent.inner.executor import TurnComplete
-from omnigent.inner.native_attachments import framework_text_notice_block
+from omnigent.inner.native_attachments import framework_notices
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.harnesses.claude_native.test_claude_native_bridge import _composer_pane
 
 
+@pytest.mark.parametrize("consume_context", [True, False], ids=["consumed", "mismatched"])
 @pytest.mark.asyncio
-async def test_backlog_notice_preserves_the_native_prompt(tmp_path, db_uri, monkeypatch):
+async def test_backlog_notice_preserves_the_native_prompt(
+    tmp_path, db_uri, monkeypatch, consume_context
+):
     """The real prompt hook supplies context without changing saved or terminal text."""
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
@@ -52,7 +57,8 @@ async def test_backlog_notice_preserves_the_native_prompt(tmp_path, db_uri, monk
         if "paste-buffer" in command:
             terminal.pane = _composer_pane(terminal.text)
         if command[-1] == "Enter":
-            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": terminal.text})))
+            prompt = terminal.text if consume_context else "Different prompt"
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
             with redirect_stdout(io.StringIO()) as hook_output:
                 assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
             output = hook_output.getvalue()
@@ -64,18 +70,42 @@ async def test_backlog_notice_preserves_the_native_prompt(tmp_path, db_uri, monk
 
     monkeypatch.setattr(subprocess, "run", terminal_command)
     executor = ClaudeNativeExecutor(bridge_dir=tmp_path)
-    content = [framework_text_notice_block(RECOVERY_GUIDANCE), *original]
+    conversation = replace(
+        conversation,
+        project_id="project_example",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+    )
+    backlog = RoleBacklog()
+    backlog.enabled = lambda: True
+    backlog.observe(
+        conversation.project_id,
+        "stalled_work",
+        conversation.id,
+        "generation",
+        True,
+        conversation.created_at,
+    )
+    content = await backlog.content(conversation, original, (), "claude-native")
     events = [
         event async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
     ]
     complete = next(event for event in events if isinstance(event, TurnComplete))
-    assert complete.framework_context_injected is True
-    assert model_context == [RECOVERY_GUIDANCE]
+    backlog.delivered(
+        conversation, content, context_injected=complete.framework_context_injected is True
+    )
+    assert all(note.accepted_at > 0 for note in backlog.notes.values())
+    assert all(not stall.noted_at for stall in backlog.stalls.values())
+    assert complete.framework_context_injected is None
+    expected = framework_notices(content)[0] if consume_context else ""
+    assert model_context == [expected]
+    assert (tmp_path / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).exists() is (not consume_context)
+    if consume_context:
+        assert RECOVERY_GUIDANCE in model_context[0]
     assert terminal.text == "Read the waiting ticket"
     assert store.list_items(conversation.id).data[0].data.content == original
 
     # Live prompts are queued by Claude; a written notice cannot be paired safely.
     assert await executor.enqueue_session_message(conversation.id, content)
-    assert model_context == [RECOVERY_GUIDANCE, ""]
+    assert model_context == [expected, ""]
     assert terminal.text == "Read the waiting ticket"
     assert store.list_items(conversation.id).data[0].data.content == original

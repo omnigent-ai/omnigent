@@ -2462,15 +2462,22 @@ def test_image_block_is_sent_as_local_image_not_inline_base64(
 
 
 @pytest.mark.parametrize(
-    ("context_supported", "submission_fails"),
-    [(True, False), (False, False), (True, True)],
-    ids=["supported", "unsupported", "submission-fails"],
+    ("context_error", "submission_fails", "live_delivery"),
+    [
+        (None, False, False),
+        (-32601, False, False),
+        (None, True, False),
+        (-32602, False, False),
+        (-32602, False, True),
+    ],
+    ids=["supported", "unsupported", "submission-fails", "rejected-start", "rejected-live"],
 )
 def test_resize_notice_and_framework_context_preserve_native_input(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    context_supported: bool,
+    context_error: int | None,
     submission_fails: bool,
+    live_delivery: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Codex receives resize metadata without adding user-visible text."""
@@ -2478,6 +2485,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
     from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
     from omnigent.inner.native_attachments import framework_text_notice_block
 
+    context_supported = context_error is None
     rpc_order = []
     settings_rejected = False
 
@@ -2488,8 +2496,10 @@ def test_resize_notice_and_framework_context_preserve_native_input(
             if method == "thread/settings/update" and submission_fails and not settings_rejected:
                 settings_rejected = True
                 raise CodexAppServerResponseError({"code": -32602, "message": "Settings rejected"})
-            if method == "thread/inject_items" and not context_supported:
-                raise CodexAppServerResponseError({"code": -32601, "message": "Method not found"})
+            if method == "thread/inject_items" and context_error is not None:
+                raise CodexAppServerResponseError(
+                    {"code": context_error, "message": "Context rejected"}
+                )
             return await super().request(method, params)
 
     _FakeCodexNativeClient.requests = []
@@ -2604,39 +2614,35 @@ def test_resize_notice_and_framework_context_preserve_native_input(
         return
 
     async def run(include_context=True):
+        content = [
+            {"type": "input_image", "image_url": _PNG_DATA_URI},
+            {
+                "type": "_omnigent_framework_notice",
+                "source_metadata": {"width": 4600, "height": 3400},
+            },
+            {"type": "input_text", "text": "inspect this"},
+            *([framework_text_notice_block(RECOVERY_GUIDANCE)] if include_context else []),
+        ]
+        if live_delivery:
+            update_active_turn_id(tmp_path, "turn_active")
+            return await executor.enqueue_session_message("conv_123", content)
         return [
             event
-            async for event in executor.run_turn(
-                [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "input_image", "image_url": _PNG_DATA_URI},
-                            {
-                                "type": "_omnigent_framework_notice",
-                                "source_metadata": {"width": 4600, "height": 3400},
-                            },
-                            {"type": "input_text", "text": "inspect this"},
-                            *(
-                                [framework_text_notice_block(RECOVERY_GUIDANCE)]
-                                if include_context
-                                else []
-                            ),
-                        ],
-                    },
-                ],
-                [],
-                "",
-            )
+            async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
         ]
 
     events = asyncio.run(run())
-    complete = next((event for event in events if isinstance(event, TurnComplete)), None)
-    assert complete is not None, events
-    assert bool(complete.framework_context_injected) is context_supported
+    if live_delivery:
+        assert events is True
+    else:
+        complete = next((event for event in events if isinstance(event, TurnComplete)), None)
+        assert complete is not None, events
+        assert bool(complete.framework_context_injected) is context_supported
 
     start = next(
-        params for method, params in _FakeCodexNativeClient.requests if method == "turn/start"
+        params
+        for method, params in _FakeCodexNativeClient.requests
+        if method == ("turn/steer" if live_delivery else "turn/start")
     )
     image = start["input"][0]
     assert image["type"] == "localImage"
@@ -2645,6 +2651,9 @@ def test_resize_notice_and_framework_context_preserve_native_input(
     assert len(start["input"]) == 2
 
     if not context_supported:
+        if live_delivery:
+            assert rpc_order.index("thread/inject_items") < rpc_order.index("turn/steer")
+            return
         assert complete.framework_context_injected is None
         followup = asyncio.run(run(include_context=False))
         assert any(isinstance(event, TurnComplete) for event in followup), followup
@@ -2654,7 +2663,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
                     record
                     for record in caplog.records
                     if record.name == codex_native_executor.__name__
-                    and "does not support framework context injection" in record.getMessage()
+                    and "rejected framework context injection" in record.getMessage()
                 ]
             )
             == 1

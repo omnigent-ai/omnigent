@@ -758,7 +758,7 @@ def test_stored_snapshots_cannot_carry_a_sender_notice(
 # A fresh Claude SDK session replays history: only this turn's sender may be named,
 # not every earlier person's, or the model would read Alice as the current sender.
 def test_claude_sdk_names_only_this_turns_sender() -> None:
-    from omnigent.inner.claude_sdk_executor import _current_turn_notices
+    from omnigent.inner.claude_sdk_executor import _current_turn_framework_context
 
     alice = runner_message_content([{"type": "input_text", "text": "first"}], ALICE, "claude-sdk")
     bob = runner_message_content([{"type": "input_text", "text": "second"}], BOB, "claude-sdk")
@@ -767,7 +767,7 @@ def test_claude_sdk_names_only_this_turns_sender() -> None:
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": bob},
     ]
-    assert _current_turn_notices(messages) == sender_notice(BOB)
+    assert _current_turn_framework_context(messages).text == sender_notice(BOB)
 
 
 # Harnesses that don't read notices get the message as typed; Pi rejects unknown
@@ -799,7 +799,10 @@ def test_claude_sdk_spelling_with_underscore_still_names_the_sender() -> None:
 # A /compact control ends the Claude SDK prompt window; a notice from before it
 # must not reach the turn after it.
 def test_claude_sdk_notices_stop_at_compact() -> None:
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _current_turn_notices
+    from omnigent.inner.claude_sdk_executor import (
+        ClaudeSDKExecutor,
+        _current_turn_framework_context,
+    )
 
     alice = runner_message_content([{"type": "input_text", "text": "before"}], ALICE, "claude-sdk")
     compact = runner_message_content(
@@ -809,10 +812,10 @@ def test_claude_sdk_notices_stop_at_compact() -> None:
     replayed = [{"role": "user", "content": alice}, {"role": "user", "content": compact}]
     executor = ClaudeSDKExecutor()
     assert executor._build_prompt(replayed, resume_session=True) == "/compact"
-    assert _current_turn_notices(replayed) == ""
+    assert _current_turn_framework_context(replayed).text == ""
     replayed.append({"role": "user", "content": bob})
     # The prompt holds the typed text only; the notice travels as hook context.
     assert executor._build_prompt(replayed, resume_session=True) == [
         {"type": "text", "text": "after"}
     ]
-    assert _current_turn_notices(replayed) == sender_notice(BOB)
+    assert _current_turn_framework_context(replayed).text == sender_notice(BOB)

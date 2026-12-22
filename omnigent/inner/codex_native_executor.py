@@ -26,7 +26,6 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     CodexParams,
     client_for_transport,
-    codex_rejects_request_method,
     codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
     input_too_large_limits,
@@ -1823,10 +1822,8 @@ async def _inject_framework_context(
             },
         )
     except CodexAppServerResponseError as exc:
-        if not codex_rejects_request_method(exc, "thread/inject_items"):
-            raise
         _logger.warning(
-            "Codex does not support framework context injection; continuing without it"
+            "Codex rejected framework context injection; continuing without it: %s", exc
         )
         return False
     return True
