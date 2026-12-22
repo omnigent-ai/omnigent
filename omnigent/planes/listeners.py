@@ -70,10 +70,11 @@ def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
         )
 
 
-def wire_ticket_activity_peer(
-    app: Any, stack: contextlib.ExitStack, transport: ChildTransport
-) -> None:
-    """Send the project plane's ticket hints to the session plane's internal socket."""
+def wire_ticket_activity_peer(app: Any, transport: ChildTransport) -> LazyHttpTicketActivity:
+    """Send the project plane's ticket hints to the session plane's internal socket.
+
+    The caller closes the returned peer off the event loop.
+    """
 
     def build_client() -> httpx.Client:
         # Built on the first send, off the event loop; httpx loads its CA bundle here.
@@ -85,8 +86,8 @@ def wire_ticket_activity_peer(
         )
 
     peer = LazyHttpTicketActivity(build_client)
-    stack.callback(peer.close)
     app.state.ticket_activity_peer = peer
+    return peer
 
 
 async def serve(
@@ -99,6 +100,7 @@ async def serve(
     install_forwarding(app, plane, transport)
     delivery = None
     writer = None
+    peer = None
     servers: list[tuple[_Server, list[socket.socket] | None]] = []
     with contextlib.ExitStack() as stack:
         if plane == "project":
@@ -107,7 +109,7 @@ async def serve(
                 transport=httpx.AsyncHTTPTransport(uds=transport.internal_socket),
             )
             app.state.turn_delivery = delivery
-            wire_ticket_activity_peer(app, stack, transport)
+            peer = wire_ticket_activity_peer(app, transport)
             public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:
@@ -142,15 +144,21 @@ async def serve(
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for server, _ in servers:
-                server.should_exit = True
-            await asyncio.gather(*tasks)
-            for signum in (signal.SIGTERM, signal.SIGINT):
-                loop.remove_signal_handler(signum)
-            if delivery is not None:
-                await delivery.aclose()
-            if writer is not None:
-                app.state.factory.ticket_writes = None
-                await writer.aclose()
+            try:
+                for server, _ in servers:
+                    server.should_exit = True
+                # The lifespan's shutdown stops the forwarder before the servers finish.
+                await asyncio.gather(*tasks)
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    loop.remove_signal_handler(signum)
+                if delivery is not None:
+                    await delivery.aclose()
+                if writer is not None:
+                    app.state.factory.ticket_writes = None
+                    await writer.aclose()
+            finally:
+                if peer is not None:
+                    # Closing waits on a client build that may be running in a worker thread.
+                    await asyncio.to_thread(peer.close)
         if not stopping and not all(server.started for server, _ in servers):
             raise SystemExit(STARTUP_FAILURE)

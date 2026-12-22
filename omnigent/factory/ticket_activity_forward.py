@@ -109,27 +109,34 @@ class TicketActivityForwarder:
         """Stop the send thread and drop queued hints; waits briefly for an in-flight send."""
         self._stop.set()
         with self._lock:
-            thread, self._thread = self._thread, None
+            thread = self._thread
             self._pending = {}
+        # The thread clears ``_thread`` itself on exit, so ``running`` stays true until then.
         if thread is not None and thread is not threading.current_thread():
             thread.join(CLOSE_JOIN_SECONDS)
             if thread.is_alive():
                 _logger.warning("Ticket activity forwarding did not stop within the join timeout")
 
     def _drain(self) -> None:
-        while not self._stop.wait(FLUSH_SECONDS):
+        try:
+            while not self._stop.wait(FLUSH_SECONDS):
+                with self._lock:
+                    batches, self._pending = self._pending, {}
+                    if not batches:
+                        # Cleared under the lock, so an offer after this starts a new thread.
+                        self._thread = None
+                        return
+                for (workspace_id, project_id), pending in batches.items():
+                    self._send(workspace_id, project_id, pending)
+        finally:
             with self._lock:
-                batches, self._pending = self._pending, {}
-                if not batches:
+                if self._thread is threading.current_thread():
                     self._thread = None
-                    return
-            for (workspace_id, project_id), pending in batches.items():
-                self._send(workspace_id, project_id, pending)
 
     def _send(self, workspace_id: int, project_id: str, pending: _Pending) -> None:
         with self._lock:
             paused = self._clock() < self._pause_until
-        if paused or not deployment_gate_enabled(self._enabled, _GATE_NAME):
+        if self._stop.is_set() or paused or not deployment_gate_enabled(self._enabled, _GATE_NAME):
             return
         try:
             request = TicketActivityRequest(

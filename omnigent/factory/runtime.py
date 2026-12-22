@@ -275,7 +275,9 @@ class TicketActivityHint:
 
 def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
     with runtime._lock:
-        listeners = tuple(runtime._activity_listeners)
+        listeners = tuple(runtime._activity_listeners) + tuple(
+            runtime._activity_by_project.get((hint.workspace_id, hint.project_id), ())
+        )
     for listener in listeners:
         try:
             listener(hint)
@@ -516,6 +518,13 @@ class FactoryRuntime:
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
+        # (workspace, project) -> the project-scoped listeners watching it, in insertion order.
+        self._activity_by_project: dict[
+            tuple[int, str], dict[Callable[[TicketActivityHint], None], None]
+        ] = {}
+        self._activity_projects_of: dict[
+            Callable[[TicketActivityHint], None], frozenset[tuple[int, str]]
+        ] = {}
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -1216,6 +1225,29 @@ class FactoryRuntime:
                     self._activity_listeners.remove(listener)
 
         return remove
+
+    def watch_ticket_activity(
+        self,
+        listener: Callable[[TicketActivityHint], None],
+        projects: Iterable[tuple[int, str]],
+    ) -> None:
+        """Call *listener* only for hints on these (workspace, project) keys, replacing its
+        earlier keys; no keys stops it. Unlike :meth:`on_ticket_activity`, a hint reaches
+        only the listeners indexed under its own project, so one hint costs its project's
+        watchers, not every listener."""
+        keys = frozenset(projects)
+        with self._lock:
+            old = self._activity_projects_of.pop(listener, frozenset())
+            for key in old - keys:
+                members = self._activity_by_project.get(key)
+                if members is not None:
+                    members.pop(listener, None)
+                    if not members:
+                        del self._activity_by_project[key]
+            for key in keys - old:
+                self._activity_by_project.setdefault(key, {})[listener] = None
+            if keys:
+                self._activity_projects_of[listener] = keys
 
     def forward_ticket_activity(self, forwarder: TicketActivityForwarder) -> Callable[[], None]:
         """Send each local activity hint through *forwarder*; remote hints never are.

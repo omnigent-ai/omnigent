@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
 import threading
 import time
 from pathlib import Path
@@ -11,16 +11,19 @@ from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.factory.runtime import TicketActivityHint
 from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.factory.ticket_updates import SocketTickets
 from omnigent.planes.api import PLANE_TOKEN_HEADER, TicketActivityRequest
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTicketActivity
-from omnigent.planes.listeners import wire_ticket_activity_peer
+from omnigent.planes.listeners import serve, wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
 from omnigent.server.auth import LEVEL_READ
@@ -225,16 +228,12 @@ def test_the_project_plane_wires_a_ticket_activity_peer(
 
     monkeypatch.setattr("httpx.HTTPTransport", mock_transport)
     app = FastAPI()
-    with contextlib.ExitStack() as stack:
-        wire_ticket_activity_peer(app, stack, transport)
-        assert built == []  # the client is built by the first send, not at wiring
-        app.state.ticket_activity_peer.send(
-            "project-a", TicketActivityRequest(workspace_id=1, ticket_ids=None)
-        )
+    peer = wire_ticket_activity_peer(app, transport)
+    assert built == []  # the client is built by the first send, not at wiring
+    peer.send("project-a", TicketActivityRequest(workspace_id=1, ticket_ids=None))
     assert built == [transport.internal_socket]
     assert paths == ["/internal/v1/projects/project-a/ticket-activity"]
-    with contextlib.ExitStack() as idle_stack:
-        wire_ticket_activity_peer(FastAPI(), idle_stack, transport)
+    wire_ticket_activity_peer(FastAPI(), transport).close()
     assert built == [transport.internal_socket]  # closing with nothing built builds nothing
 
 
@@ -246,3 +245,96 @@ def test_a_remotely_received_hint_is_not_forwarded_again(board: Any) -> None:
     receiver.state.factory.forward_ticket_activity(forwarder)
     receiver.state.factory.ticket_activity_received(current_workspace_id(), project, [ticket])
     assert paths == [] and not forwarder.running
+
+
+async def test_cancelling_the_project_plane_closes_its_peer_off_the_loop(
+    tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop_thread = threading.current_thread()
+    closed_on: list[threading.Thread] = []
+
+    class RecordingTransport(httpx.MockTransport):
+        def __init__(self, uds: str) -> None:
+            super().__init__(lambda request: httpx.Response(200))
+
+        def close(self) -> None:
+            closed_on.append(threading.current_thread())
+
+    monkeypatch.setattr("httpx.HTTPTransport", RecordingTransport)
+    app, _provider = _app(
+        db_uri, tmp_path / "project", "factory,factory_ticket_activity_forward", plane="project"
+    )
+    transport = ChildTransport(
+        token=PLANE_TOKEN,
+        internal_socket=str(tmp_path / "internal.sock"),
+        project_socket=str(tmp_path / "project.sock"),
+        parent_fd=0,
+        public_fd=None,
+    )
+    serving = asyncio.create_task(
+        serve(
+            app, uvicorn.Config(app, lifespan="off", log_config=None), "project", None, transport
+        )
+    )
+    while getattr(app.state, "ticket_activity_peer", None) is None:
+        await asyncio.sleep(0.01)
+    # A send builds the client, so there is a transport to close.
+    await asyncio.to_thread(
+        app.state.ticket_activity_peer.send,
+        "project-a",
+        TicketActivityRequest(workspace_id=current_workspace_id(), ticket_ids=None),
+    )
+    serving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await serving
+    assert len(closed_on) == 1 and closed_on[0] is not loop_thread
+
+
+async def test_a_hint_for_one_project_wakes_no_socket_watching_another(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receiver, client, project, ticket = board
+    runtime = receiver.state.factory
+    other_project = client.post(
+        "/v1/projects", json={"name": "Other board"}, headers=AS_ALICE
+    ).json()["id"]
+    woken: list[SocketTickets] = []
+    real_changed = SocketTickets._changed
+
+    def recording_changed(self: SocketTickets, hint: TicketActivityHint) -> None:
+        woken.append(self)
+        real_changed(self, hint)
+
+    monkeypatch.setattr(SocketTickets, "_changed", recording_changed)
+    watching_project = SocketTickets(runtime, None)
+    watching_other = SocketTickets(runtime, None)
+    try:
+        watching_project.watch({"tickets": [{"project_id": project, "ticket_id": ticket}]})
+        watching_other.watch({"tickets": [{"project_id": other_project, "ticket_id": ticket}]})
+        runtime.ticket_activity_received(current_workspace_id(), project, [ticket])
+        await asyncio.sleep(0)  # the hint's callbacks were queued on this loop
+        assert woken == [watching_project]
+    finally:
+        watching_project.close()
+        watching_other.close()
+
+
+def test_stopping_during_a_batch_sends_no_later_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("omnigent.factory.ticket_activity_forward.FLUSH_SECONDS", 0.2)
+    sent: list[str] = []
+    running_after_close: list[bool] = []
+
+    class StoppingPeer:
+        def send(self, project_id: str, request: TicketActivityRequest) -> None:
+            sent.append(project_id)
+            if project_id == "project-a":
+                # Stop during A's send: B was dequeued in the same batch and must not go.
+                forwarder.close()
+                running_after_close.append(forwarder.running)
+
+    forwarder = TicketActivityForwarder(StoppingPeer(), enabled=True)
+    forwarder.offer(TicketActivityHint(workspace_id=1, project_id="project-a", ticket_ids=None))
+    forwarder.offer(TicketActivityHint(workspace_id=1, project_id="project-b", ticket_ids=None))
+    poll_until(lambda: not forwarder.running)
+    assert sent == ["project-a"]
+    assert running_after_close == [True]  # the thread has not exited yet, so it still runs
