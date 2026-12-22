@@ -64,7 +64,7 @@ from omnigent.server.routes._host_launch import host_absent_error
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
 from omnigent.server.routes.skill_content import create_skill_content_router
-from omnigent.stores.host_store import HostStore, host_is_live
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore, host_is_live
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
@@ -308,12 +308,18 @@ async def _wait_updated_at_at_least(
     return await asyncio.wait_for(_poll(), timeout=budget(timeout_s))
 
 
-@pytest.mark.parametrize("hooked_cadence_s", [None, 120.0], ids=["pings", "hooked-120s-cadence"])
+@pytest.mark.parametrize(
+    ("hooked_cadence_s", "window_s", "fixed_window_s"),
+    [(None, None, None), (120.0, 1.0, None), (120.0, 360.0, 1.5)],
+    ids=["pings", "hooked-120s-cadence", "hooked-120s-cadence-wide-window"],
+)
 async def test_host_tunnel_ping_loop_persists_heartbeat(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     hooked_cadence_s: float | None,
+    window_s: float | None,
+    fixed_window_s: float | None,
 ) -> None:
     """
     Verify the ping loop refreshes the host's last-seen in the DB.
@@ -336,11 +342,19 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     its own once half the window passes (the window is shrunk to 1 s here, as
     the ping interval is in the other case), so other replicas still see the
     host as live and send a client to the replica that holds it.
+
+    A configured window wider than the fixed one doesn't stretch that wait:
+    managed-host recovery and the other fixed-window checks would read the host
+    as offline. The writer's gap stays capped at the fixed window minus one
+    default ping, scaled here to 1.5 s - 1 s, against a 360 s configured window.
     """
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
     if hooked_cadence_s is None:
         monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
+    if fixed_window_s is not None:
+        monkeypatch.setattr(tunnel_mod, "HOST_LIVENESS_TTL_S", fixed_window_s)
+        monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 1.0)
     # Never trip the ping-timeout path so the only writer of updated_at
     # during the test is the heartbeat (not set_offline).
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
@@ -348,7 +362,7 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     app, registry, store = host_app
     if hooked_cadence_s is not None:
         app.state.host_ping_interval_s = lambda: hooked_cadence_s
-        app.state.host_liveness_ttl_s = lambda: 1.0
+        app.state.host_liveness_ttl_s = lambda: window_s
     comm = await _connect_route(app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
 
@@ -668,16 +682,17 @@ def _ttl_state(ttl: Callable[[], Any] | None) -> SimpleNamespace:
         (30.0, None, None),
         # 120 s pings against the 90 s window: persist at half of it.
         (120.0, None, 45.0),
+        # A wider window caps the gap at 90 - 30 = 60 s. Pings exactly at the cap
+        # still come first, so 60 s pings write once each.
         (60.0, lambda: 180.0, None),
-        (120.0, lambda: 360.0, None),
-        (120.0, lambda: 180.0, 90.0),
+        (120.0, lambda: 360.0, 60.0),
         # A bad window hook uses the 90 s default rather than stopping the writer.
         (120.0, _raise_runtime_error, 45.0),
         (120.0, lambda: 0, 45.0),
     ],
-    ids=["default-30-90", "120-90", "60-180", "120-360", "120-180", "raises", "zero"],
+    ids=["default-30-90", "120-90", "60-180-boundary", "120-360", "raises", "zero"],
 )
-def test_heartbeat_max_gap_is_half_the_window_only_when_pings_are_slower(
+def test_heartbeat_max_gap_is_half_the_window_capped_inside_the_fixed_window(
     ping_s: float, ttl: Callable[[], Any] | None, expected: float | None
 ) -> None:
     from omnigent.server.routes.host_tunnel import host_heartbeat_max_gap_s
@@ -685,10 +700,31 @@ def test_heartbeat_max_gap_is_half_the_window_only_when_pings_are_slower(
     assert host_heartbeat_max_gap_s(_ttl_state(ttl), ping_s) == expected
 
 
+def test_heartbeat_writer_keeps_rows_inside_the_fixed_window_at_any_setting() -> None:
+    """The longest a connected host's row goes unwritten stays under the fixed 90 s.
+
+    That fixed window, not the configured one, is what managed-host recovery,
+    the reaper and the other ``host_is_live(host)`` callers apply. The writer
+    persists on every ping, and also once the gap passes when one is armed.
+    """
+    from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, host_heartbeat_max_gap_s
+
+    for ping_s in (1.0, 30.0, 59.0, 60.0, 61.0, 90.0, 120.0, 600.0):
+        for window_s in (None, 1, 60, 90, 180, 360, 3600):
+            ttl = None if window_s is None else (lambda w=window_s: w)
+            gap_s = host_heartbeat_max_gap_s(_ttl_state(ttl), ping_s)
+            longest_unwritten_s = ping_s if gap_s is None else gap_s
+            setting = f"{ping_s} s pings, window {window_s}"
+            # One default ping interval is left for the write itself.
+            assert longest_unwritten_s <= HOST_LIVENESS_TTL_S - PING_INTERVAL_S, setting
+            # The configured window's readers stay correct too.
+            assert longest_unwritten_s <= (window_s or HOST_LIVENESS_TTL_S) / 2, setting
+
+
 @pytest.mark.parametrize(
     ("ping_s", "window_s"),
-    [(30.0, 90.0), (60.0, 180.0), (120.0, 360.0)],
-    ids=["default-30-90", "60-180", "120-360"],
+    [(30.0, 90.0), (60.0, 180.0)],
+    ids=["default-30-90", "60-180"],
 )
 async def test_heartbeat_writer_writes_once_per_ping_until_the_window_narrows_live(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, ping_s: float, window_s: float

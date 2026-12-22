@@ -149,12 +149,10 @@ def host_ping_interval_s(app_state: object) -> float:
     once it has answered none of its last ``PING_MISS_THRESHOLD`` pings, so the ping
     timeout and the duplicate-host check allow the sum of those pings' intervals: at
     a steady cadence that is ``PING_MISS_THRESHOLD`` intervals, and a change phases
-    in over that many pings. When the interval is longer than half the host-liveness
-    window (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on
-    its own, so the stored row stays fresh. A deployment that raises the interval
-    should still widen that window with it (``create_app(host_liveness_ttl_s=...)``);
-    any host-liveness window of its own must be widened too, or hosts that are still
-    connected can look offline.
+    in over that many pings. When the interval is longer than the heartbeat writer's
+    gap (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on its
+    own, so a connected host's row stays younger than ``HOST_LIVENESS_TTL_S`` at any
+    cadence and every liveness check keeps reading the host as live.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The interval in seconds, e.g. ``30.0``.
@@ -201,18 +199,22 @@ def host_liveness_window_s(app_state: object) -> int:
 def host_heartbeat_max_gap_s(app_state: object, ping_interval_s: float) -> float | None:
     """How long the heartbeat writer may wait for a ping before persisting on its own.
 
-    Each ping requests a heartbeat. When pings are further apart than half the
-    liveness window, a connected host's row could age past that window between
-    them, and other replicas would read the host as offline. Then the writer also
-    persists once half the window passes without a request. Otherwise every ping
-    comes first and the writer waits for it, so writes stay one per ping.
+    Each ping requests a heartbeat. The gap is half the configured liveness window
+    (:func:`host_liveness_window_s`), capped at ``HOST_LIVENESS_TTL_S`` minus one
+    default ping interval. The configured window covers only the routes that take
+    it; every other liveness check, managed-host recovery included, keeps the fixed
+    ``HOST_LIVENESS_TTL_S``. The cap keeps a connected host's row younger than that
+    fixed window, with one default interval left for the write itself, however wide
+    the configured window is. When pings are further apart than the gap, the writer
+    also persists once the gap passes without a request. Otherwise every ping comes
+    first and the writer waits for it, so writes stay one per ping.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :param ping_interval_s: The cadence the ping loop is using, e.g. ``30.0``.
-    :returns: Half the liveness window in seconds when the ping cadence is longer
-        than that, else ``None``.
+    :returns: The gap in seconds when the ping cadence is longer than it, e.g.
+        ``45.0`` for 120 s pings with the default window, else ``None``.
     """
-    gap_s = host_liveness_window_s(app_state) / 2
+    gap_s = min(host_liveness_window_s(app_state) / 2, HOST_LIVENESS_TTL_S - PING_INTERVAL_S)
     return gap_s if ping_interval_s > gap_s else None
 
 

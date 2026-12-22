@@ -2901,17 +2901,17 @@ def create_app(
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
     :param host_liveness_ttl_s: Freshness window (seconds) within which a stored
-        ``online`` host counts as live: the host list and detail routes, the
-        offline-versus-wrong-replica answer for host-scoped routes, and the
-        session-import offline message use it. A float freezes it at boot; a
-        zero-arg ``Callable`` is evaluated on each use. ``None`` (default) keeps
-        the module default
-        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`). A deployment
-        that slows the host ping cadence (``app.state.host_ping_interval_s``)
-        should widen this with it, to the cadence times the ping miss
-        threshold, so a healthy host on the slower cadence is not shown
-        offline. The host tunnel's heartbeat writer reads the same window and
-        persists on its own whenever pings are further apart than half of it.
+        ``online`` host counts as live, for three readers only: the host list
+        and detail status, the offline-versus-wrong-replica answer for a host
+        that isn't on this replica, and the session-import offline message. A
+        float freezes it at boot; a zero-arg ``Callable`` is evaluated on each
+        use. ``None`` (default) keeps the module default
+        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`). Every other
+        host liveness check, managed-host recovery included, keeps the fixed
+        ``HOST_LIVENESS_TTL_S``. The host tunnel's heartbeat writer keeps a
+        connected host's row younger than that fixed window
+        (:func:`~omnigent.server.routes.host_tunnel.host_heartbeat_max_gap_s`),
+        so those checks stay correct at any ping cadence and any value here.
     :param base_path: Public URL prefix the server is served under by a
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal

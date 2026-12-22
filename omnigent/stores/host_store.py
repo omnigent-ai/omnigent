@@ -50,13 +50,16 @@ from omnigent.harness_availability import HarnessAvailability, is_harness_availa
 # A host is considered live only if its row was touched (connect or
 # heartbeat) within this window. The host tunnel writes a heartbeat with
 # every ping (every PING_INTERVAL_S, 30s, by default); when pings are further
-# apart than half the window, it also writes once half the window passes
-# without one. This freshness gate is the safety net for every path that never
-# runs set_offline — hard crash, OOM, deploy/replica restart, silent network
-# drop, or a connect that died after the online upsert. It must stay >= the
-# tunnel's ping-miss window (PING_INTERVAL_S * PING_MISS_THRESHOLD). A
-# deployment can configure a wider window (create_app(host_liveness_ttl_s=...))
-# for the readers that take one (host_is_live's ttl_s).
+# apart than the writer's gap (host_heartbeat_max_gap_s, at most this window
+# minus PING_INTERVAL_S), it also writes once that gap passes without one, so a
+# connected host's row stays inside this window at any cadence. This freshness
+# gate is the safety net for every path that never runs set_offline — hard
+# crash, OOM, deploy/replica restart, silent network drop, or a connect that
+# died after the online upsert. It must stay >= the tunnel's ping-miss window
+# at the default cadence (PING_INTERVAL_S * PING_MISS_THRESHOLD). A deployment
+# can configure another window (create_app(host_liveness_ttl_s=...)) for the
+# host list and detail, the absent-host answer and the import offline message
+# (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
@@ -193,10 +196,10 @@ def host_is_live(host: Host, now: int | None = None, ttl_s: int | None = None) -
         classify many hosts against one consistent clock.
     :param ttl_s: Freshness window in seconds; a row older than this is
         aged out even if still ``"online"``. Defaults to
-        :data:`HOST_LIVENESS_TTL_S`. A deployment that tunes the tunnel
-        ping cadence passes the matching window here (it must stay >=
-        ``ping interval * PING_MISS_THRESHOLD`` so a healthy host is
-        never falsely aged out).
+        :data:`HOST_LIVENESS_TTL_S`. The host list and detail, the
+        absent-host answer and the import offline message pass the
+        deployment's configured window here; every other caller keeps the
+        default.
     :returns: ``True`` when the host is online and fresh.
     """
     ref = now if now is not None else now_epoch()
@@ -825,10 +828,10 @@ class HostStore:
         Bumps ``updated_at`` to now so the liveness freshness gate
         (see :data:`HOST_LIVENESS_TTL_S`) keeps treating the host as
         online. Called from the host tunnel's heartbeat writer with every
-        ping, and, when pings are further apart than half the liveness
-        window, once half the window passes without one. Does not
-        change ``status`` — a host whose ping loop is running is, by
-        construction, still ``"online"``.
+        ping, and, when pings are further apart than the writer's gap
+        (``host_heartbeat_max_gap_s``), once that gap passes without one.
+        Does not change ``status`` — a host whose ping loop is running is,
+        by construction, still ``"online"``.
 
         A managed tunnel also renews its current launch token. Only an already
         authenticated connection may request renewal, including after expiry;
