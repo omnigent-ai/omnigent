@@ -9,6 +9,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -16,7 +17,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePullRequestCommentComposer } from "@/newPullRequestPage/hooks/usePullRequests";
-import { requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
+import { AddCommentCommandScope, requestCommentBoxOpen } from "@/lib/commentBoxOpenRequests";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   type PullRequestAttachmentsAvailability,
@@ -24,7 +25,14 @@ import {
 } from "@/pullRequestPage/PullRequestAttachmentsAvailability";
 import { PullRequestImageScope } from "@/pullRequestPage/PullRequestPageImage";
 
-import { PullRequestCommentComposer, PullRequestCommentForm } from "./PullRequestCommentComposer";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
+import { setStateChainState, stateChainKey } from "@/pullRequestPage/pullRequestStateChain";
+
+import {
+  PullRequestAddCommentButton,
+  PullRequestCommentComposer,
+  PullRequestCommentForm,
+} from "./PullRequestCommentComposer";
 
 vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
   (await import("@/test/pullRequestRpcOverRest")).pullRequestRpcOverRest(await importOriginal()),
@@ -273,6 +281,77 @@ describe("the folded comment box on the new page", () => {
     );
     return { ...view, Wrapper };
   }
+
+  describe("Activity's Add a comment", () => {
+    /** One PR view: its own Add a comment button and pinned box, as the panel scopes them. */
+    function View({ name, box = true }: { name: string; box?: boolean }) {
+      return (
+        <section aria-label={name}>
+          <AddCommentCommandScope>
+            <PullRequestAddCommentButton />
+            {box && (
+              <PullRequestCommentComposer conversationId="conv_1" prUrl={PR_URL} account="@dev" />
+            )}
+          </AddCommentCommandScope>
+        </section>
+      );
+    }
+    function renderWithButton() {
+      return render(<View name="Pull request" />, { wrapper: wrapper() });
+    }
+    const button = () => screen.getByRole("button", { name: "Add a comment" });
+    const paletteAdd = () =>
+      Object.values(usePaletteCommandsStore.getState().groups)
+        .flatMap((group) => group.commands)
+        .find((command) => command.label === "Add a comment");
+
+    it("runs ⌘K's Add a comment, which opens the pinned box with the caret in it", () => {
+      stubFetch();
+      renderWithButton();
+      const command = paletteAdd()!;
+      const run = vi.spyOn(command, "run");
+      fireEvent.click(button());
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("textbox", { name: "New PR comment" })).toHaveFocus();
+    });
+
+    it("is disabled while the box offers no Add a comment, as during a close", () => {
+      stubFetch();
+      const key = stateChainKey(draftOwner(), PR_URL);
+      onTestFinished(() => setStateChainState(key, { running: null, notice: null }));
+      renderWithButton();
+      expect(button()).toBeEnabled();
+      act(() => setStateChainState(key, { running: "pull_request_close", notice: null }));
+      expect(paletteAdd()).toBeUndefined();
+      expect(button()).toBeDisabled();
+    });
+
+    it("is disabled with no comment box on the page", () => {
+      render(<View name="Pull request" box={false} />, { wrapper: wrapper() });
+      expect(button()).toBeDisabled();
+    });
+
+    it("opens its own view's box where two views show the same PR, and outlives the other", () => {
+      stubFetch();
+      const view = render(
+        <>
+          <View name="Tab" />
+          <View name="List" />
+        </>,
+        { wrapper: wrapper() },
+      );
+      const inView = (name: string) => within(screen.getByRole("region", { name }));
+      fireEvent.click(inView("Tab").getByRole("button", { name: "Add a comment" }));
+      expect(inView("Tab").getByRole("textbox", { name: "New PR comment" })).toHaveFocus();
+      expect(inView("List").queryByRole("textbox", { name: "New PR comment" })).toBeNull();
+
+      // The list's view goes away; the tab's button still opens the tab's box.
+      view.rerender(<View name="Tab" />);
+      fireEvent.click(inView("Tab").getByRole("button", { name: "Add a comment" }));
+      expect(inView("Tab").getByRole("button", { name: "Add a comment" })).toBeEnabled();
+      expect(inView("Tab").getByRole("textbox", { name: "New PR comment" })).toBeVisible();
+    });
+  });
 
   it("starts as one row, and opening it puts the caret in the composer", () => {
     stubFetch();

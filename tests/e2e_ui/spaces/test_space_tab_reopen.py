@@ -128,11 +128,6 @@ def test_a_space_link_to_a_hidden_space_shows_it_again(page: Page, spaces_server
     assert shown_in(base, session_id) == [space_id]
 
 
-def _workspace_toolbar_open_sidebar(page: Page):
-    """The panel's "Open sidebar" button, shown while a desktop full screen hides the sidebar."""
-    return page.get_by_role("toolbar", name="Workspace tabs").get_by_label("Open sidebar")
-
-
 @pytest.mark.parametrize(
     ("start", "then"),
     [
@@ -143,10 +138,15 @@ def _workspace_toolbar_open_sidebar(page: Page):
 def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
     page: Page, spaces_server: str, start: dict[str, int], then: list[dict[str, int]]
 ) -> None:
-    """Each resize keeps the space shown and the URL naming it; desktop shows the open sidebar."""
+    """Each resize keeps the space shown and the URL naming it.
+
+    Full screen leaves the desktop sidebar as the resize leaves it: open when the page started
+    wide, and closed when it started narrow, where it was never open.
+    """
     base = spaces_server
     space_id, session_id = space_with_session(base, f"Breakpoint {start['width']}")
     url = f"{base}/c/{session_id}?space={space_id}"
+    rail = page.get_by_role("complementary", name="Workspace")
     page.set_viewport_size(start)
     page.goto(url)
     for viewport in then:
@@ -154,7 +154,67 @@ def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
         expect(page).to_have_url(url, timeout=_UI_MS)
         page.set_viewport_size(viewport)
         if viewport == _DESKTOP:
-            # The desktop panel is full screen: its sidebar is closed behind it.
-            expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
+            # The space still fills the desktop panel after the resize.
+            expect(rail).to_have_attribute("data-maximized", "true", timeout=_UI_MS)
+            sidebar = expect(page.locator('aside[aria-label="Conversations"]'))
+            if start == _DESKTOP:
+                sidebar.not_to_have_attribute("inert", "", timeout=_UI_MS)
+            else:
+                sidebar.to_have_attribute("inert", "", timeout=_UI_MS)
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
     expect(page).to_have_url(url, timeout=_UI_MS)
+
+
+def test_space_full_screen_mode_memory_and_sidebar_rules(page: Page, spaces_server: str) -> None:
+    """Full screen never changes the left sidebar. A space opened from the Spaces list or a space
+    link uses the mode last chosen for that space (default full screen)."""
+    base = spaces_server
+    name = _unique_name()
+    space_id, session_id = space_with_session(base, name)
+    page.set_viewport_size(_DESKTOP)
+    sidebar = page.locator('aside[aria-label="Conversations"]')
+    spaces_nav = page.get_by_test_id("spaces-nav")
+    rail = page.get_by_role("complementary", name="Workspace")
+
+    def open_from_spaces_list() -> None:
+        spaces_nav.click()
+        page.get_by_test_id("spaces-list").get_by_test_id("space-row").filter(
+            has_text=name
+        ).get_by_role("button", name=f"Open {name}").click()
+
+    # (a) A space URL opened in a fresh tab opens full screen, and the sidebar stays open.
+    page.goto(f"{base}/space/{space_id}")
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # (b) Reopening from the Spaces list uses the remembered full-screen mode.
+    # The sidebar stays open.
+    open_from_spaces_list()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # Exit full screen (docked beside the session); sidebar stays open.
+    rail.get_by_role("button", name="Open session").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # (c) Reopening from the Spaces list now uses the remembered docked mode.
+    open_from_spaces_list()
+    expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
+    expect(_tab(page, name)).to_be_visible(timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # (d) Full screen from the right sidebar keeps the sidebar open.
+    rail.get_by_role("button", name="Full screen").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # Switch to Spaces and return: the remembered full-screen mode comes back, sidebar open.
+    open_from_spaces_list()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
