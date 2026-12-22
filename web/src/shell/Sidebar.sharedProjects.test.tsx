@@ -485,7 +485,9 @@ it("reserves roster watches across two folders within the shared 500-id cap", as
   sharing.identities = [role("shared-roster")];
   sharing.ownedIdentities = [role("owned-roster")];
   sharing.ownedFactory = true;
-  sharing.loadedOwnedSessions = Array.from({ length: 300 }, (_, index) =>
+  // Filed rows past the cap: a folder mounts only its first page, while Shared with me
+  // mounts every row under the test setup's pass-through virtualizer.
+  sharing.loadedOwnedSessions = Array.from({ length: 600 }, (_, index) =>
     wireListRow(`owned-${index}`, {
       owner: mine.owner,
       project_id: namesake.id,
@@ -494,9 +496,6 @@ it("reserves roster watches across two folders within the shared 500-id cap", as
     }),
   );
   sharing.ownedProjectSessions = sharing.loadedOwnedSessions;
-  sharing.loadedSharedSessions = Array.from({ length: 300 }, (_, index) =>
-    wireListRow(`shared-${index}`, { owner: other.owner_id, project_id: other.id }),
-  );
   await screen.findByTitle(`Shared project: ${other.name}`);
   await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
   fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
@@ -1245,7 +1244,7 @@ it.each(["rename", "delete", "create"] as const)(
       permission_level: 4,
       created_at: 1,
       updated_at: 1,
-      labels: { omni_project: project.name } as Record<string, string>,
+      labels: {},
     }));
     vi.stubGlobal(
       "fetch",
@@ -1287,7 +1286,6 @@ it.each(["rename", "delete", "create"] as const)(
         } else if (session && init?.method === "PATCH") {
           const patch = JSON.parse(String(init.body));
           const labels = { ...session.labels, ...patch.labels };
-          if (labels.omni_project === "") delete labels.omni_project;
           Object.assign(session, patch, { labels });
           body = session;
         } else if (url.pathname === "/v1/sessions") {
@@ -1297,7 +1295,9 @@ it.each(["rename", "delete", "create"] as const)(
           } else {
             const name = url.searchParams.get("project");
             body = {
-              data: sessions.filter((s) => s.labels.omni_project === name),
+              data: sessions.filter(
+                (s) => s.project_id === projects.find((p) => p.name === name)?.id,
+              ),
               has_more: false,
             };
           }
@@ -1407,7 +1407,6 @@ it.each(["rename", "delete", "create"] as const)(
         expect(screen.queryByRole("dialog", { name: "Rename project" })).toBeNull(),
       );
       expect(current.name).toBe("Renamed");
-      expect(sessions[0].labels.omni_project).toBeUndefined();
       expect(sessions[0].project_id).toBe(current.id);
     } else {
       const dialog = await screen.findByRole("dialog", { name: "Delete project?" });
@@ -1421,7 +1420,7 @@ it.each(["rename", "delete", "create"] as const)(
     expect(sessions[1]).toMatchObject({
       project_id: namesake.id,
       archived: false,
-      labels: { omni_project: "Old" },
+      labels: {},
     });
   },
 );
