@@ -407,6 +407,8 @@ class AntigravityNativeExecutor(Executor):
         self._turn_interrupt = turn_interrupt
         outcome: ExecutorError | None = None
         failure: str | None = None
+        # Set only when a Stop ended delivery before anything reached agy's input box.
+        stopped_before_paste = False
         try:
             typed_at = datetime.now(UTC)
             turn_interrupt.typed_at = typed_at
@@ -415,6 +417,11 @@ class AntigravityNativeExecutor(Executor):
             except AgyDeliveryStoppedAfterSubmitError:
                 # agy may hold the message, so the wait cancels it if it starts.
                 outcome = None
+            except AgyDeliveryStoppedWithDraftError:
+                raise
+            except AgyDeliveryStoppedError:
+                stopped_before_paste = True
+                raise
             if outcome is None:
                 failure = await self._await_turn_end(
                     typed_at,
@@ -446,6 +453,8 @@ class AntigravityNativeExecutor(Executor):
             yield ExecutorError(
                 message=f"Antigravity native turn did not finish: {failure}",
                 preserve_session=True,
+                # Nothing reached agy, so the server settles the message now.
+                undelivered=stopped_before_paste,
             )
         else:
             yield TurnComplete(response=None)

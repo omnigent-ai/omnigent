@@ -10814,7 +10814,9 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["claude-native", "antigravity-native"])
+@pytest.mark.parametrize(
+    "harness", ["claude-native", "antigravity-native", "antigravity-native-stopped-before-paste"]
+)
 async def test_native_refusal_before_delivery_is_not_reclassified_as_missing_by_later_mirror(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
@@ -10829,6 +10831,7 @@ async def test_native_refusal_before_delivery_is_not_reclassified_as_missing_by_
     import omnigent.inner.antigravity_native_executor as antigravity_executor
     from omnigent.harnesses.antigravity_native.bridge import (
         ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+        AgyDeliveryStoppedError,
         AgyMessageNotSentError,
         AntigravityNativeBridgeState,
         write_bridge_state,
@@ -10859,6 +10862,9 @@ async def test_native_refusal_before_delivery_is_not_reclassified_as_missing_by_
         auth_content = [{"type": "input_text", "text": "set up the worktree"}]
 
         def _trust_menu_up(_bridge_dir: Path, *, content: str, **_kwargs: object) -> None:
+            if harness == "antigravity-native-stopped-before-paste":
+                # A Stop landed while waiting for the terminal, before anything was pasted.
+                raise AgyDeliveryStoppedError("stopped before the paste")
             raise AgyMessageNotSentError(f"agy is asking whether to trust /work/repo: {content}")
 
         write_bridge_state(
