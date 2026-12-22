@@ -168,6 +168,7 @@ from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, session_pull_requests, shutdown_state
 from omnigent.server._elicitation_registry import (
+    _discard_pre_resolved_harness_elicitation,
     _harness_elicitation_owners,
     _harness_elicitation_registry,
     _harness_parked_elicitations,
@@ -3614,6 +3615,7 @@ async def _resolve_elicitation(
                     created_at=time.time(),
                     result=pre_resolved,
                     request_fingerprint=gap_fingerprint,
+                    question_claim=question_claim,
                 )
                 _harness_pre_resolved_elicitations[elicitation_id] = written_tombstone
                 _prune_pre_resolved_harness_elicitations()
@@ -3636,9 +3638,10 @@ async def _resolve_elicitation(
                 claim_question_resolution(session_id, elicitation_id, question_claim, data)
                 is False
             ):
-                await release_question_claim(session_id, elicitation_id, question_claim)
-                raise OmnigentError(
-                    "The parent answer claim was rejected.", code=ErrorCode.CONFLICT
+                _logger.warning(
+                    "Parent answer delivered but claim changed for session=%r elicitation=%r",
+                    session_id,
+                    elicitation_id,
                 )
             question_resolution_complete = True
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
@@ -3702,14 +3705,10 @@ async def _resolve_elicitation(
     finally:
         from omnigent.server.child_questions import finish_child_question
 
-        if (
-            question_claim is not None
-            and not runner_forwarded
-            and written_tombstone is not None
-            and written_tombstone.session_id == session_id
-            and _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone
-        ):
-            _harness_pre_resolved_elicitations.pop(elicitation_id, None)
+        if question_claim is not None and not runner_forwarded and written_tombstone is not None:
+            _discard_pre_resolved_harness_elicitation(
+                session_id, elicitation_id, written_tombstone
+            )
         if isinstance(resolution_claim, str) and (
             question_claim is None or question_resolution_complete
         ):

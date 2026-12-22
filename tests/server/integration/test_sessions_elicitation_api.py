@@ -199,9 +199,21 @@ async def test_server_shutdown_joins_question_registration(app: FastAPI, db_uri:
 
 
 @pytest.mark.parametrize(
-    "service_enabled,live_waiter",
-    [(False, True), (True, True), (False, False)],
-    ids=["disabled_service", "committed", "tombstone_forward_failed"],
+    "service_enabled,live_waiter,catalog",
+    [
+        (False, True, "registered"),
+        (True, True, "registered"),
+        (False, False, "registered"),
+        (False, True, "spec_only"),
+        (False, True, "none"),
+    ],
+    ids=[
+        "disabled_service",
+        "committed",
+        "tombstone_forward_failed",
+        "spec_only_deselected",
+        "registry_none",
+    ],
 )
 async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     client: httpx.AsyncClient,
@@ -209,6 +221,7 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     db_uri: str,
     service_enabled: bool,
     live_waiter: bool,
+    catalog: str,
 ) -> None:
     from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
@@ -267,9 +280,13 @@ tools:
                         tools=["lookup"],
                     )
                 ]
+                if catalog == "registered"
+                else []
             ),
             None,
-        ),
+        )
+        if catalog != "none"
+        else None,
     ) as family:
         child_runner = "older-runner"
         registry.register(

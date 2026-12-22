@@ -1313,11 +1313,13 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
         "human",
         "unanswered",
         "overlapping",
+        "resolved_during_forward",
         "legacy_parent",
         "ancestor_failure",
         "worker_unanswered",
         "replaced_during_cancel",
         "rejected_claim",
+        "rejected_claim_during_release",
     ],
 )
 async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome: str) -> None:
@@ -1327,7 +1329,9 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
     from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
     from tests._helpers.child_questions import question_event, question_family
 
-    answer_gate = asyncio.Event() if outcome == "overlapping" else None
+    answer_gate = (
+        asyncio.Event() if outcome in ("overlapping", "resolved_during_forward") else None
+    )
     delivery_gate = asyncio.Event() if outcome == "replaced_during_cancel" else None
     delivery_cancelled = asyncio.Event()
     delivery_cancel_gate = asyncio.Event()
@@ -1341,7 +1345,25 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
         delivery_cancel_gate=delivery_cancel_gate if delivery_gate is not None else None,
     ) as family:
         event = question_event("claude-native", "Color?", ["Blue"])
-        if delivery_gate is not None:
+        hook_payload: dict[str, Any] | None = None
+        if outcome == "rejected_claim_during_release":
+            from tests.server.integration.test_sessions_elicitation_resolve_url import (
+                _claude_ask_user_question_payload,
+                _park_permission_hook_on,
+            )
+
+            hook_payload = _claude_ask_user_question_payload()
+            hook_payload["_omnigent_elicitation_id"] = "elicit_claude_" + "1" * 32
+            hook_payload["tool_input"]["questions"][0]["question"] = "Color?"
+            hook, event = await _park_permission_hook_on(
+                family.client, family.child_id, family.parent_id, payload=hook_payload
+            )
+            try:
+                await asyncio.wait_for(family.delivered.wait(), 5)
+            finally:
+                hook.cancel()
+                await asyncio.gather(hook, return_exceptions=True)
+        elif delivery_gate is not None:
             from omnigent.runtime import session_stream
             from omnigent.server.child_questions import schedule_child_question
 
@@ -1353,15 +1375,95 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             await asyncio.wait_for(family.delivered.wait(), 5)
         else:
             await family.offer(event, "claude-native")
-        handoff = _handoffs[(family.child_id, "question")]
-        await family.offer(event, "claude-native")
+        elicitation_id = event["elicitation_id"]
+        handoff = _handoffs[(family.child_id, elicitation_id)]
+        if outcome != "rejected_claim_during_release":
+            await family.offer(event, "claude-native")
         assert len(family.deliveries) == 1
         assert family.deliveries[-1]["parent_deadline"] == handoff.deadline
         verdict = {
-            "elicitation_id": "question",
+            "elicitation_id": elicitation_id,
             "action": "accept",
             "content": {"Color?": "Green"},
         }
+        if outcome == "rejected_claim_during_release":
+            import threading
+
+            from omnigent.errors import OmnigentError
+            from omnigent.runtime import session_stream
+            from omnigent.server._elicitation_registry import (
+                _harness_pre_resolved_elicitations,
+                _PreResolvedHarnessElicitation,
+            )
+            from omnigent.server.child_questions import _transition
+            from omnigent.server.schemas import ElicitationResult
+            from tests._helpers.polling import poll_until_async
+
+            entered, resume = threading.Event(), threading.Event()
+
+            class HeldReleaseParams(dict[str, Any]):
+                def pop(self, key: str, default: Any = None) -> Any:
+                    if key == "assigned_parent":
+                        entered.set()
+                        assert resume.wait(10), "The test must release assignment publication"
+                    return super().pop(key, default)
+
+            pending = pending_elicitations.lookup(elicitation_id, conversation_id=family.child_id)
+            assert pending is not None
+            pending[1]["params"] = HeldReleaseParams(pending[1]["params"])
+            session_stream.publish(family.child_id, pending[1])
+            assert _transition(handoff, "answering") is None
+            _harness_pre_resolved_elicitations[elicitation_id] = _PreResolvedHarnessElicitation(
+                session_id=family.child_id,
+                created_at=time.time(),
+                result=ElicitationResult(action="accept", content={"Color?": "Blue"}),
+                question_claim=handoff.generation,
+            )
+            rejecting = asyncio.create_task(
+                _resolve_elicitation(
+                    family.child_id,
+                    {**verdict, "content": {"Color?": {"invalid": True}}},
+                    None,
+                    family.store,
+                    question_claim=handoff.generation,
+                )
+            )
+            human = None
+            try:
+                assert await asyncio.to_thread(entered.wait, 5), (
+                    handoff.state,
+                    rejecting.exception() if rejecting.done() else None,
+                    _handoffs.get((family.child_id, elicitation_id)) is handoff,
+                )
+                human = asyncio.create_task(
+                    family.client.post(
+                        f"/v1/sessions/{family.child_id}/elicitations/{elicitation_id}/resolve",
+                        json={"action": "accept", "content": {"Color?": "Green"}},
+                    )
+                )
+                await poll_until_async(lambda: handoff.state == "human", timeout_s=5)
+                assert not rejecting.done()
+            finally:
+                resume.set()
+                await asyncio.gather(
+                    rejecting, *([human] if human else []), return_exceptions=True
+                )
+            with pytest.raises(OmnigentError, match="claim was rejected"):
+                await rejecting
+            assert human is not None
+            response = await human
+            assert response.status_code == 202, response.text
+            assert hook_payload is not None
+            reparked = await asyncio.wait_for(
+                family.client.post(
+                    f"/v1/sessions/{family.child_id}/hooks/permission-request", json=hook_payload
+                ),
+                5,
+            )
+            assert reparked.status_code == 200, reparked.text
+            decision = reparked.json()["hookSpecificOutput"]["decision"]
+            assert decision["updatedInput"]["answers"] == {"Color?": "Green"}
+            return
         if outcome == "rejected_claim":
             from omnigent.errors import OmnigentError
             from omnigent.server.child_questions import _transition
@@ -1521,18 +1623,37 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             assert len(family.answer_deliveries) == 1
             assert family.answer_deliveries[0]["data"] == verdict
         if answer_gate is not None:
+            from omnigent.runtime import session_stream
+
+            republished_questions: list[dict[str, Any]] = []
+
+            def observe_publication(session_id: str, event: dict[str, Any]) -> None:
+                if event.get("type") == "response.elicitation_request":
+                    republished_questions.append(event)
+                if previous_observer is not None:
+                    previous_observer(session_id, event)
+
+            previous_observer = pending_elicitations.set_elicitation_observer(observe_publication)
             answering = asyncio.create_task(family.answer())
             try:
                 await asyncio.wait_for(family.answer_started.wait(), 3)
-                from omnigent.errors import OmnigentError
+                if outcome == "resolved_during_forward":
+                    session_stream.publish(family.child_id, _resolved_event("question", "accept"))
+                    assert (family.child_id, "question") not in _handoffs
+                else:
+                    from omnigent.errors import OmnigentError
 
-                with pytest.raises(OmnigentError) as conflict:
-                    await _resolve_elicitation(family.child_id, verdict, None, family.store)
-                assert conflict.value.code == "parent_answer_in_flight"
+                    with pytest.raises(OmnigentError) as conflict:
+                        await _resolve_elicitation(family.child_id, verdict, None, family.store)
+                    assert conflict.value.code == "parent_answer_in_flight"
                 assert len(family.answer_deliveries) == 1
             finally:
                 answer_gate.set()
-                result = await answering
+                try:
+                    result = await answering
+                finally:
+                    pending_elicitations.set_elicitation_observer(previous_observer)
+            assert republished_questions == []
         else:
             result = await family.answer(
                 action="pass_up" if outcome == "pass_up" else "answer",
@@ -1540,7 +1661,7 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             )
         assert result == (
             {"status": "answered"}
-            if outcome in ("answer", "overlapping")
+            if outcome in ("answer", "overlapping", "resolved_during_forward")
             else {"status": "passed_up"}
             if outcome == "pass_up"
             else {
@@ -1561,6 +1682,7 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             "answer",
             "human",
             "overlapping",
+            "resolved_during_forward",
             "ancestor_failure",
             "replaced_during_cancel",
         ):

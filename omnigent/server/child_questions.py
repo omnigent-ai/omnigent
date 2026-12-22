@@ -31,6 +31,10 @@ from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.async_utils import track_background_task
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
+from omnigent.server._elicitation_registry import (
+    _discard_pre_resolved_harness_elicitation,
+    _harness_pre_resolved_elicitations,
+)
 from omnigent.server.feature_flags import child_questions_to_parent_stamp
 from omnigent.server.schemas import ElicitationResult
 from omnigent.stores import AgentStore, ConversationStore
@@ -438,6 +442,9 @@ async def release_question_claim(session_id: str, elicitation_id: str, claim: st
     handoff = _handoffs.get((session_id, elicitation_id))
     if handoff is not None and handoff.generation == claim and handoff.state == "answering":
         handoff.state = "unavailable"
+        entry = _harness_pre_resolved_elicitations.get(elicitation_id)
+        if entry is not None and entry.question_claim == claim:
+            _discard_pre_resolved_harness_elicitation(session_id, elicitation_id, entry)
         await _publish_assignment(session_id, elicitation_id, handoff)
 
 

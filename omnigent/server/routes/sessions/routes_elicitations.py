@@ -234,12 +234,24 @@ def register_elicitations_routes(
             def runtime_selection_labels() -> dict[str, str]:
                 if runner_router.runner_has_capability(child_runner_id, CAP_MCP_REGISTRY):
                     return {}
+                from omnigent.runtime import get_agent_cache
+                from omnigent.server.runtime_compatibility import registry_services
+
                 registry = getattr(request.app.state, "mcp_registry", None)
-                keys = (
-                    tuple(MCP_SELECTION_PREFIX + service for service in sorted(registry.services))
-                    if registry is not None
-                    else ()
+                services = set(registry.services) if registry is not None else set()
+                agent = (
+                    agent_store.get_many([authorized_child.agent_id]).get(
+                        authorized_child.agent_id
+                    )
+                    if authorized_child.agent_id
+                    else None
                 )
+                if agent is not None:
+                    spec = get_agent_cache().load_spec(
+                        agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                    )
+                    services.update(registry_services(spec))
+                keys = tuple(MCP_SELECTION_PREFIX + service for service in sorted(services))
                 return conversation_store.get_labels(authorized_child.id, keys) if keys else {}
 
             child = replace(
