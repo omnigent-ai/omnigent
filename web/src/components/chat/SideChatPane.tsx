@@ -53,6 +53,7 @@ import {
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
   buildRateLimitedBubbles,
+  hasUncommittedUserBubble,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import {
@@ -534,8 +535,6 @@ export function SideChatPane({
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
-  // A composer-only pane shows no transcript to pin cards in.
-  const factoryPins = useFactoryCardPins(visibleBlocks, pending || composerOnly ? null : childId);
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const allQueuedMessages = useChatStore((s) => s.queuedMessages);
   // From the blocks the pane shows, so a fork's copied or inherited history never opens one.
@@ -598,6 +597,13 @@ export function SideChatPane({
     subagentRoutingOverride,
     sessionStatus,
   ]);
+  // A composer-only pane shows no transcript to pin cards in, and a message still sending,
+  // failed or queued shows below the newest reply, so nothing pins under it.
+  const showsUncommitted = useMemo(() => hasUncommittedUserBubble(bubbles), [bubbles]);
+  const factoryPins = useFactoryCardPins(
+    visibleBlocks,
+    pending || composerOnly || showsUncommitted ? null : childId,
+  );
 
   const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
   const sourceChatId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels);

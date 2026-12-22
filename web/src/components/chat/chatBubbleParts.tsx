@@ -639,6 +639,11 @@ export function withUncommittedUserBubbles(
   return mergePendingBubbles(withUndelivered, buildPendingBubbles(uncommitted, selfAuthor));
 }
 
+/** Whether *bubbles* show a user message the transcript doesn't hold yet: sending, failed or queued. */
+export function hasUncommittedUserBubble(bubbles: readonly Bubble[]): boolean {
+  return bubbles.some((bubble) => bubble.kind === "user" && bubble.pending === true);
+}
+
 // A committed bubble that exists ONLY to render one or more
 // REQUEST-phase policy elicitation cards. See mergePendingBubbles /
 // reorderCommittedRequestElicitations for how the prompt stays above the card.

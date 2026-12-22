@@ -4464,9 +4464,10 @@ describe("the Factory cards a role's newest reply pins", () => {
   const proposal = "a".repeat(32);
 
   it.each([
-    ["pins its waiting mandate proposal at the end", false],
-    ["pins nothing in a composer-only pane", true],
-  ])("%s", async (_case, composerOnly) => {
+    ["pins its waiting mandate proposal at the end", "pinning"],
+    ["pins nothing in a composer-only pane", "composer-only"],
+    ["leaves the proposal in its reply while a newer message sends", "sending"],
+  ] as const)("%s", async (_case, scenario) => {
     mockSession.labels = { "omnigent.project_identity_id": "orchestrator" };
     mockSession.snapshot = { projectId: project };
     queryClient.setQueryData(["projects"], [{ id: project, name: "Payments" }]);
@@ -4521,15 +4522,26 @@ describe("the Factory cards a role's newest reply pins", () => {
           ],
         },
       ]),
+      pendingUserMessages:
+        scenario === "sending"
+          ? [{ tempId: "pend_next", content: [{ type: "input_text", text: "Now the team" }] }]
+          : [],
     });
     renderPane(
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
         <MemoryRouter>
-          <SideChatPane childId={childId} fullSession composerOnly={composerOnly} />
+          <SideChatPane childId={childId} fullSession composerOnly={scenario === "composer-only"} />
         </MemoryRouter>
       </CapabilitiesProvider>,
     );
-    if (composerOnly) {
+    if (scenario === "sending") {
+      expect(await screen.findByText("· Waiting for review")).toBeInTheDocument();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+      expect(screen.queryByTestId("pinned-card-stub")).toBeNull();
+      return;
+    }
+    if (scenario === "composer-only") {
       await waitFor(() => expect(queryClient.isFetching()).toBe(0));
       expect(requests).not.toContain(`/v1/projects/${project}/factory/mandate-proposals`);
       expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();

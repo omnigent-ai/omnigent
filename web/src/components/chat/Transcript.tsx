@@ -83,6 +83,7 @@ import {
   stripPendingElicitations,
   userMessageOrigin,
   buildRateLimitedBubbles,
+  hasUncommittedUserBubble,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";
@@ -366,7 +367,9 @@ function TranscriptImpl({
   ]);
 
   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
-  const factoryPins = useFactoryCardPins(blocks, conversationId);
+  // A message still sending, failed or queued shows below the newest reply, so nothing pins under it.
+  const showsUncommitted = useMemo(() => hasUncommittedUserBubble(bubbles), [bubbles]);
+  const factoryPins = useFactoryCardPins(blocks, showsUncommitted ? null : conversationId);
   const hideSessionMessages = usePeerSessionMessageDisplay() === "hide";
   const streamBubbles = useMemo(
     () =>

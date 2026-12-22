@@ -1033,6 +1033,12 @@ browser.
   taken back if the question closes unedited. The open question's card has **Use this**,
   which sends the suggestion and leaves any draft alone, and comes back if the send fails
   (`web/src/components/chat/SideChatPane.test.tsx`, `web/src/pages/ChatPage.composer.test.tsx`).
+  For the owner and Managers of a beta project, the newest reply's waiting mandate
+  proposal, then its last team, pin at the end of the main chat and side chat, above the
+  composer; the reply keeps a stub with only the card's name. The proposal stays pinned
+  until it's accepted, dismissed or replaced; the team card's X unpins it, remembered per
+  chat in the browser. Once the owner sends a newer message, the cards go back in place
+  (`web/src/components/blocks/FactoryCardPins.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;

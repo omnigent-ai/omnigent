@@ -6,15 +6,10 @@ import { ScrollTextIcon, UsersIcon } from "lucide-react";
 import { createContext, useCallback, useContext, useMemo, useSyncExternalStore } from "react";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import type { AnyBlock } from "@/lib/blocks";
-import {
-  newestReplyCardFences,
-  subscribeUnpinnedTeams,
-  teamPinKey,
-  unpinnedTeam,
-  unpinTeam,
-} from "@/lib/factoryCardPins";
+import { subscribeUnpinnedTeams, teamPinKey, unpinnedTeam, unpinTeam } from "@/lib/factoryCardPins";
 import type { FactoryFence, TeamFence } from "@/lib/factoryFences";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { newestReplyItemFences } from "@/lib/factoryReply";
 import { cn } from "@/lib/utils";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
@@ -52,7 +47,7 @@ export function useFactoryCardPins(
 ): FactoryCardPins {
   const featureOn = useFactoryFeature();
   const fences = useMemo(
-    () => (featureOn && conversationId !== null ? newestReplyCardFences(blocks) : []),
+    () => (featureOn && conversationId !== null ? newestReplyItemFences(blocks) : []),
     [featureOn, conversationId, blocks],
   );
   const project = useFenceCardProject(fences.length > 0 ? conversationId : null);
@@ -114,24 +109,23 @@ export function useFactoryCardPins(
   }, [pinning, teamPinning, fences, waitingItems, rosterIdentities, unpinned, conversationId]);
 }
 
-/** Whether *fence*, in the reply text item *itemId*, shows above the composer instead. */
-export function isPinnedFence(
+/** The card that shows *fence*, in the reply text item *itemId*, above the composer instead. */
+function pinnedCard(
   pins: FactoryCardPins,
   itemId: string | null,
   fence: FactoryFence,
-): boolean {
-  if (itemId === null) return false;
-  return pins.cards.some((card) =>
-    card.itemId !== itemId
-      ? false
-      : card.kind === "mandate-proposal"
-        ? fence.kind === "mandate-proposal" && fence.proposalId === card.proposalId
-        : fence.kind === "team" && teamPinKey(fence) === card.key,
-  );
+): PinnedCard | undefined {
+  if (itemId === null) return undefined;
+  return pins.cards.find((card) => {
+    if (card.itemId !== itemId) return false;
+    if (card.kind === "mandate-proposal")
+      return fence.kind === "mandate-proposal" && fence.proposalId === card.proposalId;
+    return fence.kind === "team" && teamPinKey(fence) === card.key;
+  });
 }
 
 /** The line a pinned card leaves in its reply: only the card's name. */
-export function PinnedCardStub({ kind }: { kind: FactoryFence["kind"] }) {
+export function PinnedCardStub({ kind }: { kind: PinnedCard["kind"] }) {
   const Icon = kind === "team" ? UsersIcon : ScrollTextIcon;
   return (
     <div
@@ -176,7 +170,8 @@ export function PinnedFactoryCards({ pins }: { pins: FactoryCardPins }) {
   );
 }
 
-/** Whether the shown fenced block is one the chat pinned, from its reply text item. */
-export function usePinnedFence(fence: FactoryFence): boolean {
-  return isPinnedFence(useContext(FactoryCardPinsContext), useContext(FenceTextItemContext), fence);
+/** The kind of card the chat pinned in the shown fenced block's place, or `null` if none. */
+export function usePinnedFence(fence: FactoryFence): PinnedCard["kind"] | null {
+  const pins = useContext(FactoryCardPinsContext);
+  return pinnedCard(pins, useContext(FenceTextItemContext), fence)?.kind ?? null;
 }

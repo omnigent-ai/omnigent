@@ -23,7 +23,8 @@ export function renderFactoryFenceCard(
 
 /** The block's card, or its stub while the chat pins the card at its end. */
 function FactoryFenceCard({ fence, fallback }: { fence: FactoryFence; fallback: ReactNode }) {
-  if (usePinnedFence(fence)) return <PinnedCardStub kind={fence.kind} />;
+  const pinned = usePinnedFence(fence);
+  if (pinned !== null) return <PinnedCardStub kind={pinned} />;
   switch (fence.kind) {
     case "mandate-proposal":
       return <MandateProposalCard proposalId={fence.proposalId} fallback={fallback} />;
