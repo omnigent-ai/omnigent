@@ -148,7 +148,7 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
 async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     server: Any, db_uri: str
 ) -> None:
-    client, _, _ = await server("factory")
+    client, _, app = await server("factory")
     project = await _project(client, db_uri)
     _share(db_uri, project, LEVEL_MANAGE)
     root = f"/v1/projects/{project}"
@@ -299,6 +299,41 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     _share(db_uri, project, LEVEL_EDIT)
     stale = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
     assert stale.status_code == 400 and "ticket kind" in stale.text
+
+    # A named Editor signs via the action, never through a Manager label or an agent.
+    rules = opened["work_rules"]
+    rules["approvals"][0]["approvers"] = {"members": [BOB]}
+    assert (await save(AS_BOB)).status_code == 403
+    assert not (await _view(client, project))["approval_delegation"]
+    assert (await save()).status_code == 409
+    app.state.factory_approval_writers_ready = lambda: True
+    assert (await _view(client, project))["approval_delegation"]
+    configured = await save()
+    assert configured.status_code == 200, configured.text
+    state = (await client.get(url, headers=AS_BOB)).json()
+    delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
+    assert (
+        await client.post(url, json=delegated, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    recorded = await client.post(url, json=delegated, headers=AS_BOB)
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()["approvals"][0]["approved_by"] == BOB
+    app.state.factory_approval_writers_ready = lambda: False
+    assert (await client.get(url, headers=AS_BOB)).status_code == 409
+    assert (await client.post(url, json=delegated, headers=AS_BOB)).status_code == 409
+    app.state.factory_approval_writers_ready = lambda: True
+    assert (await view())["approvals"][0]["recorded"]
+
+    # Simulate a pre-delegation writer removing the share without rotating the revision.
+    from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+
+    with Session(get_or_create_engine(db_uri)) as session, session.begin():
+        share = session.get(SqlProjectShare, (current_workspace_id(), project, BOB))
+        assert share
+        session.delete(share)
+    refreshed = await view()
+    assert refreshed["membership"] == recorded.json()["membership"]
+    assert not refreshed["approvals"][0]["recorded"]
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:

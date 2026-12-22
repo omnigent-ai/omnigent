@@ -12883,6 +12883,7 @@ describe("Config contents", () => {
 
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
       server.saved = { ...template, approvals: [{ ...template.approvals[0], enabled: false }] };
       renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
@@ -12899,9 +12900,22 @@ describe("Config contents", () => {
         work_rules: { approvals: [{ key: "approved", enabled: true }] },
       });
       fireEvent.click(section.getByText("Add approval"));
+      expect(section.getByRole("heading", { name: "Approvers" })).toBeVisible();
+      expect(section.queryByText("Only one approval is needed.")).toBeNull();
       fireEvent.change(section.getByLabelText("Approval name"), {
         target: { value: "Legal" },
       });
+      fireEvent.pointerDown(section.getByRole("button", { name: "Approvers" }), {
+        button: 0,
+        pointerType: "mouse",
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
+      expect(section.getByText("Save")).toBeDisabled();
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      expect(section.getByText("Only one approval is needed.")).toBeVisible();
       await chooseRule(section.getByRole("button", { name: "Risk label" }), "Without risk");
       await chooseRule(section.getByRole("button", { name: "Action" }), "Ask before starting");
       fireEvent.pointerDown(section.getByRole("button", { name: "Ticket kinds" }), {
@@ -12933,6 +12947,7 @@ describe("Config contents", () => {
             {
               key: "",
               name: "Legal",
+              approvers: { roles: ["editor"], members: ["editor@example.com"] },
               required: true,
               ask_at: "start",
               when: [{ risk: false, kinds: ["bug", "feature"] }],
@@ -13003,6 +13018,7 @@ describe("Config contents", () => {
       expect(saved).toHaveLength(21);
       expect(saved?.[0]).toMatchObject(confirmation);
       expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
+      expect(saved?.[20]).not.toHaveProperty("approvers");
       expect(section.getByText("Add approval")).toBeDisabled();
       fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
       fireEvent.click(section.getByText("Delete approval"));
@@ -13016,6 +13032,7 @@ describe("Config contents", () => {
     }
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
+        delegation: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
@@ -13026,6 +13043,7 @@ describe("Config contents", () => {
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
+          approval_delegation: server.delegation,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -13033,6 +13051,14 @@ describe("Config contents", () => {
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
+          if (path === project + "/factory/shares")
+            return [
+              200,
+              {
+                data: [{ user_id: "editor@example.com", level: "editor", factory_enabled: true }],
+                next_cursor: null,
+              },
+            ];
           if (path === project)
             return [200, { config: { factory: { enabled: true, work_rules: server.saved } } }];
           if (method === "PATCH" && path === `${project}/factory/settings`) {
@@ -13058,6 +13084,12 @@ describe("Config contents", () => {
                     kinds: { name: string; start: { instructions: string } }[];
                   };
             };
+            if (
+              !server.delegation &&
+              "approvals" in work_rules &&
+              work_rules.approvals?.some((rule) => "approvers" in rule)
+            )
+              return [422, { detail: "Unknown approvers" }];
             const current = server.saved ?? (unified ? template : defaults);
             server.saved =
               "action" in work_rules
@@ -13086,6 +13118,7 @@ describe("Config contents", () => {
                 permission_level: LEVEL_MANAGE,
                 stages: { stages: [] },
                 mandate: "",
+                approval_delegation: server.delegation,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,

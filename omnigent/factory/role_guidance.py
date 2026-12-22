@@ -117,6 +117,9 @@ with no kind or a kind outside the current registry.
 Ask for required decisions before starting work for ask_at=start or before completing
 for ask_at=completion. Check existing decisions first. Informational approvals never
 hold up work. Rules never grant permission to push or merge.
+When a rule lists `approvers`, ask one of those people to use the ticket approval action.
+Only people can give these approvals. Labels and agent comments never count for them.
+For rules without configured approvers, use the existing sign-off labels.
 Agents never add `product-ok`, `risk-ok`, `push-ok` or `owner-ok`. A person with Manager
 access gives the first three and the owner gives `owner-ok`. Only the owner or the
 project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
@@ -340,7 +343,8 @@ When the project has a Reviewer and a review stage (the stages' names and instru
 which one), send changes for independent review only when a required `approved` rule applies.
 The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
-ran. Only the owner in person or the project's current Reviewer sets
+ran. If approvers are configured, ask one of them to approve that commit in the ticket.
+Otherwise only the owner in person or the project's current Reviewer sets
 `approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.

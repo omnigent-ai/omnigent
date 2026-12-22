@@ -279,6 +279,26 @@ export function FactoryRulesOverview({
               projectId={projectId}
               work={work}
               rules={approvals}
+              people={{
+                supported: settings.approval_delegation === true,
+                members:
+                  refused || sharesRefusal.data || shares.isError
+                    ? []
+                    : sharedPeople
+                        .filter((person) => person.level === "editor" || person.level === "manager")
+                        .map((person) => person.user_id),
+                unavailable: !!(refused || sharesRefusal.data || shares.isError),
+                loading: shares.isFetching,
+                loadMore:
+                  active &&
+                  shares.hasNextPage &&
+                  !shares.isFetching &&
+                  !refused &&
+                  !sharesRefusal.data &&
+                  !shares.isError
+                    ? () => void shares.fetchNextPage()
+                    : undefined,
+              }}
               template={settings.software_template}
               limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
