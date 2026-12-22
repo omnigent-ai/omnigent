@@ -1692,12 +1692,14 @@ export async function setHomeSpace(
   projectId: string,
   spaceId: string | null,
   expectedHomeSpaceId?: string,
+  fallback = false,
 ): Promise<FactorySettings> {
   const path = projectPath(projectId, "/factory/settings");
   const res = await authenticatedFetch(path, {
     method: "PATCH",
     retryRateLimited: true,
-    replaces: `factory-project:${projectId}:home_space`,
+    // The old-server fallback mustn't take a newer sequence and land after a later link.
+    ...(fallback ? {} : { replaces: `factory-project:${projectId}:home_space` }),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       home_space_id: spaceId,
@@ -1709,7 +1711,7 @@ export async function setHomeSpace(
     expectedHomeSpaceId !== undefined &&
     (await refusesExpectedHomeSpace(res))
   ) {
-    return setHomeSpace(projectId, null);
+    return setHomeSpace(projectId, null, undefined, true);
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
   return res.json() as Promise<FactorySettings>;
