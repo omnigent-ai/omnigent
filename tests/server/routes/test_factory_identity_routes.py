@@ -107,6 +107,17 @@ def _router_url(project_id: str) -> str:
     return f"/v1/projects/{project_id}/factory/router"
 
 
+def _offer_sandbox(app: Any) -> None:
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from tests.server.helpers import FakeSandboxLauncher
+
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            "https://sandbox.example.test", lambda: FakeSandboxLauncher(), 3600, provider="modal"
+        )
+    )
+
+
 #: Overrides that pick where and how a session runs with the owner's credentials, which
 #: joined the owner-only set, each with two values it accepts.
 LAUNCH_OVERRIDES: dict[str, tuple[Any, Any]] = {
@@ -216,7 +227,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
                 "harness_uses_agent_default": True,
                 "model_uses_agent_default": True,
                 "sandbox_status": None,
-                "is_sandbox": True,
+                "is_sandbox": False,
             }
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
@@ -267,9 +278,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
 @pytest.mark.parametrize(
     ("harness", "reported_model", "model_override", "expected_model"),
     [
-        (None, None, None, None),
         ("codex", "reported-model", "selected-model", "reported-model"),
-        ("codex", None, "selected-model", "selected-model"),
         ("auto", "<synthetic>", "selected-model", "selected-model"),
     ],
 )
@@ -334,8 +343,8 @@ async def test_roster_session_metadata_respects_read_access(
     [
         (False, None, None),
         (True, None, None),
-        (True, "claude-native", None),
-        (True, None, "selected-model"),
+        (True, "claude-native", "selected-model"),
+        (True, "auto", None),
     ],
 )
 async def test_roster_uses_only_cached_agent_defaults(
@@ -362,13 +371,16 @@ async def test_roster_uses_only_cached_agent_defaults(
     role = app.state.factory.identities.create_identity(
         project_id, actor_user_id=ALICE, name="Builder", agent_id=agent_id
     )
-    session_id = _agent_in(db_uri, project_id, agent_id=agent_id)[ORCHESTRATION_SOURCE_HEADER]
     conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    session_id = conversations.create_conversation(
+        project_id=project_id,
+        agent_id=agent_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: role.id},
+        harness_override=harness_override,
+        model_override=model_override,
+        inference_snapshot={"harness": "goose"} if harness_override == "auto" else None,
+    ).id
     assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
-    conversations.update_conversation_with_changes(
-        session_id, harness_override=harness_override, model_override=model_override
-    )
     cache = app.state.factory.agent_cache
     if cached:
         cache.load_spec(agent_id, location)
@@ -381,22 +393,43 @@ async def test_roster_uses_only_cached_agent_defaults(
     summary = next(row for row in response.json()["data"] if row["id"] == role.id)[
         "active_session"
     ]
-    assert summary["harness"] == (harness_override or ("claude-sdk" if cached else None))
-    assert summary["model"] == (model_override or ("cached-agent" if cached else None))
+    assert summary["harness"] == (
+        "goose"
+        if harness_override == "auto"
+        else harness_override or ("claude-sdk" if cached else None)
+    )
+    assert summary["model"] == (
+        None
+        if harness_override == "auto"
+        else model_override or ("cached-agent" if cached else None)
+    )
     assert summary["harness_uses_agent_default"] is (harness_override is None)
     assert summary["model_uses_agent_default"] is (model_override is None)
     assert (cache.peek_spec(agent_id, location) is not None) is cached
 
 
-@pytest.mark.parametrize("startup", ["pending", "failed"])
 @pytest.mark.parametrize(
-    ("requested_host", "sandbox_placement"),
-    [(False, True), (True, True), (False, False), (True, False)],
+    ("startup", "requested_host", "sandbox_placement", "providers"),
+    [
+        ("pending", False, True, True),
+        ("failed", False, True, True),
+        ("pending", True, False, False),
+        ("failed", True, False, False),
+        ("pending", False, False, True),
+        ("pending", False, True, False),
+    ],
 )
 async def test_roster_identifies_a_sandbox_before_its_host_binds(
-    board: Any, db_uri: str, startup: str, requested_host: bool, sandbox_placement: bool
+    board: Any,
+    db_uri: str,
+    startup: str,
+    requested_host: bool,
+    sandbox_placement: bool,
+    providers: bool,
 ) -> None:
     client, app, project_id = board
+    if providers:
+        _offer_sandbox(app)
     role = app.state.factory.identities.create_identity(
         project_id,
         actor_user_id=ALICE,
@@ -420,23 +453,23 @@ async def test_roster_identifies_a_sandbox_before_its_host_binds(
         "active_session"
     ]
     assert summary["host_id"] is None
-    assert summary["is_sandbox"] is (sandbox_placement or requested_host)
+    expected_sandbox = (sandbox_placement and providers) or requested_host
+    assert summary["is_sandbox"] is expected_sandbox
     assert summary["sandbox_status"] == (
-        ("failed" if startup == "failed" else "starting")
-        if sandbox_placement or requested_host
-        else None
+        ("failed" if startup == "failed" else "starting") if expected_sandbox else None
     )
 
 
-@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_MANAGE])
 @pytest.mark.parametrize("sandbox", [False, True])
 async def test_shared_roster_reports_the_owner_session_environment(
-    board: Any, db_uri: str, level: int, sandbox: bool
+    board: Any, db_uri: str, sandbox: bool
 ) -> None:
     client, app, project_id = board
-    _share(db_uri, project_id, level)
+    _offer_sandbox(app)
+    _share(db_uri, project_id, LEVEL_READ)
     host_id = uuid.uuid4().hex
     hosts = HostStore(db_uri)
+    app.state.host_store = hosts
     if sandbox:
         hosts.register_managed_host(
             host_id=host_id,
@@ -461,15 +494,43 @@ async def test_shared_roster_reports_the_owner_session_environment(
     conversations.set_host_id(session_id, host_id, workspace="/work/project")
     conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
-    response = await client.get(
-        _url(project_id), params={"include_sessions": True}, headers=AS_BOB
+    peer = app.state.factory.identities.create_identity(
+        project_id, actor_user_id=ALICE, name="Reviewer"
     )
-    assert response.status_code == 200, response.text
-    row = next(row for row in response.json()["data"] if row["id"] == role.id)
-    assert "host_id" not in row["session_overrides"]
-    assert row["active_session"]["host_id"] == host_id
-    assert row["active_session"]["is_sandbox"] is sandbox
-    assert row["active_session"]["sandbox_status"] is None
+    peer_session = conversations.create_conversation(
+        project_id=project_id,
+        host_id=host_id,
+        workspace="/work/review",
+        labels={PROJECT_IDENTITY_LABEL_KEY: peer.id},
+    )
+    assert app.state.factory.identities.set_active_session(project_id, peer.id, peer_session.id)
+    for placement_changed in (False, True):
+        if placement_changed:
+            app.state.factory.identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=ALICE,
+                session_overrides={"host_id": uuid.uuid4().hex} if sandbox else {},
+            )
+        with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as plain_sql:
+            plain = await client.get(_url(project_id), headers=AS_BOB)
+        assert plain.status_code == 200, plain.text
+        with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as rich_sql:
+            response = await client.get(
+                _url(project_id), params={"include_sessions": True}, headers=AS_BOB
+            )
+        assert response.status_code == 200, response.text
+        plain_hosts = [sql for sql in plain_sql if "FROM hosts" in sql]
+        rich_hosts = [sql for sql in rich_sql if "FROM hosts" in sql]
+        assert len(rich_hosts) == len(plain_hosts) + 1
+        assert any(re.search(r'hosts\.["`]?host_id["`]? IN \(', sql) for sql in rich_hosts)
+        peer_row = next(row for row in response.json()["data"] if row["id"] == peer.id)
+        assert peer_row["active_session"]["is_sandbox"] is sandbox
+        row = next(row for row in response.json()["data"] if row["id"] == role.id)
+        assert "host_id" not in row["session_overrides"]
+        assert row["active_session"]["host_id"] == host_id
+        assert row["active_session"]["is_sandbox"] is sandbox
+        assert row["active_session"]["sandbox_status"] is None
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])

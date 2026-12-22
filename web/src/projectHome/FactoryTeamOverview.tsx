@@ -1,6 +1,6 @@
 import { useId, useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
-import { useHosts } from "@/hooks/useHosts";
+import { useHosts, type Host } from "@/hooks/useHosts";
 import { getSessionState, type SessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { sessionLocationLabel } from "@/shell/sessionRowMeta";
@@ -33,6 +33,33 @@ function rosterStatus(session: NonNullable<ProjectIdentity["active_session"]>) {
   return teamSessionStatusLabel(state, session.state);
 }
 
+function roleStatusLabel(identity: ProjectIdentity, hasSession: boolean) {
+  if (identity.retired) return "Retired";
+  if (!hasSession) return "No session";
+  return identity.active_session ? rosterStatus(identity.active_session) : "Unknown";
+}
+
+function sessionValue(value: string | null | undefined, usesDefault: boolean | undefined) {
+  if (value) return value;
+  return usesDefault ? "Agent default" : "Unknown";
+}
+
+function environmentLabel(
+  session: ProjectIdentity["active_session"],
+  hostsById: ReadonlyMap<string, Host>,
+  hostsLoaded: boolean,
+) {
+  if (!session) return "Unknown";
+  if (session.sandbox_status) return `Sandbox (${session.sandbox_status})`;
+  if (session.host_id === undefined) return "Unknown";
+  if (session.host_id && !hostsById.has(session.host_id)) {
+    if (!hostsLoaded) return sessionLocationLabel(session, hostsById);
+    return session.is_sandbox ? "Sandbox" : "Remote host";
+  }
+  if (session.is_sandbox && !session.host_id) return "Sandbox";
+  return sessionLocationLabel(session, hostsById);
+}
+
 const COLUMNS = ["Role", "Harness", "Model", "Environment", "Status"];
 const GRID = "@min-[32rem]/overview:grid-cols-[minmax(0,1.2fr)_repeat(4,minmax(0,1fr))]";
 
@@ -44,7 +71,7 @@ export function FactoryTeamOverview({
   onEditTeam: (memberId: string) => void;
 }) {
   const descriptionPrefix = useId();
-  const { data: hosts } = useHosts({ includeSandbox: true });
+  const { data: hosts, isSuccess: hostsLoaded } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
     [hosts],
@@ -70,35 +97,12 @@ export function FactoryTeamOverview({
         {roles.map((identity) => {
           const session = identity.active_session;
           const hasSession = !identity.retired && identity.active_session_id !== null;
-          // A sandbox can be starting or failed before its host binds.
-          let environment = "Unknown";
-          if (session?.sandbox_status) {
-            environment = `Sandbox (${session.sandbox_status})`;
-          } else if (session?.is_sandbox && (!session.host_id || !hostsById.has(session.host_id))) {
-            environment = "Sandbox";
-          } else if (session && session.host_id !== undefined) {
-            environment =
-              session.host_id && !hostsById.has(session.host_id)
-                ? "Remote host"
-                : sessionLocationLabel(session, hostsById);
-          }
           const values = [
             identity.name,
-            hasSession
-              ? session?.harness ||
-                (session?.harness_uses_agent_default ? "Agent default" : "Unknown")
-              : "—",
-            hasSession
-              ? session?.model || (session?.model_uses_agent_default ? "Agent default" : "Unknown")
-              : "—",
-            hasSession ? environment : "—",
-            identity.retired
-              ? "Retired"
-              : !hasSession
-                ? "No session"
-                : session
-                  ? rosterStatus(session)
-                  : "Unknown",
+            hasSession ? sessionValue(session?.harness, session?.harness_uses_agent_default) : "—",
+            hasSession ? sessionValue(session?.model, session?.model_uses_agent_default) : "—",
+            hasSession ? environmentLabel(session, hostsById, hostsLoaded) : "—",
+            roleStatusLabel(identity, hasSession),
           ];
           const descriptionId = `${descriptionPrefix}-${identity.id}`;
           return (

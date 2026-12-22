@@ -18,9 +18,10 @@ import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
+import { useSidebarSharedTeamSessions } from "./useFactorySessionRole";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
-const LIST_KEY = ["project-sessions", "Payments"];
+const LIST_KEY = ["project-sessions", "Payments", "updated_at", false];
 const REVIEWER: ProjectIdentity = {
   id: "reviewer",
   name: "Reviewer",
@@ -314,21 +315,78 @@ it("switches between the session list and the roster overview without reading se
         harness: "codex",
         model: "review-model",
         host_id: null,
+        is_sandbox: false,
+        sandbox_status: null,
+        harness_uses_agent_default: true,
+        model_uses_agent_default: true,
       },
     },
   ]);
   setSession({ status: "idle" });
+  const sidebar = renderHook(() => useSidebarSharedTeamSessions(PROJECT_ID, true, null), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    ),
+  });
   renderTeam();
   expect(screen.getByRole("button", { name: "List", pressed: true })).toBeInTheDocument();
   expect(reviewer()).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Overview" }));
   expect(screen.getByRole("button", { name: "Overview", pressed: true })).toBeInTheDocument();
   expect(screen.getByRole("list", { name: "Team overview" })).toHaveTextContent("review-model");
+  const overviewRole = () => screen.getByRole("button", { name: "Reviewer" });
+  expect(overviewRole()).toHaveAccessibleDescription(
+    "Harness: codex. Model: review-model. Environment: Local machine. Status: Idle",
+  );
+  await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
+  act(() => TeamSocket.instances.at(-1)!.open());
+  const applyStatusFrame = async (type: "snapshot" | "changed", status: "running" | "idle") => {
+    act(() => {
+      TeamSocket.instances.at(-1)!.emit({
+        type,
+        items: [wireListRow("reviewer-1", { status, updated_at: 2 })],
+      });
+    });
+    await waitFor(() =>
+      expect(overviewRole()).toHaveAccessibleDescription(
+        `Harness: codex. Model: review-model. Environment: Local machine. Status: ${status === "running" ? "Running" : "Idle"}`,
+      ),
+    );
+  };
+  await applyStatusFrame("snapshot", "running");
+  await applyStatusFrame("changed", "idle");
+  act(() => {
+    TeamSocket.instances.at(-1)!.emit({
+      type: "changed",
+      items: [
+        {
+          id: "reviewer-1",
+          harness: "claude-native",
+          model: null,
+          host_id: "unlisted-sandbox",
+          is_sandbox: true,
+          sandbox_status: null,
+          harness_uses_agent_default: false,
+          model_uses_agent_default: false,
+        },
+      ],
+    });
+  });
+  await waitFor(() =>
+    expect(overviewRole()).toHaveAccessibleDescription(
+      "Harness: claude-native. Model: Unknown. Environment: Sandbox. Status: Idle",
+    ),
+  );
   expect(screen.queryByRole("list", { name: "Team members" })).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "List" }));
   expect(reviewer()).toBeInTheDocument();
   expect(screen.queryByRole("list", { name: "Team overview" })).not.toBeInTheDocument();
   expect(sessionReads).toEqual([]);
+  sidebar.unmount();
 });
 
 it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {

@@ -1,12 +1,16 @@
+// Guards Team overview metadata, fallbacks and role selection.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { FactoryTeamOverview } from "./FactoryTeamOverview";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 it("shows roster metadata, unknown and absent sessions, retired roles last, and opens the selected editor", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -230,3 +234,61 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
   view.unmount();
   client.clear();
 });
+
+it.each([true, false])(
+  "keeps bound hosts unresolved until the hosts read succeeds: %s",
+  async (succeeds) => {
+    let finish!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const identities = [false, true].map((sandbox): ProjectIdentity => ({
+      id: sandbox ? "sandbox" : "remote",
+      name: sandbox ? "Sandbox role" : "Remote role",
+      is_lead: false,
+      instructions: "",
+      session_overrides: {},
+      active_session_id: "session",
+      created_by_session_id: null,
+      router: false,
+      retired: null,
+      active_session: {
+        id: "session",
+        title: null,
+        state: "idle",
+        updated_at: 1,
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        host_id: sandbox ? "sandbox-host" : "remote-host",
+        is_sandbox: sandbox,
+      },
+    }));
+    render(
+      <QueryClientProvider client={client}>
+        <FactoryTeamOverview identities={identities} onEditTeam={() => {}} />
+      </QueryClientProvider>,
+    );
+    const remote = screen.getByRole("button", { name: "Remote role" });
+    const sandbox = screen.getByRole("button", { name: "Sandbox role" });
+    expect(remote).toHaveTextContent("remote-host");
+    expect(sandbox).toHaveTextContent("sandbox-host");
+    await act(async () => {
+      finish(
+        succeeds ? Response.json({ hosts: [] }) : new Response("Unavailable", { status: 503 }),
+      );
+    });
+    await waitFor(() =>
+      expect(client.getQueryState(["hosts", { includeSandbox: true }])?.status).toBe(
+        succeeds ? "success" : "error",
+      ),
+    );
+    expect(remote).toHaveTextContent(succeeds ? "Remote host" : "remote-host");
+    expect(sandbox).toHaveTextContent(succeeds ? "Sandbox" : "sandbox-host");
+    client.clear();
+  },
+);

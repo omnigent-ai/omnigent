@@ -38,6 +38,7 @@ from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.launch_resolver import _spec_harness
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
+from omnigent.server.routes._session_create_validation import server_sandbox_providers
 from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -47,6 +48,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     ConversationStore,
 )
+from omnigent.stores.host_store import Host, HostStore
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     is_session_closed,
@@ -171,7 +173,7 @@ _ROSTER_SESSION_LABEL_KEYS = (
 
 
 def _session_metadata(
-    session: Conversation, spec: AgentSpec | None, sandbox_placement: bool
+    session: Conversation, spec: AgentSpec | None, sandbox_placement: bool, host: Host | None
 ) -> dict[str, Any]:
     """Describe the bound session from persisted fields and an already cached spec."""
     harness = session.harness_override
@@ -183,12 +185,15 @@ def _session_metadata(
     if (
         model is None
         and spec is not None
-        and not harness_owns_its_credential(session.harness_override or _spec_harness(spec))
+        and not harness_owns_its_credential(harness or _spec_harness(spec))
     ):
         model = spec.executor.model
     sandbox_status = None
-    is_sandbox = sandbox_placement or bool(session.labels.get(REQUESTED_HOST_ID_LABEL_KEY))
-    if unbound_sandbox_start(session, sandbox_placement=is_sandbox):
+    is_sandbox = bool(
+        (host and host.sandbox_provider) or session.labels.get(REQUESTED_HOST_ID_LABEL_KEY)
+    )
+    if unbound_sandbox_start(session, sandbox_placement=is_sandbox or sandbox_placement):
+        is_sandbox = True
         sandbox_status = "failed" if session.labels.get(STARTUP_LABEL) == "failed" else "starting"
     return {
         "host_id": session.host_id,
@@ -209,8 +214,9 @@ def _include_active_sessions(
     loaded_sessions: dict[str, Conversation | None],
     cached_agent_specs: dict[str, AgentSpec],
     sandbox_placements: dict[str, bool],
+    host_store: HostStore | None,
 ) -> None:
-    """Attach readable, live project sessions with at most one bounded bulk read."""
+    """Attach readable, live sessions with bounded bulk session and host reads."""
     active_ids = [
         row["active_session_id"]
         for row in rows
@@ -235,6 +241,10 @@ def _include_active_sessions(
         if identity_id is not None and _live_for(caller.project.id, identity_id, session, now):
             eligible.append(session)
     readable = _readable(access, caller.principal_id, eligible)
+    host_ids = {
+        session.host_id for session in eligible if session.id in readable and session.host_id
+    }
+    hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
     for row in rows:
         session = sessions.get(row["active_session_id"])
         row["active_session"] = (
@@ -249,6 +259,7 @@ def _include_active_sessions(
                     session,
                     cached_agent_specs.get(session.agent_id or ""),
                     sandbox_placements.get(row["id"], False),
+                    hosts.get(session.host_id or ""),
                 ),
             }
             if session is not None and session.id in readable
@@ -336,6 +347,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                         if actor:
                             item["session_stopped_by" if stopped else "session_started_by"] = actor
         if include_sessions:
+            if not server_sandbox_providers(request):
+                sandbox_placements.clear()
             await asyncio.to_thread(
                 _include_active_sessions,
                 access,
@@ -345,6 +358,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 loaded_sessions,
                 cached_agent_specs,
                 sandbox_placements,
+                getattr(request.app.state, "host_store", None),
             )
         return result
 

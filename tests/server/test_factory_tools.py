@@ -1505,7 +1505,7 @@ def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
     return fake
 
 
-@pytest.mark.parametrize("state", ["pending", "failed"])
+@pytest.mark.parametrize("state", ["pending", "failed", "inflight-only", "startup-only"])
 async def test_restart_before_managed_role_binds(
     restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -1567,7 +1567,14 @@ async def test_restart_before_managed_role_binds(
                     await asyncio.wait_for(launches[1], timeout=5)
                     next_launch.clear()
             labels = case.store.get_conversation(source).labels
-            assert labels[STARTUP_LABEL] == state
+            assert labels[STARTUP_LABEL] == ("failed" if state == "failed" else "pending")
+            if state == "inflight-only":
+                case.store.delete_label(source, STARTUP_LABEL)
+            elif state == "startup-only":
+                # A different replica has the persisted startup label but no local launch.
+                monkeypatch.setattr(
+                    case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                )
             assert not launches[0].done()
             failed, result = await asyncio.wait_for(
                 _call(
@@ -1605,6 +1612,8 @@ async def test_restart_before_managed_role_binds(
         if state == "failed":
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
+        elif state == "inflight-only":
+            assert STARTUP_LABEL not in old.labels
         else:
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
