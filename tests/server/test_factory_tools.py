@@ -1612,9 +1612,8 @@ async def test_restart_before_managed_role_binds(
         if state == "failed":
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
-        elif state == "inflight-only":
-            assert STARTUP_LABEL not in old.labels
         else:
+            # The managed-host attach holds a move claim, which withdraws the old startup.
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
