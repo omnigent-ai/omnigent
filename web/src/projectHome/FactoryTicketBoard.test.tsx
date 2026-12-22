@@ -8154,9 +8154,7 @@ describe("Factory board groups", () => {
     fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
     expect(menu().queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
     expect(menu().getByRole("menuitemcheckbox", { name: "Yours" })).toBeInTheDocument();
-    expect(
-      menu().getByText("Other owners are unavailable for this account or server."),
-    ).toBeInTheDocument();
+    expect(menu().queryByText(/Other owners are unavailable/)).toBeNull();
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     state.permission = LEVEL_MANAGE;
@@ -8169,9 +8167,7 @@ describe("Factory board groups", () => {
     });
     fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
     expect(menu().queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
-    expect(
-      menu().getByText("Other owners are unavailable for this account or server."),
-    ).toBeInTheDocument();
+    expect(menu().queryByText(/Other owners are unavailable/)).toBeNull();
     fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
