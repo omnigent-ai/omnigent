@@ -24,6 +24,8 @@ _logger = logging.getLogger(__name__)
 QUEUE_MAX = 1_000
 FLUSH_SECONDS = 1.0
 UNSUPPORTED_SECONDS = 300.0
+FAILURE_BACKOFF_SECONDS = 30.0
+FAILURE_BACKOFF_MAX_SECONDS = 300.0
 _GATE_NAME = "factory_ticket_activity_forward"
 
 
@@ -32,7 +34,6 @@ class _Pending:
     """One project's coalesced hints: its ticket ids, or ``None`` for every ticket."""
 
     ticket_ids: set[str] | None
-    hints: int = 0
 
 
 def _coalesced(current: set[str] | None, incoming: frozenset[str] | None) -> set[str] | None:
@@ -48,7 +49,7 @@ class TicketActivityForwarder:
 
     :meth:`offer` runs on writer threads and only queues. A daemon thread sends while the
     queue has work and exits once it empties, so an idle or disabled forwarder runs nothing.
-    A failed send loses hints but never the write that produced them.
+    A failed send drops its hints and pauses sends; it never fails the write that made them.
     """
 
     def __init__(
@@ -64,8 +65,8 @@ class TicketActivityForwarder:
         self._lock = threading.Lock()
         self._pending: dict[tuple[int, str], _Pending] = {}
         self._thread: threading.Thread | None = None
-        self._unsupported_until = 0.0
-        self.lost = 0
+        self._pause_until = 0.0
+        self._failures = 0
 
     @property
     def running(self) -> bool:
@@ -79,19 +80,24 @@ class TicketActivityForwarder:
             return
         key = (hint.workspace_id, hint.project_id)
         with self._lock:
-            if self._clock() < self._unsupported_until or (
+            if self._clock() < self._pause_until or (
                 key not in self._pending and len(self._pending) >= QUEUE_MAX
             ):
-                self.lost += 1
                 return
             pending = self._pending.setdefault(key, _Pending(set()))
-            pending.hints += 1
             pending.ticket_ids = _coalesced(pending.ticket_ids, hint.ticket_ids)
             if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._drain, name="ticket-activity-forward", daemon=True
-                )
-                self._thread.start()
+                self._start_thread()
+
+    def _start_thread(self) -> None:
+        """Start the send thread under the lock; if the start fails, the next offer retries."""
+        thread = threading.Thread(target=self._drain, name="ticket-activity-forward", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as error:
+            _logger.warning("Ticket activity forwarding could not start a thread: %s", error)
+            return
+        self._thread = thread
 
     def _drain(self) -> None:
         while True:
@@ -106,9 +112,8 @@ class TicketActivityForwarder:
 
     def _send(self, workspace_id: int, project_id: str, pending: _Pending) -> None:
         with self._lock:
-            unsupported = self._clock() < self._unsupported_until
-        if unsupported or not deployment_gate_enabled(self._enabled, _GATE_NAME):
-            self._count_lost(pending.hints)
+            paused = self._clock() < self._pause_until
+        if paused or not deployment_gate_enabled(self._enabled, _GATE_NAME):
             return
         request = TicketActivityRequest(
             workspace_id=workspace_id,
@@ -117,14 +122,28 @@ class TicketActivityForwarder:
         try:
             self._peer.send(project_id, request)
         except TicketActivityUnsupported:
-            with self._lock:
-                self._unsupported_until = self._clock() + UNSUPPORTED_SECONDS
-            self._count_lost(pending.hints)
-            _logger.warning("Ticket activity peer has no route; pausing sends for 300 seconds")
+            _logger.warning(
+                "Ticket activity peer has no route; pausing sends for %.0f seconds",
+                UNSUPPORTED_SECONDS,
+            )
+            self._pause(UNSUPPORTED_SECONDS)
         except Exception:
-            self._count_lost(pending.hints)
-            _logger.warning("A ticket activity hint was lost", exc_info=True)
+            # Each failure starts one pause, so this logs once per pause, not per send.
+            with self._lock:
+                self._failures += 1
+                exponent = min(self._failures - 1, 4)
+                seconds = min(FAILURE_BACKOFF_SECONDS * 2**exponent, FAILURE_BACKOFF_MAX_SECONDS)
+            _logger.warning(
+                "Ticket activity peer failed; pausing sends for %.0f seconds",
+                seconds,
+                exc_info=True,
+            )
+            self._pause(seconds)
+        else:
+            with self._lock:
+                self._failures = 0
 
-    def _count_lost(self, hints: int) -> None:
+    def _pause(self, seconds: float) -> None:
+        """Stop sending for *seconds*; hints offered meanwhile are dropped."""
         with self._lock:
-            self.lost += hints
+            self._pause_until = self._clock() + seconds

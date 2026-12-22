@@ -3449,11 +3449,13 @@ def create_app(
 
         # Beta hooks always join; each event passes its own scoped gate. The retention
         # loop always starts; each ten-minute tick does nothing unless its gate is open.
+        remove_ticket_activity_forwarder: Callable[[], None] | None = None
         if app.state.factory is not None:
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
-            if ticket_activity_peer is not None:
-                app.state.factory.forward_ticket_activity(
+            # The session plane keeps no project routes, so it serves no ticket writes to forward.
+            if ticket_activity_peer is not None and plane != "session":
+                remove_ticket_activity_forwarder = app.state.factory.forward_ticket_activity(
                     TicketActivityForwarder(
                         ticket_activity_peer,
                         enabled=lambda: app.state.factory_ticket_activity_forward_gate(),
@@ -3699,6 +3701,8 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
+            if remove_ticket_activity_forwarder is not None:
+                remove_ticket_activity_forwarder()
             # Record the events the trigger worker still holds, briefly; then another app
             # in this process must not record into this one's stores.
             await asyncio.to_thread(session_triggers.flush)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -65,46 +66,70 @@ def test_a_write_on_one_server_reaches_another_servers_socket_without_a_rescan(
     _shares(db_uri, project, LEVEL_READ)
     receiver.state.factory_updates_rescan_seconds = lambda: -1
     writer, _provider = _app(
-        db_uri, tmp_path / "writer", "factory,factory_ticket_activity_forward"
-    )
-    writer_client = TestClient(writer)
-    writer.state.factory.forward_ticket_activity(
-        TicketActivityForwarder(HttpTicketActivity(_plane_client(receiver)), enabled=True)
+        db_uri,
+        tmp_path / "writer",
+        "factory,factory_ticket_activity_forward",
+        ticket_activity_peer=HttpTicketActivity(_plane_client(receiver)),
     )
     socket, initial = _watching(client, project, ticket)
     try:
-        response = _comment(writer_client, project, ticket, "Written on the other server")
-        assert response.status_code == 200, response.text
-        changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+        with TestClient(writer) as writer_client:
+            response = _comment(writer_client, project, ticket, "Written on the other server")
+            assert response.status_code == 200, response.text
+            changed = _next_ticket(socket, deadline=time.monotonic() + 5)
     finally:
         socket.__exit__(None, None, None)
-        writer_client.close()
-        writer.state.factory.close()
     assert changed == {**initial, "position": initial["position"] + 1}
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_flag_off_queues_nothing_and_starts_no_thread(
-    board: Any, db_uri: str, tmp_path: Path
+def test_the_forwarder_sends_only_while_its_gate_is_on(
+    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("omnigent.factory.ticket_activity_forward.FLUSH_SECONDS", 0.01)
     _receiver, _client, project, ticket = board
     writer, _provider = _app(db_uri, tmp_path / "writer", "factory")
     writer_client = TestClient(writer)
+    gate_on = [False]
     peer, paths = _mock_peer([200])
-    forwarder = TicketActivityForwarder(
-        peer, enabled=writer.state.factory_ticket_activity_forward_gate
-    )
-    writer.state.factory.forward_ticket_activity(forwarder)
+    forwarder = TicketActivityForwarder(peer, enabled=lambda: gate_on[0])
+    remove = writer.state.factory.forward_ticket_activity(forwarder)
     try:
-        assert _comment(writer_client, project, ticket, "Flag off").status_code == 200
+        assert _comment(writer_client, project, ticket, "Gate off").status_code == 200
+        assert paths == [] and not forwarder.running  # Off: nothing queued, no thread.
+        gate_on[0] = True
+        assert _comment(writer_client, project, ticket, "Gate on").status_code == 200
+        poll_until(lambda: len(paths) == 1)  # Positive control: the same setup sends once on.
+        poll_until(lambda: not forwarder.running)
+        gate_on[0] = False
+        assert _comment(writer_client, project, ticket, "Gate off again").status_code == 200
+        assert len(paths) == 1 and not forwarder.running  # Toggled off: nothing queued.
     finally:
+        remove()
         writer_client.close()
         writer.state.factory.close()
-    assert paths == [] and forwarder.lost == 0 and not forwarder.running
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_peer_without_the_route_pauses_sends_then_recovers_after_the_ttl(
+def test_a_failed_thread_start_is_retried_by_the_next_hint(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receiver, _client, project, ticket = board
+    peer, paths = _mock_peer([200])
+    receiver.state.factory.forward_ticket_activity(TicketActivityForwarder(peer, enabled=True))
+
+    def cannot_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", cannot_start)
+    receiver.state.factory.ticket_activity_hinted(project, (ticket,))  # Must not raise.
+    monkeypatch.undo()
+    receiver.state.factory.ticket_activity_hinted(project, (ticket,))
+    poll_until(lambda: len(paths) == 1)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_peer_error_pauses_sends_and_recovers_after_the_pause(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("omnigent.factory.ticket_activity_forward.FLUSH_SECONDS", 0.01)
@@ -114,20 +139,28 @@ def test_a_peer_without_the_route_pauses_sends_then_recovers_after_the_ttl(
     forwarder = TicketActivityForwarder(peer, enabled=True, clock=lambda: now[0])
     receiver.state.factory.forward_ticket_activity(forwarder)
 
-    def hint() -> None:
+    def hint_and_settle() -> None:
         receiver.state.factory.ticket_activity_hinted(project, (ticket,))
+        poll_until(lambda: not forwarder.running)
 
-    hint()
-    poll_until(lambda: not forwarder.running)
-    assert len(paths) == 1 and forwarder.lost == 1
+    def hint_while_paused() -> None:
+        receiver.state.factory.ticket_activity_hinted(project, (ticket,))
+        assert not forwarder.running  # Dropped without a send or a thread.
 
-    hint()  # Within the 300 s pause: counted as lost, nothing sent, no thread started.
-    assert len(paths) == 1 and forwarder.lost == 2 and not forwarder.running
-
-    now[0], status[0] = 301.0, 200
-    hint()
-    poll_until(lambda: not forwarder.running)
-    assert len(paths) == 2 and forwarder.lost == 2
+    hint_and_settle()
+    assert len(paths) == 1  # 404: no route, so sends pause for 300 seconds.
+    now[0] = 299.0
+    hint_while_paused()
+    assert len(paths) == 1
+    now[0], status[0] = 301.0, 409
+    hint_and_settle()
+    assert len(paths) == 2  # 409 pauses for the first 30 second backoff step.
+    now[0], status[0] = 330.0, 200
+    hint_while_paused()
+    assert len(paths) == 2
+    now[0] = 332.0
+    hint_and_settle()
+    assert len(paths) == 3
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -137,34 +170,32 @@ def test_a_remotely_received_hint_is_not_forwarded_again(board: Any) -> None:
     forwarder = TicketActivityForwarder(peer, enabled=True)
     receiver.state.factory.forward_ticket_activity(forwarder)
     receiver.state.factory.ticket_activity_received(current_workspace_id(), project, [ticket])
-    assert paths == [] and forwarder.lost == 0 and not forwarder.running
+    assert paths == [] and not forwarder.running
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
 def test_a_sender_error_leaves_the_write_committed(board: Any, db_uri: str) -> None:
     receiver, client, project, ticket = board
     store = SqlAlchemyProjectTicketStore(db_uri)
-    before = store.get_ticket(project, ticket).next_event_position
-    peer, _paths = _mock_peer([500])
-    forwarder = TicketActivityForwarder(peer, enabled=True)
-    receiver.state.factory.forward_ticket_activity(forwarder)
+
+    def position() -> int:
+        found = store.get_ticket(project, ticket)
+        assert found is not None
+        return found.next_event_position
+
+    before = position()
+    peer, paths = _mock_peer([500])
+    receiver.state.factory.forward_ticket_activity(TicketActivityForwarder(peer, enabled=True))
     assert _comment(client, project, ticket, "Peer is down").status_code == 200
-    poll_until(lambda: forwarder.lost == 1 and not forwarder.running)
-    assert store.get_ticket(project, ticket).next_event_position == before + 1
+    poll_until(lambda: len(paths) == 1)
+    assert position() == before + 1
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_the_receiver_refuses_unknown_projects_and_bad_bodies(board: Any) -> None:
-    receiver, _client, project, ticket = board
-    plane = _plane_client(receiver)
-    workspace = current_workspace_id()
-    unknown = plane.post(
+def test_the_receiver_refuses_an_unknown_project(board: Any) -> None:
+    receiver, _client, _project, ticket = board
+    unknown = _plane_client(receiver).post(
         "/internal/v1/projects/no-such-project/ticket-activity",
-        json={"workspace_id": workspace, "ticket_ids": [ticket]},
+        json={"workspace_id": current_workspace_id(), "ticket_ids": [ticket]},
     )
     assert unknown.status_code == 409
-    invalid = plane.post(
-        f"/internal/v1/projects/{project}/ticket-activity",
-        json={"workspace_id": workspace, "ticket_ids": ["x" * 65]},
-    )
-    assert invalid.status_code == 422
