@@ -1509,7 +1509,10 @@ async def test_start_pins_the_terminal_to_codex_effective_model_provider(
     with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.codex_native.app_server"):
         await server.start()
     try:
-        assert server.config_overrides == expected_overrides
+        expected_launch_overrides = list(expected_overrides)
+        if version is not None and version >= (0, 164, 0):
+            expected_launch_overrides.insert(-1, "features.mcp_tool_list_changed=true")
+        assert server.config_overrides == expected_launch_overrides
         assert (
             startup_client.requests
             == [("config/read", {"includeLayers": False, "cwd": str(workspace)})] * reads
