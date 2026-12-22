@@ -170,6 +170,7 @@ import {
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
 import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
+import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -315,6 +316,15 @@ function FactoryProjectHome({
         isProjectSessionPanelOpen(searchParams, requestedSessionId),
     ) ?? null;
   const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
+  // The team chat the panel moved here from, while the roster still has it.
+  const previousPanelSessionId = usePreviousPanelSession(sessionPanelId);
+  const previousPanelIdentity =
+    identities.data?.data.find(
+      (identity) =>
+        !identity.retired &&
+        previousPanelSessionId !== null &&
+        identity.active_session_id === previousPanelSessionId,
+    ) ?? null;
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const sessionPanelRef = useRef<HTMLElement>(null);
@@ -323,6 +333,8 @@ function FactoryProjectHome({
   const previousSessionPanel = useRef<string | null>(null);
   const previousSessionWasLead = useRef(true);
   const teamOpenedSession = useRef<string | null>(null);
+  // Config's Back to a chat moves focus into the chat panel it reopens.
+  const chatReturnTakesFocus = useRef(false);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -496,8 +508,9 @@ function FactoryProjectHome({
     const sessionPanelTakesFocus =
       sessionPanelId !== null &&
       previousSessionPanel.current === null &&
-      (phone || teamOpenedSession.current === sessionPanelId);
+      (phone || teamOpenedSession.current === sessionPanelId || chatReturnTakesFocus.current);
     if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
+    if (sessionPanelId !== null) chatReturnTakesFocus.current = false;
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
       const returnTo = sessionPanelReturnTarget(previousSessionId, previousSessionWasLead.current);
@@ -947,6 +960,9 @@ function FactoryProjectHome({
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                    onBackToChat={() => {
+                      chatReturnTakesFocus.current = true;
+                    }}
                   />
                 ) : null
               }
@@ -985,6 +1001,18 @@ function FactoryProjectHome({
               ) : undefined
             }
             emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            back={
+              previousPanelIdentity
+                ? {
+                    label: `Back to ${previousPanelIdentity.name}`,
+                    onBack: () => {
+                      // The panel stays, so focus does too once this button goes.
+                      sessionPanelRef.current?.focus();
+                      void navigate(-1);
+                    },
+                  }
+                : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>

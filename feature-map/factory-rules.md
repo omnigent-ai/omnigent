@@ -92,8 +92,9 @@ Only project owners can edit **Approvals**.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Config. Choose a section in Config's
-navigation, or use Copy URL in Ownership & access to share that section. A role's
-**Edit** on the Lead's team card in chat opens that role in Agent teams.
+navigation, or use Copy URL in Ownership & access to share that section. A row of
+the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
+with **Back to {chat}** above its heading returning to that chat.
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.

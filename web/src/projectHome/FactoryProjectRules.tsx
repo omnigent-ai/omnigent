@@ -3,6 +3,7 @@ import { LEAD_IDENTITY_ID, type FactorySettings } from "@/lib/factoryApi";
 import { useEffect, useRef, useState } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import {
+  ArrowLeftIcon,
   BadgeCheckIcon,
   BotIcon,
   FileTextIcon,
@@ -11,10 +12,12 @@ import {
   TagsIcon,
   UsersIcon,
 } from "lucide-react";
-import { Link, useNavigate, useSearchParams } from "@/lib/routing";
+import { Button } from "@/components/ui/button";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
 import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { teamEditorReturn, teamEditorReturnState } from "./projectHomeNavigation";
 
 const sections = [
   { key: "mandate", label: "Mandate", icon: FileTextIcon },
@@ -52,6 +55,7 @@ export function FactoryProjectRules({
   owner,
   onMandate,
   onShare,
+  onBackToChat,
 }: {
   settings: FactorySettings;
   owner: boolean;
@@ -65,9 +69,15 @@ export function FactoryProjectRules({
   reviewWorkflow: boolean;
   onStages?: () => void;
   onSettings?: () => void;
+  /** Called as Back leaves the team editor for the chat whose team card opened it. */
+  onBackToChat?: () => void;
 }) {
   const [search] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const chatReturn = teamEditorReturn(location.state);
+  const latestChatReturn = useRef(chatReturn);
+  latestChatReturn.current = chatReturn;
   const latestSearch = useRef(search);
   const visible = useRef(viewActive);
   latestSearch.current = search;
@@ -109,7 +119,10 @@ export function FactoryProjectRules({
     )
       return;
     const next = agentTeamsSearch(current, selection);
-    void navigate({ search: `?${next}` }, { replace });
+    // Another role picked here keeps Back to the chat, one more entry away.
+    const back = latestChatReturn.current;
+    const state = back && teamEditorReturnState(back.chatName, back.steps + (replace ? 0 : 1));
+    void navigate({ search: `?${next}` }, { replace, state });
   };
   return (
     <div className="@container/rules mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6">
@@ -145,6 +158,21 @@ export function FactoryProjectRules({
           <section aria-label="Config content">
             {opened && selected === "team" && (
               <div className="space-y-4 text-sm">
+                {chatReturn && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="-ml-2"
+                    onClick={() => {
+                      onBackToChat?.();
+                      void navigate(-chatReturn.steps);
+                    }}
+                  >
+                    <ArrowLeftIcon aria-hidden className="size-3.5" />
+                    Back to {chatReturn.chatName ?? "chat"}
+                  </Button>
+                )}
                 <div className="space-y-1">
                   <h3 ref={teamHeading} tabIndex={-1} className="text-lg font-medium outline-none">
                     Agent teams

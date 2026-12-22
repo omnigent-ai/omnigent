@@ -61,7 +61,11 @@ import { useProjectToolsColumnStore } from "./FactoryProjectToolsRail";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
-import { projectLeadLandingPath, projectTicketChatSearch } from "./projectHomeNavigation";
+import {
+  projectLeadLandingPath,
+  projectTicketChatSearch,
+  teamEditorReturnState,
+} from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
 import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
@@ -104,15 +108,22 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
     panelTitle,
     notice,
     emptyStatus,
+    back,
     onClose,
   }: {
     sessionId: string;
     panelTitle?: string;
     notice?: ReactNode;
     emptyStatus?: string;
+    back?: { label: string; onBack: () => void };
     onClose: () => void;
   }) => (
     <section data-testid="project-session-panel">
+      {back && (
+        <button type="button" onClick={back.onBack}>
+          {back.label}
+        </button>
+      )}
       {panelTitle ?? `Chat with ${sessionId}`}
       {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
       {emptyStatus && <p role="status">{emptyStatus}</p>}
@@ -437,6 +448,8 @@ function renderHome(
     sideChat?: boolean;
     fullSession?: ReactNode;
     reactStrictMode?: boolean;
+    /** History to start from, ending at the shown entry; replaces *entry*. */
+    entries?: (string | { pathname: string; search?: string; state?: unknown })[];
   } = {},
 ) {
   const client =
@@ -461,7 +474,7 @@ function renderHome(
         }}
       >
         <TooltipProvider>
-          <MemoryRouter basename={options.basename} initialEntries={[entry]}>
+          <MemoryRouter basename={options.basename} initialEntries={options.entries ?? [entry]}>
             <Routes>
               <Route
                 path="/projects/:projectName"
@@ -5801,6 +5814,72 @@ describe("Factory team session panel", () => {
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
   });
 
+  it("offers Back to the chat the panel moved from, as the browser's Back does", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    renderHome(true, "/projects/Payments?session=designer-1");
+    const history = within(screen.getByTestId("history-controls"));
+    let panel = await screen.findByRole("complementary", { name: "Designer chat" });
+    // The panel opened on this chat, so there's no earlier one to go back to.
+    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Back to Designer" }));
+    panel = await screen.findByRole("complementary", { name: "Designer chat" });
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
+    expect(panel).toHaveFocus();
+    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+
+    // Forward keeps the way back, and the browser's Back takes it too.
+    fireEvent.click(history.getByRole("button", { name: "Forward once" }));
+    panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(within(panel).getByRole("button", { name: "Back to Designer" })).toBeVisible();
+    fireEvent.click(history.getByRole("button", { name: "Back once" }));
+    expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
+  });
+
+  it("returns from the team editor to the chat whose team card opened it", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    renderHome(true, undefined, {
+      factoryAvailable: true,
+      entries: [
+        "/projects/Payments?session=lead-1",
+        {
+          pathname: "/projects/Payments",
+          search: "?tab=rules&rules_section=team&team_member=designer",
+          state: teamEditorReturnState("Lead"),
+        },
+      ],
+    });
+    await screen.findByTestId("factory-team-editor");
+    // Another role picked in the editor keeps the way back to the chat.
+    fireEvent.click(
+      within(await screen.findByRole("navigation", { name: "Team" })).getByRole("button", {
+        name: "Lead",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).not.toHaveTextContent("team_member="),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Back to Lead" }));
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(screen.getByTestId("location")).toHaveTextContent(/\?session=lead-1$/);
+    await waitFor(() => expect(panel).toHaveFocus());
+  });
+
   it.each([
     [
       "retired member",
@@ -6682,6 +6761,8 @@ describe("Factory project tools", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(
       "tab=rules&rules_section=team&team_member=reviewer",
     );
+    // Opened from the Team panel, not a chat's team card, the editor has no Back to a chat.
+    expect(screen.queryByRole("button", { name: /^Back to/ })).toBeNull();
     fireEvent.click(
       within(screen.getByTestId("history-controls")).getByText("Back once", {
         selector: "button",

@@ -49,6 +49,46 @@ export function projectBoardSessionPanelSearch(search: URLSearchParams, sessionI
   return next.toString();
 }
 
+function stateRecord(state: unknown): Record<string, unknown> {
+  return typeof state === "object" && state !== null ? (state as Record<string, unknown>) : {};
+}
+
+const PREVIOUS_PANEL_SESSION_STATE = "previousPanelSession";
+
+/** The session the side panel showed before it moved to this history entry's, if any. */
+export function previousPanelSession(state: unknown): string | null {
+  const previous = stateRecord(state)[PREVIOUS_PANEL_SESSION_STATE];
+  return typeof previous === "string" ? previous : null;
+}
+
+/** *state* noting that the side panel moved to this entry from *sessionId*. */
+export function withPreviousPanelSession(state: unknown, sessionId: string) {
+  return { ...stateRecord(state), [PREVIOUS_PANEL_SESSION_STATE]: sessionId };
+}
+
+const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";
+
+/** The chat whose team card opened the team editor, kept on the editor's history entry. */
+export interface TeamEditorReturn {
+  /** The chat's role, or `null` when the card couldn't name it. */
+  chatName: string | null;
+  /** History entries back to the chat: one, plus one per role picked in the editor since. */
+  steps: number;
+}
+
+/** Location state for a team editor entry *steps* back from the chat named *chatName*. */
+export function teamEditorReturnState(chatName: string | null, steps = 1) {
+  return { [TEAM_EDITOR_RETURN_STATE]: { chatName, steps } satisfies TeamEditorReturn };
+}
+
+/** The chat a team card opened this team editor entry from, or `null` if none did. */
+export function teamEditorReturn(state: unknown): TeamEditorReturn | null {
+  const value = stateRecord(stateRecord(state)[TEAM_EDITOR_RETURN_STATE]);
+  const { chatName, steps } = value;
+  if (typeof steps !== "number" || !Number.isInteger(steps) || steps < 1) return null;
+  return { chatName: typeof chatName === "string" ? chatName : null, steps };
+}
+
 /** The project home's query parameter naming the ticket in its side panel. */
 export const PROJECT_PANEL_TICKET_PARAM = "ticket";
 /** Reserved panel state; real ticket IDs are hexadecimal. */

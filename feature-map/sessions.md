@@ -334,6 +334,8 @@ the header menu), and each place is a separate entry point.
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  When the panel moves from one team chat to another, its header gets **Back to
+  {name}**, which returns to the earlier chat as the browser's Back does.
   It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
   in the board header opens the same panel for Editors and above; clicking it again
   focuses the open chat. **New ticket** stays beside it as a secondary action.
@@ -994,10 +996,10 @@ browser.
   When the Lead finishes setting up the project, its reply can carry a `factory-team`
   block (`{"title"?, "roles": [{"id", "summary"}]}`, same module) that its chat draws as
   a team card: a row per role with its current name, avatar, harness badge and the
-  block's one-line summary, which wraps in full. A row opens the role's chat in the
-  project's side panel, and the owner and Managers also get **Edit**, which opens the
-  role in Config → Agent teams. A retired role or one without a session says so on its
-  name's line. An invalid block, a role not on the session's project's team, an
+  block's one-line summary, which wraps in full. A row opens the role in Config →
+  Agent teams: to edit for the owner and Managers, and read-only for other viewers.
+  There, **Back to {chat}** returns to the chat that showed the card, side panel
+  included. A retired role or one without a session says so on its name's line. An invalid block, a role not on the session's project's team, an
   unreadable team or a project without beta stays a code block
   (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
