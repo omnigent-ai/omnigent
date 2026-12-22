@@ -42,6 +42,7 @@ class Feature(StrEnum):
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
+    AHP_HOST = "ahp_host"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
     HARNESS_INSTALL = "harness_install"
@@ -123,7 +124,6 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
-    AHP_HOST = "ahp_host"
 
 
 class FeatureIntent(StrEnum):
@@ -268,6 +268,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.AHP_HOST,
+        description=(
+            "Serve the Agent Host Protocol at /v1/ahp so VS Code can list, open and "
+            "drive sessions in its own chat view"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATIONS,
@@ -910,17 +921,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.34.0",
-        frontend_visible=False,
-        default_enabled=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.AHP_HOST,
-        description=(
-            "Serve the Agent Host Protocol at /v1/ahp so VS Code can list, open and "
-            "drive sessions in its own chat view"
-        ),
-        owner="server",
-        review_by_release="0.33.0",
         frontend_visible=False,
         default_enabled=False,
     ),
