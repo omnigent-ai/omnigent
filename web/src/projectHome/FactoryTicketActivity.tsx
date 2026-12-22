@@ -35,13 +35,14 @@ import {
 } from "./FactoryTicketPullRequests";
 import { rolesBySession, useFactoryIdentities } from "./FactoryTicketRoles";
 import {
-  agentNoteFoldKeys,
   askingComments,
   eventBody,
   eventSummary,
   eventTag,
-  groupAgentNotes,
+  groupTicketEvents,
+  isAgentNote,
   labelsBeforeChanges,
+  ticketEventFoldKeys,
 } from "./factoryTicketEvents";
 import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
@@ -60,6 +61,11 @@ const LEGACY_SEEK_PAGE_LIMIT = 30;
 
 function sameEntries(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>) {
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
+}
+
+function groupTimelineEvent(group: TicketEvent | TicketEvent[]): TicketEvent {
+  if (!Array.isArray(group)) return group;
+  return isAgentNote(group[0]) ? group[0] : group[group.length - 1];
 }
 
 function scrollTop(scroller: HTMLElement | Window): number {
@@ -162,28 +168,30 @@ export function FactoryTicketActivity({
       ? null
       : (commentAt.get(firstUnreadPosition) ?? firstUnreadPosition);
   const grouped = useMemo(
-    () => groupAgentNotes(shownEntries, shownUnread),
+    () => groupTicketEvents(shownEntries, shownUnread),
     [shownEntries, shownUnread],
   );
+  // A folded unread edit can move after comments that are also unread.
+  const unreadGroup =
+    shownUnread !== null && shownEntries.some((entry) => entry.position === shownUnread)
+      ? grouped.find((group) => groupTimelineEvent(group).position >= shownUnread)
+      : undefined;
+  const timelineUnread = unreadGroup ? groupTimelineEvent(unreadGroup).position : shownUnread;
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
   const [foldKeys, setFoldKeys] = useState<ReadonlyMap<string, string>>(new Map());
-  const nextFoldKeys = useMemo(() => agentNoteFoldKeys(grouped, foldKeys), [grouped, foldKeys]);
+  const nextFoldKeys = useMemo(() => ticketEventFoldKeys(grouped, foldKeys), [grouped, foldKeys]);
   if (!sameEntries(nextFoldKeys, foldKeys)) setFoldKeys(nextFoldKeys);
-  // Open folds by their notes, so a fold that a new page or update extends stays open.
-  const [openNotes, setOpenNotes] = useState<ReadonlySet<string>>(new Set());
-  const setNotesOpen = useCallback((notes: readonly TicketEvent[], open: boolean) => {
-    setOpenNotes((current) => {
-      const next = new Set(current);
-      for (const note of notes) {
-        if (open) next.add(note.id);
-        else next.delete(note.id);
-      }
+  // Agent notes start open; remember explicit choices by entry as loaded runs change.
+  const [openFolds, setOpenFolds] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const setFoldOpen = useCallback((events: readonly TicketEvent[], open: boolean) => {
+    setOpenFolds((current) => {
+      const next = new Map(current);
+      for (const event of events) next.set(event.id, open);
       return next;
     });
   }, []);
-  // Each link followed opens its note's fold once, when the note has loaded; the reader can
-  // still close it after.
+  // Following a link opens its fold once; the reader can still close it afterward.
   const [followed, setFollowed] = useState({ ticketId, target, opened: false });
   const targetFold =
     shownTarget === null
@@ -196,7 +204,7 @@ export function FactoryTicketActivity({
     setFollowed({ ticketId, target, opened: false });
   } else if (targetFold && !followed.opened) {
     setFollowed({ ticketId, target, opened: true });
-    setNotesOpen(targetFold, true);
+    setFoldOpen(targetFold, true);
   }
   const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
@@ -319,7 +327,10 @@ export function FactoryTicketActivity({
         className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
       >
         {grouped.map((group) => {
-          const renderEntry = (entry: TicketEvent) => (
+          const renderEntry = (
+            entry: TicketEvent,
+            overrides?: { summary: string; updatedAt: number; children: ReactNode },
+          ) => (
             <ActivityEntry
               projectId={projectId}
               key={entry.id}
@@ -332,25 +343,60 @@ export function FactoryTicketActivity({
               fileSessionId={fileSessionId}
               linkedPullRequests={linkedPullRequests}
               current={entry.position === shownTarget}
+              {...overrides}
             />
           );
           const firstEvent = Array.isArray(group) ? group[0] : group;
+          const timelineEvent = groupTimelineEvent(group);
           const groupKey = Array.isArray(group)
             ? (nextFoldKeys.get(firstEvent.id) ?? firstEvent.id)
             : firstEvent.id;
+          // A merged fold keeps its retained anchor's explicit choice.
+          const chosenEntry = Array.isArray(group)
+            ? group.find((entry) => openFolds.has(entry.id))
+            : undefined;
+          const savedOpen =
+            openFolds.get(groupKey) ?? (chosenEntry ? openFolds.get(chosenEntry.id) : undefined);
+          const open = Array.isArray(group) && (savedOpen ?? isAgentNote(firstEvent));
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider
-                firstUnreadPosition={shownUnread}
-                eventPosition={firstEvent.position}
+                firstUnreadPosition={timelineUnread}
+                eventPosition={timelineEvent.position}
               />
               {Array.isArray(group) ? (
-                <AgentNotesFold
-                  notes={group}
-                  open={group.some((note) => openNotes.has(note.id))}
-                  onOpenChange={(open) => setNotesOpen(group, open)}
-                  renderEntry={renderEntry}
-                />
+                isAgentNote(firstEvent) ? (
+                  <AgentNotesFold
+                    notes={group}
+                    open={open}
+                    onOpenChange={(nextOpen) => setFoldOpen(group, nextOpen)}
+                    renderEntry={renderEntry}
+                  />
+                ) : (
+                  renderEntry(timelineEvent, {
+                    summary: `edited the description ${group.length} times`,
+                    updatedAt: timelineEvent.created_at,
+                    children: (
+                      <>
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="sm"
+                          className="h-auto self-start px-0 text-sm text-muted-foreground"
+                          aria-expanded={open}
+                          onClick={() => setFoldOpen(group, !open)}
+                        >
+                          {open ? "Hide description edits" : "Show description edits"}
+                        </Button>
+                        {open && (
+                          <ol className="flex flex-col gap-3">
+                            {group.map((entry) => renderEntry(entry))}
+                          </ol>
+                        )}
+                      </>
+                    ),
+                  })
+                )
               ) : (
                 renderEntry(group)
               )}
@@ -389,6 +435,9 @@ function ActivityEntry({
   fileSessionId,
   linkedPullRequests,
   current,
+  summary,
+  updatedAt,
+  children,
 }: {
   projectId: string;
   event: TicketEvent;
@@ -401,6 +450,9 @@ function ActivityEntry({
   fileSessionId: string | null;
   linkedPullRequests: LoadedTicketPullRequests;
   current: boolean;
+  summary?: string;
+  updatedAt?: number;
+  children?: ReactNode;
 }) {
   const body = eventBody(event);
   const tag = eventTag(event);
@@ -428,13 +480,17 @@ function ActivityEntry({
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex items-start justify-between gap-3 text-muted-foreground">
           <span className="min-w-0 wrap-anywhere">
-            <span className="text-foreground" title={actor.title}>
+            <span
+              className="text-foreground"
+              title={
+                event.session_id && event.user_id
+                  ? `${actor.name}, on behalf of ${event.user_id}`
+                  : actor.title
+              }
+            >
               {actor.name}
-            </span>
-            {event.session_id && event.user_id && (
-              <span title={event.user_id}>, for {personLabel(event.user_id, viewerId)}</span>
-            )}{" "}
-            {ask ? eventSummary(ask) : eventSummary(event, labelsBefore)}
+            </span>{" "}
+            {summary ?? (ask ? eventSummary(ask) : eventSummary(event, labelsBefore))}
             {tag && (
               <>
                 {" "}
@@ -445,9 +501,10 @@ function ActivityEntry({
             )}
           </span>
           <span className="shrink-0 whitespace-nowrap text-right text-xs">
-            <SessionUpdatedLabel updatedAt={event.created_at} />
+            <SessionUpdatedLabel updatedAt={updatedAt ?? event.created_at} />
           </span>
         </div>
+        {children}
         {event.kind === "output" && (
           <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
         )}
@@ -497,7 +554,7 @@ function AgentNotesFold({
           {open ? `Hide ${label}` : label}
         </Button>
       </li>
-      {open && notes.map(renderEntry)}
+      {open && notes.map((note) => renderEntry(note))}
     </>
   );
 }

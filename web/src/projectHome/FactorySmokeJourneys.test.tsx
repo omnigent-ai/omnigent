@@ -181,6 +181,7 @@ function serve({
     repairFails,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
+    roles: structuredClone(ROLES),
     events: [comment(0, "Initial report")],
     eventPageSize: 50,
     eventQueries: [] as URLSearchParams[],
@@ -320,7 +321,8 @@ function serve({
       });
     if (path === `${PROJECT}/factory/beta/spend/attribution/tickets/${TICKET_ID}`)
       return json({ error: { code: "conflict", message: "Snapshot not calculated" } }, 409);
-    if (path === `${PROJECT}/identities`) return json({ ...page(ROLES), router_identity_id: null });
+    if (path === `${PROJECT}/identities`)
+      return json({ ...page(state.roles), router_identity_id: null });
     // Turning Factory on starts the Lead; the fake answers with a new session.
     if (path === `${PROJECT}/identities/orchestrator/session` && method === "POST")
       return json({ identity_id: "orchestrator", session_id: "conv_lead", created: true });
@@ -1507,6 +1509,7 @@ it("reads activity, loads earlier history and follows an output link", async () 
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
   const server = serve();
   server.eventPageSize = 2;
+  const diagnosis = `Internal diagnosis\n\n${"Supporting details. ".repeat(60)}`;
   server.events.push(
     comment(1, "Earlier **diagnosis**"),
     {
@@ -1524,9 +1527,9 @@ it("reads activity, loads earlier history and follows an output link", async () 
       payload: { question: "Ready for review" },
     },
     {
-      ...comment(5, "Internal diagnosis"),
+      ...comment(5, diagnosis),
       session_id: "unbound-worker",
-      payload: { text: "Internal diagnosis", audience: "agents" },
+      payload: { text: diagnosis, audience: "agents" },
     },
   );
   server.ticket.last_position = 5;
@@ -1540,7 +1543,8 @@ it("reads activity, loads earlier history and follows an output link", async () 
     />,
   );
   await screen.findByText("Ready for review");
-  expect(screen.queryByText("Internal diagnosis")).toBeNull();
+  expect(await screen.findByText("Internal diagnosis")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Show more" })).toBeVisible();
   expect(screen.queryByText("Initial report")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
   await screen.findByRole("link", { name: /example\/repo #7/ });
@@ -1551,14 +1555,119 @@ it("reads activity, loads earlier history and follows an output link", async () 
   await waitFor(() => expect(server.seen).toBe(5));
   expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
   expect(screen.getAllByText("Ready for review")).toHaveLength(2);
-  expect(screen.getByText(", for you")).toBeVisible();
-  expect(screen.getByRole("img", { name: "Agent" })).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "1 agent note" }));
-  expect(await screen.findByText("Internal diagnosis")).toBeVisible();
+  expect(screen.queryByText(/, for you/)).toBeNull();
+  expect(screen.getAllByTitle(`An agent, on behalf of ${OWNER}`)).toHaveLength(2);
+  expect(screen.getAllByRole("img", { name: "Agent" })).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "Hide 1 agent note" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
   expect(
     screen.getAllByTestId("factory-ticket-event").map((entry) => entry.dataset.ticketEventPosition),
   ).toEqual(["0", "1", "2", "3", "4", "5"]);
 });
+
+it.each([null, 1])(
+  "folds edits after intervening notes and preserves the unread marker (%s)",
+  async (firstUnreadPosition) => {
+    const server = serve();
+    const edit = (position: number): TicketEvent => ({
+      ...comment(position, ""),
+      created_at: Math.floor(Date.now() / 1000) - Math.max(0, 5 - position) * 60,
+      kind: "updated",
+      session_id: "lead-session",
+      payload: { changes: { description: `Progress ${position}` } },
+    });
+    server.roles[0] = { ...server.roles[0], active_session_id: "lead-session" };
+    const note = (position: number, text: string): TicketEvent => ({
+      ...comment(position, text),
+      session_id: "lead-session",
+      payload: { text, audience: "agents" },
+    });
+    server.events.push(
+      edit(1),
+      note(2, "Review the diagnosis"),
+      edit(3),
+      note(4, "Next step: review the fix"),
+      edit(5),
+      note(6, "Check the result"),
+    );
+    server.ticket.last_position = 6;
+    await resolveIdentity();
+    const { client } = mount(
+      <>
+        <Link to="?event=3">See second edit</Link>
+        <FactoryTicketActivity
+          projectId={PROJECT_ID}
+          ticketId={TICKET_ID}
+          firstUnreadPosition={firstUnreadPosition}
+          viewerId={OWNER}
+        />
+      </>,
+    );
+    const summary = await screen.findByText(/edited the description 3 times/);
+    await waitFor(() => expect(summary).toHaveTextContent("Lead edited the description 3 times"));
+    expect(summary).not.toHaveTextContent("for you");
+    const folded = summary.closest("li")!;
+    expect(within(folded).getByText("Lead")).toHaveAttribute(
+      "title",
+      `Lead, on behalf of ${OWNER}`,
+    );
+    expect(within(folded).getByText("now")).toBeVisible();
+    expect(screen.getByText("Next step: review the fix")).toBeVisible();
+    if (firstUnreadPosition !== null) {
+      expect(
+        screen.getByTestId("factory-ticket-unread-divider").nextElementSibling,
+      ).toHaveTextContent("Hide 2 agent notes");
+    }
+    expect(
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .map((entry) => entry.dataset.ticketEventPosition),
+    ).toEqual(["0", "2", "4", "5", "6"]);
+    expect(screen.getAllByRole("button", { name: "Hide 2 agent notes" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Hide 1 agent note" })).toHaveLength(1);
+    expect(screen.getByText("Next step: review the fix").closest("li")).not.toBe(folded);
+    fireEvent.click(screen.getByRole("button", { name: "Show description edits" }));
+    expect(
+      within(folded)
+        .getAllByTestId("factory-ticket-event")
+        .map((entry) => entry.dataset.ticketEventPosition),
+    ).toEqual(["1", "3", "5"]);
+    fireEvent.click(screen.getByRole("button", { name: "Hide description edits" }));
+    expect(within(folded).queryAllByTestId("factory-ticket-event")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("link", { name: "See second edit" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-ticket-event-position="3"]')).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
+    const notesOpen = firstUnreadPosition !== null;
+    if (notesOpen) fireEvent.click(screen.getByRole("button", { name: "2 agent notes" }));
+    server.events.push(comment(7, "Ready for the next check"), edit(8));
+    server.ticket.last_position = 8;
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+    );
+    const extended = await screen.findByText(/edited the description 4 times/);
+    const extendedFold = extended.closest("li")!;
+    expect(
+      within(extendedFold).getByRole("button", { name: "Hide description edits" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByRole("button", { name: /^(Hide )?\d+ agent notes?$/ })).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: notesOpen ? "Hide 3 agent notes" : "3 agent notes" }),
+    ).toHaveAttribute("aria-expanded", String(notesOpen));
+    expect(
+      Array.from(extendedFold.parentElement!.children)
+        .filter((entry) => entry.getAttribute("data-testid") === "factory-ticket-event")
+        .map((entry) => entry.getAttribute("data-ticket-event-position")),
+    ).toEqual(notesOpen ? ["0", "2", "4", "6", "7", "8"] : ["0", "7", "8"]);
+    expect(within(extendedFold).getAllByTestId("factory-ticket-event")).toHaveLength(4);
+  },
+);
 
 function ActivityLinks({ loadedPosition }: { loadedPosition: number }) {
   const navigate = useNavigate();
