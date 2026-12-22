@@ -315,3 +315,18 @@ it("rebinds the status and session link when a role gets a replacement session, 
   );
   expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
 });
+
+it("names the loaded harness with its icon and a readable hover without another read", () => {
+  setSession({ status: "running", agent_name: "claude-native-ui", harness: "claude-native" });
+  renderTeam();
+  expect(reviewer()).toHaveTextContent("Claude Code");
+  expect(reviewer()).not.toHaveTextContent("claude-native-ui");
+  expect(reviewer().querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+  expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
+  act(() =>
+    setSession({ status: "running", agent_name: "custom_agent", harness: "future-harness" }),
+  );
+  expect(reviewer()).toHaveTextContent("Future Harness");
+  expect(reviewer()).not.toHaveTextContent("future-harness");
+  expect(sessionReads).toEqual([]);
+});

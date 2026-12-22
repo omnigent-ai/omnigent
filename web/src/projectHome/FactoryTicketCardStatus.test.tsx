@@ -333,3 +333,79 @@ it("uses sign-off attention wording for a person wait with no responders", () =>
   );
   expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Sign-off needed$/);
 });
+
+it("shows a working session's loaded harness and icon without fetching its details", async () => {
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    reads.push(String(input));
+    return Response.json({ data: [] });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const ticket = cardWith(null);
+  ticket.card_status = {
+    ...ticket.card_status!,
+    agents_total: 1,
+    agents: [
+      {
+        session_id: "worker",
+        name: "claude-native-ui",
+        identity_id: "engineer",
+        redacted: false,
+        state: "running",
+        last_update: nowSeconds(),
+        raised_ask: false,
+        can_respond: false,
+      },
+    ],
+  };
+  client.setQueryData(["session", "worker"], {
+    id: "worker",
+    agentName: "claude-native-ui",
+    harness: "claude-native",
+  });
+  const view = renderCard(ticket, { client });
+  expect(screen.getByTitle("Claude Code")).toHaveTextContent("Claude Code");
+  expect(view.container.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+  expect(view.container).toHaveTextContent("Claude Codeworking");
+  expect(view.container).not.toHaveTextContent("claude-native-ui");
+  fireEvent.pointerMove(screen.getByTestId("factory-card-agents"), {
+    pointerType: "mouse",
+  });
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
+  expect(screen.getByRole("tooltip")).not.toHaveTextContent("claude-native-ui");
+  fireEvent.keyDown(document, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  act(() =>
+    client.setQueryData(["session", "worker"], { id: "worker", harness: "future-harness" }),
+  );
+  expect(screen.getByTitle("Future Harness")).toHaveTextContent("Future Harness");
+  expect(reads).toEqual([]);
+  const cached = client.getQueryCache().find({ queryKey: ["session", "worker"], exact: true })!;
+  act(() => cached.setState({ error: new Error("403 Forbidden"), status: "error" }));
+  expect(screen.queryByTitle("Future Harness")).toBeNull();
+  act(() => cached.setState({ error: null, status: "success" }));
+  expect(screen.getByTitle("Future Harness")).toBeInTheDocument();
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <CardStatusProvider projectId="project" enabled visible={false}>
+          <ul>
+            <TicketCard
+              ticket={{
+                ...ticket,
+                card_status: {
+                  ...ticket.card_status!,
+                  agents: [{ ...ticket.card_status!.agents![0], name: null, redacted: true }],
+                },
+              }}
+              unread={false}
+              cancelled={false}
+              selected={false}
+            />
+          </ul>
+        </CardStatusProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByTitle("Future Harness")).toBeNull();
+});

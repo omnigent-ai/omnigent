@@ -6,6 +6,7 @@ import {
   updateIdentityPlacement,
   type IdentityPlacementView,
 } from "@/lib/factoryApi";
+import { harnessDisplayName } from "@/lib/agentLabels";
 import { ApiError } from "@/lib/sessionsApi";
 
 export function FactoryIdentityPlacement({
@@ -203,7 +204,7 @@ function PlacementForm({
         <dt>Base branch</dt>
         <dd>{view.base_branch ?? "Default branch"}</dd>
         <dt>Agent</dt>
-        <dd>{view.agent_name ?? "Not configured"}</dd>
+        <dd>{harnessDisplayName(null, view.agent_name) ?? "Not configured"}</dd>
       </dl>
       {Object.entries(view.unavailable).map(([key, reason]) => (
         <p key={key} role="status">

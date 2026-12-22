@@ -129,6 +129,8 @@ describe("the team card", () => {
     // A session's harness badges its role's avatar.
     const badged = rows.map((row) => within(row).queryByTestId("factory-team-harness") !== null);
     expect(badged).toEqual([true, true, false]);
+    expect(within(rows[0]).getByTitle("Claude Code")).toBeInTheDocument();
+    expect(within(rows[1]).getByTitle("Codex")).toBeInTheDocument();
     expect(requests).toEqual([]);
   });
 

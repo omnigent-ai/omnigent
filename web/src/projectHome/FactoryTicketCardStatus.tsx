@@ -24,8 +24,10 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
+import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   askAttentionText,
@@ -358,7 +360,10 @@ function StalledNote({
 /** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
 function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
   // Older servers send no flag, so their null names stay hidden.
-  return row.name || (row.redacted === false ? "Untitled session" : null);
+  return (
+    nativeCodingAgentForAgentName(row.name)?.displayName ??
+    (row.name || (row.redacted === false ? "Untitled session" : null))
+  );
 }
 
 /**
@@ -463,6 +468,15 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
             {activity.lines.map((line) => (
               <span key={line.id} className="flex flex-col">
                 <span className="font-medium">{line.title}</span>
+                <FactoryCachedHarnessLabel
+                  sessionId={
+                    status.agents?.some(
+                      (agent) => agent.session_id === line.id && sessionName(agent) !== null,
+                    )
+                      ? line.id
+                      : null
+                  }
+                />
                 {line.detail && <span className="text-muted-foreground">{line.detail}</span>}
               </span>
             ))}
@@ -500,7 +514,18 @@ export function TicketCardAgents({
   });
   const stale = isStale(status, now);
   return (
-    <span className="flex shrink-0 items-center tabular-nums">
+    <span className="flex min-w-0 items-center gap-1 tabular-nums">
+      {!stale &&
+        named
+          .filter((agent) => agent.state === "running")
+          .map((agent) => (
+            <span
+              key={agent.session_id}
+              className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+            >
+              <FactoryCachedHarnessLabel sessionId={agent.session_id} working />
+            </span>
+          ))}
       {named.length === 0 ? (
         count
       ) : (
@@ -632,8 +657,9 @@ function TicketAgentNames({
         <span className="font-medium">{names.map((agent) => agent.name).join(", ")}</span>
       ) : (
         names.map((agent) => (
-          <span key={agent.session_id} className="font-medium">
+          <span key={agent.session_id} className="flex flex-col font-medium">
             {agent.name}
+            <FactoryCachedHarnessLabel sessionId={agent.session_id} />
           </span>
         ))
       )}

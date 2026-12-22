@@ -4,6 +4,7 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { ChevronRightIcon, UsersIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { harnessDisplayName } from "@/lib/agentLabels";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { sessionQueryOptions } from "@/hooks/useSession";
 import type { ProjectIdentity } from "@/lib/factoryApi";
@@ -205,6 +206,7 @@ function TeamRow({
         />
         {harness && (
           <span
+            title={harnessDisplayName(harness.harness, harness.name) ?? undefined}
             data-testid="factory-team-harness"
             className="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full border border-border/70 bg-background"
           >
