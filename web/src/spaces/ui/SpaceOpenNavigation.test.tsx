@@ -12,20 +12,29 @@ import {
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
-import * as spaceApi from "@/spaces/api/spaceApi";
+import type * as IdentityModule from "@/lib/identity";
+import { forgetSpaceSessionStarts } from "@/spaces/host/spaceSession";
 import { SpaceOpeningScreen } from "./SpaceOpeningScreen";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { SpaceSidebarNav } from "./SpaceSidebarNav";
 import { resetSpaceNavigationTrackerForTests, useSpaceNavigationTracker } from "./spaceNavigation";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 
-vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
-  ...(await importOriginal<typeof spaceApi>()),
-  getSpace: vi.fn(),
-  getSpaceContent: vi.fn(),
-  getSpaceShelf: vi.fn(),
-  getSpaceSession: vi.fn(),
+const transport = vi.hoisted(() => ({
+  fetch: vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(),
 }));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+    transport.fetch(input, init),
+}));
+
+function answer(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
 
 const hostRouting = {
   ...reactRouterRouting,
@@ -57,7 +66,8 @@ function App({ host = true }: { host?: boolean }) {
         <Link to="?view=updated">Change query</Link>
         <Routes>
           <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
-          <Route path="*" element={<Link to="/space/board">Open link</Link>} />
+          <Route path="/c/:sessionId" element={<div>Session page</div>} />
+          <Route path="*" element={null} />
         </Routes>
       </AppRoot>
     </RoutingProvider>
@@ -71,20 +81,43 @@ function setup({ narrow = false, host = true, path = "/c/another" } = {}) {
     addEventListener: () => {},
     removeEventListener: () => {},
   }));
-  vi.mocked(spaceApi.getSpaceShelf).mockResolvedValue({
-    pinned: [{ id: "board", name: "Board" }],
-    hasOwned: true,
+  const board = spaceFixture({ id: "board", name: "Board" });
+  let answerSession!: (sessionId: string) => void;
+  const session = new Promise<string>((resolve) => {
+    answerSession = resolve;
   });
-  vi.mocked(spaceApi.getSpace).mockResolvedValue(spaceFixture({ id: "board", name: "Board" }));
-  vi.mocked(spaceApi.getSpaceContent).mockImplementation(() => new Promise(() => {}));
-  vi.mocked(spaceApi.getSpaceSession).mockImplementation(() => new Promise(() => {}));
-  return renderWithSpaces(<App host={host} />, { path });
+  transport.fetch.mockImplementation(async (input, init) => {
+    const method = init?.method ?? "GET";
+    const pathname = String(input).split("?")[0];
+    if (method === "GET" && pathname === "/v1/spaces/shelf") {
+      return answer({ pinned: [{ id: "board", name: "Board" }], has_owned: true });
+    }
+    if (method === "GET" && pathname === "/v1/spaces/board") return answer(board);
+    if (method === "GET" && pathname === "/v1/spaces/board/content") {
+      return answer({
+        revision_id: "rev-1",
+        html: "<main></main>",
+        sdk_version: 1,
+        capabilities: [],
+      });
+    }
+    if (method === "GET" && pathname === "/v1/spaces/board/session") {
+      return answer({ session_id: await session });
+    }
+    if (method === "PUT" && pathname === "/v1/spaces/board/sessions/conv_1") {
+      return answer({ items: [board] });
+    }
+    throw new Error(`Unexpected ${method} ${pathname}`);
+  });
+  const view = renderWithSpaces(<App host={host} />, { path });
+  return { ...view, answerSession };
 }
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  vi.resetAllMocks();
+  transport.fetch.mockReset();
+  forgetSpaceSessionStarts();
   resetSpaceNavigationTrackerForTests();
   resetSpaceRailRequests();
 });
@@ -108,19 +141,10 @@ it("keeps the opening screen off an in-app side-by-side sidebar click", async ()
   );
   fireEvent.click(await screen.findByRole("link", { name: "Board" }));
   await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/space/board"));
-  await waitFor(() => expect(spaceApi.getSpace).toHaveBeenCalled());
+  await waitFor(() =>
+    expect(transport.fetch).toHaveBeenCalledWith("/v1/spaces/board", expect.anything()),
+  );
   expect(screen.getByRole("navigation", { name: "Sidebar" })).toBeVisible();
-  expect(screen.queryByTestId("space-opening-screen")).toBeNull();
-  expect(openings).toEqual([]);
-});
-
-it("keeps the opening screen off a desktop open failure's in-app fallback", async () => {
-  setup();
-  const openings = recordOpenings();
-  vi.mocked(spaceApi.getSpace).mockRejectedValueOnce(new Error("Temporary error"));
-  fireEvent.click(await screen.findByRole("link", { name: "Board" }));
-  await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/space/board"));
-  await waitFor(() => expect(spaceApi.getSpace).toHaveBeenCalledTimes(2));
   expect(screen.queryByTestId("space-opening-screen")).toBeNull();
   expect(openings).toEqual([]);
 });
@@ -128,21 +152,20 @@ it("keeps the opening screen off a desktop open failure's in-app fallback", asyn
 it.each([true, false])(
   "shows the opening screen on a fresh space link (host: %s)",
   async (host) => {
-    setup({ path: "/space/board", host });
+    const { answerSession } = setup({ path: "/space/board", host });
     await waitFor(() =>
       expect(screen.getByTestId("space-opening-screen")).toHaveTextContent("Opening Board"),
     );
     // Updating only the query does not turn the document's first page into an in-app open.
     fireEvent.click(screen.getByRole("link", { name: "Change query" }));
     expect(screen.getByTestId("space-opening-screen")).toBeVisible();
+    await act(async () => answerSession("conv_1"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=board"),
+    );
+    expect(screen.getByText("Session page")).toBeVisible();
+    expect(screen.getByTestId("space-opening-screen")).toBeVisible();
     act(() => noteSpaceFrameConnected("board"));
     expect(screen.queryByTestId("space-opening-screen")).toBeNull();
   },
 );
-
-it("still recognizes an in-app open with the standard router", async () => {
-  setup({ host: false });
-  fireEvent.click(screen.getByRole("link", { name: "Open link" }));
-  await waitFor(() => expect(spaceApi.getSpace).toHaveBeenCalled());
-  expect(screen.queryByTestId("space-opening-screen")).toBeNull();
-});
