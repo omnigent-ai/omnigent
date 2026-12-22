@@ -2443,7 +2443,7 @@ async def test_an_off_gateway_host_never_offers_the_static_table_to_a_turn(
     ):
         async with echo_runner_client() as runner_client:
             item_id = await orchestration_module._forward_event_to_runner(
-                conv.id, conv, body, conv_store, runner_client
+                conv.id, conv, body, conv_store, runner_client, user_authored=True, factory=None
             )
 
     # The decline is not a block: the prompt is still persisted and forwarded,
