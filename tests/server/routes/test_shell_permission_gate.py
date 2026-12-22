@@ -1260,6 +1260,8 @@ async def test_pr_edit_requires_a_json_body(
     ("user", "status"),
     [
         ("viewer@example.com", 403),
+        # Comment is stored as 5, above Owner's 4, but isn't ownership.
+        ("commenter@example.com", 403),
         ("owner@example.com", 403),  # an edit collaborator, despite the name
         ("manager@example.com", 403),
         # The owner passes the gate; this harness has no connected host to offer.

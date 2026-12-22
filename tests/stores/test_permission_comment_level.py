@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import sqlalchemy as sa
 
@@ -13,8 +15,10 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
 )
-from omnigent.stores.conversation_store import sqlalchemy_store
+from omnigent.server.sharing_settings import PublicSharingMaxLevel, public_sharing_policy_scope
+from omnigent.stores.conversation_store import PROJECT_LABEL_KEY, sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -31,6 +35,19 @@ def test_store_check_access_ranks_comment(db_uri: str, required: int, expected: 
     store.ensure_user("commenter@example.com")
     store.grant("commenter@example.com", conv_id, LEVEL_COMMENT)
     assert store.check_access("commenter@example.com", conv_id, required) is expected
+
+
+def test_store_checks_rank_a_public_comment_grant_under_an_edit_ceiling(db_uri: str) -> None:
+    # An Edit ceiling keeps a public Comment grant (5), which a raw compare puts above
+    # Edit (2): it would pass an Edit check and outrank the editor's own grant.
+    _, conv_id = _session_with(
+        db_uri, {RESERVED_USER_PUBLIC: LEVEL_COMMENT, "editor@example.com": LEVEL_EDIT}
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    with public_sharing_policy_scope(lambda: PublicSharingMaxLevel.EDIT):
+        assert permissions.check_access("stranger@example.com", conv_id, LEVEL_COMMENT) is True
+        assert permissions.check_access("stranger@example.com", conv_id, LEVEL_EDIT) is False
+        assert permissions.get_permission_level("editor@example.com", conv_id) == LEVEL_EDIT
 
 
 def _session_with(db_uri: str, grants: dict[str, int]) -> tuple[SqlAlchemyConversationStore, str]:
@@ -117,6 +134,42 @@ def test_session_lists_split_shared_and_owned_by_rank(db_uri: str, level: int) -
 
     assert (conv_id in {c.id for c in shared.data}) is (level != LEVEL_OWNER)
     assert (conv_id in {c.id for c in owned.data}) is (level == LEVEL_OWNER)
+
+
+@pytest.mark.parametrize("binds", ["single", "split"])
+def test_list_filters_never_count_a_commenter_as_the_owner(
+    db_uri: str, tmp_path: Path, binds: str
+) -> None:
+    # Comment is stored as 5, above Owner's 4, so an ``>= LEVEL_OWNER`` filter would
+    # count Carol's Comment grant as ownership. Split binds take the id-prefetch path.
+    if binds == "single":
+        conversations = SqlAlchemyConversationStore(db_uri)
+        permissions = SqlAlchemyPermissionStore(db_uri)
+    else:
+        meta_uri = f"sqlite:///{tmp_path / 'omnigent.db'}"
+        conversations = SqlAlchemyConversationStore(
+            meta_uri, f"sqlite:///{tmp_path / 'conversations.db'}"
+        )
+        permissions = SqlAlchemyPermissionStore(meta_uri)
+    conv_id = conversations.create_conversation().id
+    conversations.set_labels(conv_id, {PROJECT_LABEL_KEY: "Commented"})
+    for user_id, level in (
+        ("alice@example.com", LEVEL_READ),
+        ("carol@example.com", LEVEL_COMMENT),
+    ):
+        permissions.ensure_user(user_id)
+        permissions.grant(user_id, conv_id, level)
+
+    def ids(**filters: object) -> set[str]:
+        return {c.id for c in conversations.list_conversations(**filters).data}  # type: ignore[arg-type]
+
+    assert conversations.list_projects(owned_by="carol@example.com") == []
+    assert ids(owned_by="carol@example.com") == set()
+    assert ids(accessible_by="alice@example.com", owned_by="carol@example.com") == set()
+    assert ids(
+        accessible_by="alice@example.com", owned_by="carol@example.com", shared_only=True
+    ) == {conv_id}
+    assert ids(accessible_by="carol@example.com", shared_only=True) == {conv_id}
 
 
 @pytest.mark.parametrize(
