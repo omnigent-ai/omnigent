@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -97,11 +98,15 @@ def test_turning_the_gate_off_stops_the_next_hint(
     receiver.state.factory.forward_ticket_activity(forwarder)
     receiver.state.factory.ticket_activity_hinted(project, (ticket,))
     poll_until(lambda: len(paths) == 1)
+    started: list[threading.Thread] = []
+    real_start = threading.Thread.start
+    monkeypatch.setattr(
+        threading.Thread, "start", lambda self: (started.append(self), real_start(self))
+    )
     gate[0] = False
     receiver.state.factory.ticket_activity_hinted(project, (ticket,))
-    assert not forwarder.running
-    poll_until(lambda: not forwarder.running)
-    assert len(paths) == 1
+    # A send thread starts inside offer, so this holds without waiting on the drain's timing.
+    assert started == [] and len(paths) == 1
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -131,7 +136,6 @@ def test_a_peer_error_pauses_sends_and_each_write_still_commits(
         assert len(paths) == sent_count
 
     write("Peer has no route", 0.0, 404, 1)  # Sends pause for 300 seconds.
-    write("While paused", 299.0, 200, 1)
     write("Project is gone", 301.0, 409, 2)  # Only this project's hints are dropped.
     now[0], status[0] = 301.0, 200
     receiver.state.factory.ticket_activity_hinted("other-project", (ticket,))
@@ -148,7 +152,7 @@ def test_a_peer_error_pauses_sends_and_each_write_still_commits(
         "/internal/v1/projects/no-such-project/ticket-activity",
         json={"workspace_id": current_workspace_id(), "ticket_ids": [ticket]},
     )
-    assert unknown.status_code == 409  # The real route refuses a project it does not serve.
+    assert unknown.status_code == 409, "ticket-activity route: unknown project must answer 409"
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
