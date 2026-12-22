@@ -1115,6 +1115,60 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
     }
 
 
+def _coded_error_response(
+    request: Request, exc: OmnigentError, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    """Answer *exc*'s coded JSON error without logging it.
+
+    :param request: The failed request; a wrong-replica body reads its key.
+    :param exc: The application error.
+    :param headers: Extra response headers, e.g. ``X-Request-Id``.
+    :returns: A JSON response with the error code and message.
+    """
+    # Stamp attribution onto the per-request audit-envelope row (table-only,
+    # one per request) for EVERY code, so the 4xx we deliberately don't log
+    # to the ERROR stream are still queryable by owner/impact/phase.
+    add_audit_attrs(
+        code=str(exc.code),
+        http_status=str(exc.http_status),
+        error_category=exc.category.value,
+        error_impact=exc.impact.value,
+        error_phase=exc.phase.value,
+    )
+    # An import rejected before its stream starts (host offline, unreachable, ...)
+    # is a 4xx whose only specific signal is the import code in the body; record it
+    # too.
+    import_code = exc.fields.get("import_code")
+    if isinstance(import_code, str):
+        add_audit_attrs(import_code=import_code)
+    # ``fields`` only add to the error object: ``code``/``message`` keep the
+    # shape every existing client parses.
+    error: dict[str, Any] = (
+        {**exc.fields, **_wrong_replica_error_body(request, exc)}
+        if isinstance(exc, WrongReplicaError)
+        else {**exc.fields, "code": exc.code, "message": exc.message}
+    )
+    if getattr(exc, "details", None):
+        error["details"] = exc.details
+    # A rate limit says when to retry, as the server's own 429s do. It relays a
+    # limit that work for this request hit, not a server budget, so it names no
+    # ``error.limit``.
+    if exc.code == ErrorCode.RATE_LIMITED:
+        headers = {**(headers or {}), "Retry-After": str(_rate_limited_retry_after_s(exc))}
+    return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
+
+
+# The catch-all's WARNING message and audit phase for each expected backing-RPC outcome.
+_UPSTREAM_FAILURE_LOGS: dict[str, tuple[str, str]] = {
+    ErrorCode.UPSTREAM_CANCELLED: ("Upstream call cancelled by its peer: %s", "cancelled"),
+    ErrorCode.UPSTREAM_PERMISSION_DENIED: (
+        "Upstream call denied by a backing service: %s",
+        "denied",
+    ),
+    ErrorCode.UPSTREAM_UNAVAILABLE: ("Backing service unavailable: %s", "unavailable"),
+}
+
+
 # polly's and debby's multi-file bundles are packaged under
 # omnigent.resources.examples (see pyproject package-data), so they resolve
 # in both a repo checkout and an installed wheel. The presence check in each
@@ -4581,24 +4635,8 @@ def create_app(
         :param exc: The application error.
         :returns: A JSON response with the error code and message.
         """
-        # Stamp attribution onto the per-request audit-envelope row (table-only,
-        # one per request) for EVERY code, so the 4xx we deliberately don't log
-        # to the ERROR stream are still queryable by owner/impact/phase. The
-        # dedicated ERROR/WARN logs below stay reserved for the 5xx and the
+        # The dedicated ERROR/WARN logs below stay reserved for the 5xx and the
         # offline-runner state, keeping the ERROR stream low-noise (see #6242).
-        add_audit_attrs(
-            code=str(exc.code),
-            http_status=str(exc.http_status),
-            error_category=exc.category.value,
-            error_impact=exc.impact.value,
-            error_phase=exc.phase.value,
-        )
-        # An import rejected before its stream starts (host offline, unreachable, ...)
-        # is a 4xx whose only specific signal is the import code in the body; record it
-        # too.
-        import_code = exc.fields.get("import_code")
-        if isinstance(import_code, str):
-            add_audit_attrs(import_code=import_code)
         if exc.code in {ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.SANDBOX_STARTING}:
             # A session state, not a fault: the user's machine is asleep, the
             # host disconnected or the sandbox is still starting, and clients
@@ -4663,24 +4701,7 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        # ``fields`` only add to the error object: ``code``/``message`` keep the
-        # shape every existing client parses.
-        error: dict[str, Any] = (
-            {**exc.fields, **_wrong_replica_error_body(request, exc)}
-            if isinstance(exc, WrongReplicaError)
-            else {**exc.fields, "code": exc.code, "message": exc.message}
-        )
-        if getattr(exc, "details", None):
-            error["details"] = exc.details
-        # A rate limit says when to retry, as the server's own 429s do. It relays a
-        # limit that work for this request hit, not a server budget, so it names no
-        # ``error.limit``.
-        headers = (
-            {"Retry-After": str(_rate_limited_retry_after_s(exc))}
-            if exc.code == ErrorCode.RATE_LIMITED
-            else None
-        )
-        return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
+        return _coded_error_response(request, exc)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
@@ -4847,52 +4868,35 @@ def create_app(
         :param request: The incoming request; its path supplies the session id
             threaded into the error log.
         :param exc: The unhandled exception.
-        :returns: A 500 JSON response with ``internal_error`` code.
+        :returns: The coded answer for an expected backing-RPC outcome, otherwise a
+            500 JSON response with ``internal_error`` code.
         """
+        request_id = getattr(request.state, "audit_request_id", None)
+        # This handler runs outside the request middleware that would add the header.
+        headers = {"X-Request-Id": request_id} if isinstance(request_id, str) else None
         known = known_exception_error(exc, request.url.path)
-        if known is not None and known.code == ErrorCode.UPSTREAM_CANCELLED:
-            # A peer-cancelled backing call (upstream teardown/restart) is an
-            # expected, retryable condition, not a fault: attribute it as
-            # transient upstream at WARNING — keeping the ERROR stream for real
-            # 500s — and answer with the coded 499 via the standard handler.
-            cancelled = known
+        upstream_log = _UPSTREAM_FAILURE_LOGS.get(known.code) if known is not None else None
+        if known is not None and upstream_log is not None:
+            # A backing call cancelled by its peer, denied, or unavailable is an
+            # expected upstream outcome, not our fault: book it once at WARNING,
+            # keeping the ERROR stream for real 500s, and answer its coded status.
+            message, audit_phase = upstream_log
             _logger.warning(
-                "Upstream call cancelled by its peer: %s",
+                message,
                 exc,
                 exc_info=exc,
                 extra=_error_audit_extra(
                     request,
-                    phase="cancelled",
-                    code=str(cancelled.code),
-                    http_status=str(cancelled.http_status),
-                    error_category=cancelled.category.value,
-                    error_impact=cancelled.impact.value,
-                    error_phase=cancelled.phase.value,
+                    phase=audit_phase,
+                    code=str(known.code),
+                    http_status=str(known.http_status),
+                    error_category=known.category.value,
+                    error_impact=known.impact.value,
+                    error_phase=known.phase.value,
                     error_type=type(exc).__name__,
                 ),
             )
-            return await _handle_omnigent_error(request, cancelled)
-        if known is not None and known.code == ErrorCode.UPSTREAM_PERMISSION_DENIED:
-            # An upstream PERMISSION_DENIED (e.g. a proxied workspace-hierarchy
-            # 403) is an access outcome, not a fault: answer the coded 403 naming
-            # the resource instead of an unhandled 500 on every client retry.
-            denied = known
-            _logger.warning(
-                "Upstream call denied by a backing service: %s",
-                exc,
-                exc_info=exc,
-                extra=_error_audit_extra(
-                    request,
-                    phase="denied",
-                    code=str(denied.code),
-                    http_status=str(denied.http_status),
-                    error_category=denied.category.value,
-                    error_impact=denied.impact.value,
-                    error_phase=denied.phase.value,
-                    error_type=type(exc).__name__,
-                ),
-            )
-            return await _handle_omnigent_error(request, denied)
+            return _coded_error_response(request, known, headers)
         # UNKNOWN, not SERVER: an uncaught exception has no code that confirms the
         # fault is ours. Booking it as server would inflate our fault rate; the
         # exception type is logged as a signature to rank for promotion to a real
@@ -4911,10 +4915,9 @@ def create_app(
                 error_type=type(exc).__name__,
             ),
         )
-        request_id = getattr(request.state, "audit_request_id", None)
         return JSONResponse(
             status_code=500,
-            headers={"X-Request-Id": request_id} if isinstance(request_id, str) else None,
+            headers=headers,
             content={
                 "error": {
                     "code": ErrorCode.INTERNAL_ERROR,

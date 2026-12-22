@@ -1,4 +1,4 @@
-"""Backend permission denials are handled consistently across session APIs."""
+"""Backend gRPC failures are handled consistently across session APIs."""
 
 from __future__ import annotations
 
@@ -50,6 +50,28 @@ def _rpc_error(status_name: str, implementation: str = "vendored") -> Exception:
     return BackendRpcError(_DENIAL_DETAILS)
 
 
+@pytest.mark.parametrize(
+    ("status_name", "http_status", "code", "expected_message", "log_prefix"),
+    [
+        pytest.param(
+            "PERMISSION_DENIED",
+            403,
+            "upstream_permission_denied",
+            "Access to {path} was denied by a backing service. Verify you still have "
+            "access to the underlying resource, or ask an administrator to grant it.",
+            "Upstream call denied by a backing service:",
+            id="denied",
+        ),
+        pytest.param(
+            "UNAVAILABLE",
+            503,
+            "upstream_unavailable",
+            "A backing service is temporarily unavailable; please retry.",
+            "Backing service unavailable:",
+            id="unavailable",
+        ),
+    ],
+)
 @pytest.mark.parametrize("implementation", ["vendored", "grpcio"])
 @pytest.mark.parametrize(
     ("method", "suffix", "store_method"),
@@ -59,11 +81,16 @@ def _rpc_error(status_name: str, implementation: str = "vendored") -> Exception:
         pytest.param("POST", "/events", "_encode_item_data_batch", id="encrypt"),
     ],
 )
-async def test_permission_denied_maps_to_403(
+async def test_expected_backing_rpc_failure_answers_its_coded_status(
     catchall_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    status_name: str,
+    http_status: int,
+    code: str,
+    expected_message: str,
+    log_prefix: str,
     implementation: str,
     method: str,
     suffix: str,
@@ -83,8 +110,8 @@ async def test_permission_denied_maps_to_403(
     )
     path = f"/v1/sessions/{session['id']}{suffix}" if suffix else "/v1/sessions"
     # Replace only the external backend boundary, leaving routes and persistence real.
-    denied = Mock(side_effect=_rpc_error("PERMISSION_DENIED", implementation))
-    monkeypatch.setattr(SqlAlchemyConversationStore, store_method, denied)
+    failing = Mock(side_effect=_rpc_error(status_name, implementation))
+    monkeypatch.setattr(SqlAlchemyConversationStore, store_method, failing)
     kwargs = {}
     if method == "POST":
         kwargs["json"] = {
@@ -102,22 +129,23 @@ async def test_permission_denied_maps_to_403(
     with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
         response = await catchall_client.request(method, path, **kwargs)
 
-    denied.assert_called()
-    assert response.status_code == 403, response.text
+    failing.assert_called()
+    assert response.status_code == http_status, response.text
     error = response.json()["error"]
-    assert error["code"] == "upstream_permission_denied"
-    assert path in error["message"]
-    assert "ask an administrator" in error["message"]
+    assert error["code"] == code
+    assert error["message"] == expected_message.format(path=path)
+    # One WARNING: a 5xx answer adds no "Internal error" ERROR.
     (record,) = [r for r in caplog.records if r.name == "omnigent.server.app"]
     assert record.levelno == logging.WARNING
-    assert record.getMessage().startswith("Upstream call denied by a backing service:")
+    assert record.getMessage().startswith(log_prefix)
     assert record.exc_info is not None
     assert record.attributes["code"] == error["code"]
-    assert record.attributes["http_status"] == "403"
+    assert record.attributes["http_status"] == str(http_status)
     assert record.attributes["error_category"] == ErrorCategory.UPSTREAM.value
+    assert record.attributes["request_id"] == response.headers["X-Request-Id"]
 
 
-@pytest.mark.parametrize("status_name", ["UNAVAILABLE", "UNAUTHENTICATED"])
+@pytest.mark.parametrize("status_name", ["UNAUTHENTICATED", "INTERNAL"])
 async def test_other_rpc_errors_remain_500(
     catchall_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
