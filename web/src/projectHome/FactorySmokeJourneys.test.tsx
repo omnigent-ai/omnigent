@@ -2345,7 +2345,7 @@ it.each(["", "login"])(
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
     await screen.findByRole("link", { name: /Fix the login redirect/ });
     const header = within(screen.getByRole("banner", { name: "Project header" }));
-    expect(await header.findByRole("button", { name: /^Spend:/ })).toBeVisible();
+    expect(await header.findByRole("button", { name: /^Total spend:/ })).toBeVisible();
     expect(header.getByRole("button", { name: "New ticket" })).toBeVisible();
     expect(header.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(header.queryByRole("searchbox")).toBeNull();

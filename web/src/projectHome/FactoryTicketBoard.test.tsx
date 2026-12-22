@@ -2016,12 +2016,12 @@ describe("Factory project spend", () => {
       override: (_method, path) => (path === spendPath ? [200, spend] : undefined),
     });
     const client = renderHome(false, undefined, { factoryAvailable: true, title: true });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Approximate spend: $2.35 · 7 days · Beta" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Total spend: $2.35 · 7 days" }));
     const details = await screen.findByRole("dialog", { name: "Project spend" });
     expect(within(details).getByRole("table")).toHaveTextContent("Day (UTC)");
-    expect(within(details).getByRole("heading")).toHaveTextContent("Beta");
+    expect(within(details).getByRole("heading")).toHaveTextContent(
+      "Project spend · last 7 days · Beta",
+    );
     expect(within(details).getAllByRole("row")).toHaveLength(8);
     expect(within(details).getByRole("row", { name: "2024-10-04 $0.00" })).toBeInTheDocument();
     expect(within(details).getByRole("row", { name: "2024-10-10 $2.35" })).toBeInTheDocument();
@@ -2038,7 +2038,7 @@ describe("Factory project spend", () => {
       );
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Project spend" })).toBeNull());
-    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Total spend/ })).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
@@ -2071,9 +2071,7 @@ describe("Factory project spend", () => {
             : undefined,
       });
       renderHome(true, undefined, { title: true });
-      fireEvent.click(
-        await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
-      );
+      fireEvent.click(await screen.findByRole("button", { name: "Total spend: $0.00 · 7 days" }));
       const details = await screen.findByRole("dialog", { name: "Project spend" });
       expect(within(details).queryByText("No spend recorded in this window.") !== null).toBe(
         !unreadable,
@@ -2098,14 +2096,12 @@ describe("Factory project spend", () => {
             : undefined,
       });
       const client = renderHome(true, undefined, { title: true });
-      await screen.findByRole("button", { name: /Approximate spend/ });
+      await screen.findByRole("button", { name: /Total spend/ });
       failed = true;
       await act(async () => {
         await client.invalidateQueries({ queryKey: factoryKeys.spend(PROJECT_ID, 7) });
       });
-      await waitFor(() =>
-        expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull(),
-      );
+      await waitFor(() => expect(screen.queryByRole("button", { name: /Total spend/ })).toBeNull());
       expect(screen.queryByRole("button", { name: "Retry spend" }) !== null).toBe(status === 500);
       if (status === 500) {
         expect(screen.getByText("Spend unavailable")).toHaveAttribute("role", "status");
@@ -2128,7 +2124,7 @@ describe("Factory project spend", () => {
           : undefined,
     });
     renderHome(true, undefined, { title: true });
-    await screen.findByRole("button", { name: /Approximate spend/ });
+    await screen.findByRole("button", { name: /Total spend/ });
     const reads = () => recorded.filter(({ path }) => path.startsWith(spendPath)).length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(59_000);
@@ -2150,7 +2146,7 @@ describe("Factory project spend", () => {
     expect(reads()).toBe(3);
     failed = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry spend" }));
-    await screen.findByRole("button", { name: /Approximate spend/ });
+    await screen.findByRole("button", { name: /Total spend/ });
     expect(reads()).toBe(4);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
