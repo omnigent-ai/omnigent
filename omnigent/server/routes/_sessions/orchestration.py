@@ -6956,6 +6956,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host-store liveness row is stale, trust it over those in-memory objects,
     drop the stale entries, and route through the normal managed wake path.
 
+    A local tunnel silent for ``_MANAGED_RESUMABLE_TUNNEL_STALE_S`` counts as
+    stale too. For the host tunnel the wait is at least its ping gap
+    (:attr:`HostConnection.ping_gap_s`), so a healthy host pinged less often than
+    that still reads as connected between its pongs.
+
     :param session_id: Session/conversation identifier.
     :param conv: Current conversation row.
     :param app_state: ``request.app.state`` — supplies stores and registries.
@@ -6981,9 +6986,15 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
+    # A healthy host is quiet between its answers to pings, so its tunnel counts as
+    # stale only once silent past its ping gap. Runner tunnels ping every 30 s.
+    ping_gap_s = getattr(host_conn, "ping_gap_s", None)
+    host_tunnel_stale_s = max(
+        _MANAGED_RESUMABLE_TUNNEL_STALE_S,
+        ping_gap_s if isinstance(ping_gap_s, (int, float)) else 0.0,
+    )
     host_tunnel_stale = (
-        host_conn is not None
-        and time.time() - host_conn.last_frame_at >= _MANAGED_RESUMABLE_TUNNEL_STALE_S
+        host_conn is not None and time.time() - host_conn.last_frame_at >= host_tunnel_stale_s
     )
     runner_session = (
         tunnel_registry.get(conv.runner_id)

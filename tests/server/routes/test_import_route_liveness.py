@@ -314,6 +314,48 @@ class HostLivenessTest(ImportPatchTestCase):
 
         asyncio.run(scenario())
 
+    def test_a_cadence_cut_applies_once_the_tunnel_pings_at_it(self) -> None:
+        # The hook is cut from 120 s to 30 s while the tunnel sleeps out a 120 s ping.
+        # The import judges the host by the pings it is actually sent: within 1.5 x
+        # 120 s it is reached, as while the pong to the last 120 s-paced ping is on its
+        # way. Once 30 s pings have gone out unanswered, 100 s of silence is a dead host.
+        for name, ticks_s, silent_s, reached in (
+            ("120s-sleep-in-flight", [120.0], 100, True),
+            ("first-30s-sleep", [120.0, 30.0], 125, True),
+            ("30s-pings-unanswered", [120.0, 30.0, 30.0], 100, False),
+        ):
+            with self.subTest(name):
+                asyncio.run(self._cadence_cut_scenario(name, ticks_s, silent_s, reached=reached))
+
+    async def _cadence_cut_scenario(
+        self, session_id: str, ticks_s: list[float], silent_s: int, *, reached: bool
+    ) -> None:
+        from omnigent.server.routes.host_tunnel import _PingSilenceWindow
+
+        # The gap the ping loop publishes after these ticks.
+        window = _PingSilenceWindow(120.0)
+        for tick_s in ticks_s:
+            window.next_tick(tick_s)
+        pair = TunnelPair()
+        pair.conn.ping_gap_s = window.gap_s
+        pair.conn.last_frame_monotonic = time.monotonic() - silent_s
+        app = imports_app(
+            self.new_store(),
+            host_registry=pair.registry,
+            host=host_record(),
+            ping_interval_s=30.0,
+        )
+        if not reached:
+            error = _error_event(await _stream(app))
+            assert error["code"] == ImportErrorCode.HOST_UNREACHABLE
+            assert pair.conn.outbound_queue.empty()  # no import request was sent
+            return
+        # Each case its own session: the cases share this test's database.
+        with patch_local_sessions({session_id: local_session(session_id)}):
+            async with pair:
+                events = await _stream(app)
+        assert events[-1] == {**events[-1], "event": "done", "imported": 1, "failed": 0}
+
     # ── Stall detection ──────────────────────────────────────────────────────────
 
     def test_legacy_host_stall_keeps_the_original_timeout(self) -> None:

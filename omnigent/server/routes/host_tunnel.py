@@ -153,9 +153,11 @@ def host_ping_interval_s(app_state: object) -> float:
     in over that many pings. When the interval is longer than the heartbeat writer's
     gap (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on its
     own, so a connected host's row stays younger than ``HOST_LIVENESS_TTL_S`` at any
-    cadence and every liveness check keeps reading the host as live. A shorter
-    interval adds no database writes: the writer still persists at most once per
-    ``PING_INTERVAL_S`` (:class:`_HeartbeatWriteCap`).
+    cadence and every liveness check keeps reading the host as live. The
+    managed-host wake and an import's silent-host check wait out the connection's
+    ping gap (``HostConnection.ping_gap_s``), so they follow a change when the
+    pings do. A shorter interval adds no database writes: the writer still
+    persists at most once per ``PING_INTERVAL_S`` (:class:`_HeartbeatWriteCap`).
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The interval in seconds, e.g. ``30.0``.
@@ -699,6 +701,7 @@ def create_host_tunnel_router(
             ping_interval_s = host_ping_interval_s(ws.app.state)
             ping_window = _PingSilenceWindow(ping_interval_s)
             conn.liveness_window_s = ping_window.window_s
+            conn.ping_gap_s = ping_window.gap_s
             conn.diagnostics.settings.update(
                 tunnel_side="server",
                 app_ping_interval_s=ping_interval_s,
@@ -1934,6 +1937,17 @@ class _PingSilenceWindow:
         return self._intervals_s[-1]
 
     @property
+    def gap_s(self) -> float:
+        """How long a healthy host goes without a frame, less one ping's round trip.
+
+        The longer of the latest tick's sleep and the one before it: until the
+        latest ping's answer arrives, the host's last frame answered the ping
+        before it. A cadence cut therefore applies once a ping at the new cadence
+        has gone out, e.g. ``30.0``.
+        """
+        return max(list(self._intervals_s)[-2:])
+
+    @property
     def window_s(self) -> float:
         """The silence allowed now in seconds, e.g. ``90.0``."""
         # fsum keeps a steady cadence's window exactly PING_MISS_THRESHOLD intervals.
@@ -1973,6 +1987,7 @@ async def _ping_loop(
         ping_interval_s = host_ping_interval_s(ws.app.state)
         silence_timeout_s = window.next_tick(ping_interval_s)
         conn.liveness_window_s = silence_timeout_s
+        conn.ping_gap_s = window.gap_s
         # Timeout diagnostics report the cadence and window this tick actually uses.
         conn.diagnostics.settings.update(
             app_ping_interval_s=ping_interval_s,

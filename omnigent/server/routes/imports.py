@@ -654,13 +654,20 @@ async def _stream_local_sessions_from_host(
 
     :param ping_interval_s: The tunnel's ping cadence. When given, a tunnel that
         has been silent for :data:`_HOST_STALE_PING_MULTIPLE` intervals fails
-        fast with ``host_unreachable`` instead of being waited on.
+        fast with ``host_unreachable`` instead of being waited on. The interval is
+        the connection's ping gap (:attr:`HostConnection.ping_gap_s`) once it has
+        one, and this cadence before then.
     :param skip_external_session_ids: Sessions the server already has, sent to a
         host that advertises :data:`CAP_IMPORT_SKIP_KNOWN` with a batch request.
     :raises LocalImportError: If the host is unreachable, disconnects, stops
         responding, reports a read failure, or the stream deadline passes.
     """
     if ping_interval_s is not None:
+        # The pings the tunnel is actually sending: a cadence change applies once
+        # they follow it.
+        ping_gap_s = getattr(host_conn, "ping_gap_s", None)
+        if isinstance(ping_gap_s, (int, float)):
+            ping_interval_s = ping_gap_s
         # Monotonic, as the registry's own liveness checks: a wall-clock jump is not silence.
         last_frame = getattr(host_conn, "last_frame_monotonic", None)
         if isinstance(last_frame, (int, float)):

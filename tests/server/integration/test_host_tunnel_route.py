@@ -1069,28 +1069,47 @@ def test_ping_silence_window_keeps_90s_at_the_default_cadence() -> None:
     # default intervals did before cadence changes phased in, at connect and on
     # every tick.
     assert window.window_s == 90.0
+    assert window.gap_s == 30.0
     assert [window.next_tick(PING_INTERVAL_S) for _ in range(5)] == [90.0] * 5
+    assert window.gap_s == 30.0
 
 
 @pytest.mark.parametrize(
-    ("connect_interval_s", "intervals_s", "windows_s"),
+    ("connect_interval_s", "intervals_s", "windows_s", "gaps_s"),
     [
-        # A cut keeps room for the pongs of the pings sent at the old cadence.
-        (120.0, [120.0, 30.0, 30.0, 30.0], [360.0, 270.0, 180.0, 90.0]),
+        # A cut keeps room for the pongs of the pings sent at the old cadence. The
+        # gap waits one tick for the pong to the last old-cadence ping.
+        (
+            120.0,
+            [120.0, 30.0, 30.0, 30.0],
+            [360.0, 270.0, 180.0, 90.0],
+            [120.0, 120.0, 30.0, 30.0],
+        ),
         # A cut before the first ping phases in the same way.
-        (120.0, [30.0, 30.0, 30.0], [270.0, 180.0, 90.0]),
-        # A raise widens the window only as the slower pings go out.
-        (30.0, [30.0, 120.0, 120.0, 120.0], [90.0, 180.0, 270.0, 360.0]),
+        (120.0, [30.0, 30.0, 30.0], [270.0, 180.0, 90.0], [120.0, 30.0, 30.0]),
+        # A raise widens the window only as the slower pings go out; the gap widens
+        # with the first slower sleep.
+        (
+            30.0,
+            [30.0, 120.0, 120.0, 120.0],
+            [90.0, 180.0, 270.0, 360.0],
+            [30.0, 120.0, 120.0, 120.0],
+        ),
     ],
     ids=["cut-120s-to-30s", "cut-before-the-first-ping", "raise-30s-to-120s"],
 )
 def test_ping_silence_window_phases_in_a_cadence_change(
-    connect_interval_s: float, intervals_s: list[float], windows_s: list[float]
+    connect_interval_s: float,
+    intervals_s: list[float],
+    windows_s: list[float],
+    gaps_s: list[float],
 ) -> None:
     from omnigent.server.routes.host_tunnel import _PingSilenceWindow
 
     window = _PingSilenceWindow(connect_interval_s)
-    assert [window.next_tick(interval_s) for interval_s in intervals_s] == windows_s
+    assert window.gap_s == connect_interval_s
+    ticks = [(window.next_tick(interval_s), window.gap_s) for interval_s in intervals_s]
+    assert ticks == list(zip(windows_s, gaps_s, strict=True))
 
 
 async def test_host_tunnel_ping_hook_drives_cadence_and_timeout(
@@ -1207,6 +1226,66 @@ async def test_host_tunnel_ping_timeout_phases_in_a_shorter_cadence(
         assert timeout["app_ping_interval_s"] == 0.01
         assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
         assert timeout["silent_s"] == pytest.approx(0.07)
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+async def test_host_tunnel_publishes_its_ping_gap_each_tick(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connect seeds the connection's ping gap and each tick publishes it, so the
+    gap follows a cut once the pong to the last old ping is due."""
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    app, registry, _store = host_app
+    # A frozen clock: the host never reads as silent, so the ticks go on.
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    cut = False
+    # The gap each ping-loop tick finds as it reads the cadence: the one the connect
+    # seeded, then the one the tick before it published. The connect's own reads come
+    # before the seed, so only the ping loop's are kept.
+    first_tick_gap_s: list[float | None] = []
+    gaps_s: list[float | None] = []
+
+    def ping_interval_s() -> float:
+        task = asyncio.current_task()
+        if task is None or task.get_name() != f"host-ping:{_HOST_ID}":
+            return 0.01 if cut else 0.04
+        conn = registry.get(_HOST_ID)
+        gap_s = None if conn is None else conn.ping_gap_s
+        if not first_tick_gap_s:
+            first_tick_gap_s.append(gap_s)
+        if not cut:
+            return 0.04
+        gaps_s.append(gap_s)
+        return 0.01
+
+    app.state.host_ping_interval_s = ping_interval_s
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-gap")
+    try:
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        assert conn.ping_gap_s == 0.04
+        async with asyncio.timeout(budget(2.0)):
+            while len(gaps_s) < 3:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if message["type"] == "websocket.send" and isinstance(
+                    decode_frame(message["text"]), PingFrame
+                ):
+                    cut = True
+        assert first_tick_gap_s == [0.04]
+        # The first 0.01 s tick keeps 0.04 s, since the pong to the 0.04 s-paced ping
+        # sent before it may still come; the next tick publishes the new cadence.
+        assert gaps_s[:3] == [0.04, 0.04, 0.01]
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(2.0))

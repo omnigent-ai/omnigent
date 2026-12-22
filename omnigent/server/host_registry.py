@@ -445,6 +445,10 @@ class HostConnection:
     :param liveness_window_s: How long this host may stay silent before its
         ping loop declares it dead, e.g. ``90.0``. The ping loop keeps it
         current; ``None`` until the tunnel is connected.
+    :param ping_gap_s: How long this host goes without a frame while healthy,
+        less one ping's round trip, e.g. ``30.0``: the longer of the ping
+        loop's current sleep and the one before it. The ping loop keeps it
+        current; ``None`` until the tunnel is connected.
     :param pending_launches: Per-``request_id`` futures for
         in-flight ``host.launch_runner`` requests. Resolved when
         the host sends ``host.launch_runner_result``.
@@ -541,6 +545,7 @@ class HostConnection:
     last_frame_at: float
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
     liveness_window_s: float | None = None
+    ping_gap_s: float | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
     retirement_reason: str | None = None
     sender_end_reason: str | None = None
