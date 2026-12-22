@@ -1,4 +1,4 @@
-import { useState, type MouseEvent, type ReactElement } from "react";
+import { useState, useSyncExternalStore, type MouseEvent, type ReactElement } from "react";
 import { CopyIcon } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -23,6 +23,25 @@ import { useFileActionHostMounted } from "./fileActionStore";
 import { type FileCommandTarget, useFileCommandTarget } from "./target";
 import { useFileCommandsForTarget } from "./useFileCommands";
 
+function hasTextSelection(selection: Selection | null): boolean {
+  return selection !== null && !selection.isCollapsed && selection.toString().trim() !== "";
+}
+
+// One document listener serves every path menu; each re-renders only when the answer flips.
+function subscribeToSelection(onChange: () => void) {
+  document.addEventListener("selectionchange", onChange);
+  return () => document.removeEventListener("selectionchange", onChange);
+}
+
+/** Whether text is selected anywhere in the page, so a right-click should copy the selection. */
+function useTextSelected(): boolean {
+  return useSyncExternalStore(
+    subscribeToSelection,
+    () => hasTextSelection(document.getSelection()),
+    () => false,
+  );
+}
+
 /** A path menu for plain chat text and tool output, resolved only on right-click. */
 export function useOutputFilePathMenu() {
   const { root, home } = useWorkspacePaths();
@@ -30,8 +49,7 @@ export function useOutputFilePathMenu() {
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
     // A selection keeps the native menu, so Copy copies what was selected.
-    const selection = event.target.ownerDocument.getSelection();
-    if (selection && !selection.isCollapsed && selection.toString().trim() !== "") return;
+    if (hasTextSelection(event.target.ownerDocument.getSelection())) return;
     if (
       event.target.closest(
         "a, button, input, textarea, [contenteditable=true], [role=menu], [data-streamdown=inline-code]",
@@ -103,9 +121,13 @@ export function FilePathContextMenu({
   copyPath: string;
   children: ReactElement;
 }) {
+  // While text is selected the trigger stands down, so the native menu copies the selection.
+  const textSelected = useTextSelected();
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuTrigger asChild disabled={textSelected}>
+        {children}
+      </ContextMenuTrigger>
       <ContextMenuContent onClick={(event) => event.stopPropagation()}>
         <CopyPathItem path={copyPath} Item={ContextMenuItem} />
       </ContextMenuContent>

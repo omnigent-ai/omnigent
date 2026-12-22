@@ -58,8 +58,8 @@ and the recording protocol for comparing revisions.
   link opens its menu. Markdown file links, outside-workspace ones included,
   retain the shared file actions where the window's file action host runs (the
   tabs sidebar): Open file at the cited line (only once the file is found), Copy
-  path, Copy relative path for workspace files, Copy link to file in a session,
-  and, in the desktop app, Show in Finder and Open in an editor. Rejected paths,
+  path, Copy relative path and Copy link to file in a session for workspace
+  files, and, in the desktop app, Show in Finder and Open in an editor. Rejected paths,
   and pages without a file action host (such as the approval page), offer only
   Copy path, which copies the path (absolute when the workspace root is known).
   Inline-code paths, file-tool headings, and paths in plain chat or tool output

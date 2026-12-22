@@ -11,7 +11,7 @@
 // Both should instead open the FileViewer, exactly as an inline-code path does.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
@@ -1527,6 +1527,30 @@ describe("file path menus across chat output", () => {
       document.getSelection()!.removeAllRanges();
       Reflect.deleteProperty(document, "caretPositionFromPoint");
     }
+  });
+
+  it("keeps the native menu on an inline-code path inside a selection", async () => {
+    renderMarkdown("Edit `src/app.ts` now");
+    const code = screen.getByText("src/app.ts");
+    const selected = document.createRange();
+    selected.selectNodeContents(code.parentElement!);
+    act(() => {
+      document.getSelection()!.removeAllRanges();
+      document.getSelection()!.addRange(selected);
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    try {
+      expect(fireEvent.contextMenu(code)).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    } finally {
+      act(() => {
+        document.getSelection()!.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+    }
+    // Without a selection the same span offers Copy path again.
+    fireEvent.contextMenu(code);
+    expect(await screen.findByRole("menuitem", { name: "Copy path" })).toBeVisible();
   });
 
   it.each(["local", "ssh"] as const)(
