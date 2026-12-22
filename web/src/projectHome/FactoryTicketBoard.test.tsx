@@ -5057,6 +5057,58 @@ describe("Set up my project", () => {
     },
   );
 
+  it.each([
+    ["above the board", 200, "/projects/Payments"],
+    ["above the board", 500, "/projects/Payments"],
+    ["in the Lead's chat", 200, "/projects/Payments?session=lead-1"],
+    ["in the Lead's chat", 500, "/projects/Payments?session=lead-1"],
+  ] as const)(
+    "hides the prompt %s while a brief is queued, until the send answers %i",
+    async (_placement, sessionStatus, route) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat(["setup-project"]);
+      const sessionReads: ((reply: Reply) => void)[] = [];
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          path === "/v1/sessions/lead-1"
+            ? new Promise<Reply>((resolve) => {
+                sessionReads.push(resolve);
+              })
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      conversationRegistry.acquire("lead-1");
+      renderHome(true, route);
+
+      // With nothing queued, the prompt is as it was.
+      const prompt = await screen.findByRole("region", { name: "Set up this project" });
+      expect(within(prompt).getByRole("button", { name: "Set up my project" })).toBeEnabled();
+
+      act(() => queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF }));
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+      await waitFor(() => expect(sessionReads.length).toBeGreaterThan(0));
+      const reply: Reply =
+        sessionStatus === 200
+          ? leadChat("GET", "/v1/sessions/lead-1")!
+          : [500, { error: { code: "internal", message: "Unavailable" } }];
+      await act(async () => sessionReads.forEach((answer) => answer(reply)));
+
+      if (sessionStatus === 200) {
+        await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+        expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+      } else {
+        // A failed send brings the prompt back beside its toast, ready for another click.
+        const back = await screen.findByRole("region", { name: "Set up this project" });
+        expect(within(back).getByRole("button", { name: "Set up my project" })).toBeEnabled();
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again.");
+        expect(sendSlashCommand).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it("shows no starting status to a viewer who can't run setup, even with a brief queued", async () => {
     serve({ owned: false, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
     // No sender runs for this viewer, so nothing would ever clear it.
@@ -5353,6 +5405,8 @@ describe("Set up my project", () => {
     let leadSession: string | null = null;
     let finishStart: (() => void) | undefined;
     const leadChat = serveLeadChat(["setup-project"]);
+    // The started Lead's session reads only once the test answers.
+    const sessionReads: ((reply: Reply) => void)[] = [];
     serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -5368,9 +5422,15 @@ describe("Set up my project", () => {
               resolve([200, { session_id: "lead-1", started: true }]);
             };
           });
+        if (path === "/v1/sessions/lead-1")
+          return new Promise<Reply>((resolve) => {
+            sessionReads.push(resolve);
+          });
         return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
       },
     });
+    // The Lead's chat will open on an empty transcript, as a new project's does.
+    conversationRegistry.acquire("lead-1");
     renderHome(true);
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
@@ -5383,6 +5443,12 @@ describe("Set up my project", () => {
     await act(async () => finishStart!());
 
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    await waitFor(() => expect(sessionReads.length).toBeGreaterThan(0));
+    // Queued for the started Lead, the prompt hides rather than spinning in its chat.
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    await act(async () =>
+      sessionReads.forEach((answer) => answer(leadChat("GET", "/v1/sessions/lead-1")!)),
+    );
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",

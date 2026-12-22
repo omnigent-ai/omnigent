@@ -97,9 +97,10 @@ export function queueProjectSetup(
 }
 
 /**
- * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, once
- * no mandate proposal is known to wait (the board's ⋯ badge reads the same query), and while
- * the project still needs setup. Callers pass the prompt anywhere only when this is true.
+ * Whether the setup prompt shows, for a viewer *eligible* to run setup: until it has sent, while
+ * no setup command is queued (a failed send brings it back), once no mandate proposal is known
+ * to wait (the board's ⋯ badge reads the same query), and while the project still needs setup.
+ * Callers pass the prompt anywhere only when this is true.
  */
 export function useSetupPromptVisible(
   projectId: string,
@@ -111,7 +112,13 @@ export function useSetupPromptVisible(
   // Until the proposals are read, one may already be waiting, so the prompt holds back.
   const proposals = usePendingMandateProposalsState(projectId, eligible, eligible);
   const noProposal = proposals.known && proposals.count === 0;
-  return eligible && !run.sent && noProposal && projectNeedsSetup(mandate, data?.data);
+  return (
+    eligible &&
+    !run.sent &&
+    run.target === null &&
+    noProposal &&
+    projectNeedsSetup(mandate, data?.data)
+  );
 }
 
 /**
@@ -223,7 +230,6 @@ export function FactorySetupProject({
 }) {
   const leadSession = useFactoryLeadSession();
   const starting = useFactoryLeadStart(projectId).starting;
-  const run = useSetupRun(projectId);
   const update = useSetupRuns((state) => state.update);
   const navigate = useNavigate();
   const [search] = useSearchParams();
@@ -241,7 +247,6 @@ export function FactorySetupProject({
     }
   }
 
-  const busy = starting || run.target !== null;
   return (
     <section
       aria-label="Set up this project"
@@ -253,7 +258,8 @@ export function FactorySetupProject({
       <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
         The Lead can draft this project’s goals and scope, and set up its team, with you.
       </p>
-      <Button size="sm" loading={busy} onClick={() => void setUp()}>
+      {/* Spins until the command is queued, when `useSetupPromptVisible` hides this. */}
+      <Button size="sm" loading={starting} onClick={() => void setUp()}>
         Set up my project
       </Button>
     </section>
