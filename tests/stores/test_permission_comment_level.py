@@ -18,7 +18,6 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel, public_sharing_policy_scope
-from omnigent.stores.conversation_store import sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -94,24 +93,6 @@ def test_owner_lookup_skips_deleted_users(db_uri: str) -> None:
     _delete_user(db_uri, "c-owner@example.com")
     assert conversations.get_session_owner(conv_id, owner_only=True) is None
     assert conversations.get_session_owner(conv_id) == "a-commenter@example.com"
-
-
-@pytest.mark.parametrize("owner_only", [False, True])
-def test_owner_lookup_fails_past_the_grant_limit(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, owner_only: bool
-) -> None:
-    monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_GRANT_LIMIT", 2)
-    conversations, conv_id = _session_with(
-        db_uri, {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
-    )
-    assert conversations.get_session_owner(conv_id, owner_only=owner_only) == "owner@example.com"
-
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("z-reader@example.com")
-    permissions.grant("z-reader@example.com", conv_id, LEVEL_READ)
-    # The owner is among the first two grants read, but a truncated set is never ranked.
-    with pytest.raises(ValueError, match="safety limit"):
-        conversations.get_session_owner(conv_id, owner_only=owner_only)
 
 
 def test_bounded_owner_lookup_skips_commenters(db_uri: str) -> None:

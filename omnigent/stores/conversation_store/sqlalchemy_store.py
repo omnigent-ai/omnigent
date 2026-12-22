@@ -273,9 +273,6 @@ _RECOVERY_LABEL_KEYS = tuple(
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
-# get_session_owner_authority ranks a session's whole grant set, so it reads at
-# most this many grants and fails past it.
-_SESSION_OWNER_GRANT_LIMIT = 10_000
 _RUNNER_HOST_PAGE_SIZE = 500
 
 
@@ -4378,48 +4375,56 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> AccountAuthority | None:
         """Read the owner grant and registration together, including external identities.
 
-        The session's grants are read as one capped set on the permission index,
-        joined to their users, and ranked here, because the index can't order by
-        rank and a comment grant's stored level (5) is above the owner's (4). A
-        deleted user is skipped, and a grantee with no user row is an external
-        identity.
-
-        :raises ValueError: If the session has more than
-            ``_SESSION_OWNER_GRANT_LIMIT`` grants, instead of ranking a
-            truncated set.
+        The owner is the live grantee whose level ranks highest, the lowest user
+        id breaking a tie. Ranks don't follow stored levels (a comment grant's 5
+        is above the owner's 4), so each level is its own seek on
+        ``ix_session_permissions_conversation_level`` that stops at the level's
+        first live grantee: first the owner level, then, without a live owner
+        and unless ``owner_only``, one statement with a seek per lower level.
+        The read doesn't grow with the session's grants. A deleted user is
+        skipped, and a grantee with no user row is an external identity.
         """
-        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC, level_rank
+        from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC, level_rank
 
         workspace_id = current_workspace_id()
-        grants = (
-            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
-            .where(SqlSessionPermission.workspace_id == workspace_id)
-            .where(SqlSessionPermission.conversation_id == conversation_id)
-            .order_by(SqlSessionPermission.user_id)
-            .limit(_SESSION_OWNER_GRANT_LIMIT + 1)
-            .subquery()
-        )
-        query = select(
-            grants.c.user_id, grants.c.level, SqlUser.account_generation, SqlUser.deleted_at
-        ).outerjoin(
-            SqlUser,
-            and_(SqlUser.workspace_id == workspace_id, SqlUser.id == grants.c.user_id),
-        )
+
+        def first_live_grantee(level: int) -> Select[Any]:
+            return (
+                select(
+                    SqlSessionPermission.user_id,
+                    SqlSessionPermission.level,
+                    SqlUser.account_generation,
+                )
+                .outerjoin(
+                    SqlUser,
+                    and_(
+                        SqlUser.workspace_id == SqlSessionPermission.workspace_id,
+                        SqlUser.id == SqlSessionPermission.user_id,
+                    ),
+                )
+                .where(SqlSessionPermission.workspace_id == workspace_id)
+                .where(SqlSessionPermission.conversation_id == conversation_id)
+                .where(SqlSessionPermission.level == level)
+                .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
+                .where(SqlUser.deleted_at.is_(None))
+                .order_by(SqlSessionPermission.user_id)
+                .limit(1)
+            )
+
         with self._session("select_session_owner") as session:
-            rows = session.execute(query).all()
-        if len(rows) > _SESSION_OWNER_GRANT_LIMIT:
-            raise ValueError("Session owner lookup exceeds the safety limit on grants")
-        owner = min(
-            (
-                row
-                for row in rows
-                if row.user_id != RESERVED_USER_PUBLIC
-                and row.deleted_at is None
-                and (not owner_only or row.level == LEVEL_OWNER)
-            ),
-            key=lambda row: (-level_rank(row.level), row.user_id),
-            default=None,
-        )
+            owner = session.execute(first_live_grantee(LEVEL_OWNER)).one_or_none()
+            if owner is None and not owner_only:
+                # Each seek is wrapped so its ORDER BY and LIMIT stay inside its arm.
+                seeks = [
+                    select(first_live_grantee(level).subquery())
+                    for level in LEVEL_RANKS
+                    if level != LEVEL_OWNER
+                ]
+                owner = max(
+                    session.execute(union_all(*seeks)).all(),
+                    key=lambda row: level_rank(row.level),
+                    default=None,
+                )
         if owner is None:
             return None
         return AccountAuthority(owner.user_id, owner.account_generation, workspace_id)

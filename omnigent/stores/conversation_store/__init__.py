@@ -2515,8 +2515,8 @@ class ConversationStore(ABC):
         Session-attributed writes must retain this snapshot in a target account
         scope until the write validates it under the account lock. A null
         generation represents an external identity, not a future registration.
-        A store that caps the grants it reads raises ``ValueError`` past the cap
-        instead of answering from a truncated set.
+        The owner is the live non-public grantee whose level ranks highest (see
+        ``level_rank``), the lowest user id breaking a tie.
         """
         ...
 
