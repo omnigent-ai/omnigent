@@ -59,13 +59,18 @@ and the recording protocol for comparing revisions.
   listing already confirmed stays a link; an asleep sandbox's other recognized
   paths, absolute ones included on a cold load, stay clickable in the text
   colour until a listing confirms them. Right-clicking or long-pressing the
-  link opens its menu. Where the window's file action host runs (the tabs
-  sidebar), a path the resolver accepts gets the shared file actions: Open file
-  at the cited line (only once the file is found), Copy path, Copy relative path,
-  Copy link to file in a session, and, in the desktop app, Show in Finder and
-  Open in an editor. Without the tabs sidebar, on a page without the host (such
-  as the approval page), or for a path the resolver rejects, the menu offers
-  Copy path, which copies its path (absolute when the workspace root is known).
+  link opens its menu. Markdown file links, outside-workspace ones included,
+  retain the shared file actions where the window's file action host runs (the
+  tabs sidebar): Open file at the cited line (only once the file is found), Copy
+  path, Copy relative path for workspace paths, Copy link to file in a session
+  for workspace files (not folders), and, in the desktop app, Show in Finder and
+  Open in an editor. Rejected paths,
+  and pages without a file action host (such as the approval page), offer only
+  Copy path, which copies the path (absolute when the workspace root is known).
+  Inline-code paths, file-tool headings, and paths in plain chat or tool output
+  also offer only Copy path. Prose that only looks like a path (`and/or`, `1/2`,
+  `/clear`, `Node.js`) and a right-click on a selection keep the native menu.
+  Copying removes citation suffixes and leaves the file viewer closed.
 - `tool-row`: click the path on an agent's Read, Write, or Edit row for a
   Markdown file, including one the agent just created; absolute paths open too.
 - `agent-api`: ask the agent to use `ui_open_file` with a workspace-relative
@@ -252,10 +257,10 @@ These runs do not cover every Markdown shape or establish the limits for every m
   exercises a citation, offline editing, and the dirty-navigation guard. Its
   health polling uses simulated time; it is not a performance sample.
 - `chat-link` menu: in `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx`,
-  the "copying a file link's path" tests cover the classic Copy path for
-  openable, missing, and unverified links. The "a file link's menu with the tabs
-  sidebar" tests cover the hosted actions, including a confirmed-missing link
-  with no Open file, rejected paths, and the no-host fallback.
+  the "copying a file link's path" and "a file link's menu with the tabs sidebar"
+  tests cover the shared workspace markdown actions and the Copy path fallback.
+  The "file path menus across chat output" tests cover Copy path-only menus for
+  new output surfaces and outside-workspace paths, including verified files.
   `tests/e2e_ui/chat/test_citation_link_reveals_cited_line.py::test_chat_file_link_menu_opens_the_cited_line_and_copies_paths`
   copies both paths and opens the cited line with the tabs sidebar on. Manually
   long-press a link in the mobile apps and right-click one in the desktop app;

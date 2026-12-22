@@ -384,7 +384,9 @@ class SessionStateReader:
         refused here, and the read, ownership and sharing checks run in ``can_take_home``.
         ``project_input_checked`` says the caller already checked the session's project.
         """
-        if conversation.archived or is_session_closed(conversation.labels, conversation.title):
+        if conversation.archived or is_session_closed(
+            conversation.labels, conversation.title, conversation_id=conversation.id
+        ):
             return False
         if self._can_take_home is not None:
             return self._can_take_home(conversation, project_input_checked)

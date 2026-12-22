@@ -56,12 +56,7 @@ import { useDesktopCommand } from "@/lib/desktopCommands";
 import { CANVAS_CONVERSATION_MIN_WIDTH } from "@/canvas/CanvasWorkspace";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useCanvasSidebar } from "@/canvas/useCanvasSidebar";
-import {
-  PROJECT_LABEL_KEY,
-  type Conversation,
-  useProjects,
-  useSyncMutedProjects,
-} from "@/hooks/useConversations";
+import { type Conversation, useProjects, useSyncMutedProjects } from "@/hooks/useConversations";
 import { conversationDisplayLabel, UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
@@ -494,11 +489,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
       : undefined;
   const factoryProject = roleProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
-  const headerProjectName =
-    factoryProject?.name ??
-    headerProjectSummary?.name ??
-    (hasRoleIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
-    null;
+  const headerProjectName = factoryProject?.name ?? headerProjectSummary?.name ?? null;
   const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId

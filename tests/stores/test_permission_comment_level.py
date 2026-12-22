@@ -18,7 +18,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel, public_sharing_policy_scope
-from omnigent.stores.conversation_store import PROJECT_LABEL_KEY, sqlalchemy_store
+from omnigent.stores.conversation_store import sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -152,7 +152,6 @@ def test_list_filters_never_count_a_commenter_as_the_owner(
         )
         permissions = SqlAlchemyPermissionStore(meta_uri)
     conv_id = conversations.create_conversation().id
-    conversations.set_labels(conv_id, {PROJECT_LABEL_KEY: "Commented"})
     for user_id, level in (
         ("alice@example.com", LEVEL_READ),
         ("carol@example.com", LEVEL_COMMENT),
@@ -163,7 +162,6 @@ def test_list_filters_never_count_a_commenter_as_the_owner(
     def ids(**filters: object) -> set[str]:
         return {c.id for c in conversations.list_conversations(**filters).data}  # type: ignore[arg-type]
 
-    assert conversations.list_projects(owned_by="carol@example.com") == []
     assert ids(owned_by="carol@example.com") == set()
     assert ids(accessible_by="alice@example.com", owned_by="carol@example.com") == set()
     assert ids(

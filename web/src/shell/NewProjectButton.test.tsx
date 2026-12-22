@@ -603,20 +603,20 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it.each([true, false])(
-    "creates a project from a label-only legacy project (feature enabled: %s)",
+    "rejects an existing project name (feature enabled: %s)",
     async (enabled) => {
       mocks.serverInfo = {
         ...projectServerInfo,
         features: { project_repository_creation: enabled },
       };
-      mocks.projects = [{ id: null, name: "Garden" }];
+      mocks.projects = [{ id: "Garden", name: "Garden" }];
       renderButton([laptop]);
 
       nameProject("Garden");
       fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
-      expect(mocks.createProject.mock.calls[0][0].name).toBe("Garden");
+      expect(mocks.createProject).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent("already exists");
     },
   );
 

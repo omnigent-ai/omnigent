@@ -427,8 +427,8 @@ export const NewProjectButton = memo(function NewProjectButton({
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
-    // Label-only legacy projects (no id) can be promoted to a project of the same name.
-    if (projects.some((project) => project.id !== null && project.name === trimmed)) {
+    // Existing project names must be unique before repository setup starts.
+    if (projects.some((project) => project.name === trimmed)) {
       setSubmitError("A project with this name already exists. Use a different name.");
       return;
     }
