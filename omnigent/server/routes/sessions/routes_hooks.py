@@ -56,6 +56,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
@@ -74,7 +75,10 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
-from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+from omnigent.server.routes._codex_elicitation import (
+    _json_preview,
+    parse_codex_elicitation_request,
+)
 from omnigent.server.routes._content_type import (
     require_json_content_type,
 )
@@ -109,7 +113,6 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
     _join_parked_harness_elicitation,
-    _native_ask_content_preview,
     _native_ask_elicitation_params,
     _open_parked_harness_elicitation,
     _publish_and_wait_for_harness_elicitation,
@@ -1531,7 +1534,7 @@ def register_hooks_routes(
                     # A retry of a call whose card is still up waits on that
                     # card. Queuing on the lock behind its own first attempt
                     # would show the card again once the first is answered.
-                    content_preview = _native_ask_content_preview(data)
+                    content_preview = _json_preview(data)
                     joined = await _join_parked_harness_elicitation(
                         request,
                         session_id=session_id,
@@ -1542,7 +1545,8 @@ def register_hooks_routes(
                     )
                     if joined is not None:
                         # The first attempt applies the side effects and the
-                        # decline's interrupt before this one returns the verdict.
+                        # decline's interrupt before this one returns the verdict,
+                        # and its failure raises here too.
                         verdict = joined.verdict
                         add_audit_attrs(policy_ask_joined=True)
                         return _native_ask_verdict_response(
@@ -1567,39 +1571,47 @@ def register_hooks_routes(
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
-                        effects_applied = asyncio.Event()
+                        effects = _HarnessElicitationEffects()
+                        decline_reason: str | None = None
                         try:
-                            approved = await _hold_native_ask_gate(
-                                request,
-                                session_id=session_id,
-                                phase=phase,
-                                data=data,
-                                engine=engine,
-                                result=result,
-                                conversation_store=conversation_store,
-                                elicitation_id=hook_elicitation_id,
-                                content_preview=content_preview,
-                                effects_applied=effects_applied,
-                            )
-                        except ElicitationDeclinedError as exc:
-                            # Explicit user decline: interrupt the native
-                            # harness BEFORE returning the hook deny so the
-                            # Escape key reaches Claude Code's tmux pane first.
-                            # By the time the DENY response reaches the hook
-                            # subprocess, the abort signal is already queued.
-                            # Best-effort: forwarding failures are swallowed.
-                            await _forward_session_change_to_runner(
-                                session_id,
-                                get_server_runner_router(),
-                                {"type": "interrupt"},
-                            )
-                            return _native_ask_verdict_response(
-                                phase, result, approved=False, decline_reason=exc.args[0]
-                            )
+                            try:
+                                approved = await _hold_native_ask_gate(
+                                    request,
+                                    session_id=session_id,
+                                    phase=phase,
+                                    data=data,
+                                    engine=engine,
+                                    result=result,
+                                    conversation_store=conversation_store,
+                                    elicitation_id=hook_elicitation_id,
+                                    content_preview=content_preview,
+                                    effects=effects,
+                                )
+                            except ElicitationDeclinedError as exc:
+                                approved, decline_reason = False, exc.args[0]
+                                # Explicit user decline: interrupt the native
+                                # harness BEFORE returning the hook deny so the
+                                # Escape key reaches Claude Code's tmux pane first.
+                                # By the time the DENY response reaches the hook
+                                # subprocess, the abort signal is already queued.
+                                # Best-effort: forwarding failures are swallowed.
+                                await _forward_session_change_to_runner(
+                                    session_id,
+                                    get_server_runner_router(),
+                                    {"type": "interrupt"},
+                                )
+                            effects.applied = True
+                        except Exception as exc:
+                            # A joined retry fails the same way, so a failed
+                            # label write can't ALLOW it.
+                            effects.error = exc
+                            raise
                         finally:
                             # Retries joined to the card answer only after this.
-                            effects_applied.set()
-                        return _native_ask_verdict_response(phase, result, approved=approved)
+                            effects.done.set()
+                        return _native_ask_verdict_response(
+                            phase, result, approved=approved, decline_reason=decline_reason
+                        )
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
                 # below with the rebuilt engine and updated result.

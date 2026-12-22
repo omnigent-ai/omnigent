@@ -1252,9 +1252,6 @@ async def test_tool_call_ask_retry_joins_card_and_one_decline_settles_it(
     A hook retry whose id is still pending waits on that card, so one Deny
     answers the call and interrupts the harness once, before either attempt
     gets its DENY.
-
-    The retry used to queue on the ASK lock behind its own abandoned first
-    attempt, then show the card again once the first was answered.
     """
     capturing = _HeldInterruptRunnerClient()
     session_id, connections, _capturing, first = await _park_first_attempt(
@@ -1305,14 +1302,14 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     from omnigent.server.routes.sessions import routes_hooks
 
     previews: list[str] = []
-    content_preview = orchestration._native_ask_content_preview
+    json_preview = orchestration._json_preview
 
-    def _count_previews(data: dict[str, Any] | str) -> str:
-        previews.append(content_preview(data))
+    def _count_previews(value: Any) -> str:
+        previews.append(json_preview(value))
         return previews[-1]
 
     for module in (orchestration, routes_hooks):
-        monkeypatch.setattr(module, "_native_ask_content_preview", _count_previews)
+        monkeypatch.setattr(module, "_json_preview", _count_previews)
     label_writes: list[dict[str, Any]] = []
     apply_label_writes = PolicyEngine.apply_label_writes
 
@@ -1344,6 +1341,40 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     assert len(previews) == 2
     assert _posted_types(capturing, "cost_approval_popup") == 1
     assert _posted_types(capturing, "interrupt") == 0
+
+
+async def test_tool_call_ask_joined_retry_fails_like_first_when_label_write_fails(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    When an approval's label write fails, a retry joined to the card gets the
+    first attempt's error, not ALLOW.
+    """
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runtime.policies.engine import PolicyEngine
+
+    session_id, _connections, _capturing, first = await _park_first_attempt(
+        client, monkeypatch, "_ask_for_bash_and_label"
+    )
+
+    def _fail_label_writes(self: PolicyEngine, set_labels: dict[str, Any]) -> None:
+        raise OmnigentError("label write failed", code=ErrorCode.INTERNAL_ERROR)
+
+    monkeypatch.setattr(PolicyEngine, "apply_label_writes", _fail_label_writes)
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(lambda: _joined_retries() == 1)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+
+    failed = await asyncio.wait_for(retry, timeout=5.0)
+    assert failed.status_code == 500, failed.text
+    first_failed = await asyncio.wait_for(first, timeout=5.0)
+    assert (first_failed.status_code, first_failed.json()) == (500, failed.json())
 
 
 async def test_tool_call_ask_abandoned_retry_leaves_and_next_retry_keeps_card(
@@ -1431,13 +1462,16 @@ async def test_join_parked_harness_elicitation_joins_only_the_same_open_prompt(
         sessions_routes._harness_elicitation_owners.pop(_RETRY_ELICITATION_ID, None)
 
 
-async def test_join_parked_harness_elicitation_answers_after_effects_applied(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("applied", "action"), [(True, "accept"), (False, None)])
+async def test_join_parked_harness_elicitation_answers_after_effects(
+    monkeypatch: pytest.MonkeyPatch, applied: bool, action: str | None
 ) -> None:
     """
     A joined retry gets the verdict only once the first attempt has applied its
-    effects, and a retry whose client leaves before then gets no verdict.
+    effects, and none if the first stopped before applying them. A retry whose
+    client leaves before then gets no verdict.
     """
+    from omnigent.server._elicitation_registry import _HarnessElicitationEffects
     from omnigent.server.routes._sessions.orchestration import (
         _harness_elicitation_request_fingerprint,
         _join_parked_harness_elicitation,
@@ -1455,7 +1489,7 @@ async def test_join_parked_harness_elicitation_answers_after_effects_applied(
         tool_input={},
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=_harness_elicitation_request_fingerprint(params),
-        effects_applied=asyncio.Event(),
+        effects=_HarnessElicitationEffects(),
     )
     sessions_routes._harness_parked_elicitations[_RETRY_ELICITATION_ID] = parked
     sessions_routes._harness_elicitation_owners[_RETRY_ELICITATION_ID] = session_id
@@ -1479,9 +1513,11 @@ async def test_join_parked_harness_elicitation_answers_after_effects_applied(
         assert await asyncio.wait_for(leaving, timeout=5.0) == _JoinedHarnessElicitation(None)
         await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- must keep waiting
         assert not waiting.done()
-        parked.effects_applied.set()
+        assert parked.effects is not None
+        parked.effects.applied = applied
+        parked.effects.done.set()
         joined = await asyncio.wait_for(waiting, timeout=5.0)
-        assert joined.verdict.action == "accept"
+        assert (joined.verdict.action if joined.verdict else None) == action
         assert parked.joined_retries == 0
     finally:
         sessions_routes._harness_parked_elicitations.pop(_RETRY_ELICITATION_ID, None)
@@ -1590,7 +1626,7 @@ async def test_concurrent_cost_asks_serialize_and_collapse_sibling(
         conversation_store: Any,
         elicitation_id: str | None = None,
         content_preview: str | None = None,
-        effects_applied: asyncio.Event | None = None,
+        effects: Any = None,
     ) -> bool:
         """
         Stand-in for ``_hold_native_ask_gate`` that simulates accept.

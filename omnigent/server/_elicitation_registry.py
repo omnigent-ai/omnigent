@@ -29,6 +29,22 @@ _harness_elicitation_owners: WorkspaceScopedCache[str, str] = WorkspaceScopedCac
 
 
 @dataclass
+class _HarnessElicitationEffects:
+    """
+    How a parking request handled its verdict, for hook retries joined to it.
+
+    :param done: Set once the request stops handling the verdict.
+    :param applied: ``True`` once the verdict's side effects all landed, e.g.
+        an approval's label writes or a decline's interrupt.
+    :param error: What stopped them, e.g. a failed label write, or ``None``.
+    """
+
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    applied: bool = False
+    error: Exception | None = None
+
+
+@dataclass
 class _ParkedHarnessElicitation:
     """
     Per-elicitation state used to resolve a prompt that was answered in
@@ -68,9 +84,9 @@ class _ParkedHarnessElicitation:
     :param verdict: The web verdict the wait settled on, e.g.
         ``ElicitationResult(action="accept")``, or ``None`` when it ended
         without one.
-    :param effects_applied: Set by the parking caller once the verdict's side
-        effects are applied; joined retries answer only after it. ``None``
-        lets them answer as soon as the wait ends.
+    :param effects: How the parking caller handled the verdict; joined retries
+        answer only once it's done. ``None`` lets them answer as soon as the
+        wait ends.
     """
 
     session_id: str
@@ -82,7 +98,7 @@ class _ParkedHarnessElicitation:
     retry_left: asyncio.Event = field(default_factory=asyncio.Event)
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     verdict: ElicitationResult | None = None
-    effects_applied: asyncio.Event | None = None
+    effects: _HarnessElicitationEffects | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +175,7 @@ def reset_for_tests() -> None:
 
 
 __all__ = [
+    "_HarnessElicitationEffects",
     "_ParkedHarnessElicitation",
     "_PreResolvedHarnessElicitation",
     "_harness_elicitation_owners",
