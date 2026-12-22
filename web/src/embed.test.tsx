@@ -295,6 +295,28 @@ describe("mobile app embed target scope", () => {
   );
 });
 
+describe("scopeCss New session home", () => {
+  it("lets the centered home grid outrank the layout utilities on the same element", () => {
+    // Scoping flattens Tailwind's layers, so only specificity decides against `.flex`.
+    const home = parse(
+      scopeCss(readFileSync("src/shell/newSessionHome/newSessionHome.css", "utf8")),
+    );
+    let centered = "";
+    home.walkRules((rule) => {
+      if (rule.selector.includes("new-session-home-content-centered")) {
+        rule.walkDecls("display", (decl) => {
+          if (decl.value === "grid") centered = rule.selector;
+        });
+      }
+    });
+    const utility = (parse(scopeCss(".flex { display: flex; }")).nodes[0] as Rule).selector;
+    const classCount = (selector: string) => selector.match(/\.[\w-]+/g)?.length ?? 0;
+
+    expect(centered).not.toBe("");
+    expect(classCount(centered)).toBeGreaterThan(classCount(utility));
+  });
+});
+
 describe("scopeCss highlight selectors", () => {
   function scopedSelectors(selector: string): string[] {
     return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
@@ -309,6 +331,9 @@ describe("scopeCss highlight selectors", () => {
     });
     expect([...highlights].sort()).toEqual([
       "::highlight(diff-review-find-current)",
+      "::highlight(md-preview-comment)",
+      "::highlight(md-preview-comment-active)",
+      "::highlight(md-preview-comment-pending)",
       "::highlight(md-preview-search)",
       "::highlight(md-preview-search-current)",
     ]);

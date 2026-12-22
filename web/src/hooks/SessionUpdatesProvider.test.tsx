@@ -16,6 +16,7 @@ import {
   useArchiveConversation,
   useConversations,
   useMoveToProject,
+  useRenameConversation,
   useSetConversationMuted,
   type Conversation,
   type ConversationsPage,
@@ -29,6 +30,7 @@ import {
   settleMuteSave,
 } from "@/lib/sessionMute";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
+import { commentsQueryKey } from "@/hooks/useComments";
 
 // Mock the socket transport so setWatched is observable and start/stop are
 // inert. subscribe/subscribeStatus return no-op unsubscribers.
@@ -610,6 +612,61 @@ describe("SessionUpdatesProvider host changes", () => {
 });
 
 describe("SessionUpdatesProvider comments fingerprint", () => {
+  it("applies a page of watched rows without scanning the query cache per session", () => {
+    const client = new QueryClient();
+    const ids = Array.from({ length: sidebarConfig.sessionPageSize }, (_, i) => `conv_${i}`);
+    seedConversations(client, ids);
+    const key = ["conversation-backfill", ids[1]];
+    client.setQueryData(key, conv(ids[1]));
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const items = ids.map((id) => wireItem(id, 1, 1_000));
+    const scans = vi.spyOn(client.getQueryCache(), "getAll");
+    onTestFinished(() => scans.mockRestore());
+
+    act(() => handler({ type: "snapshot", items: items.slice(0, 1) }));
+    const singleRowScans = scans.mock.calls.length;
+    scans.mockClear();
+    act(() => handler({ type: "snapshot", items }));
+
+    expect(client.getQueryData<Conversation>(key)?.comments_count).toBe(1);
+    expect(client.getQueryState(["conversation-backfill", ids[2]])).toBeUndefined();
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(singleRowScans);
+  });
+
+  it("refreshes only the changed sessions' comments, including per-file queries", () => {
+    const client = new QueryClient();
+    const ids = ["conv_a", "conv_b", "conv_c"];
+    seedConversations(client, ids);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const items = ids.map((id) => wireItem(id, 1, 1_000));
+    act(() => handler({ type: "snapshot", items }));
+    const fetchComments = vi.fn(async () => []);
+    const stop = new QueryObserver(client, {
+      queryKey: commentsQueryKey("conv_a"),
+      queryFn: fetchComments,
+      initialData: [],
+      staleTime: Infinity,
+    }).subscribe(() => {});
+    onTestFinished(stop);
+    const file = commentsQueryKey("conv_b", "file.txt");
+    const unchanged = commentsQueryKey("conv_c");
+    client.setQueryData(file, []);
+    client.setQueryData(unchanged, []);
+
+    act(() =>
+      handler({
+        type: "changed",
+        items: [wireItem("conv_a", 2, 2_000), wireItem("conv_b", 1, 2_000), items[2]],
+      }),
+    );
+
+    expect(fetchComments).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(file)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(unchanged)?.isInvalidated).toBe(false);
+  });
+
   it("invalidates the comments cache when a changed frame moves the fingerprint", () => {
     const client = new QueryClient();
     seedConversations(client, ["conv_a"]);
@@ -618,8 +675,7 @@ describe("SessionUpdatesProvider comments fingerprint", () => {
     const handler = frameHandler();
 
     // First sight also invalidates: a mutation between the comments
-    // query's fetch and this first frame would otherwise be swallowed as
-    // baseline (no-op when no comments query is mounted, so it's free).
+    // query's fetch and this first frame would otherwise be swallowed as baseline.
     act(() => handler({ type: "snapshot", items: [wireItem("conv_a", 0, null)] }));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["comments", "conv_a"] });
     invalidate.mockClear();
@@ -830,6 +886,57 @@ describe("SessionUpdatesProvider archive tombstone", () => {
         .pages[0].data.find((row) => row.id === "conv_a"),
     ).toMatchObject({ title: "Late edit", archived: true });
     await waitFor(() => expect(archive.result.current.isSuccess).toBe(true));
+  });
+});
+
+describe("SessionUpdatesProvider rename in flight", () => {
+  it("keeps a pending rename's title over a stale frame, then takes a later one once it lands", async () => {
+    let resolvePatch: (value: unknown) => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+      ),
+    );
+    const client = new QueryClient();
+    const renaming = { ...conv("conv_a"), title: "Old name" };
+    client.setQueryData<ConversationsInfiniteData>(["conversations", "", false], {
+      pages: [{ data: [renaming], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pageParams: [undefined],
+    });
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const rename = renderHook(() => useRenameConversation(), { wrapper });
+    const row = () =>
+      client
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+        .pages[0].data.find((c) => c.id === "conv_a");
+
+    rename.result.current.mutate({ id: "conv_a", title: "New name" });
+    await waitFor(() => expect(row()?.title).toBe("New name"));
+    // Built from a read before the rename landed.
+    act(() => handler({ type: "changed", items: [{ ...renaming, updated_at: 5 }] }));
+    expect(row()?.title).toBe("New name");
+
+    resolvePatch({
+      ok: true,
+      status: 200,
+      json: async () => ({ ...renaming, title: "New name", updated_at: 10 }),
+    });
+    await waitFor(() => expect(rename.result.current.isSuccess).toBe(true));
+    // Once it has settled, a later title from elsewhere shows.
+    act(() =>
+      handler({
+        type: "changed",
+        items: [{ ...renaming, title: "Edited elsewhere", updated_at: 20 }],
+      }),
+    );
+    expect(row()?.title).toBe("Edited elsewhere");
   });
 });
 

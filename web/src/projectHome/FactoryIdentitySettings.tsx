@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/select";
 import { useProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import {
@@ -126,15 +127,25 @@ export function sameOverrides(first: SessionOverrides, second: SessionOverrides)
 
 const INHERIT = "__inherit__";
 
+type IdentityPermissionView = Pick<
+  ProjectIdentity,
+  | "saved_permission_mode"
+  | "effective_harness"
+  | "effective_permission_mode"
+  | "available_permission_modes"
+>;
+
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
 export function IdentitySessionSettings({
   projectId,
   overrides,
   onChange,
   agentId,
+  agentChanged = false,
   onAgentChange,
   agentSelectionSupported,
   ownerSet,
+  permission: savedPermission,
   owner,
   canEdit,
   className,
@@ -143,17 +154,25 @@ export function IdentitySessionSettings({
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
   agentId: string | null;
+  agentChanged?: boolean;
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   ownerSet?: string[];
+  permission?: IdentityPermissionView;
   owner: boolean;
   canEdit: boolean;
   className?: string;
 }) {
+  const permission = owner && agentChanged ? undefined : savedPermission;
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
     ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
   ];
+  // A server that sends the permission fields shows the mode in its own row, not in this list.
+  const permissionShown = permission?.saved_permission_mode !== undefined;
+  const ownerLines = permissionShown
+    ? configuredByOwner.filter((key) => key !== "permission_mode")
+    : configuredByOwner;
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   return (
@@ -165,14 +184,26 @@ export function IdentitySessionSettings({
     >
       <legend className="px-1 font-medium">Session settings</legend>
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
-      {!owner && configuredByOwner.length > 0 && (
+      {!owner && ownerLines.length > 0 && (
         <p className="text-muted-foreground">
           Set by owner:{" "}
-          {configuredByOwner
+          {ownerLines
             .map((key) => OWNER_SETTING_LABELS[key] ?? key.replaceAll("_", " "))
             .join(", ")}
           .
         </p>
+      )}
+      {permission?.effective_harness !== undefined && (
+        <div className="text-muted-foreground">
+          <p>Harness: {permission.effective_harness ?? "Unavailable"}</p>
+          <p>Effective permission mode: {permission.effective_permission_mode ?? "Unavailable"}</p>
+          {!owner && (
+            <p>Available modes: {permission.available_permission_modes?.join(", ") || "None"}</p>
+          )}
+        </div>
+      )}
+      {!owner && permission && permissionShown && (
+        <PermissionReadOnly saved={permission.saved_permission_mode ?? null} />
       )}
       <div className="grid gap-3 sm:grid-cols-2">
         <TextSetting
@@ -211,6 +242,7 @@ export function IdentitySessionSettings({
         )}
       {owner && (
         <OwnerSettings
+          permission={permission}
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
@@ -316,8 +348,20 @@ function SwitchSetting({
   );
 }
 
+/** A non-owner's read-only view of a role's saved permission mode. */
+function PermissionReadOnly({ saved }: { saved: string | null }) {
+  return (
+    <div className="flex flex-col gap-1 text-muted-foreground">
+      <p className="font-medium text-foreground">Permission mode</p>
+      <p>Saved: {saved ?? "inherited"}</p>
+      <p>Only the project owner can change this.</p>
+    </div>
+  );
+}
+
 /** The owner's own keys: the agent and its permission mode, and any others set. */
 function OwnerSettings({
+  permission,
   projectId,
   overrides,
   onChange,
@@ -326,6 +370,7 @@ function OwnerSettings({
   agentSelectionSupported,
   canEdit,
 }: {
+  permission?: IdentityPermissionView;
   projectId: string;
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
@@ -343,23 +388,42 @@ function OwnerSettings({
   const resolved = project.isSuccess && available.isSuccess && !available.isPlaceholderData;
   const settingsFailed = project.isError || available.isError;
   const agentFor = (id: string) => agents.find((agent) => agent.id === id);
-  const harnessOf = (id: string) => nativeCodingAgentForAvailableAgent(agentFor(id))?.harness;
+  const harnessOf = (id: string) =>
+    agentFor(id)?.harness || nativeCodingAgentForAvailableAgent(agentFor(id))?.harness;
   const effectiveHarness = (id: string) =>
     canonicalNativeHarness(
       (typeof overrides.harness === "string" ? overrides.harness : projectConfig?.harness) ||
         harnessOf(id) ||
         "",
     );
-  const harness = effectiveHarness(agentId);
-  const modes = identityPermissionModes(harness);
+  const harness = permission?.effective_harness ?? effectiveHarness(agentId);
+  const modes = identityPermissionModes(harness).filter(
+    ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
+  );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
-  const needsExplicitMode = harness === "cursor-native" || harness === "devin-native";
+  const projectMode =
+    !overrides.harness &&
+    identityPermissionModes(projectConfig?.harness).find(
+      (option) => option.value === projectConfig?.permission_mode,
+    );
+  const defaultLabel =
+    !ownAgent && projectMode
+      ? `Project default · ${projectMode.label}`
+      : projectConfig?.permission_mode
+        ? "Agent / harness default"
+        : "Project / agent default";
+  const needsExplicitMode = (target: string, roleAgent: string) =>
+    (target === "cursor-native" || target === "devin-native") &&
+    (Boolean(roleAgent) || !projectMode);
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
-  const modeOptions = needsExplicitMode
+  const modeOptions = needsExplicitMode(harness, ownAgent)
     ? modes
-    : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
+    : [{ value: INHERIT, label: defaultLabel }, ...modes];
   const unsupportedMode =
-    resolved && Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+    Boolean(displayedMode) &&
+    (permission?.available_permission_modes !== undefined
+      ? !permission.available_permission_modes.includes(displayedMode)
+      : resolved && Boolean(harness) && !modes.some((option) => option.value === displayedMode));
   const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const agentOptions = [
     {
@@ -380,8 +444,10 @@ function OwnerSettings({
       icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
     });
   }
+  const canRemoveMode =
+    APPROVAL_SKIPPING_MODES.has(mode) || unsupportedMode || (resolved && modes.length === 0);
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
-    (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,
+    (key) => (key !== "permission_mode" || canRemoveMode) && key in overrides,
   );
   function chooseAgent(next: string) {
     if (!resolved || !agentSelectionSupported) return;
@@ -393,7 +459,7 @@ function OwnerSettings({
     const comparableMode =
       nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode = nextHarness === "cursor-native" || nextHarness === "devin-native";
+      const needsMode = needsExplicitMode(nextHarness, next);
       changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
     }
     onChange(changed);
@@ -434,11 +500,11 @@ function OwnerSettings({
           This harness has no supported permission mode for Factory role sessions.
         </p>
       )}
-      {(unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
+      {(unsupportedMode || (resolved && needsExplicitMode(harness, ownAgent) && !mode)) && (
         <p role="alert" className="text-destructive">
           {unsupportedMode
             ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."
-            : "No role permission mode is set. New sessions use the project’s settings and may be refused if those settings are unsupported."}
+            : "Choose a permission mode before starting a session on this harness."}
         </p>
       )}
       {others.length > 0 && (

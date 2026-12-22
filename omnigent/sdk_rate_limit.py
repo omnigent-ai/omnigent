@@ -3,8 +3,15 @@
 The REPL, ``omnigent run`` and the session pickers reach the server through
 :func:`omnigent.cli_auth.open_sdk_client`, whose transport is wrapped in
 :class:`RateLimitRetryTransport`. A 429 means the server did not take the request, so
-re-sending a write doesn't apply it twice. Only a 429 is retried: an administrator ban
-(403) and every other response pass straight through.
+re-sending a write doesn't apply it twice. An administrator ban (403) and every other
+response pass straight through.
+
+With the ``transient_error_retries`` feature on (``OMNIGENT_FEATURES``), the same budget
+also rides out a 502, 503 or 504, a reset or a read timeout on a read or an idempotent
+write, and a connect failure on any request: the gateway answers those during a server
+rollout, and a person shouldn't see the command fail for them. That covers failures before
+the response's headers arrive. A failure while reading a body isn't retried: the inner
+transports hand back the body as a stream, which may already be reaching the caller.
 """
 
 from __future__ import annotations
@@ -17,7 +24,12 @@ import time
 
 import httpx
 
-from omnigent.util.http_retry import retry_wait_seconds
+from omnigent.util.http_retry import (
+    retry_wait_seconds,
+    transient_failure,
+    transient_retries_enabled,
+    transient_wait_reason,
+)
 
 #: How long one request keeps being re-sent before its last 429 is returned.
 RATE_LIMIT_RETRY_BUDGET_S = 60.0
@@ -65,27 +77,52 @@ class RateLimitRetryTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         """Send *request*, waiting out each 429 while the retry budget lasts.
 
+        With ``transient_error_retries`` on, transient failures (see
+        :func:`~omnigent.util.http_retry.transient_failure`) are waited out the same way.
+
         :param request: The request to send.
-        :returns: The first response that isn't a re-sendable 429, else the last 429.
+        :returns: The first response that isn't a re-sendable failure, else the last one.
+        :raises httpx.TransportError: The last transport failure, once the budget is spent.
         """
         deadline: float | None = None
         while True:
-            response = await self._transport.handle_async_request(request)
-            if response.status_code != 429:
-                self._backoff_s = _INITIAL_BACKOFF_S
-                return response
-            if not _resendable(request):
-                return response
+            response: httpx.Response | None = None
+            try:
+                response = await self._transport.handle_async_request(request)
+            except httpx.TransportError as error:
+                if not (
+                    transient_failure(request.method, error=error, url=request.url)
+                    and _resendable(request)
+                    and transient_retries_enabled()
+                ):
+                    raise
+                failure: httpx.TransportError | None = error
+            else:
+                failure = None
+                status = response.status_code
+                retryable = status == 429 or (
+                    transient_failure(request.method, status=status)
+                    and transient_retries_enabled()
+                )
+                if not retryable:
+                    self._backoff_s = _INITIAL_BACKOFF_S
+                    return response
+                if not _resendable(request):
+                    return response
             now = _clock()
             deadline = deadline or now + RATE_LIMIT_RETRY_BUDGET_S
             delay = retry_wait_seconds(response, backoff=self._backoff_s)
             self._backoff_s = min(self._backoff_s * 2, _MAX_BACKOFF_S)
             if now + delay > deadline:
+                if response is None:
+                    assert failure is not None
+                    raise failure
                 return response
-            await response.aclose()
+            if response is not None:
+                await response.aclose()
             if not _quiet.get():
                 print(
-                    f"Rate limited by the server; retrying in {math.ceil(delay)} s.",
+                    f"{transient_wait_reason(response)}; retrying in {math.ceil(delay)} s.",
                     file=sys.stderr,
                     flush=True,
                 )

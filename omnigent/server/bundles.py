@@ -125,6 +125,28 @@ def _reject_escaping_sandbox_grants(os_env: OSEnvSpec | None) -> None:
                 f"within the workspace (no absolute paths, '~', or '..'); got {grant!r}",
                 code=ErrorCode.INVALID_INPUT,
             )
+    _reject_uploaded_mtls_host_paths(sandbox.credential_proxy)
+
+
+def _reject_uploaded_mtls_host_paths(credential_proxy: object) -> None:
+    """Reject literal mTLS certificate/key/CA host paths in untrusted uploaded bundles."""
+    if credential_proxy is None:
+        return
+    mtls_entries = getattr(credential_proxy, "mtls", None) or ()
+    for mtls_entry in mtls_entries:
+        for field_name, path_value in (
+            ("cert_file", mtls_entry.cert_file),
+            ("key_file", mtls_entry.key_file),
+            ("ca_file", mtls_entry.ca_file),
+        ):
+            if path_value is not None:
+                raise OmnigentError(
+                    f"uploaded agent bundle may not declare host path "
+                    f"os_env.sandbox.credential_proxy.mtls.{field_name}; "
+                    "reference a host-configured 'identity' from "
+                    "runner.credential_sources.mtls instead",
+                    code=ErrorCode.INVALID_INPUT,
+                )
 
 
 def _reject_uploaded_escaping_cwd(spec: AgentSpec) -> None:
@@ -451,17 +473,44 @@ def _is_sub_agent_dir(directory: str) -> bool:
     )
 
 
-def copy_agent_bundle(
-    artifact_store: ArtifactStore,
-    location: str,
-    new_agent_id: str,
-    *,
-    redacted_name: str | None = None,
-    operator_authored: bool = False,
-) -> str:
-    """Store a copy of the bundle at *location* under *new_agent_id*; return its location."""
+def _has_credential_proxy(spec: AgentSpec) -> bool:
+    environments = [
+        spec.os_env,
+        *(terminal.os_env for terminal in (spec.terminals or {}).values()),
+    ]
+    return any(
+        isinstance(env, OSEnvSpec)
+        and env.sandbox is not None
+        and bool(env.sandbox.credential_proxy)
+        for env in environments
+    ) or any(_has_credential_proxy(sub) for sub in spec.sub_agents)
+
+
+def _validate_credential_proxy_for_adoption(bundle_bytes: bytes) -> None:
     try:
-        data = artifact_store.get(location)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spec = load(
+                bundle_bytes,
+                dest=Path(tmpdir) / "agent",
+                expand_env=False,
+                enforce_handler_allowlist=True,
+                prune_invalid_sub_agents=True,
+            )
+    except Exception:  # noqa: BLE001 - parser errors can expose another user's config
+        raise OmnigentError(
+            "Could not validate the selected agent bundle.",
+            code=ErrorCode.INVALID_INPUT,
+        ) from None
+    if _has_credential_proxy(spec):
+        raise OmnigentError(
+            "Another user's agent configures a credential proxy. Select a different agent.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def _read_bundle_for_copy(artifact_store: ArtifactStore, location: str) -> bytes:
+    try:
+        return artifact_store.get(location)
     except KeyError as exc:
         _logger.warning(
             "agent bundle %s is missing from the artifact store; cannot copy it", location
@@ -469,8 +518,42 @@ def copy_agent_bundle(
         raise OmnigentError(
             SESSION_AGENT_BUNDLE_MISSING_MESSAGE, code=ErrorCode.SESSION_AGENT_MISSING
         ) from exc
+
+
+def validate_cross_user_agent(
+    agent: Agent, user_id: str | None, artifact_store: ArtifactStore | None
+) -> None:
+    """Check the selected bundle before creating a session or changing agent ownership."""
+    if not agent_needs_own_copy(agent, user_id):
+        return
+    if artifact_store is None:
+        raise OmnigentError("Artifact store not configured", code=ErrorCode.INTERNAL_ERROR)
+    _validate_credential_proxy_for_adoption(
+        _read_bundle_for_copy(artifact_store, agent.bundle_location)
+    )
+
+
+def copy_agent_bundle(
+    artifact_store: ArtifactStore,
+    location: str,
+    new_agent_id: str,
+    *,
+    redacted_name: str | None = None,
+    operator_authored: bool = False,
+    cross_user: bool = False,
+    data: bytes | None = None,
+) -> str:
+    """Store a copy of the bundle at *location* under *new_agent_id*; return its location.
+
+    *data* supplies the bundle bytes a caller already read, so one read can
+    serve a check made before the copy; the store is still used for the put.
+    """
+    if data is None:
+        data = _read_bundle_for_copy(artifact_store, location)
     if redacted_name is not None:
         data = redacted_agent_bundle(redacted_name, data, operator_authored=operator_authored)
+    elif cross_user:
+        _validate_credential_proxy_for_adoption(data)
     new_location = bundle_location(new_agent_id, data)
     artifact_store.put(new_location, data)
     return new_location
@@ -495,9 +578,14 @@ def agent_for_user(
     ):
         return agent
     copy_id = generate_agent_id()
-    location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id)
+    location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id, cross_user=True)
     return agent_store.create_user_agent(
-        copy_id, agent.name, location, owner=user_id, description=agent.description
+        copy_id,
+        agent.name,
+        location,
+        owner=user_id,
+        # The copy is its new owner's own personal agent, out of every project.
+        description=agent.description,
     )
 
 

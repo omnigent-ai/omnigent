@@ -21,7 +21,7 @@ import { setTabDesignPlatform } from "./core/designPlatform";
 import { desktopDesignPlatform } from "./desktopDesignPlatform";
 import { DesignOverlay, type OverlayDocument } from "./desktopOverlay";
 import { Notice, NOTICE_MS, ToolButton, useShownRef, type LayerRect } from "./layerParts";
-import { useOutboxNotices } from "./outboxNotices";
+import { useToolNotice } from "./outboxNotices";
 import { AnnotateLayer, DrawLayer } from "./toolLayers";
 
 const PAGE_CHANGED = "The page changed, so the tool closed.";
@@ -161,18 +161,12 @@ export function DesktopDesignTools({
     [overlay, viewId],
   );
   const { tool, session } = useTabTools(viewId);
-  // Each its own object, so the same message again shows its full time.
-  const [shownNotice, setShownNotice] = useState<{ text: string } | null>(null);
-  const notice = shownNotice?.text ?? null;
-  const setNotice = useCallback(
-    (text: string | null) => setShownNotice(text === null ? null : { text }),
-    [],
-  );
+  const [notice, setNotice] = useToolNotice(viewId);
   const noticeRef = useRef(notice);
   useLayoutEffect(() => {
     noticeRef.current = notice;
   }, [notice]);
-  // A notice whose overlay couldn't open shows in the toolbar instead (an object, as above).
+  // A notice whose overlay couldn't open shows in the toolbar instead (an object, as useToolNotice's are).
   const [unplaced, setUnplaced] = useState<{ text: string } | null>(null);
   const [toolbarRef, toolbarShown] = useShownRef();
   const room = useHasRoom(container, hasView);
@@ -194,16 +188,10 @@ export function DesktopDesignTools({
   }, [usable, viewId, setNotice]);
   useEffect(() => () => closeTool(viewId), [viewId]);
   useEffect(() => {
-    if (!shownNotice) return;
-    const timer = setTimeout(() => setShownNotice(null), NOTICE_MS);
-    return () => clearTimeout(timer);
-  }, [shownNotice]);
-  useEffect(() => {
     if (!unplaced) return;
     const timer = setTimeout(() => setUnplaced(null), NOTICE_MS);
     return () => clearTimeout(timer);
   }, [unplaced]);
-  useOutboxNotices(viewId, setNotice);
 
   useEffect(() => {
     if (!overlay || mode === null) return;

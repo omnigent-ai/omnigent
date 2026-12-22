@@ -72,6 +72,8 @@ async def test_unavailable_defaults_and_private_agent_names(
     view = (await client.get(url, headers=AS_BOB)).json()
     assert view["host_name"] == "Owner computer" and view["unavailable"] == {}
     assert view["agent_name"] == "The owner's agent" and "Private name" not in str(view)
+    # The harness is shown even though the Manager can't list the owner's agent.
+    assert view["harness"] == "claude-native"
     assert (await client.get(url, headers=AS_ALICE)).json()["agent_name"] == "Private name"
     hosts.set_offline(host_id)
     assert "offline" in (await client.get(url, headers=AS_BOB)).json()["unavailable"]["host"]
@@ -196,6 +198,7 @@ async def test_allowlist_atomic_writes_and_legacy_routes(server: Any, db_uri: st
         "base_branch",
         "agent_id",
         "agent_name",
+        "harness",
         "model",
         "effort",
         "can_edit",

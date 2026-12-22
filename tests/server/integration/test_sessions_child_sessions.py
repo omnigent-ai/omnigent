@@ -36,6 +36,7 @@ from fastapi import FastAPI
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
+from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
@@ -1951,6 +1952,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
     async def _fake_get_runner_client(
         session_id: str,
         runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
         """
         Route the native child message to the fake runner.
@@ -1959,7 +1962,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
         :param runner_router: Real runner router, unused.
         :returns: The fake runner client.
         """
-        del session_id, runner_router
+        del session_id, runner_router, conversation
         return fake_runner
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
@@ -2013,9 +2016,13 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "harness": harness,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
+                # The server's live host-Chrome and chrome_browser answers (off here).
+                "chrome_browser_agent_tools": False,
+                "chrome_browser": False,
                 "pending_id": message_body["pending_id"],
                 "delivery_attempt_id": forwarded_event["delivery_attempt_id"],
                 "input_enqueued_at_ms": forwarded_event["input_enqueued_at_ms"],
+                "user_authored": False,
             },
         },
     ]
@@ -2594,6 +2601,8 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     async def _runner_client_stub(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient | None:
         nonlocal call_count
         call_count += 1
@@ -2629,16 +2638,19 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     assert healed_for == [child["id"]], "heal was not invoked for the stale child"
 
 
-async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
+async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     When both the child's runner and the parent runner are unavailable, the
-    message-send path still returns 503 — recovery must not silently pick an
-    unrelated runner.
+    message is recorded once as a rejected turn — recovery must not silently
+    pick an unrelated runner.
     """
     child = await _create_native_child(client, name="msg-heal-no-ancestor")
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_before = store.get_conversation(child["id"]).runner_id
 
     async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -2659,7 +2671,14 @@ async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
         },
     )
 
-    assert resp.status_code == 503, resp.text
+    assert resp.status_code == 202, resp.text
+    reply = resp.json()
+    assert reply["rejected"] is True, reply
+    items = (await client.get(f"/v1/sessions/{child['id']}/items")).json()["data"]
+    assert [i["id"] for i in items if i["type"] == "message"] == [reply["item_id"]], items
+    assert [i["code"] for i in items if i["type"] == "error"] == ["runner_failed_to_start"], items
+    # Nothing was dispatched elsewhere: the child stays bound to its own runner.
+    assert store.get_conversation(child["id"]).runner_id == runner_before
 
 
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])
@@ -2985,6 +3004,7 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
+    from tests._helpers.statements import recorded_statements
 
     registry = app.state.tunnel_registry
     monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
@@ -3017,11 +3037,17 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     assert child.status_code == 202, child.text
     child_id = child.json()["child_session_id"]
     store.set_runner_id(child_id, "runner_stale")
-    response = await client.get(f"/v1/sessions/{child_id}")
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await client.get(f"/v1/sessions/{child_id}")
     assert response.status_code == 200, response.text
     assert response.json()["side_chat_settings_supported"] is supported
     resume_label = "omnigent.codex_native.side_chat_resume"
     assert response.json()["labels"][resume_label] == str(supported).lower()
+    # One point read for the child, one for both parent capabilities.
+    reads = [
+        sql for sql in statements if "FROM conversations" in sql and "conversations.id =" in sql
+    ]
+    assert len(reads) == 2, reads
     assert resume_label not in store.get_conversation(child_id).labels
     assert (await client.get(f"/v1/sessions/{parent['id']}")).json()[
         "side_chat_settings_supported"
@@ -3333,3 +3359,90 @@ async def test_child_sessions_descendants_breaks_timestamp_ties_like_a_walk(
     kept = _limit_children_per_parent(body["data"], session["id"], 1)
     walked = await _walk_levels(client, session["id"], 3, limit=1)
     assert [(row["id"], row["parent_id"]) for row in kept] == walked
+
+
+# ── Empty pagination cursors ─────────────────────────────
+
+
+@pytest.mark.parametrize("empty_cursor", ["after", "before"])
+async def test_child_sessions_empty_cursor_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    empty_cursor: str,
+) -> None:
+    """``?after=`` / ``?before=`` (empty string) is the same as omitting the cursor.
+
+    Clients that build query strings from an unset cursor send an empty
+    value. That must not reach the store as a malformed session id.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param empty_cursor: Which cursor parameter to send empty.
+    """
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    for suffix in ("a", "b", "c"):
+        _seed_child(
+            conv_store=conv_store,
+            parent_id=session["id"],
+            title=f"researcher:{suffix}",
+            agent_id=session["agent_id"],
+        )
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    omitted = await client.get(url, params={"limit": 2})
+    with_empty = await client.get(url, params={"limit": 2, empty_cursor: ""})
+
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]
+    assert len(with_empty.json()["data"]) == 2
+    assert with_empty.json()["has_more"] is True
+
+
+async def test_child_sessions_empty_cursor_with_descendants_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An empty ``after`` on the ``descendants`` walk starts from the first page.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    session = await _create_parent_session(client)
+    _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    omitted = await client.get(url, params={"descendants": "true"})
+    with_empty = await client.get(url, params={"descendants": "true", "after": ""})
+
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_clear_replacement_of_a_child_stays_under_its_parent(
+    client: httpx.AsyncClient,
+) -> None:
+    """A /clear replacement built from a child's snapshot is created under the same parent."""
+    parent = await _create_parent_session(client, "clear-replacement-parent")
+    child_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["id"],
+            "title": "Summarize logs",
+        },
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child = child_resp.json()
+    snapshot = await client.get(f"/v1/sessions/{child['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+
+    body = clear_replacement_create_body(
+        snapshot.json(), agent_id=parent["agent_id"], labels={"bridge": "b1"}
+    )
+    response = await client.post("/v1/sessions", json=body)
+
+    assert response.status_code == 201, response.text
+    replacement = response.json()
+    assert replacement["id"] != child["id"]
+    assert replacement["parent_session_id"] == parent["id"]

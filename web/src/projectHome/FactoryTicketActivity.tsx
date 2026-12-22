@@ -25,10 +25,14 @@ import {
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useSearchParams } from "@/lib/routing";
-import { nearestScrollParent } from "@/lib/scrollParent";
+import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
+import {
+  useLoadedTicketPullRequests,
+  type LoadedTicketPullRequests,
+} from "./FactoryTicketPullRequests";
 import { rolesBySession, useFactoryIdentities } from "./FactoryTicketRoles";
 import {
   agentNoteFoldKeys,
@@ -52,6 +56,8 @@ interface ProgrammaticScroll {
   top: number;
 }
 
+const LEGACY_SEEK_PAGE_LIMIT = 30;
+
 function sameEntries(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>) {
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
 }
@@ -67,12 +73,19 @@ export function parseEventPosition(value: string | null): number | null {
   return Number.isSafeInteger(position) && position <= 2 ** 31 - 1 ? position : null;
 }
 
+const neutralAvatar = (
+  <span className="flex size-5 shrink-0 items-center justify-center">
+    <BotIcon aria-hidden className="size-3.5" />
+  </span>
+);
+
 /** Who an entry is from: the role whose session wrote it, else the person. */
 function entryActor(
   event: TicketEvent,
   roles: ReadonlyMap<string, ProjectIdentity>,
   viewerId: string | null,
 ): { name: string; avatar: ReactNode; title?: string } {
+  if (event.system) return { name: "System", avatar: neutralAvatar };
   if (event.session_id) {
     const role = roles.get(event.session_id);
     if (role) {
@@ -81,14 +94,7 @@ function entryActor(
         avatar: <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />,
       };
     }
-    return {
-      name: "An agent",
-      avatar: (
-        <span className="flex size-5 shrink-0 items-center justify-center">
-          <BotIcon aria-hidden className="size-3.5" />
-        </span>
-      ),
-    };
+    return { name: "An agent", avatar: neutralAvatar };
   }
   const userId = event.user_id;
   const name = userId ? personLabel(userId, viewerId) : "you";
@@ -109,6 +115,7 @@ export function FactoryTicketActivity({
   firstUnreadPosition,
   viewerId = null,
   fileSessionId = null,
+  scrollRequest = null,
 }: {
   projectId: string;
   ticketId: string;
@@ -117,19 +124,23 @@ export function FactoryTicketActivity({
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
+  /** A new request each time someone asks to be taken to the entry at *position*. */
+  scrollRequest?: { position: number; count: number } | null;
 }) {
-  const query = useFactoryTicketActivity(projectId, ticketId);
+  const [search] = useSearchParams();
+  const target = parseEventPosition(search.get("event"));
+  const query = useFactoryTicketActivity(projectId, ticketId, target, lastPosition);
+  const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
   const roleMentions = useMemo(
     () => identityRoleMentions(identities.isError ? undefined : identities.data),
     [identities.data, identities.isError],
   );
-  const [search] = useSearchParams();
-  const target = parseEventPosition(search.get("event"));
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
+  const handledScrollRequest = useRef(scrollRequest?.count ?? 0);
   const entries = query.events;
   // A question shows once: its comment, worded as the ask it raised.
   const askFor = useMemo(() => askingComments(entries), [entries]);
@@ -191,54 +202,81 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
+  useMarkSeen(
+    projectId,
+    ticketId,
+    query.windowActive ? undefined : entries.at(-1)?.position,
+    viewerId,
+  );
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
     regionRef,
     recordAdjustment,
-    query.isFetchingNextPage,
+    query.isFetching,
   );
   const { fetchNextPage } = query;
   const loadEarlier = useCallback(() => {
     keepPlace();
     return fetchNextPage();
   }, [keepPlace, fetchNextPage]);
+  // A linked ask whose previous entry hasn't loaded may still have its comment there.
+  const pairPending =
+    target !== null &&
+    entries.some((entry) => entry.position === target && entry.kind === "ask") &&
+    !entries.some((entry) => entry.position === target - 1);
   const reached =
     target !== null &&
     entries.length > 0 &&
+    !pairPending &&
     (query.loadsOlder
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);
+  const seekLimitReached =
+    target !== null &&
+    !reached &&
+    !query.windowActive &&
+    (query.data?.pages.length ?? 0) >= LEGACY_SEEK_PAGE_LIMIT;
   const seeking =
+    !seekLimitReached &&
+    !query.windowActive &&
     target !== null &&
     !reached &&
     query.hasNextPage &&
     (lastPosition === undefined || target <= lastPosition);
   useEffect(() => {
     if (seeking && !query.isFetching && !query.isError) void fetchNextPage();
-  }, [seeking, query.isFetching, query.isError, fetchNextPage]);
+  }, [seeking, query.isFetching, query.isError, fetchNextPage, entries]);
   useEffect(() => {
     if (shownTarget === null) {
       lastScrolled.current = null;
       return;
     }
-    if (lastScrolled.current === shownTarget) return;
+    // A new request scrolls again, even to the entry already scrolled to, once the link
+    // names the position it asked for; until then the old link must not take it.
+    const requested =
+      scrollRequest !== null &&
+      handledScrollRequest.current !== scrollRequest.count &&
+      scrollRequest.position === target;
+    if (lastScrolled.current === shownTarget && !requested) return;
     const item = listRef.current?.querySelector(`[data-ticket-event-position="${shownTarget}"]`);
     if (!item) return;
     lastScrolled.current = shownTarget;
+    if (requested) handledScrollRequest.current = scrollRequest.count;
+    // scrollIntoView would also move every scrollable ancestor, so only the nearest one moves.
     const scroller = nearestScrollParent(item) ?? window;
     const previousTop = scrollTop(scroller);
-    item.scrollIntoView({ block: "center" });
+    if (scroller instanceof HTMLElement) scrollToCenterWithin(item, scroller);
+    else item.scrollIntoView({ block: "center" });
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
-  }, [shownTarget, entries]);
+  }, [shownTarget, target, entries, scrollRequest]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
       {query.isPending && <Spinner aria-label="Loading activity" />}
-      {query.isError && !query.isFetchNextPageError && (
+      {query.isLoadError && (
         <p role="alert" className="text-sm text-muted-foreground">
           Couldn’t load activity.{" "}
           <Button variant="link" size="sm" onClick={() => void query.refetch()}>
@@ -251,6 +289,18 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={loadEarlier}
           programmaticScroll={programmaticScroll}
+          automatic={!query.windowActive && !seekLimitReached}
+        />
+      )}
+      {!query.loadsOlder && query.oppositePage && (
+        <ActivityPageLoader
+          query={query.oppositePage}
+          loadMore={() => {
+            keepPlace();
+            return query.oppositePage!.fetchNextPage();
+          }}
+          programmaticScroll={programmaticScroll}
+          automatic={false}
         />
       )}
       {target !== null &&
@@ -259,7 +309,9 @@ export function FactoryTicketActivity({
         !query.isError &&
         !entries.some((entry) => entry.position === target) && (
           <p role="status" className="text-sm text-muted-foreground">
-            This activity item is unavailable.
+            {seekLimitReached && query.hasNextPage
+              ? `This activity item hasn’t loaded yet. Use Load ${query.loadsOlder ? "earlier" : "more"} activity to continue.`
+              : "This activity item is unavailable."}
           </p>
         )}
       <ol
@@ -278,6 +330,7 @@ export function FactoryTicketActivity({
               roleMentions={roleMentions}
               viewerId={viewerId}
               fileSessionId={fileSessionId}
+              linkedPullRequests={linkedPullRequests}
               current={entry.position === shownTarget}
             />
           );
@@ -310,6 +363,15 @@ export function FactoryTicketActivity({
           query={query}
           loadMore={query.fetchNextPage}
           programmaticScroll={programmaticScroll}
+          automatic={!query.windowActive && !seekLimitReached}
+        />
+      )}
+      {query.loadsOlder && query.oppositePage && (
+        <ActivityPageLoader
+          query={query.oppositePage}
+          loadMore={query.oppositePage.fetchNextPage}
+          programmaticScroll={programmaticScroll}
+          automatic={false}
         />
       )}
     </section>
@@ -325,6 +387,7 @@ function ActivityEntry({
   roleMentions,
   viewerId,
   fileSessionId,
+  linkedPullRequests,
   current,
 }: {
   projectId: string;
@@ -336,6 +399,7 @@ function ActivityEntry({
   roleMentions: readonly RoleMentionForm[];
   viewerId: string | null;
   fileSessionId: string | null;
+  linkedPullRequests: LoadedTicketPullRequests;
   current: boolean;
 }) {
   const body = eventBody(event);
@@ -346,7 +410,7 @@ function ActivityEntry({
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="relative flex scroll-mt-4 items-start gap-3"
+      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40"
       aria-current={current ? "true" : undefined}
     >
       <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">
@@ -384,11 +448,14 @@ function ActivityEntry({
             <SessionUpdatedLabel updatedAt={event.created_at} />
           </span>
         </div>
-        {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
+        {event.kind === "output" && (
+          <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
+        )}
         {body !== null && (
           <FoldedTicketMarkdown
             sessionId={fileSessionId}
             projectId={projectId}
+            linkedPullRequests={linkedPullRequests}
             personMentions={personMentions}
             roleMentions={body.includes("@") ? roleMentions : undefined}
           >
@@ -439,11 +506,21 @@ function ActivityPageLoader({
   query,
   loadMore,
   programmaticScroll,
+  automatic = true,
 }: {
-  query: ReturnType<typeof useFactoryTicketActivity>;
+  query: Pick<
+    ReturnType<typeof useFactoryTicketActivity>,
+    | "loadsOlder"
+    | "hasNextPage"
+    | "isFetching"
+    | "isError"
+    | "isFetchNextPageError"
+    | "isFetchingNextPage"
+  >;
   /** Loads the next page; for earlier activity, keeping the reader's place. */
   loadMore: () => unknown;
   programmaticScroll: RefObject<ProgrammaticScroll | null>;
+  automatic?: boolean;
 }) {
   const which = query.loadsOlder ? "earlier" : "more";
   // The panel's own scroll box clips this edge, so it is the observer's root; the margin then
@@ -463,7 +540,7 @@ function ActivityPageLoader({
     budget,
     limit: 1,
     scopeKey: String(scrolls),
-    paused: query.isError,
+    paused: query.isError || !automatic,
     pauseAfterError: true,
   });
   const { hasNextPage } = query;
@@ -498,7 +575,7 @@ function ActivityPageLoader({
       {/* Keep the focused control mounted through loading, failure, and the final page. */}
       <button
         type="button"
-        className={`${failed ? "underline underline-offset-2 " : "sr-only "}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+        className={`${failed ? "underline underline-offset-2 " : automatic ? "sr-only " : ""}rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
         aria-disabled={!query.hasNextPage || query.isFetching}
         aria-busy={query.isFetching}
         onFocus={() => setControlFocused(true)}

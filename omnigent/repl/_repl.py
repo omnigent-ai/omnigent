@@ -1359,6 +1359,12 @@ def _server_event_to_sdk_event(event: object) -> object | None:
     return None
 
 
+#: How long a send's POST goes unanswered before the REPL says it is still sending,
+#: as the web composer does.
+_STILL_SENDING_AFTER_S = 10.0
+_STILL_SENDING_MESSAGE = "Still sending, waiting for the agent's runner…"
+
+
 class _SessionsChatReplAdapter:
     """
     Sessions-API adapter for the REPL.
@@ -2553,7 +2559,11 @@ class _SessionsChatReplAdapter:
                     file=sys.stderr,
                     flush=True,
                 )
-            await self._client.sessions.post_event(session_id, event_payload)
+            still_sending = asyncio.ensure_future(self._say_still_sending())
+            try:
+                await self._client.sessions.post_event(session_id, event_payload)
+            finally:
+                still_sending.cancel()
             if _dbg:
                 print(
                     "[sessions-adapter] POST returned; waiting for terminal event",
@@ -2587,6 +2597,20 @@ class _SessionsChatReplAdapter:
             )
         finally:
             self._is_streaming = False
+
+    async def _say_still_sending(self) -> None:
+        """Say the send is still going once its POST has waited a while.
+
+        The server holds a message while the session's runner reconnects or is
+        relaunched, which can take minutes during a runner rate limit.
+        """
+        await asyncio.sleep(_STILL_SENDING_AFTER_S)
+        if self._host is None or self._fmt is None:
+            return
+        from rich.text import Text
+
+        muted = self._fmt.muted
+        self._host.output(Text.from_markup(f"  [{muted}]{_STILL_SENDING_MESSAGE}[/{muted}]"))
 
     async def send_skill_slash_command(
         self,
@@ -3317,6 +3341,12 @@ def _render_failed_status_error(
     for err_item in err_items:
         host.output(err_item)
     return err_items
+
+
+def _attach_failure_notice(action: str, conversation_id: str, exc: BaseException) -> Text:
+    """Red notice for a failed ``--resume`` / ``/open`` attach, built as plain styled
+    text so a message quoting Rich markup (e.g. ``[/dim]``) displays instead of raising."""
+    return Text(f"  {action} {conversation_id[:16]}…: {exc}", style="bold red")
 
 
 async def run_repl(
@@ -4705,9 +4735,7 @@ async def run_repl(
                 interactive=interactive,
             )
         except Exception as exc:  # noqa: BLE001 — REPL boundary: render the failure, stay alive
-            host.output(
-                Text.from_markup(f"  [bold red]Failed to open {target_id[:16]}…: {exc}[/]")
-            )
+            host.output(_attach_failure_notice("Failed to open", target_id, exc))
             return
         await _attach_to_conversation(
             target_id,
@@ -4886,9 +4914,7 @@ async def run_repl(
             except Exception as exc:  # noqa: BLE001 — REPL boundary: never crash on resume failure; render and proceed
                 _log.exception("Failed to resume conversation %s", resume_conversation_id)
                 host.output(
-                    Text.from_markup(
-                        f"  [bold red]Failed to resume {resume_conversation_id[:16]}…: {exc}[/]"
-                    )
+                    _attach_failure_notice("Failed to resume", resume_conversation_id, exc)
                 )
         # Hold a reference to the auto-send task for the lifetime of
         # ``host.run`` — ``asyncio.create_task`` only weakly roots its
