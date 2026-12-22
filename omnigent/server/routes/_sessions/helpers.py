@@ -2710,10 +2710,11 @@ def _read_session_for_activity(
 ) -> tuple[Conversation | None, str | None]:
     """Read *session_id*'s row and its harness for a CreateSession activity record.
 
-    Both read the stores, so call this off the event loop. A harness that cannot
-    be resolved is ``None`` rather than an error.
+    Both read the stores, so call this off the event loop. The row is read
+    without its labels, which the record does not use. A harness that cannot be
+    resolved is ``None`` rather than an error.
     """
-    conv = conversation_store.get_conversation(session_id)
+    conv = conversation_store.get_conversation(session_id, label_keys=())
     try:
         harness = _resolve_harness(conv)
     except Exception:  # noqa: BLE001 - activity logging must never break the request
@@ -2756,7 +2757,10 @@ def _emit_create_session(
             "omnigent.session.agent_source": agent_source,
             # Canonical harness id, e.g. "claude-native".
             "omnigent.session.harness": harness,
-            "omnigent.session.is_sub_agent": conv is not None and conv.kind == "sub_agent",
+            # Absent when the session's row is unknown, as on the failure path.
+            "omnigent.session.is_sub_agent": conv.kind == "sub_agent"
+            if conv is not None
+            else None,
             "omnigent.session.parent_id": conv.parent_conversation_id
             if conv is not None
             else None,
@@ -2883,8 +2887,10 @@ def _turn_completion_attributes(
         "session.id": session_id,
         # "completed" | "failed" | "incomplete" | "cancelled"
         "omnigent.turn.final_status": evt_type.removeprefix("response."),
+        # Both absent when the session's row could not be read. Every session has a
+        # root (a top-level session is its own), so a missing root id marks that read.
         "omnigent.session.root_id": conv.root_conversation_id if conv is not None else None,
-        "omnigent.session.is_sub_agent": conv is not None and conv.kind == "sub_agent",
+        "omnigent.session.is_sub_agent": conv.kind == "sub_agent" if conv is not None else None,
         # The terminal response's id, so a consumer that also sees the turn end
         # elsewhere can count the turn once.
         "gen_ai.response.id": response_id or None,
@@ -2948,19 +2954,25 @@ async def _emit_turn_completion(
     time_to_first_token_ms: int | None = None,
     tool_call_count: int | None = None,
     response_id: str | None = None,
+    conversation: Conversation | None = None,
 ) -> None:
     """Request activity record for a turn that reached a terminal state. Never raises.
 
     Does nothing, and reads nothing, when the record is off. Timing comes from the
     relay's response-stream timers; ``None`` means the turn did not arm them, so
     the value is unknown rather than 0. ``response_id`` is the terminal
-    response's id. A failed session read still emits the record, without the
-    session's attributes.
+    response's id. ``conversation`` is the session's row when the caller already
+    read it; otherwise it is read here, off the event loop and without its labels.
+    A failed session read still emits the record, without the session's attributes.
     """
     if not request_activity_enabled(TURN_COMPLETED):
         return
+    conv = conversation
     try:
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=()
+            )
     except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
         _logger.warning("activity: turn completion session read failed: %s", type(exc).__name__)
         conv = None

@@ -215,6 +215,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
+from omnigent.server.request_activity import TURN_COMPLETED, request_activity_enabled
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -11881,8 +11882,9 @@ async def _relay_runner_stream_once(
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
     # Request activity turn timing. Armed once by the first response.in_progress
-    # after a terminal and reset only at the terminal emit, so a multi-response
-    # turn is measured across all its responses. Native turns never arm them.
+    # after a terminal, and only while the turn-completed record is on; reset at
+    # the terminal emit, so a multi-response turn is measured across all its
+    # responses. Unarmed, nothing below is collected. Native turns never arm them.
     _activity_turn_started_s: float | None = None
     _activity_first_token_s: float | None = None
     _activity_tool_call_count = 0
@@ -12265,7 +12267,9 @@ async def _relay_runner_stream_once(
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
-                        if _activity_turn_started_s is None:
+                        if _activity_turn_started_s is None and request_activity_enabled(
+                            TURN_COMPLETED
+                        ):
                             _activity_turn_started_s = time.monotonic()
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
@@ -12709,6 +12713,8 @@ async def _relay_runner_stream_once(
                             response_id=(
                                 turn_response_id if isinstance(turn_response_id, str) else None
                             ),
+                            # The row this hop already read, if it did.
+                            conversation=terminal_snapshot,
                         )
                         _activity_turn_started_s = None
                         _activity_first_token_s = None

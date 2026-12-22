@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from types import SimpleNamespace
 from typing import Any
 
 import opentelemetry._logs as otel_logs
 import pytest
+import sqlalchemy as sa
 from opentelemetry._logs import _internal as otel_logs_internal
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
@@ -21,7 +21,13 @@ from omnigent.server.request_activity import (
     emit_request_activity,
     request_activity_enabled,
 )
-from omnigent.server.routes._sessions.helpers import _emit_create_session, _emit_turn_completion
+from omnigent.server.routes._sessions.helpers import (
+    _emit_create_session,
+    _emit_turn_completion,
+    _read_session_for_activity,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 from tests.server._request_activity_capture import CapturedRecords
 from tests.server._request_activity_capture import (
     request_activity_records as request_activity_records,
@@ -126,17 +132,19 @@ def test_knob_on_without_a_provider_emits_nothing(
 
 
 async def test_knob_on_without_a_provider_skips_the_turn_session_read(
-    monkeypatch: pytest.MonkeyPatch, fresh_logger: None
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, fresh_logger: None
 ) -> None:
+    """With no logger provider, a turn's end runs no query for its record."""
     monkeypatch.setenv(_TELEMETRY, "true")
     monkeypatch.setenv(_KNOB, "true")
     monkeypatch.setattr(otel_logs_internal, "_LOGGER_PROVIDER", None)
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
 
-    class _Store:
-        def get_conversation(self, session_id: str) -> None:
-            raise AssertionError("a disabled record reads nothing")
+    with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+        await _emit_turn_completion(session.id, "response.completed", {}, store)
 
-    await _emit_turn_completion("conv_1", "response.completed", {}, _Store())  # type: ignore[arg-type]
+    assert statements == []
 
 
 def test_api_without_logger_enabled_turns_records_off(
@@ -176,24 +184,14 @@ def test_emit_and_enabled_never_raise(monkeypatch: pytest.MonkeyPatch) -> None:
     emit_request_activity(SESSION_CREATED, {"session.id": "conv_1"})
 
 
-def _conv(**fields: Any) -> SimpleNamespace:
-    defaults: dict[str, Any] = {"root_conversation_id": "conv_root", "kind": "sub_agent"}
-    return SimpleNamespace(**{**defaults, **fields})
-
-
-class _Store:
-    def __init__(self, conv: object) -> None:
-        self._conv = conv
-
-    def get_conversation(self, session_id: str) -> object:
-        if isinstance(self._conv, Exception):
-            raise self._conv
-        return self._conv
-
-
 async def test_turn_completion_records_the_turns_own_usage_and_timing(
-    request_activity_records: CapturedRecords,
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
+    """A responses-API turn's own usage wins over the session's stored totals."""
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation()
+    sub_agent = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    store.set_session_usage(sub_agent.id, {"input_tokens": 999})
     event = {
         "type": "response.failed",
         "response": {
@@ -208,10 +206,10 @@ async def test_turn_completion_records_the_turns_own_usage_and_timing(
     }
 
     await _emit_turn_completion(
-        "conv_1",
+        sub_agent.id,
         "response.failed",
         event,
-        _Store(_conv(session_usage={"input_tokens": 999})),  # type: ignore[arg-type]
+        store,
         duration_ms=1200,
         time_to_first_token_ms=300,
         tool_call_count=2,
@@ -219,9 +217,9 @@ async def test_turn_completion_records_the_turns_own_usage_and_timing(
 
     (attributes,) = request_activity_records.named(TURN_COMPLETED)
     assert attributes == {
-        "session.id": "conv_1",
+        "session.id": sub_agent.id,
         "omnigent.turn.final_status": "failed",
-        "omnigent.session.root_id": "conv_root",
+        "omnigent.session.root_id": root.id,
         "omnigent.session.is_sub_agent": True,
         "error.type": "rate_limited",
         "omnigent.turn.duration_ms": 1200,
@@ -236,13 +234,15 @@ async def test_turn_completion_records_the_turns_own_usage_and_timing(
 
 
 async def test_turn_completion_without_turn_usage_records_the_session_totals(
-    request_activity_records: CapturedRecords,
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
     """A native turn reports no per-turn usage: the record carries the session's
-    cumulative usage, and its model when the session used just one."""
-    conv = _conv(
-        kind="primary",
-        session_usage={
+    stored cumulative usage, and its model when the session used just one."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    store.set_session_usage(
+        session.id,
+        {
             "input_tokens": 500,
             "output_tokens": 40,
             "cache_read_input_tokens": 300,
@@ -251,17 +251,15 @@ async def test_turn_completion_without_turn_usage_records_the_session_totals(
     )
 
     await _emit_turn_completion(
-        "conv_1",
-        "response.completed",
-        {"response": {"status": "completed"}},
-        _Store(conv),  # type: ignore[arg-type]
+        session.id, "response.completed", {"response": {"status": "completed"}}, store
     )
 
     (attributes,) = request_activity_records.named(TURN_COMPLETED)
     assert attributes == {
-        "session.id": "conv_1",
+        "session.id": session.id,
         "omnigent.turn.final_status": "completed",
-        "omnigent.session.root_id": "conv_root",
+        # A top-level session is its own root.
+        "omnigent.session.root_id": session.id,
         "omnigent.session.is_sub_agent": False,
         "omnigent.session.usage.model": "claude-test",
         "omnigent.session.usage.input_tokens": 500,
@@ -271,18 +269,59 @@ async def test_turn_completion_without_turn_usage_records_the_session_totals(
 
 
 async def test_turn_completion_survives_a_failed_session_read(
-    request_activity_records: CapturedRecords,
+    db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
-    await _emit_turn_completion(
-        "conv_1",
-        "response.cancelled",
-        {},
-        _Store(RuntimeError("db down")),  # type: ignore[arg-type]
-    )
+    """A database error on the session read still records the turn, with the
+    session's attributes left off rather than guessed."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+
+    def fail(*args: Any) -> None:
+        raise sa.exc.OperationalError("SELECT", {}, Exception("database is down"))
+
+    sa.event.listen(sa.Engine, "before_cursor_execute", fail)
+    try:
+        await _emit_turn_completion(session.id, "response.cancelled", {}, store)
+    finally:
+        sa.event.remove(sa.Engine, "before_cursor_execute", fail)
 
     (attributes,) = request_activity_records.named(TURN_COMPLETED)
     assert attributes == {
-        "session.id": "conv_1",
+        "session.id": session.id,
         "omnigent.turn.final_status": "cancelled",
-        "omnigent.session.is_sub_agent": False,
     }
+
+
+async def test_activity_session_reads_skip_labels(
+    db_uri: str, request_activity_records: CapturedRecords
+) -> None:
+    """The session reads a record needs never load the session's labels, which no
+    record uses and which have no bound."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(labels={"team": "core"})
+
+    with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+        conv, _harness = _read_session_for_activity(store, session.id)
+        await _emit_turn_completion(session.id, "response.completed", {}, store)
+
+    assert conv is not None and conv.id == session.id
+    assert statements
+    assert [sql for sql in statements if "conversation_labels" in sql] == []
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["omnigent.session.root_id"] == session.id
+
+
+async def test_turn_completion_reuses_the_callers_row(
+    db_uri: str, request_activity_records: CapturedRecords
+) -> None:
+    """A row the relay already read is used as is: the record reads nothing more."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    row = store.get_conversation(session.id)
+
+    with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+        await _emit_turn_completion(session.id, "response.completed", {}, store, conversation=row)
+
+    assert statements == []
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["omnigent.session.root_id"] == session.id

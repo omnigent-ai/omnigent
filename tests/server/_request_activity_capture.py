@@ -1,8 +1,8 @@
 """Capture request activity records in tests.
 
-The ``request_activity_records`` fixture turns the records on and points the
-request activity logger at an in-memory OpenTelemetry logger provider. The
-global provider is set-once, so it is left alone.
+The ``request_activity_records`` fixture turns the records on through their real
+environment knobs and points the request activity logger at an in-memory
+OpenTelemetry logger provider. The global provider is set-once, so it is left alone.
 """
 
 from __future__ import annotations
@@ -15,6 +15,9 @@ from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 from omnigent.server import request_activity
+
+REQUEST_ACTIVITY_KNOB = "OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS"
+TELEMETRY_KNOB = "OMNIGENT_TELEMETRY_ENABLED"
 
 
 class CapturedRecords:
@@ -43,14 +46,16 @@ class CapturedRecords:
 def request_activity_records(monkeypatch: pytest.MonkeyPatch) -> Iterator[CapturedRecords]:
     """Request activity records on, captured in memory.
 
-    The knob itself is forced on rather than set in the environment, so building
-    the app doesn't also turn the rest of telemetry on.
+    Sets ``OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS`` and its ``OMNIGENT_TELEMETRY_ENABLED``
+    master opt-in, so the records pass the real consent check. Only the logger
+    provider is replaced.
     """
+    monkeypatch.setenv(REQUEST_ACTIVITY_KNOB, "true")
+    monkeypatch.setenv(TELEMETRY_KNOB, "true")
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     logger = provider.get_logger(request_activity.REQUEST_ACTIVITY_LOGGER_NAME)
-    monkeypatch.setattr(request_activity, "request_activity_logs_enabled", lambda: True)
     monkeypatch.setattr(request_activity, "_request_activity_logger", lambda: logger)
     try:
         yield CapturedRecords(exporter)

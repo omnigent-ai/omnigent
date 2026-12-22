@@ -2254,6 +2254,8 @@ def register_events_routes(
             or (body.type == "message" and _msg_role == "user")
         ) and request_activity_enabled(EVENT_CREATED)
         _ce_size: int | None = None
+        # Counted in the message and slash-command content pass below, which
+        # already visits every block; the other kinds carry no content.
         _ce_attachments = 0
         _ce_has_image = False
         _ce_is_sub_agent = conv.kind == "sub_agent"
@@ -2261,20 +2263,10 @@ def register_events_routes(
         # passes; a deny passes its own. None for other kinds.
         _ce_verdict: str | None = None
         if _log_create_event:
-            _ce_content = body.data.get("content") if isinstance(body.data, dict) else None
-            _ce_blocks = _ce_content if isinstance(_ce_content, list) else []
             # The size the client sent, read off the request rather than by
             # re-encoding the body on the loop. A replayed input has no headers.
             _ce_length = request.headers.get("content-length", "")
             _ce_size = int(_ce_length) if _ce_length.isascii() and _ce_length.isdigit() else None
-            _ce_attachments = sum(
-                1
-                for b in _ce_blocks
-                if isinstance(b, dict) and b.get("type") in ("input_image", "input_file")
-            )
-            _ce_has_image = any(
-                isinstance(b, dict) and b.get("type") == "input_image" for b in _ce_blocks
-            )
 
         def _emit_create_event_activity(
             http_status: int, policy_verdict: str | None = None
@@ -2386,6 +2378,12 @@ def register_events_routes(
                 for block in content:
                     if isinstance(block, dict):
                         block.pop(DELIVERY_KEY, None)
+                        if _log_create_event and block.get("type") in (
+                            "input_image",
+                            "input_file",
+                        ):
+                            _ce_attachments += 1
+                            _ce_has_image = _ce_has_image or block.get("type") == "input_image"
             policy = _filesystem_attachment_policy(request.app.state)
             inline_name = inline_filesystem_attachment_name(
                 content,

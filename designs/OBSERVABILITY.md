@@ -336,18 +336,31 @@ the process's logger provider, the same OTLP log pipeline as above
 | `omnigent.session.permission.set` | A session permission is granted, changed or revoked (level `none`) |
 | `omnigent.session.model.set` | A user sets or clears a session's model (a `silent` change writes none) |
 
-Each record carries `session.id` and `http.response.status_code`, then typed
-`omnigent.*` attributes for the operation (ids, counts, sizes, flags; never message text
-or file contents). `omnigent.turn.completed` also carries the turn's duration, time to
-first token and tool-call count, the terminal response's id (`gen_ai.response.id`), and
-the turn's `gen_ai.usage.*` token counts when the harness reports them. An unknown value is left off the record rather than written as `0`
-or `""`.
+Each record carries `session.id`, then typed `omnigent.*` attributes for the operation
+(ids, counts, sizes, flags; never message text or file contents). Every record except
+`omnigent.turn.completed` also carries the request's `http.response.status_code`; a turn
+finishes after the request that started it has returned, so its record has no status.
+`omnigent.turn.completed` carries the turn's final status, duration, time to first token
+and tool-call count, the terminal response's id (`gen_ai.response.id`), and the turn's
+`gen_ai.usage.*` token counts when the harness reports them (otherwise the session's
+cumulative usage). An unknown value is left off the record rather than written as `0`
+or `""`; a turn record whose session could not be read has no
+`omnigent.session.root_id`, which every readable session has.
 
 A record is written only when the logger provider would record it
-(`Logger.enabled()`), and call sites check that before preparing anything, so with no
-provider, or with the knob off, the cost is that one check. `Logger.enabled()` needs
-`opentelemetry-api` 1.45 or newer; on an older API the knob logs a warning once and has
-no effect. Emitting never raises into the request.
+(`Logger.enabled()`), and call sites check that before preparing anything: with no
+provider, or with the knob off, the cost is that one check, and the relay keeps no turn
+timing or tool-call ids. `Logger.enabled()` needs `opentelemetry-api` 1.45 or newer; on
+an older API the knob logs a warning once and has no effect. Emitting never raises into
+the request.
+
+With records on, a turn writes one record when it finishes and every other operation one
+per accepted request. Most records use what the request already holds; these make one
+extra read each, off the event loop and without the session's labels: a bundled create and a
+rewind's fork read the new session's row and harness; `omnigent.turn.completed` reuses
+the row the relay read at the turn's end, or reads it once when the relay read none; and
+`omnigent.session.permission.set` reuses the rows the access check read, reading only
+the session's placement when the check read none (an administrator's).
 
 ---
 

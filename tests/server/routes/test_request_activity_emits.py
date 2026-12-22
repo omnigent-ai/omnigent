@@ -34,7 +34,7 @@ from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server._request_activity_capture import CapturedRecords
+from tests.server._request_activity_capture import REQUEST_ACTIVITY_KNOB, CapturedRecords
 from tests.server._request_activity_capture import (
     request_activity_records as request_activity_records,
 )
@@ -53,13 +53,6 @@ _TIMING_KEYS = (
     "omnigent.turn.time_to_first_token_ms",
     "omnigent.turn.tool_call_count",
 )
-
-
-@pytest.fixture()
-def records_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Request activity records left at their default: off."""
-    monkeypatch.delenv("OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS", raising=False)
-    monkeypatch.delenv("OMNIGENT_TELEMETRY_ENABLED", raising=False)
 
 
 def _on_event_loop() -> bool:
@@ -92,6 +85,45 @@ def loop_reads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", tracked_get_conversation)
     monkeypatch.setattr(sessions_module, "_resolve_harness", tracked_resolve_harness)
     return read_on_loop
+
+
+SessionRead = tuple[str, "tuple[str, ...] | None", bool]
+
+
+@pytest.fixture()
+def session_reads(monkeypatch: pytest.MonkeyPatch) -> list[SessionRead]:
+    """Every session row and placement read, as (kind, label keys, on the loop).
+
+    A record's own row read loads no labels (``label_keys=()``); the routes' own
+    reads load named labels or all of them, so ``()`` tells the record's read apart.
+    """
+    reads: list[SessionRead] = []
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+    get_placement = SqlAlchemyConversationStore.get_conversation_placement
+
+    def tracked_get_conversation(
+        self: SqlAlchemyConversationStore,
+        session_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Any:
+        reads.append(("conversation", label_keys, _on_event_loop()))
+        return get_conversation(self, session_id, label_keys=label_keys)
+
+    def tracked_get_placement(self: SqlAlchemyConversationStore, session_id: str) -> Any:
+        reads.append(("placement", (), _on_event_loop()))
+        return get_placement(self, session_id)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", tracked_get_conversation)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "get_conversation_placement", tracked_get_placement
+    )
+    return reads
+
+
+def _record_reads(reads: list[SessionRead]) -> list[SessionRead]:
+    """The reads only a record makes: a placement, or a row without its labels."""
+    return [read for read in reads if read[0] == "placement" or read[1] == ()]
 
 
 @pytest_asyncio.fixture()
@@ -171,23 +203,13 @@ def test_file_upload_records_file_uploaded(
     }
 
 
-def test_records_off_leave_upload_unchanged(
-    upload_client,  # noqa: F811
-    records_off: None,
-) -> None:
-    client, session_id = upload_client
-
-    resp = _upload(client, session_id, "notes.txt", data=b"hello", content_type="text/plain")
-
-    assert resp.status_code == 201
-
-
 @pytest.mark.parametrize(("level", "name"), [(1, "read"), (2, "edit"), (3, "manage")])
 async def test_permission_grant_records_permission_set(
     auth_client: httpx.AsyncClient,
     owned_session_id: str,
     request_activity_records: CapturedRecords,
     loop_reads: set[str],
+    session_reads: list[SessionRead],
     level: int,
     name: str,
 ) -> None:
@@ -207,6 +229,39 @@ async def test_permission_grant_records_permission_set(
         "omnigent.permission.level": name,
     }
     assert owned_session_id not in loop_reads
+    # The root id comes from the row the access check read; the record reads nothing.
+    assert _record_reads(session_reads) == []
+
+
+async def test_admin_permission_grant_reads_only_the_session_placement(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    owned_session_id: str,
+    request_activity_records: CapturedRecords,
+    session_reads: list[SessionRead],
+) -> None:
+    """An admin's access check reads no row, so the record reads only the session's
+    placement, off the event loop and without its labels."""
+    admin = "activity-admin@example.com"
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user(admin)
+    permission_store.set_admin(admin, True)
+    reads = session_reads
+
+    resp = await auth_client.put(
+        f"/v1/sessions/{owned_session_id}/permissions",
+        json={"user_id": GRANTEE, "level": 1},
+        headers={"X-Forwarded-Email": admin},
+    )
+
+    assert resp.status_code == 200, resp.text
+    (attributes,) = request_activity_records.named(SESSION_PERMISSION_SET)
+    assert attributes["omnigent.session.root_id"] == owned_session_id
+    assert attributes["omnigent.permission.level"] == "read"
+    # The record's one read, off the loop. The route's own reads load named labels
+    # only; none loads every label.
+    assert _record_reads(reads) == [("placement", (), False)]
+    assert [read for read in reads if read[1] is None] == []
 
 
 @pytest.mark.parametrize("revoker", [OWNER, GRANTEE], ids=["manager", "leave"])
@@ -215,6 +270,7 @@ async def test_permission_revoke_records_none_level(
     owned_session_id: str,
     request_activity_records: CapturedRecords,
     loop_reads: set[str],
+    session_reads: list[SessionRead],
     revoker: str,
 ) -> None:
     """A manager's revoke and a grantee leaving both record the "none" level."""
@@ -224,6 +280,7 @@ async def test_permission_revoke_records_none_level(
         headers={"X-Forwarded-Email": OWNER},
     )
     request_activity_records.clear()
+    session_reads.clear()
 
     resp = await auth_client.delete(
         f"/v1/sessions/{owned_session_id}/permissions/{GRANTEE}",
@@ -236,6 +293,9 @@ async def test_permission_revoke_records_none_level(
     assert attributes["omnigent.permission.level"] == "none"
     assert attributes["http.response.status_code"] == 204
     assert owned_session_id not in loop_reads
+    # The root id comes from a row the route already read (the access check's, or
+    # the leaving user's own read); the record reads nothing.
+    assert _record_reads(session_reads) == []
 
 
 async def test_session_create_records_session_created(
@@ -418,6 +478,39 @@ async def test_interrupt_records_event_created(
     assert attributes["http.response.status_code"] == 202
 
 
+async def test_user_message_records_its_attachments(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    request_activity_records: CapturedRecords,
+) -> None:
+    """A user message's record counts its image and file blocks."""
+    session_id = await create_placed_session(client, SqlAlchemyConversationStore(db_uri))
+    request_activity_records.clear()
+    content = [
+        {"type": "input_text", "text": "see these"},
+        {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+        {
+            "type": "input_file",
+            "filename": "notes.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        },
+    ]
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+
+    assert resp.status_code == 202, resp.text
+    records = request_activity_records.named(EVENT_CREATED)
+    assert len(records) == 1, resp.text
+    (attributes,) = records
+    assert attributes["omnigent.event.kind"] == "message"
+    assert attributes["omnigent.event.attachment_count"] == 2
+    assert attributes["omnigent.event.has_image"] is True
+
+
 async def test_approval_records_event_created(
     client: httpx.AsyncClient,
     comment_session_id: str,
@@ -482,37 +575,9 @@ async def test_slash_command_records_its_input_policy_verdict(
     assert attributes["http.response.status_code"] == 202
 
 
-async def test_records_off_do_not_encode_a_user_message(
-    client: httpx.AsyncClient,
-    comment_session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-    records_off: None,
-) -> None:
-    """With records off, an input is not re-encoded to size a record."""
-    encoded: list[object] = []
-
-    class _RecordingJson:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(json, name)
-
-        def dumps(self, obj: object, *args: Any, **kwargs: Any) -> str:
-            encoded.append(obj)
-            return json.dumps(obj, *args, **kwargs)
-
-    monkeypatch.setattr(routes_events, "json", _RecordingJson())
-    data = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
-
-    resp = await client.post(
-        f"/v1/sessions/{comment_session_id}/events", json={"type": "message", "data": data}
-    )
-
-    assert resp.status_code == 202, resp.text
-    assert data not in encoded
-
-
 @pytest.mark.asyncio
 async def test_relay_turn_completion_carries_timing_and_tool_count(
-    db_uri: str, request_activity_records: CapturedRecords
+    db_uri: str, request_activity_records: CapturedRecords, session_reads: list[SessionRead]
 ) -> None:
     """A streamed turn records its timing and tool-call count when it completes."""
     from omnigent.runtime import session_stream
@@ -551,6 +616,48 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
     duration_ms = attributes["omnigent.turn.duration_ms"]
     assert isinstance(duration_ms, int) and duration_ms >= 0
     assert isinstance(attributes["omnigent.turn.time_to_first_token_ms"], int)
+    # The relay read no row at this terminal, so the record reads it once, off the
+    # loop and without its labels.
+    assert _record_reads(session_reads) == [("conversation", (), False)]
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_completion_reuses_the_relays_row(
+    db_uri: str, request_activity_records: CapturedRecords, session_reads: list[SessionRead]
+) -> None:
+    """When the relay reads the session at the terminal (here, for the model the
+    turn reports), the record reuses that row and reads none itself."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    release = asyncio.Event()
+    release.set()
+    usage = {"model": "test-model", "input_tokens": 3, "output_tokens": 5}
+    events = [
+        {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
+        {
+            "type": "response.completed",
+            "response": {"id": "turn", "status": "completed", "usage": usage},
+        },
+        {"type": "session.status", "status": "idle"},
+    ]
+    try:
+        await _relay_runner_stream_once(
+            session.id,
+            _ScriptedRunnerClient(release, events),
+            store,  # type: ignore[arg-type]
+        )
+    finally:
+        session_stream.close(session.id)
+
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["omnigent.session.root_id"] == session.id
+    assert attributes["gen_ai.usage.input_tokens"] == 3
+    assert attributes["gen_ai.usage.output_tokens"] == 5
+    assert _record_reads(session_reads) == []
 
 
 @pytest.mark.asyncio
@@ -613,6 +720,66 @@ async def test_native_turn_without_in_progress_leaves_timing_off(
 
     (attributes,) = request_activity_records.named(TURN_COMPLETED)
     assert attributes["omnigent.turn.final_status"] == "completed"
+    assert [key for key in _TIMING_KEYS if key in attributes] == []
+
+
+@pytest.mark.asyncio
+async def test_relay_collects_no_turn_timing_while_the_record_is_off(
+    db_uri: str, request_activity_records: CapturedRecords, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the record off when a turn starts, the relay arms no timers and counts
+    no tool calls. Turning the record on before the turn ends shows it: the record
+    then written carries no timing or tool count."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from tests.server.routes.test_sessions_runner_relay import (
+        _ScriptedRunnerClient,
+        _ScriptedStreamResponse,
+    )
+
+    monkeypatch.delenv(REQUEST_ACTIVITY_KNOB)
+    terminal = 3  # the response.completed
+
+    class _TogglingStreamResponse(_ScriptedStreamResponse):
+        async def aiter_text(self):  # type: ignore[override]
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            await self._release.wait()
+            for index, event in enumerate(self._events):
+                if index == terminal:
+                    monkeypatch.setenv(REQUEST_ACTIVITY_KNOB, "true")
+                yield f"data: {json.dumps(event)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    class _TogglingRunnerClient(_ScriptedRunnerClient):
+        def stream(self, method, path, *, timeout):  # type: ignore[override]
+            del method, path, timeout
+            return _TogglingStreamResponse(self._release, self._events)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    release = asyncio.Event()
+    release.set()
+    events = [
+        {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
+        {"type": "response.output_text.delta", "delta": "hi", "response_id": "turn"},
+        {
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c1", "status": "completed"},
+        },
+        {"type": "response.completed", "response": {"id": "turn", "status": "completed"}},
+        {"type": "session.status", "status": "idle"},
+    ]
+    try:
+        await _relay_runner_stream_once(
+            session.id,
+            _TogglingRunnerClient(release, events),
+            store,  # type: ignore[arg-type]
+        )
+    finally:
+        session_stream.close(session.id)
+
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes["gen_ai.response.id"] == "turn"
     assert [key for key in _TIMING_KEYS if key in attributes] == []
 
 

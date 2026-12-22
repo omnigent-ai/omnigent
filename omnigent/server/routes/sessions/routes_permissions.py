@@ -16,6 +16,7 @@ from omnigent.db.account_authority import target_account_scope
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import (
     Agent,
+    Conversation,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
@@ -100,6 +101,30 @@ class _PermissionListResponse(TypedDict):
     managed_by_automation: _ManagingAutomation | None
 
 
+async def _activity_root_id(
+    conversation_store: ConversationStore,
+    session_id: str,
+    rows: dict[str, Conversation | None],
+) -> str | None:
+    """The session's root id for a permission activity record. Never raises.
+
+    Reuses the row the access check read into *rows*. An admin's check reads no
+    row, so then only the session's placement is read, off the event loop and
+    without its labels.
+    """
+    row = rows.get(session_id)
+    if row is not None:
+        return row.root_conversation_id
+    try:
+        placement = await asyncio.to_thread(
+            conversation_store.get_conversation_placement, session_id
+        )
+    except Exception:  # activity logging must never break the request
+        _logger.debug("activity: permission record session read failed", exc_info=True)
+        return None
+    return placement.root_conversation_id if placement is not None else None
+
+
 def _session_workspace(conversation_store: ConversationStore, session_id: str) -> str | None:
     """Return the session's recorded working directory, or ``None`` if it has none."""
     conversation = conversation_store.get_conversation(session_id)
@@ -143,15 +168,17 @@ def register_permissions_routes(
             401 if unauthenticated.
         """
         user_id = _require_user(request, auth_provider)
-        # The row the check reads, kept for the activity record when one is logged.
-        _log_grant = request_activity_enabled(SESSION_PERMISSION_SET)
-        _grant_conv = await _require_access(
+        # The rows the check reads, kept for the activity record when one is logged.
+        _grant_rows: dict[str, Conversation | None] | None = (
+            {} if request_activity_enabled(SESSION_PERMISSION_SET) else None
+        )
+        await _require_access(
             user_id,
             session_id,
             LEVEL_MANAGE,
             permission_store,
             conversation_store,
-            read_conversation=_log_grant,
+            ancestry=_grant_rows,
         )
         # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
         # the event loop in every mode: the mode callable can read a file, and
@@ -203,14 +230,14 @@ def register_permissions_routes(
         # Push the now-shared session to the GRANTEE's open tabs so it
         # appears in their sidebar without a list poll.
         _announce_session_added(grantee, session_id)
-        if _log_grant:
+        if _grant_rows is not None:
             emit_request_activity(
                 SESSION_PERMISSION_SET,
                 {
                     "session.id": session_id,
                     "http.response.status_code": 200,
-                    "omnigent.session.root_id": (
-                        _grant_conv.root_conversation_id if _grant_conv is not None else None
+                    "omnigent.session.root_id": await _activity_root_id(
+                        conversation_store, session_id, _grant_rows
                     ),
                     # The level's name, as access errors name it ("read" | "edit" |
                     # "manage"); a revoke records "none".
@@ -266,16 +293,17 @@ def register_permissions_routes(
         user_id = _require_user(request, auth_provider)
         # Leaving needs only read access; revoking someone else needs manage.
         leaving_self = target_user_id == user_id
-        # The row the check reads, kept for the activity record when one is logged.
-        # Leaving reads it below instead.
-        _log_revoke = request_activity_enabled(SESSION_PERMISSION_SET)
-        _revoke_conv = await _require_access(
+        # The rows the check reads, kept for the activity record when one is logged.
+        _revoke_rows: dict[str, Conversation | None] | None = (
+            {} if request_activity_enabled(SESSION_PERMISSION_SET) else None
+        )
+        await _require_access(
             user_id,
             session_id,
             LEVEL_READ if leaving_self else LEVEL_MANAGE,
             permission_store,
             conversation_store,
-            read_conversation=_log_revoke and not leaving_self,
+            ancestry=_revoke_rows,
         )
         if permission_store is None:
             raise OmnigentError(
@@ -295,7 +323,6 @@ def register_permissions_routes(
         # manager path is unchanged.
         if leaving_self:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            _revoke_conv = conv
             if conv is not None and conv.parent_conversation_id is not None:
                 raise OmnigentError(
                     "This is a sub-agent session; its access comes from its parent. "
@@ -311,14 +338,14 @@ def register_permissions_routes(
                 code=ErrorCode.FORBIDDEN,
             )
         await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)
-        if _log_revoke:
+        if _revoke_rows is not None:
             emit_request_activity(
                 SESSION_PERMISSION_SET,
                 {
                     "session.id": session_id,
                     "http.response.status_code": 204,
-                    "omnigent.session.root_id": (
-                        _revoke_conv.root_conversation_id if _revoke_conv is not None else None
+                    "omnigent.session.root_id": await _activity_root_id(
+                        conversation_store, session_id, _revoke_rows
                     ),
                     "omnigent.permission.level": "none",
                 },
