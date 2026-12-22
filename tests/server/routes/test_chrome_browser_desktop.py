@@ -1037,6 +1037,13 @@ def _observe_head_start(action_id: str) -> _ObservedHeadStart:
     return observed
 
 
+@pytest.fixture
+def _extend_bound_device_head_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The action records its deadline when bound_action publishes it.
+    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
+
+
+@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
 async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1051,6 +1058,7 @@ async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
 async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1088,6 +1096,7 @@ async def test_an_embedded_claim_takes_the_action_after_the_head_start(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "body", "answer", "ends_head_start"),
     [

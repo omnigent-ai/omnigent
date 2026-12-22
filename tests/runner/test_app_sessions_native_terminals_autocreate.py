@@ -4150,6 +4150,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         snapshot["external_session_id"] = snapshot_external_id
     if fork_carry_history:
         snapshot["labels"] = {FORK_CARRY_HISTORY_LABEL_KEY: "1"}
+    snapshot.setdefault("labels", {})["omnigent.claude_native.launch_permission_mode"] = "auto"
     recorded_user_texts = [
         initial_prompt if initial_prompt_recorded else "An earlier instruction."
     ]

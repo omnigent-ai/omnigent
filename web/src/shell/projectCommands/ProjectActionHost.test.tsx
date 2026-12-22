@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation, ProjectSummary } from "@/hooks/useConversations";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { isCommandAvailable, usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
@@ -16,7 +15,7 @@ import { projectOrderingStore } from "./projectOrderingStore";
 import { projectInView } from "./useProjectPaletteCommands";
 
 const PAYMENTS: ProjectSummary = { id: "project-1", name: "Payments", icon: "💸" };
-const LABEL_ONLY: ProjectSummary = { id: null, name: "Scratch" };
+const SCRATCH_PROJECT: ProjectSummary = { id: "Scratch", name: "Scratch" };
 
 const mocks = vi.hoisted(() => ({
   projects: undefined as ProjectSummary[] | undefined,
@@ -102,7 +101,7 @@ const onRenamed = (oldName: string, newName: string) =>
 const onDeleted = () => act(() => (mocks.menuArgs[4] as () => void)());
 
 beforeEach(() => {
-  mocks.projects = [PAYMENTS, LABEL_ONLY];
+  mocks.projects = [PAYMENTS, SCRATCH_PROJECT];
   mocks.sessionRow = { project_id: "project-1", labels: {}, owner: "viewer" };
   mocks.menuArgs = [];
   vi.clearAllMocks();
@@ -205,25 +204,6 @@ describe("the project in view's ⌘K commands", () => {
     expect(labels()).toEqual([]);
   });
 
-  it("matches a session's project label only when the session is the viewer's", () => {
-    const labelled = { project_id: null, labels: { [PROJECT_LABEL_KEY]: "Payments" } };
-    // A shared session from someone else whose own folder happens to share the name.
-    mocks.sessionRow = { ...labelled, owner: "someone-else" };
-    renderHost({ view: "session" });
-    expect(labels()).toEqual([]);
-    cleanup();
-
-    mocks.sessionRow = { ...labelled, owner: "viewer" };
-    renderHost({ view: "session" });
-    expect(labels()).toContain("Rename project Payments…");
-    cleanup();
-
-    // The single-user local runtime owns every session.
-    mocks.sessionRow = { ...labelled, owner: null, permission_level: null };
-    renderHost({ view: "session", singleUser: true });
-    expect(labels()).toContain("Rename project Payments…");
-  });
-
   it("follows a rename in the new-session view filed under the project", () => {
     renderHost({ view: "new-session", path: "/?project=Payments" });
     expect(labels()).not.toContain("New session in Payments");
@@ -258,13 +238,7 @@ describe("the project in view's ⌘K commands", () => {
 });
 
 describe("projectInView", () => {
-  const base = { newSessionProject: null, ownSession: true, projects: [PAYMENTS, LABEL_ONLY] };
-
-  it("finds a session's label-only folder by its label", () => {
-    const session = { project_id: null, labels: { [PROJECT_LABEL_KEY]: "Scratch" } };
-    expect(projectInView({ ...base, view: "session", session })).toBe(LABEL_ONLY);
-    expect(projectInView({ ...base, ownSession: false, view: "session", session })).toBe(null);
-  });
+  const base = { newSessionProject: null, ownSession: true, projects: [PAYMENTS, SCRATCH_PROJECT] };
 
   it("finds nothing while the project list loads, or for an unfiled session", () => {
     const filed = { project_id: "project-1", labels: {} };

@@ -127,6 +127,7 @@ from omnigent.harnesses.claude_native.status_file import (
     find_background_holder,
     session_has_live_process,
 )
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     daemon_poll_intervals,
     error_text,
@@ -4395,7 +4396,6 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
@@ -4403,9 +4403,14 @@ def _run_with_local_server(
 
     startup_profiler = startup_profiler or StartupProfiler(name="omnigent claude", enabled=False)
     startup_profiler.mark("local server selecting port")
-    port = _find_free_port()
+    port, listener = local_server.reserve_local_server_port()
     startup_profiler.mark("local server port selected", detail=f"port={port}")
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     startup_profiler.mark("local server process started")
     base_url = f"http://127.0.0.1:{port}"
     try:
