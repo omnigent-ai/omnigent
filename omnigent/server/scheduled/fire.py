@@ -99,6 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -389,6 +390,8 @@ class FireDeps:
     single_user_owner: str | None = RESERVED_USER_LOCAL
     # Embedders may retain immediate failure; the app supplies the configured grace.
     host_reconnect_grace_s: float = 0.0
+    # How long a continued session's host must have been gone before auto-pause.
+    unreachable_pause_after_s: float = 24 * 60 * 60
 
 
 @dataclass
@@ -1786,6 +1789,29 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
+        gone_host = (
+            await _ends_unreachable_streak(deps, task, recorder.run_id, conv)
+            if _is_unreachable_session(exc)
+            else None
+        )
+        if gone_host is not None:
+
+            async def pause_and_record() -> bool:
+                # Paused before the run records it, so no run claims a pause that didn't happen.
+                if not await _pause_for_unreachable_session(deps, task, recorder.run_id):
+                    return False
+                await recorder.finish(
+                    "failed",
+                    conversation_id=session_id,
+                    error=_unreachable_pause_reason(deps, task, gone_host),
+                    error_code=UNREACHABLE_PAUSED_ERROR_CODE,
+                )
+                return True
+
+            # One unit through cancellation: a pause that commits always gets the run
+            # that ends its streak, so a resumed automation doesn't pause again at once.
+            if await await_joined(pause_and_record()):
+                return
         await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
     else:
@@ -1892,6 +1918,190 @@ async def _settle_run_label(
 _NEW_SESSION_HINT = "edit the automation to start a new session on its next run"
 # A one-time task, such as a reminder, has no next run to change.
 _ONE_TIME_HINT = "it has no later run; set a new reminder or create a new automation"
+
+
+# With ``automation_auto_pause``, this many runs in a row that couldn't reach or wake
+# the continued session's runner pause the automation.
+UNREACHABLE_PAUSE_AFTER = 10
+# The run that paused its automation that way; it also ends the streak, so a
+# resumed automation pauses again only after as many new failures.
+UNREACHABLE_PAUSED_ERROR_CODE = "session_unreachable_paused"
+
+
+def _auto_pause_enabled(deps: FireDeps) -> bool:
+    """Whether a continued session that stays unreachable pauses its automation.
+
+    Needs ``automation_deferred_starts`` too: without it a runner a rate limit kept from
+    connecting fails ``launch_failed``, as an unreachable one does, and would count.
+    """
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return (
+        flags is not None
+        and flags.enabled(Feature.AUTOMATION_AUTO_PAUSE)
+        and flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS)
+    )
+
+
+def _long_gone_host(deps: FireDeps, conv: Conversation) -> str | None:
+    """The session's host, if it has been gone at least ``unreachable_pause_after_s``.
+
+    The host is the one the session routes to, which a side chat or sub-agent's session
+    inherits from the session it came from. Gone means deleted, or last connected or
+    reported in that long ago, so a short outage, such as a laptop asleep or a host
+    restarting, never pauses. A session whose host can't be told never pauses either.
+    """
+    from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+
+    owner = routing_host_session(conv, deps.conversation_store, label_keys=ROUTING_LABEL_KEYS)
+    if owner is None or owner.host_id is None or deps.host_store is None:
+        return None
+    host = deps.host_store.get_host(owner.host_id)
+    if host is not None and time.time() - host.updated_at < deps.unreachable_pause_after_s:
+        return None
+    return owner.host_id
+
+
+def _earlier_runs_unreachable(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
+    """Whether the task's runs before *run_id* end in enough failed launches to pause it.
+
+    Only ``launch_failed`` runs into the session the task continues now count. Any
+    other outcome breaks the streak: a run that delivered its prompt, a rate-limited
+    start that was deferred, the run that paused the task before, or a run into a
+    session the task continued before the owner pointed it at this one.
+    """
+    needed = UNREACHABLE_PAUSE_AFTER - 1
+    # Runs are listed newest scheduled first, and runs scheduled in the same second
+    # (such as several Run now requests) by id, not in the order they ran. So the
+    # streak takes in every run of its oldest run's second: one listed past the
+    # window may have run later, such as a delivered prompt or the run that paused
+    # the task. The extra rows show where that second ends.
+    limit = 2 * UNREACHABLE_PAUSE_AFTER
+    runs, _ = deps.scheduled_task_store.list_runs(task.id, limit=limit)
+    others = [run for run in runs if run.id != run_id]
+    if len(others) < needed:
+        return False
+    oldest_second = others[needed - 1].scheduled_at
+    streak = [run for run in others if run.scheduled_at >= oldest_second]
+    if len(runs) == limit and others[-1].scheduled_at == oldest_second:
+        # That second may hold more runs than were listed; its history can't pause.
+        return False
+    return all(
+        run.status == "failed"
+        and run.error_code == "launch_failed"
+        and run.conversation_id == task.session_id
+        for run in streak
+    )
+
+
+async def _ends_unreachable_streak(
+    deps: FireDeps, task: ScheduledTask, run_id: str, conv: Conversation
+) -> str | None:
+    """The session's long-gone host when this unreachable run should pause *task*.
+
+    The runs before it must have failed the same way, and the session's host must have
+    been gone long enough; see :func:`_long_gone_host`. ``None`` when it shouldn't.
+    """
+    # A deployment's gate may read a remote flag service, so it's read off the event loop.
+    if not await asyncio.to_thread(_auto_pause_enabled, deps):
+        return None
+    try:
+        if not await asyncio.to_thread(_earlier_runs_unreachable, deps, task, run_id):
+            return None
+        return await asyncio.to_thread(_long_gone_host, deps, conv)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not read task %s's runs to check its failures",
+            task.id,
+            exc_info=True,
+        )
+        return None
+
+
+# A run's startup lease must outlast the pause by this much, so it can still record why.
+_PAUSE_LEASE_MARGIN_S = 10
+
+
+def _run_still_starting(deps: FireDeps, run_id: str) -> bool:
+    """Whether *run_id* still holds its startup, long enough to record the pause after it.
+
+    A legacy timer's run has no row until it finishes, and nothing recovers it.
+    """
+    run = deps.scheduled_task_store.get_run(run_id)
+    if run is None:
+        return True
+    if run.status != "starting":
+        return False
+    return (
+        run.lease_expires_at is None or run.lease_expires_at > time.time() + _PAUSE_LEASE_MARGIN_S
+    )
+
+
+async def _pause_for_unreachable_session(deps: FireDeps, task: ScheduledTask, run_id: str) -> bool:
+    """Pause *task*, whose continued session stays unreachable; return whether it paused.
+
+    Every later run would fail the same way until the session can run again. A task
+    paused, completed or pointed at another session or execution target while this
+    run dispatched is left as it is, so an owner's fix isn't undone by a stale run.
+    The streak is checked again while the task is locked: a run ends only under that
+    lock, so one that delivered its prompt since the first check keeps the task active.
+    So is this run's own startup lease: recovery also ends a run under that lock, so a
+    run whose lease expired or was recovered never pauses the task without recording why.
+    """
+    claimed_target = (task.session_mode, task.session_id, task.execution_target)
+
+    def unchanged(current: ScheduledTask) -> None:
+        current_target = (current.session_mode, current.session_id, current.execution_target)
+        if current.state != "active" or current_target != claimed_target:
+            raise OmnigentError(
+                "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
+            )
+        if not _earlier_runs_unreachable(deps, current, run_id):
+            raise OmnigentError(
+                "Another run ended the automation's failures", code=ErrorCode.CONFLICT
+            )
+        if not _run_still_starting(deps, run_id):
+            raise OmnigentError(
+                "This run's startup lease expired or was recovered", code=ErrorCode.CONFLICT
+            )
+
+    try:
+        # A cancelled fire waits for the write, so it never lands after the run's
+        # startup lease is recovered.
+        paused = await to_thread_joined(
+            deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
+        )
+    except Exception as exc:
+        if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
+            _logger.info("scheduled fire: did not pause task %s: %s", task.id, exc)
+        else:
+            # The next run fails the same way and tries to pause the task again.
+            _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
+        return False
+    if paused is not None:
+        _logger.warning(
+            "scheduled fire: paused task %s: %d runs in a row couldn't reach session %s",
+            task.id,
+            UNREACHABLE_PAUSE_AFTER,
+            task.session_id,
+        )
+    return paused is not None
+
+
+def _unreachable_pause_reason(deps: FireDeps, task: ScheduledTask, host_id: str) -> str:
+    """The paused run's error: why the session can't be reached and what the owner can do.
+
+    *host_id* is the session's host, gone at least ``unreachable_pause_after_s``.
+    """
+    hours = deps.unreachable_pause_after_s / 3600
+    if task.execution_target == "managed_sandbox":
+        cause = f"its sandbox {host_id} couldn't be woken for at least {hours:g} hours"
+    else:
+        cause = f"its host {host_id} has been offline for at least {hours:g} hours"
+    return (
+        f"paused after {UNREACHABLE_PAUSE_AFTER} runs in a row couldn't reach the session: "
+        f"{cause}. Resume the automation once the session can run again, or "
+        f"{_recovery_hint(task)}"
+    )
 
 
 def _recovery_hint(task: ScheduledTask) -> str:
