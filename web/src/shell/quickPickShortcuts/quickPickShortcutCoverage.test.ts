@@ -162,7 +162,7 @@ describe("shortcuts that wait for quick_pick_palette", () => {
     );
     expect(browserTabs.length).toBeGreaterThan(0);
     for (const environment of browserTabs) {
-      const tabSearch = pressFor({ mod: true, shift: true, key: "a" }, environment.mac);
+      const tabSearch = pressFor({ mod: true, shift: true, code: "KeyA" }, environment.mac);
       const taken = bindings.filter((binding) =>
         [...binding.chords(environment), ...(binding.secondaryChords?.(environment) ?? [])].some(
           (chord) => chordMatches(chord, tabSearch, environment.mac),
