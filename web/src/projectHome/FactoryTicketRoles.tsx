@@ -29,6 +29,7 @@ import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
 /** How often an open ticket rereads session status while HTTP polling is active. */
@@ -42,17 +43,6 @@ const ROLE_STATUS_CLASS =
   "col-start-2 row-start-3 flex min-w-0 flex-wrap items-center justify-end gap-1.5 text-right text-xs text-muted-foreground @xl/roles:col-start-3 @xl/roles:row-start-1";
 const ROLE_ACTION_CLASS =
   "col-start-3 row-start-3 inline-flex min-w-0 items-center justify-end gap-0.5 text-right text-xs font-medium whitespace-nowrap @xl/roles:col-start-4 @xl/roles:row-start-1";
-
-function RoleText({ text, className }: { text: string; className?: string }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className={cn("min-w-0 truncate", className)}>{text}</span>
-      </TooltipTrigger>
-      <TooltipContent>{text}</TooltipContent>
-    </Tooltip>
-  );
-}
 
 /** The project's roles, from the same query the Team dialog reads. */
 export function useFactoryIdentities(projectId: string) {
@@ -265,55 +255,85 @@ function SessionCard({
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
   const status = statusText(unavailable, session ?? undefined, state?.kind);
   return (
-    <Link
-      ref={linkRef}
-      to={getSessionSharePath(encodeURIComponent(card.sessionId))}
-      data-testid="factory-role-card"
-      data-chat-session={card.sessionId}
-      className={cn(
-        ROLE_ROW_CLASS,
-        "hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
-        respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
-      )}
-    >
-      <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
-        {card.role ? (
-          <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
-        ) : (
-          <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
-        )}
-        <RoleText text={name} className="font-medium" />
-      </span>
-      <RoleText text={card.involvement} className={ROLE_DESCRIPTION_CLASS} />
-      <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
-        {live && state && <SessionStateBadge state={state} />}
-        <span className="min-w-0">{status}</span>
-      </span>
-      <span
-        data-testid="factory-role-action"
-        className={cn(ROLE_ACTION_CLASS, respond ? "text-brand-accent" : "text-muted-foreground")}
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Link
+          ref={linkRef}
+          to={getSessionSharePath(encodeURIComponent(card.sessionId))}
+          data-testid="factory-role-card"
+          data-chat-session={card.sessionId}
+          className={cn(
+            ROLE_ROW_CLASS,
+            "hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+            respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
+          )}
+        >
+          <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
+            {card.role ? (
+              <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
+            ) : (
+              <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+            )}
+            <span className="min-w-0 truncate font-medium">{name}</span>
+          </span>
+          <span className={cn("truncate", ROLE_DESCRIPTION_CLASS)}>{card.involvement}</span>
+          <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
+            {live && state && <SessionStateBadge state={state} />}
+            <span className="min-w-0">{status}</span>
+          </span>
+          <span
+            data-testid="factory-role-action"
+            className={cn(
+              ROLE_ACTION_CLASS,
+              respond ? "text-brand-accent" : "text-muted-foreground",
+            )}
+          >
+            {respond ? "Respond" : "Open chat"}
+            <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
+          </span>
+        </Link>
+      </TooltipTrigger>
+      <TooltipContent
+        {...CARD_TOOLTIP_GUARDS}
+        className="max-w-72 whitespace-pre-wrap wrap-anywhere"
       >
-        {respond ? "Respond" : "Open chat"}
-        <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
-      </span>
-    </Link>
+        {`${name}\n${card.involvement}`}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
 /** A role with no session bound: shown, but nothing to open; starting one stays in Team. */
 function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdentity } }) {
   return (
-    <div data-testid="factory-role-card" className={ROLE_ROW_CLASS}>
-      <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
-        <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
-        <RoleText text={card.role.name} className="font-medium" />
-      </span>
-      <RoleText text={card.involvement} className={ROLE_DESCRIPTION_CLASS} />
-      <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
-        No session
-      </span>
-      <span aria-hidden data-testid="factory-role-action" className={ROLE_ACTION_CLASS} />
-    </div>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <div
+          data-testid="factory-role-card"
+          tabIndex={0}
+          className={cn(
+            ROLE_ROW_CLASS,
+            "outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+          )}
+        >
+          <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
+            <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
+            <span className="min-w-0 truncate font-medium">{card.role.name}</span>
+          </span>
+          <span className={cn("truncate", ROLE_DESCRIPTION_CLASS)}>{card.involvement}</span>
+          <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
+            No session
+          </span>
+          <span aria-hidden data-testid="factory-role-action" className={ROLE_ACTION_CLASS} />
+        </div>
+      </TooltipTrigger>
+      <TooltipContent
+        {...CARD_TOOLTIP_GUARDS}
+        className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+      >
+        {`${card.role.name}\n${card.involvement}`}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 

@@ -1,5 +1,6 @@
 // Guards card polling policies, authoritative readability, and late-frame isolation.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -785,6 +786,7 @@ it("validates a freshly remembered session immediately when its id activates", a
 });
 
 it("truncates long names and descriptions while exposing their complete text", async () => {
+  const user = userEvent.setup();
   const { client, unmount, title, description, reviewerName, helper } = await renderRoleRows();
   for (const text of [title, description, reviewerName]) {
     expect(screen.getByText(text)).toHaveClass("truncate", "min-w-0");
@@ -793,13 +795,46 @@ it("truncates long names and descriptions while exposing their complete text", a
   expect(screen.getByRole("link", { name: new RegExp(description) })).toHaveAccessibleName(
     new RegExp(description),
   );
-  fireEvent.focus(screen.getByText(reviewerName));
-  expect(await screen.findByRole("tooltip")).toHaveTextContent(reviewerName);
+  await user.tab();
+  expect(screen.getByRole("link", { name: new RegExp(description) })).toHaveFocus();
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(`Lead ${description}`);
+  await user.tab();
+  expect(helper).toHaveFocus();
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip).toHaveTextContent(`${title} Implements the fix`);
+  expect(tooltip.closest('[data-slot="tooltip-content"]')).toHaveClass(
+    "max-w-72",
+    "whitespace-pre-wrap",
+    "wrap-anywhere",
+  );
+  await user.click(tooltip);
+  expect(screen.getByLabelText("Location")).toHaveTextContent(/^\/$/);
   unmount();
   client.clear();
 });
 
-it("shares fixed status and action columns across Lead, session and unbound role rows", async () => {
+it("exposes an unbound role's full name and description by tabbing to its row", async () => {
+  const user = userEvent.setup();
+  const { client, unmount, reviewerName } = await renderRoleRows();
+  await user.tab();
+  await user.tab();
+  await user.tab();
+  const row = screen.getByText(reviewerName).closest('[data-testid="factory-role-card"]');
+  expect(row).toHaveFocus();
+  expect(row).toHaveAttribute("tabindex", "0");
+  expect(row).toHaveClass("focus-visible:ring-2", "focus-visible:ring-ring");
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip).toHaveTextContent(`${reviewerName} Assigned to this ticket`);
+  expect(tooltip.closest('[data-slot="tooltip-content"]')).toHaveClass(
+    "max-w-72",
+    "whitespace-pre-wrap",
+    "wrap-anywhere",
+  );
+  unmount();
+  client.clear();
+});
+
+it("shares status and auto-sized action columns across Lead, session and unbound role rows", async () => {
   const { client, unmount } = await renderRoleRows();
   const list = screen.getByRole("list");
   expect(list).toHaveClass(
