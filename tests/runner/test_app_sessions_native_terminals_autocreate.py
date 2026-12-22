@@ -81,7 +81,12 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_skills,
+)
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolGroupsConfig
 from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
@@ -1124,6 +1129,30 @@ async def test_auto_create_pi_sets_conversation_id_env_over_host_value(
         agent_spec=AgentSpec(spec_version=1, name="pi", executor=ExecutorSpec(config={})),
     )
     assert captured["spec"].env["OMNIGENT_SESSION_ID"] == _PI_SESSION_ID
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_loads_setup_project_only_while_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Lead's Pi launch loads ``setup-project``; a relaunch after the offer ends doesn't."""
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+    skill_arg = ["--skill", str(FRAMEWORK_SKILLS_DIR / "setup-project")]
+    try:
+        for offered in (["setup-project"], []):
+            remember_session_skills(_PI_SESSION_ID, offered)
+            await _auto_create_pi_terminal(
+                _PI_SESSION_ID,
+                captured["registry"],
+                lambda _sid, _evt: None,
+                server_client=NullServerClient(),
+                agent_spec=AgentSpec(spec_version=1, name="lead", executor=ExecutorSpec()),
+            )
+            args = captured["spec"].args
+            pairs = [args[index : index + 2] for index, arg in enumerate(args) if arg == "--skill"]
+            assert pairs == ([skill_arg] if offered else [])
+    finally:
+        forget_session_instructions(_PI_SESSION_ID)
 
 
 async def _launch_pi_terminal_args(
@@ -4119,6 +4148,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         snapshot["external_session_id"] = snapshot_external_id
     if fork_carry_history:
         snapshot["labels"] = {FORK_CARRY_HISTORY_LABEL_KEY: "1"}
+    snapshot.setdefault("labels", {})["omnigent.claude_native.launch_permission_mode"] = "auto"
     recorded_user_texts = [
         initial_prompt if initial_prompt_recorded else "An earlier instruction."
     ]

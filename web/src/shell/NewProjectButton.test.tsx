@@ -603,20 +603,20 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it.each([true, false])(
-    "creates a project from a label-only legacy project (feature enabled: %s)",
+    "rejects an existing project name (feature enabled: %s)",
     async (enabled) => {
       mocks.serverInfo = {
         ...projectServerInfo,
         features: { project_repository_creation: enabled },
       };
-      mocks.projects = [{ id: null, name: "Garden" }];
+      mocks.projects = [{ id: "Garden", name: "Garden" }];
       renderButton([laptop]);
 
       nameProject("Garden");
       fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
-      expect(mocks.createProject.mock.calls[0][0].name).toBe("Garden");
+      expect(mocks.createProject).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent("already exists");
     },
   );
 
@@ -673,7 +673,7 @@ describe("NewProjectButton project repositories", () => {
 
   it.each([
     ["not a url", "Enter a repository URL like https://github.com/org/repo."],
-    [repoUrl, "Finish or clear the repository URL before creating the project."],
+    [repoUrl, "Add or clear the repository URL before creating the project."],
   ])("keeps pending URL %s when a GitHub repository is selected", async (pendingUrl, message) => {
     mocks.serverInfo = { ...projectServerInfo, enabled_connections: ["github"] };
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -832,12 +832,13 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it.each([
-    { factory: false, enabled: false },
-    { factory: true, enabled: false },
-    { factory: true, enabled: true },
+    { factory: false, enabled: false, selected: false },
+    { factory: true, enabled: false, selected: false },
+    { factory: true, enabled: true, selected: false },
+    { factory: true, enabled: true, selected: true },
   ])(
-    "uses the catalog only with Factory on (available: $factory, enabled: $enabled)",
-    async ({ factory, enabled }) => {
+    "uses the catalog only with Factory on (available: $factory, enabled: $enabled, selected: $selected)",
+    async ({ factory, enabled, selected }) => {
       const catalogUrl = "https://github.com/example-org/catalog-repo";
       mocks.serverInfo = {
         ...projectServerInfo,
@@ -851,10 +852,16 @@ describe("NewProjectButton project repositories", () => {
       nameProject("Garden");
       chooseRepositorySource();
       typeRepository(repoUrl, "dev");
+      if (selected) fireEvent.click(screen.getByTestId("new-project-repo-add"));
       selectRunOn("Modal Sandbox");
       if (enabled) {
         expect(screen.queryByLabelText("Repository URL")).toBeNull();
         expect(screen.queryByLabelText("Branch")).toBeNull();
+        fireEvent.click(screen.getByTestId("new-project-confirm"));
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox.",
+        );
+        expect(mocks.createProject).not.toHaveBeenCalled();
       } else {
         expect(screen.getByLabelText("Repository URL")).toHaveValue(repoUrl);
         expect(screen.getByLabelText("Branch")).toHaveValue("dev");
@@ -878,6 +885,7 @@ describe("NewProjectButton project repositories", () => {
       fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
       expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
         "Provider default",
+        repoUrl,
         "Catalog repo",
       ]);
       fireEvent.click(screen.getByRole("option", { name: "Catalog repo" }));
@@ -900,9 +908,13 @@ describe("NewProjectButton project repositories", () => {
     },
   );
 
-  it.each([false, true])(
-    "ignores free-form inputs in catalog mode (selected repository: %s)",
-    async (selected) => {
+  it.each([
+    { selected: false, choice: "Example repo" },
+    { selected: true, choice: "Example repo" },
+    { selected: true, choice: "Provider default" },
+  ])(
+    "uses catalog choice $choice after a host switch (selected repository: $selected)",
+    async ({ selected, choice }) => {
       mocks.serverInfo = {
         ...projectServerInfo,
         features: { ...projectServerInfo.features, factory: true },
@@ -917,24 +929,26 @@ describe("NewProjectButton project repositories", () => {
       if (selected) fireEvent.click(screen.getByTestId("new-project-repo-add"));
       else typeRepository("unfinished", "dev");
       selectRunOn("Modal Sandbox");
-      if (!selected) {
+      if (!selected || choice === "Provider default") {
         fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
-        fireEvent.click(screen.getByRole("option", { name: "Example repo" }));
+        fireEvent.click(screen.getByRole("option", { name: choice }));
       }
-      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(
-        "Example repo",
-      );
+      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(choice);
       expect(screen.queryByLabelText(/Branch/)).toBeNull();
       fireEvent.click(screen.getByTestId("new-project-confirm"));
-      await waitFor(() =>
-        expect(mocks.createProject.mock.calls[0][0].config.repository).toEqual({ url: repoUrl }),
-      );
+      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+      expect(mocks.createProject.mock.calls[0][0].config).toEqual({
+        host_id: "__sandbox__",
+        sandbox_provider: "modal",
+        ...(choice === "Provider default" ? {} : { repository: { url: repoUrl } }),
+      });
     },
   );
 
   it("keeps the free-form picker for local hosts and sandboxes without a catalog", () => {
     mocks.serverInfo = {
       ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
       sandbox_provider_capabilities: {
         modal: { repo_catalog: [{ name: "Example repo", url: repoUrl }] },
       },

@@ -119,7 +119,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
-  or effort. States: no default, a Codex
+  or effort. Factory settings show **Repository** on a sandbox and **Working directory**
+  on a local host. A sandbox catalog offers its repositories and **Provider default**;
+  without a catalog, use the free-form URL/GitHub picker and optional branch.
+  **Clear branch** removes a saved branch only after Save. States: no default, a Codex
   effort the pinned model lacks (or, with no project model, the remembered
   model lacks), an explicit composer pick, remembered Smart Routing, another
   agent chosen, and a configured agent that picker curation
@@ -361,6 +364,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   auto-discovery and list only bundled skills. When Pi discovery is unavailable
   or a Pi settings/skill source cannot be read, the menu reports a warning with
   Retry rather than showing a complete empty catalog.
+  On `pi-native`, a sent message that starts with `/skill:<name>` runs that
+  skill with the rest of the message, every line of it, as its arguments. Other
+  text, slash commands included, reaches Pi as typed.
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
@@ -767,10 +773,31 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 **New-session composer** (landing page, or New session):
 
 - Open the full-page New session with no project: the brand logo sits above a
-  time-of-day greeting. With Factory available and `factory_home_ideas` on
+  time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
-  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  project mode: Send reads **Create project**, and a bar above the prompt names
+  the project and its folder. Click the name to rename it (Enter keeps, Escape
+  discards), or open the folder to choose a new folder, the current one, or
+  another. Modes that skip approval (Don't ask, Bypass) are disabled with their
+  reason. A selected one is swapped, in this composer only, for the harness's
+  automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
+  where Factory offers none, and the note says so. An agent whose Lead can't
+  start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
+  provider's default profile, which the project's sandboxes use; a provider
+  without a default, or whose default it no longer lists, is refused the same
+  way; if it lists profiles, the picker reads **No default profile**. File tags
+  work only when the project uses the current folder. Create makes the folder
+  and project, then
+  opens its Lead with the prompt and tags. A failed create keeps the prompt and
+  offers **Try again**; once the project is saved, its settings, card and ✕ stay
+  locked until the retry. If Factory turns off for you mid-create, the saved
+  project's notice and locks stay, and Try again returns once Factory is back
+  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode,
+  as does Factory or `factory_home_ideas` turning off before Create
+  (`starter card project mode` in `web/src/shell/NewChatDialog.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
@@ -1212,7 +1239,7 @@ composer with its prompt`).
 - **`new-command`:**
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
   covers Enter, Tab then Enter, and clicking the command, with first-class,
-  legacy-label, off-sidebar, partial-sidebar, and no-project sessions.
+  off-sidebar, partial-sidebar, and no-project sessions.
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_respects_unfiled_sidebar_row`
   covers explicit removal from a project;
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_project_lookup_error_is_visible_and_retryable`
