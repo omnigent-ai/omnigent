@@ -339,7 +339,7 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 
 
 #: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
-# updates still require Omnigent's server-side human approval.
+# updates still pass through Omnigent's server-side approval policies.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
     "sys_scheduled_task_create",
@@ -3201,7 +3201,11 @@ class CodexNativeAppServer:
 
     async def _prepare_launch_model_catalog(self, model: str | None) -> None:
         # Codex binary, not the launcher: a wrapper may be slow or lack `debug models`.
-        if not model:
+        # But with a configured launcher, skip the probe entirely: a wrapper injects
+        # its own launch-only `model_catalog_json` with live models, and our later
+        # `-c` override would replace (not merge) it with a persisted-config-derived
+        # catalog, dropping those live-only models.
+        if not model or self.app_server_command:
             return
         launch_catalog = await asyncio.to_thread(
             write_launch_model_catalog,

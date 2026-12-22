@@ -18,7 +18,10 @@ import {
   useActiveFileRevealRequests,
 } from "@/shell/fileTree/revealActiveFile";
 import { showTreeRoot } from "@/shell/fileTree/treeRoot";
-import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
+import {
+  rememberBrowseLocation,
+  rememberedBrowseLocation,
+} from "@/shell/filesPane/browseLocations";
 import type * as SessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -357,6 +360,23 @@ describe("Files tab", () => {
     const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
     captured.viewer!.onClose();
     expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
+  });
+
+  it("shows every file in the Files tab from the path's root, once the tab leaves the file", async () => {
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const files = renderView({ kind: "files", path: "src/a.ts" });
+    // The reader keeps their unsaved edits: the file and the tree's folder stay.
+    files.onNavigate.mockResolvedValueOnce(false);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(files.onNavigate).toHaveBeenCalledWith({ kind: "files" }, { replace: false });
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    files.onNavigate.mockResolvedValueOnce(true);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    cleanup();
+    // A tab of its own for one file has no list to return to, so its path has no root.
+    renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    expect(captured.viewer!.onShowAllFiles).toBeUndefined();
   });
 
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {

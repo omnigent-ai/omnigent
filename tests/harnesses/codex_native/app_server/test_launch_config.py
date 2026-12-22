@@ -758,10 +758,51 @@ async def test_start_writes_add_dir_roots_for_remote_threads(
     assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
 
 
+async def test_start_with_a_launcher_leaves_its_launch_catalog_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A configured launcher owns the launch catalog; the probe does not run."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.inner import _proc
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    _disable_codex_startup_rpc(monkeypatch)
+    probes: list[list[str]] = []
+    launched: list[list[str]] = []
+
+    def _run_isolated(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        probes.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"models": []}), "")
+
+    async def _spawn(server: object, listen: str) -> None:
+        del listen
+        launched.append(list(server.config_overrides))  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(_proc, "run_isolated", _run_isolated)
+    monkeypatch.setattr(
+        codex_native_app_server.CodexNativeAppServer, "_spawn_app_server_process", _spawn
+    )
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    server.pinned_model = "system.ai.gpt-6-1-sol"
+    server.app_server_command = ("/bin/wrapper", "codex")
+    server.config_overrides = ["analytics.enabled=false"]
+
+    await server.start()
+    await server.close()
+
+    # The launcher injects its own live model catalog at launch; a later `-c`
+    # override would replace (not merge) it, so the probe must not run at all.
+    assert probes == []
+    assert launched
+    assert not any(override.startswith("model_catalog_json=") for override in launched[0])
+    assert not (tmp_path / "codex-home" / "launch_model_catalog.json").exists()
+
+
 async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The catalog is probed on the Codex binary and overrides the app-server launches."""
+    """Without a launcher, the catalog is probed on the Codex binary and overrides launches."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
     from omnigent.inner import _proc
 
@@ -785,7 +826,6 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
     )
     server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
     server.pinned_model = "system.ai.gpt-6-1-sol"
-    server.app_server_command = ("/bin/wrapper", "codex")
     server.config_overrides = ["analytics.enabled=false"]
 
     await server.start()

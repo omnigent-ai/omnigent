@@ -36,7 +36,7 @@ import {
   isHostRoutingEnabled,
   type UploadProgressListener,
 } from "./host";
-import { clientRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
+import { clientRoutingKey, projectRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
 import {
   clearHostKeyless,
   getSessionHost,
@@ -975,8 +975,8 @@ async function fetchWithIdentity(
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
   let unkeyed = false;
-  // Names no host (lists, probes, discovery writes). It is keyed by the modal
-  // host, and a wrong_replica reply to it is returned as-is.
+  // Session-plane writes announce projects_changed in-process to the updates socket.
+  // A wrong_replica reply to either is returned as-is.
   let hostless = false;
   const callerKeyed = headers.has(SLICE_KEY_HEADER);
   if (!callerKeyed && isHostRoutingEnabled()) {
@@ -1004,7 +1004,7 @@ async function fetchWithIdentity(
     } else if (derivedHostId) {
       unkeyed = true;
     } else if (hostless) {
-      headers.set(SLICE_KEY_HEADER, updatesRoutingKey());
+      headers.set(SLICE_KEY_HEADER, projectRoutingKey(url, init.method) ?? updatesRoutingKey());
     } else if (!headers.has(SLICE_KEY_HEADER)) {
       headers.set(SLICE_KEY_HEADER, clientRoutingKey());
     }

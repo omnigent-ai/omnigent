@@ -102,6 +102,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     clear_bridge_state,
     ensure_agy_feedback_survey_disabled,
     is_placeholder_conversation_id,
+    mint_agy_launch_id,
     prepare_bridge_dir,
     read_bridge_state,
     seed_isolated_agy_home,
@@ -1162,6 +1163,8 @@ async def _launch_and_record(
     # Clear stale turn/conversation state so a fresh launch rediscovers this run's
     # real agy conversation id instead of binding to the previous run's.
     await asyncio.to_thread(clear_bridge_state, bridge_dir)
+    # Before the terminal starts, so its watcher can tie a trust menu to this launch.
+    await asyncio.to_thread(mint_agy_launch_id, bridge_dir)
     # agy's first-run onboarding wizard has no TTY to answer it on a headless /
     # detached launch, so its completion marker is pre-accepted below by
     # ``seed_isolated_agy_home`` — in the isolated dir agy actually reads under

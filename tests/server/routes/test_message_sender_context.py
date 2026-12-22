@@ -132,6 +132,7 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         created_by=author,
         native_terminal_ready=True,
         sender_context=enabled,
+        factory=None,
     )
     message = sent[-1]["content"]
     if harness == "openai-agents" and expected is not None:
@@ -226,6 +227,8 @@ async def test_retry_does_not_persist_derived_context(
             runner,
             created_by=BOB,
             sender_context=enabled,
+            user_authored=not workflow_run,
+            factory=None,
         )
         for enabled in (first_enabled, not first_enabled)
     ]
@@ -483,6 +486,7 @@ async def test_undelivered_claude_native_message_stores_the_typed_text(
         created_by=BOB,
         native_terminal_ready=True,
         sender_context=True,
+        factory=None,
     )
     assert framework_notices(sent[-1]["content"]) == [sender_notice(BOB)]
     failure = _prompt_wait_expired_failure(sent[-1])

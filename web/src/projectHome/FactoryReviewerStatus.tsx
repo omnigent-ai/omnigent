@@ -1,9 +1,8 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import {
-  factoryKeys,
-  listIdentities,
   setFactoryReviewer,
   setFactoryReviewers,
   writeErrorMessage,
@@ -29,8 +28,7 @@ export function useReviewerSetupNeeded(
 ): boolean {
   const enabled = projectId !== null && owner && reviewWorkflow;
   const identities = useQuery({
-    queryKey: factoryKeys.identities(projectId ?? ""),
-    queryFn: () => listIdentities(projectId as string),
+    ...factoryIdentitiesOptions(projectId ?? ""),
     enabled,
   });
   const page = identities.data;
@@ -63,8 +61,7 @@ export function FactoryReviewerStatus({
   const queryClient = useQueryClient();
   const { cacheAssignment, cacheReviewers, refresh } = useTeamCache(projectId);
   const identities = useQuery({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
+    ...factoryIdentitiesOptions(projectId),
   });
   const multipleReviewers = identities.data?.reviewer_identity_ids !== undefined;
   const mutationKey = [
