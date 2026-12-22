@@ -986,6 +986,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Antigravity's hidepid refusal switch; the runner runs the agy
         # launch check, so a host-set value must reach it.
         "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
+        # The opencode-native relay-only policy switch, a non-secret boolean. The
+        # runner reads it at launch, so a host that set it must reach the runner or
+        # the fallback bearer is still provisioned.
+        "OMNIGENT_OPENCODE_POLICY_RELAY_ONLY",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
