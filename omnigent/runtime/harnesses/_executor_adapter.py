@@ -29,6 +29,7 @@ from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
+    CONVERSATION_ID_EXTRA_KEY,
     CompactionComplete,
     CompactionStarted,
     Executor,
@@ -59,7 +60,7 @@ from omnigent.native.input_diagnostics import (
     input_delivery_scope,
     log_input_event,
 )
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -294,6 +295,13 @@ class ExecutorAdapter(HarnessApp):
                 extra["reasoning_effort"] = effort
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
+        # The server conversation id (unlike session_key, stable across runner restarts) lets
+        # executors that spawn a child process, such as Pi, expose it to that process.
+        from omnigent.runtime.telemetry import current_session_id as bound_session_id
+
+        conversation_id = ctx.session_id or bound_session_id()
+        if conversation_id:
+            extra[CONVERSATION_ID_EXTRA_KEY] = conversation_id
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(model=request.model_override, extra=extra)
         tools = _normalize_tool_schemas(request.tools or [])
@@ -377,8 +385,6 @@ class ExecutorAdapter(HarnessApp):
         _seen_tool_call_ids: set[str] = set()
         _turn_outcome: str | None = None
 
-        user_message = _extract_last_user_message(request.input)
-
         turn_finished = asyncio.Event()
         self._turn_finished = turn_finished
         # Watcher forwards mid-turn steering injections into the in-flight executor session.
@@ -420,7 +426,7 @@ class ExecutorAdapter(HarnessApp):
                 if tctx is not None:
                     agent_span = tctx.start_agent_span(
                         agent_name=request.model or "unknown",
-                        user_message=user_message,
+                        user_message=_extract_last_user_message(request.input),
                         model=request.model_override or request.model,
                     )
 
@@ -1216,7 +1222,7 @@ class ExecutorAdapter(HarnessApp):
         ctx = self._current_ctx
         if ctx is None:
             # Orphaned callback — fail closed for tool-call phases; ALLOW for advisory ones.
-            fail_closed = phase in FAIL_CLOSED_PHASES
+            fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
             action = "POLICY_ACTION_DENY" if fail_closed else "POLICY_ACTION_ALLOW"
             self._orphan_callback_count += 1
             _logger.error(
@@ -1813,27 +1819,26 @@ def _extract_last_user_message(
     if isinstance(input_value, str):
         return input_value
     # Conversation-history shape: find last user message
-    last_user_text = ""
-    for item in input_value:
+    for item in reversed(input_value):
         role = item.get("role")
         if role == "user":
             content = item.get("content")
             if isinstance(content, str):
-                last_user_text = content
-            elif isinstance(content, list):
+                return content
+            if isinstance(content, list):
                 parts = []
                 for block in content:
                     text = block.get("text")
                     if isinstance(text, str):
                         parts.append(text)
                 if parts:
-                    last_user_text = "\n".join(parts)
+                    return "\n".join(parts)
         # Single-turn content-block shape (no role key)
         elif role is None:
             text = item.get("text")
             if isinstance(text, str):
-                last_user_text = text
-    return last_user_text
+                return text
+    return ""
 
 
 def _extract_injection_content(

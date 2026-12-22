@@ -26,6 +26,8 @@ from omnigent.entities import Project
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
+# Kept outside the seal so membership changes need no encryption key.
+APPROVAL_MEMBERSHIP = "factory_approval_membership"
 
 
 class ProjectOrderPreference(TypedDict):
@@ -115,6 +117,22 @@ class ProjectStore(ABC):
         :returns: List of :class:`Project` instances.
         """
         ...
+
+    def get_many(
+        self, project_ids: Sequence[str], *, user_id: str | None
+    ) -> builtins.list[Project]:
+        """
+        Return the owner's projects among ``project_ids`` in ``list`` order.
+
+        Ids that are unknown or owned by someone else are skipped. This default
+        filters ``list``; the SQL store reads only the given ids.
+
+        :param project_ids: Candidate project ids, e.g. a caller's session projects.
+        :param user_id: The owner whose projects to return.
+        :returns: The matching owned projects.
+        """
+        wanted = set(project_ids)
+        return [project for project in self.list(user_id=user_id) if project.id in wanted]
 
     @abstractmethod
     def list_page(

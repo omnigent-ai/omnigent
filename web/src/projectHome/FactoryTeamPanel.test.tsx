@@ -5,18 +5,19 @@ import {
   QueryObserver,
   type QueryKey,
 } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
-import { resolveServerInfo } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO, resolveServerInfo } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
-import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const LIST_KEY = ["project-sessions", "Payments"];
@@ -160,6 +161,8 @@ it("follows a listed role session through its states without any request", () =>
   setSession({ status: "running" });
   renderTeam();
   expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
+  expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
   expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
@@ -167,6 +170,7 @@ it("follows a listed role session through its states without any request", () =>
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
   expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
@@ -174,6 +178,12 @@ it("follows a listed role session through its states without any request", () =>
   expect(reviewer()).toHaveAccessibleDescription("Running in background");
   act(() => setSession({ status: "failed" }));
   expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
+  expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
+  expect(screen.getByText("Failed")).toHaveClass("shrink-0");
+  act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
+  expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );
@@ -234,7 +244,16 @@ it("reads a role session that no loaded list holds, then follows live updates wi
     new Response(
       JSON.stringify({ id, created_at: 1, status: "running", blocked_on: "permission prompt" }),
     );
-  renderTeam();
+  const rail = renderHook(() => useTeamAttention(PROJECT_ID, members), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    ),
+  });
+  const panel = renderTeam();
   // The session's own read reports the terminal prompt.
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Needs response"));
   expect(screen.queryByText(/permission prompt/)).not.toBeInTheDocument();
@@ -261,6 +280,16 @@ it("reads a role session that no loaded list holds, then follows live updates wi
   await act(async () => {
     await vi.advanceTimersByTimeAsync(120_000);
   });
+  await emit({ pending_elicitations_count: 1 });
+  expect(rail.result.current).toBe(true);
+  panel.unmount();
+  // Another viewer answers after the watch ends. The retained row never gets that update.
+  detail = (id) => Response.json({ id, created_at: 1, status: "idle" });
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(client.getQueryData(["conversation-backfill", "reviewer-1"])).toMatchObject({
+    pending_elicitations_count: 1,
+  });
+  expect(rail.result.current).toBe(false);
   expect(sessionReads).toEqual(["reviewer-1"]);
 });
 

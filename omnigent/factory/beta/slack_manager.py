@@ -48,9 +48,10 @@ from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
 )
+from omnigent.stores.conversation_store import failed_unbound_startup
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -241,7 +242,11 @@ def manager_state(
         return "needs_repair"
     if task.session_id is None or _unbound_first_start(factory, task, saved.payload):
         return _sessionless_state(task, saved.payload, binding)
-    if _usable_manager_session(factory, task) is None:
+    conversations = factory.conversation_store
+    source = conversations.get_conversation(task.session_id) if conversations else None
+    if source is None or _usable_manager_session(factory, task, source=source) is None:
+        return "needs_repair"
+    if task.execution_target == "managed_sandbox" and failed_unbound_startup(source):
         return "needs_repair"
     if task.state != binding.get("desired_state", task.state):
         return "needs_repair"
@@ -469,18 +474,21 @@ def _pause_unbound_task(
     tasks.update(task.id, state="paused", guard=unchanged)
 
 
-def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
+def _usable_manager_session(
+    factory: FactoryRuntime, task: ScheduledTask, *, source: Conversation | None = None
+) -> str | None:
     """Keep a private continuation with the expected agent, origin and target label."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
     from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
-    conversations = factory.conversation_store
-    source = (
-        conversations.get_conversation(task.session_id)
-        if conversations and task.session_id
-        else None
-    )
+    if source is None:
+        conversations = factory.conversation_store
+        source = (
+            conversations.get_conversation(task.session_id)
+            if conversations and task.session_id
+            else None
+        )
     if (
         source is None
         or source.archived
@@ -515,15 +523,12 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
 def _prepare_manager_session(
     factory: FactoryRuntime,
     task: ScheduledTask,
-    target: tuple[str, str],
+    project: Project,
 ) -> PreparedManagerSession:
-    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
-
     create = factory.slack_manager_create_session
     if create is None:
         raise OmnigentError("Slack manager preparation is unavailable", code=ErrorCode.CONFLICT)
-    labels = {MANAGER_TARGET_LABEL: ":".join(target)}
-    return create(task, labels)
+    return create(task, project)
 
 
 MANAGER_GRANT_PAGE_SIZE = 100
@@ -635,11 +640,16 @@ def stop_manager(
     actor: str | None,
     bounded: bool = False,
     wait_for_history: bool = True,
+    drain_history: bool = True,
     permissions: PermissionStore | None = None,
     snapshot: ScheduledTask | None = None,
     target: tuple[str, str] | None = None,
 ) -> RetirementAction:
-    """Stop the manager and return its audit outcome; bounded cleanup remains resumable."""
+    """Stop the manager and return its audit outcome; bounded cleanup remains resumable.
+
+    :param drain_history: Purge the whole run history now; false leaves all but one
+        page to the scheduler's deleted-task purge. Grant cleanup is unaffected.
+    """
     del project_id
     task_id = binding.get("manager_task_id")
     if not task_id:
@@ -667,7 +677,9 @@ def stop_manager(
             _require_retirement_snapshot(current, snapshot)
 
     try:
-        tasks.delete(task_id, guard=require_unchanged_owner, drain_history=not bounded)
+        tasks.delete(
+            task_id, guard=require_unchanged_owner, drain_history=drain_history and not bounded
+        )
     except _ManagerTargetChanged:
         return "manager_reference_cleared"
     grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
@@ -683,11 +695,16 @@ def retire_manager(
     *,
     actor: str | None,
     defer_history: bool = False,
+    history_to_scheduler: bool = False,
     permissions: PermissionStore | None,
     snapshot: ScheduledTask | None = None,
     target: tuple[str, str] | None = None,
 ) -> RetirementAction:
-    """Return the retirement audit outcome; keep owner edits as conflicts."""
+    """Return the retirement audit outcome; keep owner edits as conflicts.
+
+    :param history_to_scheduler: A started scheduler's deleted-task purge takes the run
+        history past one page; otherwise it is drained inline. Grant cleanup is unchanged.
+    """
     try:
         return stop_manager(
             tasks,
@@ -696,6 +713,7 @@ def retire_manager(
             actor=actor,
             bounded=defer_history,
             wait_for_history=not defer_history,
+            drain_history=not history_to_scheduler,
             permissions=permissions,
             snapshot=snapshot,
             target=target,
@@ -771,11 +789,13 @@ def cleanup_pending_manager(
             target=target,
         )
     else:
+        # A started scheduler's deleted-task purge finishes the run history.
         action = retire_manager(
             tasks,
             project_id,
             binding,
             actor=actor,
+            history_to_scheduler=factory.slack_manager_history_purged(),
             permissions=factory.slack_manager_permissions,
             snapshot=snapshot,
             target=target,
@@ -921,6 +941,7 @@ def ensure_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    mcp_services: tuple[str, ...] = (),
     held: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rebuild a canonical watcher; the binding is the only source of desired state.
@@ -976,7 +997,12 @@ def ensure_manager(
             and not has_scheduled_task_grants(factory.slack_manager_permissions, previous_id)
         )
         if callable(agent_id):
-            agent_id, _services = agent_id(None)
+            linked = (
+                generated
+                and previous is not None
+                and factory_target(previous.prompt) == (project.id, binding_id)
+            )
+            agent_id, mcp_services = agent_id(previous if linked else None)
         task_id = (
             previous_id
             if reserved
@@ -1060,6 +1086,7 @@ def ensure_manager(
                 agent_id,
                 "UTC",
                 session_mode="continue",
+                mcp_services=mcp_services,
                 kind="automation",
                 # A marked first start is active now: its first fire creates the session.
                 state="active" if marked else "paused",
@@ -1069,9 +1096,7 @@ def ensure_manager(
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
             if not marked:
-                prepared_session = _prepare_manager_session(
-                    factory, created, (project.id, binding_id)
-                )
+                prepared_session = _prepare_manager_session(factory, created, project)
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )
@@ -1202,8 +1227,6 @@ def repair_sandbox_manager(
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-    if callable(agent_id):
-        agent_id, _services = agent_id(None)
     try:
         target = (project.id, binding_id)
         with manager_operation(factory.beta, project.id, binding_id) as payload:
@@ -1223,6 +1246,9 @@ def repair_sandbox_manager(
                 and payload.get("created_manager_task_id") == task.id
                 and factory_target(task.prompt) == target
             )
+            mcp_services = ()
+            if callable(agent_id):
+                agent_id, mcp_services = agent_id(task if live else None)
             saved = payload.get(RECOVERY_FIELD)
             recovery = saved if isinstance(saved, dict) else None
             if recovery is not None and task_id is not None and recovery.get("task_id") != task_id:
@@ -1262,6 +1288,7 @@ def repair_sandbox_manager(
                 binding_id,
                 agent_id,
                 placement=replace(placement, guard=None),
+                mcp_services=mcp_services,
                 held=payload,
             )
     finally:
@@ -1280,9 +1307,11 @@ def _refuse_a_start_in_flight(tasks: ScheduledTaskStore, task: ScheduledTask) ->
 
     if task.state != "active" or task.session_id is None:
         return
-    if tasks.get_in_flight_run_for_conversation(
-        task.session_id, running_since=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
-    ):
+    now = int(time.time())
+    run = tasks.get_in_flight_run_for_conversation(
+        task.session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+    )
+    if run is not None and (run.fired_at or run.scheduled_at) > now - SETTLE_SECONDS:
         raise OmnigentError(ALREADY_STARTING, code=ErrorCode.CONFLICT)
 
 
@@ -1358,7 +1387,15 @@ def _settled_record(
         now = int(time.time())
         run = tasks.get_in_flight_run_for_conversation(
             session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
-        ) or _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        )
+        # A continued start may not name the conversation until dispatch finishes.
+        unfinished = _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
+        if unfinished is not None and (
+            run is None
+            or (unfinished.fired_at or unfinished.scheduled_at)
+            > (run.fired_at or run.scheduled_at)
+        ):
+            run = unfinished
         if run is not None or session.live_status in ("running", "waiting"):
             began = (run.fired_at or run.scheduled_at) if run is not None else session.updated_at
             if now - began < SETTLE_SECONDS:

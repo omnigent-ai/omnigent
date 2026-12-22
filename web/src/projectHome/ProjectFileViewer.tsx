@@ -2,11 +2,23 @@ import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
 import { FileViewer } from "@/shell/FileViewer";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewerScope";
+import {
+  ProjectFileScopeContext,
+  isViewerLinkActivation,
+  projectFileScopeId,
+} from "./projectFileViewerScope";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
-import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
+import {
+  useParams,
+  useSearchParams,
+  useRebasePath,
+  useLocation,
+  useReplaceSearchParams,
+} from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
-import { withBasePath } from "@/lib/basePath";
+import { stripBasePath, withBasePath } from "@/lib/basePath";
+import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -36,13 +48,15 @@ import {
   moveProjectFile,
   type ProjectFile,
 } from "@/lib/factoryApi";
+import { isProjectTextFile } from "@/lib/attachments";
 import { classifyImage, mimeEssence } from "@/lib/imageSource";
-import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
+import { projectLinkHref } from "@/lib/projectLinkUrl";
 import {
   FileError,
+  ProjectFileDelete,
   ProjectLinkMenu,
   fileReadDenied,
-  refreshProjectFileLists,
+  refreshProjectFileReferences,
   type ProjectFileAction,
 } from "./ProjectFiles";
 import { ProjectLinkForm } from "./ProjectLinks";
@@ -85,6 +99,11 @@ interface ProjectFileViewerProps {
   initialAction?: ProjectFileAction;
 }
 const OPEN_PROJECT_FILE = "omnigent:open-project-file-viewer";
+const deletionListeners = new Set<(projectId: string, fileId: string) => void>();
+
+export function notifyProjectFileDeleted(projectId: string, fileId: string) {
+  for (const listener of deletionListeners) listener(projectId, fileId);
+}
 
 /** Existing Files and ticket entry points delegate to the page's one viewer when present. */
 export function ProjectFileViewer(props: ProjectFileViewerProps) {
@@ -113,8 +132,8 @@ function useProjectFileRouteGuard(
 ) {
   const context = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
-  const current = useRef({ leaveGuard, writePending });
-  current.current = { leaveGuard, writePending };
+  const current = useRef({ leaveGuard, writePending, location });
+  current.current = { leaveGuard, writePending, location };
   const accepted = useRef({ url: window.location.href, state: window.history.state });
   useLayoutEffect(() => {
     accepted.current = { url: window.location.href, state: window.history.state };
@@ -166,8 +185,19 @@ function useProjectFileRouteGuard(
       ask(attempt);
     };
     const push: typeof navigator.push = (...args) => run(() => originalPush.apply(navigator, args));
-    const replace: typeof navigator.replace = (...args) =>
-      run(() => originalReplace.apply(navigator, args));
+    const replace: typeof navigator.replace = (...args) => {
+      const { pathname, search, hash } = current.current.location;
+      const href = `${pathname}${search}${hash}`;
+      const cleaned = projectHrefWithoutSliceKey(new URL(href, document.baseURI), href);
+      const [to] = args;
+      const target =
+        typeof to === "string"
+          ? to
+          : `${to.pathname ?? pathname}${to.search ?? ""}${to.hash ?? ""}`;
+      // Removing an arrival key keeps the same document, including any unsaved draft.
+      if (cleaned !== href && target === cleaned) originalReplace.apply(navigator, args);
+      else run(() => originalReplace.apply(navigator, args));
+    };
     const go: typeof navigator.go = (...args) => run(() => originalGo.apply(navigator, args));
     navigator.push = push;
     navigator.replace = replace;
@@ -231,6 +261,21 @@ interface ProjectReadRefusal {
   refusedAt: number;
 }
 
+/** The project home URL that opens one file in the viewer, under the deployment prefix. */
+function projectFileViewerUrl(
+  rebasePath: (path: string) => string,
+  projectName: string | undefined,
+  projectId: string,
+  fileId: string,
+): URL {
+  const link = new URL(
+    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
+    document.baseURI,
+  );
+  link.searchParams.set("artifact", fileId);
+  return link;
+}
+
 function ProjectFileDialog({
   projectId,
   fileId,
@@ -241,10 +286,16 @@ function ProjectFileDialog({
   navigationGuard,
   projectReadRefusal: incomingProjectReadRefusal,
   hostAccessLost = false,
+  onOpenLink,
+  pendingComment,
+  commentActivation,
 }: ProjectFileViewerProps & {
   navigationGuard?: { current: (() => Promise<boolean>) | null };
   projectReadRefusal?: ProjectReadRefusal;
   hostAccessLost?: boolean;
+  onOpenLink?: (href: string) => boolean;
+  pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+  commentActivation?: number;
 }) {
   const hostReadError = useMemo(() => new Error("Project access is unavailable."), []);
   const previousHostAccessLost = useRef(hostAccessLost);
@@ -515,6 +566,9 @@ function ProjectFileDialog({
                 projectReadError={
                   hostAccessLost ? hostReadError : projectReadRefused ? projectReadError : undefined
                 }
+                onOpenLink={onOpenLink}
+                pendingComment={pendingComment}
+                commentActivation={commentActivation}
                 onRetryRead={retryRead}
                 readRecoveryPending={recovery.isPending}
                 readRecoveryRevision={
@@ -554,6 +608,9 @@ function ProjectFileDialog({
 /** A document uses the shared viewer while its data and permission scope stay project-local. */
 function ProjectDocumentBody({
   projectReadError,
+  onOpenLink,
+  pendingComment,
+  commentActivation,
   onRetryRead,
   readRecoveryPending,
   readRecoveryRevision,
@@ -569,6 +626,9 @@ function ProjectDocumentBody({
   portalContainer,
 }: {
   projectReadError?: Error;
+  onOpenLink?: (href: string) => boolean;
+  pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+  commentActivation?: number;
   onRetryRead: () => void;
   readRecoveryPending: boolean;
   readRecoveryRevision?: number;
@@ -587,7 +647,8 @@ function ProjectDocumentBody({
   const client = useQueryClient();
   const [readRefused, setReadRefused] = useState(false);
   const mime = mimeEssence(file.content_type);
-  // Project uploads are inert unless their served MIME explicitly supports a preview.
+  const text = isProjectTextFile(mime, file.filename);
+  // Only explicit preview types select a renderer. Extension fallbacks stay plain text.
   const textExtension: Record<string, string> = {
     "text/markdown": "md",
     "text/x-markdown": "md",
@@ -600,10 +661,7 @@ function ProjectDocumentBody({
     mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
       ? "md"
       : (textExtension[mime] ?? "txt");
-  const renderPath =
-    mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
-      ? `${file.id}.${extension}`
-      : file.filename;
+  const renderPath = text ? `${file.id}.${extension}` : file.filename;
   const scope = useMemo(
     () => ({
       projectId,
@@ -618,6 +676,9 @@ function ProjectDocumentBody({
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
+      onOpenLink,
+      pendingComment,
+      commentActivation,
     }),
     [
       projectId,
@@ -632,52 +693,34 @@ function ProjectDocumentBody({
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
+      onOpenLink,
+      pendingComment,
+      commentActivation,
     ],
   );
+  const [search] = useSearchParams();
   const { projectName } = useParams<{ projectName: string }>();
   const rebasePath = useRebasePath();
   const [manage, setManage] = useState(false);
   const [folder, setFolder] = useState(file.folder);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const canManage = canEditBoard(level) && !readRefused && !projectReadError;
-  useLayoutEffect(() => {
-    if (!canManage) {
-      setConfirmDelete(false);
-    }
-  }, [canManage]);
-  const deleteButton = useRef<HTMLButtonElement>(null);
   const [moveResult, setMoveResult] = useState<string | null>(null);
-  const mutation = useMutation({
+  const move = useMutation({
     mutationKey: [...factoryKeys.file(projectId, file.id), "write"],
     onMutate: () => setMoveResult(null),
-    mutationFn: async (action: "move" | "delete") => {
-      if (action === "move")
-        return moveProjectFile(projectId, file.id, normalizeFolderPath(folder));
-      await deleteProjectFile(projectId, file.id);
-      return null;
-    },
+    mutationFn: () => moveProjectFile(projectId, file.id, normalizeFolderPath(folder)),
     onSuccess: (result) => {
-      if (result) {
-        client.setQueryData(factoryKeys.file(projectId, file.id), result);
-        setFolder(result.folder);
-        setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
-      } else {
-        onDeleted(file.id);
-      }
-      void refreshProjectFileLists(client, projectId);
-      if (file.ticket_id)
-        void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
+      client.setQueryData(factoryKeys.file(projectId, file.id), result);
+      setFolder(result.folder);
+      setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
+      refreshProjectFileReferences(client, projectId, file);
     },
   });
-  const link = new URL(
-    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    window.location.origin,
-  );
-  link.searchParams.set("artifact", file.id);
+  const link = projectFileViewerUrl(rebasePath, projectName, projectId, file.id);
   if (file.ticket_id) link.searchParams.set("ticket", file.ticket_id);
   const supported =
-    (mime.startsWith("text/") && mime !== "text/html") ||
-    ["application/json", "application/xml", "application/pdf"].includes(mime) ||
+    text ||
+    mime === "application/pdf" ||
     classifyImage(mime).kind === "raster" ||
     !!allowedVideoType(mime, file.filename);
   const previewLimit = allowedVideoType(mime, file.filename)
@@ -706,6 +749,7 @@ function ProjectDocumentBody({
           labelledActions
           fileLink={link.toString()}
           permissionLevel={level}
+          linkedCommentId={search.get("comment") ?? undefined}
           registerLeaveGuard={registerLeaveGuard}
           onOpenInNewTab={() => {
             const next = new URL(link);
@@ -753,22 +797,20 @@ function ProjectDocumentBody({
               value={folder}
               onChange={(e) => setFolder(e.target.value)}
               placeholder="Folder path (empty for root)"
-              disabled={mutation.isPending}
+              disabled={move.isPending}
             />
             <Button
-              disabled={mutation.isPending || normalizeFolderPath(folder) === file.folder}
-              onClick={() => mutation.mutate("move")}
+              disabled={move.isPending || normalizeFolderPath(folder) === file.folder}
+              onClick={() => move.mutate()}
             >
               Move
             </Button>
-            <Button
-              variant="destructive"
-              disabled={mutation.isPending}
-              ref={deleteButton}
-              onClick={() => setConfirmDelete(true)}
-            >
-              Delete file…
-            </Button>
+            <ProjectFileDelete
+              projectId={projectId}
+              file={file}
+              onDeleted={onDeleted}
+              disabled={move.isPending}
+            />
           </div>
         )}
         {moveResult && (
@@ -776,43 +818,7 @@ function ProjectDocumentBody({
             {moveResult}
           </p>
         )}
-        {mutation.error && mutation.variables === "move" && <FileError error={mutation.error} />}
-        <Dialog
-          open={confirmDelete && canManage}
-          onOpenChange={(open) => {
-            if (!mutation.isPending) setConfirmDelete(open);
-          }}
-        >
-          <DialogContent
-            showCloseButton={!mutation.isPending}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault();
-              deleteButton.current?.focus();
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Permanently delete this file?</DialogTitle>
-              <DialogDescription>
-                {file.filename} will be permanently deleted. This cannot be undone.
-              </DialogDescription>
-            </DialogHeader>
-            {mutation.error && mutation.variables === "delete" && (
-              <FileError error={mutation.error} />
-            )}
-            <Button disabled={mutation.isPending} onClick={() => setConfirmDelete(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={mutation.isPending}
-              loading={mutation.isPending}
-              aria-label="Delete permanently"
-              onClick={() => mutation.mutate("delete")}
-            >
-              Delete permanently
-            </Button>
-          </DialogContent>
-        </Dialog>
+        {move.error && <FileError error={move.error} />}
       </ProjectFileScopeContext.Provider>
     </FileViewerContext.Provider>
   );
@@ -829,6 +835,8 @@ export function ProjectFileViewerHost({
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
   const factoryAvailable = useFactoryFeature();
+  const { projectName } = useParams<{ projectName: string }>();
+  const rebasePath = useRebasePath();
   const hostAccessLost = !projectId || level === null;
   const [readRefusal, setReadRefusal] = useState<{
     projectId: string;
@@ -880,6 +888,13 @@ export function ProjectFileViewerHost({
     return unsubscribe;
   }, [client, projectId, owner]);
   const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  const replaceSearch = useReplaceSearchParams();
+  useEffect(() => {
+    const href = `${location.pathname}${location.search}${location.hash}`;
+    const cleaned = projectHrefWithoutSliceKey(new URL(href, document.baseURI), location.search);
+    if (cleaned !== location.search) replaceSearch(cleaned);
+  }, [location, replaceSearch]);
   const id = search.get("artifact");
   const [displayedId, setDisplayedId] = useState(id);
   const authorizedScope = useRef<{
@@ -901,6 +916,8 @@ export function ProjectFileViewerHost({
   const closingId = useRef<string | null>(null);
   const opener = useRef<ProjectFileViewerProps | null>(null);
   const navigationGuard = useRef<(() => Promise<boolean>) | null>(null);
+  const pendingComment = useRef<((targetFileId: string) => boolean) | null>(null);
+  const [commentActivation, setCommentActivation] = useState(0);
   useEffect(() => {
     if (closingId.current !== null) {
       if (id === closingId.current) return;
@@ -935,6 +952,16 @@ export function ProjectFileViewerHost({
     opener.current = null;
   }, [displayedId]);
   useLayoutEffect(() => {
+    if (!displayedId || !retainedProjectId) return;
+    const onDeleted = (deletedProject: string, deletedId: string) => {
+      if (deletedProject === retainedProjectId && deletedId === displayedId) close();
+    };
+    deletionListeners.add(onDeleted);
+    return () => {
+      deletionListeners.delete(onDeleted);
+    };
+  }, [retainedProjectId, displayedId, close]);
+  useLayoutEffect(() => {
     const closedId = closingId.current;
     if (displayedId !== null || closedId === null) return;
     setSearch(
@@ -944,13 +971,18 @@ export function ProjectFileViewerHost({
         next.delete("artifact");
         next.delete("comment");
         next.delete("full");
+        next.delete(SLICE_KEY_PARAM);
         return next;
       },
       { replace: true },
     );
   }, [displayedId, setSearch]);
   const open = useCallback(
-    async (fileId: string, request: ProjectFileViewerProps | null) => {
+    async (
+      fileId: string,
+      request: ProjectFileViewerProps | null,
+      comment: string | null = null,
+    ) => {
       if (
         request &&
         fileId === displayedIdRef.current &&
@@ -965,15 +997,69 @@ export function ProjectFileViewerHost({
       }
       if (opener.current !== request) opener.current?.onClose();
       opener.current = request;
+      if (
+        comment &&
+        fileId === displayedIdRef.current &&
+        acceptedSearch.current.get("comment") === comment
+      )
+        setCommentActivation((activation) => activation + 1);
       setSearch((current) => {
         const next = new URLSearchParams(current);
+        next.delete(SLICE_KEY_PARAM);
         next.set("artifact", fileId);
         next.delete("comment");
         next.delete("full");
+        if (comment) next.set("comment", comment);
         return next;
       });
     },
     [setSearch],
+  );
+  const onOpenLink = useCallback(
+    (href: string) => {
+      if (!projectId || level === null || href.startsWith("#")) return false;
+      let url: URL;
+      try {
+        url = new URL(href, document.baseURI);
+      } catch {
+        return false;
+      }
+      const prefix = `/v1/projects/${encodeURIComponent(projectId)}/files/`;
+      const pathname = stripBasePath(url.pathname);
+      if (url.origin !== window.location.origin) return false;
+      const homePrefix = stripBasePath(rebasePath("/projects/"));
+      const hosted =
+        pathname.startsWith(homePrefix) &&
+        /^[^/]+$/.test(pathname.slice(homePrefix.length)) &&
+        url.searchParams.get("projectId") === projectId;
+      const match = pathname.startsWith(prefix)
+        ? /^([^/]+)\/content$/.exec(pathname.slice(prefix.length))
+        : null;
+      let fileId: string | null;
+      try {
+        fileId = hosted
+          ? url.searchParams.get("artifact")
+          : match
+            ? decodeURIComponent(match[1])
+            : null;
+      } catch {
+        return false;
+      }
+      if (!fileId) return false;
+      const keepDraft = pendingComment.current?.(fileId);
+      const comment = url.searchParams.get("comment");
+      if (keepDraft) {
+        // Hosted links are already viewer URLs; content links would force a download.
+        const viewer = hosted
+          ? url
+          : projectFileViewerUrl(rebasePath, projectName, projectId, fileId);
+        if (hosted) viewer.pathname = withBasePath(url.pathname);
+        else if (comment) viewer.searchParams.set("comment", comment);
+        window.open(projectHrefWithoutSliceKey(viewer), "_blank", "noopener,noreferrer");
+      } else void open(fileId, null, comment);
+      return true;
+    },
+    [projectId, projectName, level, open, rebasePath],
   );
   useLayoutEffect(() => {
     if (!projectId || level === null) return;
@@ -983,11 +1069,26 @@ export function ProjectFileViewerHost({
       event.preventDefault();
       void open(request.fileId, request);
     };
+    const onClick = (event: MouseEvent) => {
+      if (!factoryAvailable || !displayedId) return;
+      const anchor = (event.target as Element | null)?.closest?.("a[href]");
+      if (!anchor) return;
+      const surface = anchor.closest("[data-project-document]");
+      if (
+        surface?.getAttribute("data-project-document") !== projectId ||
+        surface.getAttribute("data-project-file") !== displayedId ||
+        !isViewerLinkActivation(event, anchor)
+      )
+        return;
+      if (onOpenLink(anchor.getAttribute("href")!)) event.preventDefault();
+    };
     window.addEventListener(OPEN_PROJECT_FILE, onRequest);
+    document.addEventListener("click", onClick, true);
     return () => {
       window.removeEventListener(OPEN_PROJECT_FILE, onRequest);
+      document.removeEventListener("click", onClick, true);
     };
-  }, [projectId, level, open]);
+  }, [projectId, level, open, onOpenLink, factoryAvailable, displayedId]);
   if (!factoryAvailable || !retainedProjectId || !displayedId) return null;
   return (
     <ProjectFileDialog
@@ -1001,6 +1102,9 @@ export function ProjectFileViewerHost({
       fileId={displayedId}
       level={level ?? 0}
       hostAccessLost={hostAccessLost}
+      onOpenLink={onOpenLink}
+      pendingComment={pendingComment}
+      commentActivation={commentActivation}
       initialAction={opener.current?.fileId === displayedId ? opener.current.initialAction : "view"}
       navigationGuard={navigationGuard}
       onClose={close}
@@ -1052,15 +1156,13 @@ function FileBody({
         setFolder(result.folder);
       }
       if (edit.kind === "move") finishLinkAction();
-      void refreshProjectFileLists(client, projectId);
-      if (file.ticket_id)
-        void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
+      refreshProjectFileReferences(client, projectId, file);
     },
     onError: (error) => {
       if (fileReadDenied(error)) void onReadDenied();
     },
   });
-  const linkDestination = safeProjectLinkUrl(file.link_url);
+  const linkDestination = projectLinkHref(file.link_url);
   return (
     <div className="grid gap-4">
       {canEdit && (linkAction === "edit" || linkAction === "rename") ? (

@@ -37,6 +37,7 @@ from collections.abc import Callable, Iterator
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.spaces.access import SpaceAccess
 from omnigent.stores.space_store import Conflict, CorruptData, NotFound, SpaceFiles, SpaceStore
+from omnigent.stores.space_store.deadline import unfenced
 
 _LOG = logging.getLogger(__name__)
 
@@ -515,12 +516,15 @@ class DeletedAccountSpaces:
             return
         workspace = mark.get("workspace", DEFAULT_WORKSPACE_ID)
         workspace = workspace if type(workspace) is int else DEFAULT_WORKSPACE_ID
-        intent = queue.intend(user_id, registration, workspace)
-        try:
-            queue.add(user_id, registration, workspace, intent=intent)
-        except Conflict as error:
-            # The write itself landed; the intent gets it queued on a later call.
-            _LOG.warning("Space cleanup queued later, the queue is busy: %s", error)
+        # The cleanup queue is the account's, not the written space's: the write's deadline and
+        # ownership fence, which may end once the write has landed, do not apply to queueing it.
+        with unfenced():
+            intent = queue.intend(user_id, registration, workspace)
+            try:
+                queue.add(user_id, registration, workspace, intent=intent)
+            except Conflict as error:
+                # The write itself landed; the intent gets it queued on a later call.
+                _LOG.warning("Space cleanup queued later, the queue is busy: %s", error)
 
     def resume(self, skip: tuple[str, str | None] | None = None) -> None:
         """Go on with up to :data:`PENDING_PER_RESUME` cleanups at the front of the queue.

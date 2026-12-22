@@ -1635,20 +1635,23 @@ async def test_saved_input_waits_while_clear_moves_the_session(
     def turns() -> list[dict[str, Any]]:
         return [event for event in forwarded if event.get("type") == "message"]
 
-    refused, passes = [0], [0]
-    waits_out_move, recover = startup._waits_out_session_move, startup._recover_session
+    refused, idle_scans = [0], [0]
+    waits_out_move = startup._waits_out_session_move
+    list_work = env.conv_store.list_host_startup_work_page
 
     async def count_refusals(*args: Any) -> bool:
         waited = await waits_out_move(*args)
         refused[0] += waited
         return waited
 
-    async def count_passes(*args: Any, **kwargs: Any) -> bool:
-        passes[0] += 1
-        return await recover(*args, **kwargs)
+    def count_idle_scans(*args: Any, **kwargs: Any) -> tuple[list[str], str | None]:
+        page = list_work(*args, **kwargs)
+        if page == ([], None):
+            idle_scans[0] += 1
+        return page
 
     monkeypatch.setattr(startup, "_waits_out_session_move", count_refusals)
-    monkeypatch.setattr(startup, "_recover_session", count_passes)
+    monkeypatch.setattr(env.conv_store, "list_host_startup_work_page", count_idle_scans)
     moving = orchestration._mark_session_moving(session_id)
     moving.__enter__()
     startup.host_changed(env.app, host_id)
@@ -1667,10 +1670,11 @@ async def test_saved_input_waits_while_clear_moves_the_session(
             lambda: len(turns()) == 1 and not env.conv_store.list_pending_inputs(session_id),
             timeout_s=10,
         )
-        # A full pass after the delivery finished does not deliver it again.
-        delivered_at = passes[0]
+        # Settled sessions are filtered out of recovery; an empty host scan
+        # must not deliver the input again.
+        delivered_at = idle_scans[0]
         wake_startup_worker(host_id)
-        await poll_until_async(lambda: passes[0] > delivered_at, timeout_s=10)
+        await poll_until_async(lambda: idle_scans[0] > delivered_at, timeout_s=10)
         assert len(turns()) == 1
     finally:
         if orchestration._session_is_moving(session_id):
@@ -1931,11 +1935,15 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     host_id = uuid4().hex
     env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
     env.conv_store.set_runner_id(session_id, uuid4().hex)
+    # A late fragment without a settlement marker cannot attach to pending startup.
+    env.conv_store.set_labels(session_id, {"omnigent.startup.failure.0": "previous launch failed"})
+    assert not env.conv_store.get_labels(session_id, ("omnigent.startup.failure.0",))
     connection = _connect_host(env, host_id)
     startup = env.app.state.startup_inputs
     assert await startup._recover_session(env.app, session_id, connection) is False
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None and STARTUP_LABEL not in conv.labels
+    assert not any(key.startswith("omnigent.startup.failure.") for key in conv.labels)
 
     saved = await startup.enqueue(
         session_id,
@@ -3184,6 +3192,8 @@ async def test_runner_recovery_full_failed_queue_stays_bounded(
         (33, "busy_first_page"),
         (33, "wake_between_pages"),
         (33, "failed_reads"),
+        (33, "later_page_fails_once"),
+        (33, "later_page_fails_always"),
     ],
     ids=[
         "idle_two_pages",
@@ -3192,6 +3202,8 @@ async def test_runner_recovery_full_failed_queue_stays_bounded(
         "busy_first_page",
         "wake_between_pages",
         "failed_reads",
+        "later_page_fails_once",
+        "later_page_fails_always",
     ],
 )
 async def test_host_recovery_backs_off_per_scan_not_per_page(
@@ -3216,13 +3228,24 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     active_scan = 7
     completed_scans = 0
     between_pages = False
+    later_page_failures = 0
     timeouts: list[float] = []
 
     def read_page(requested_host: str, *, after: str | None) -> list[str]:
-        nonlocal completed_scans, between_pages
+        nonlocal completed_scans, between_pages, later_page_failures
         assert requested_host == host_id
         if scenario == "failed_reads":
             completed_scans += 1
+            raise RuntimeError("temporarily unavailable")
+        if (
+            scenario.startswith("later_page_fails")
+            and after is not None
+            and completed_scans == active_scan
+            and (scenario == "later_page_fails_always" or not later_page_failures)
+        ):
+            # The active scan's second page fails after its first page was recovered.
+            later_page_failures += 1
+            between_pages = False
             raise RuntimeError("temporarily unavailable")
         page = first_page if after is None else session_ids[32:]
         if after is not None:
@@ -3243,7 +3266,7 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     async def wait_for(awaitable: Any, *, timeout: float) -> None:
         awaitable.close()
         timeouts.append(timeout)
-        if completed_scans == 8:
+        if completed_scans == 8 or later_page_failures == 4:
             hosts.get.return_value = None
         if scenario == "wake_between_pages" and completed_scans == active_scan and between_pages:
             # An input queued for a first-page session wakes the gap between pages.
@@ -3268,6 +3291,12 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     # A scan that spans two pages waits a short fixed gap between them.
     spans_two_pages = session_count >= 32 and scenario != "failed_reads"
     per_scan = [[0.25, idle] if spans_two_pages else [idle] for idle in idle_delays]
+    if scenario == "later_page_fails_once":
+        # The failed scan is retried soon and completes; the idle backoff then restarts.
+        per_scan[active_scan:] = [[0.25, 0.25], [0.25, 0.5]]
+    elif scenario == "later_page_fails_always":
+        # Only the first failure is retried soon; a page that keeps failing backs off.
+        per_scan[active_scan:] = [[0.25, 0.25], [0.25, 0.5], [0.25, 1], [0.25, 2]]
     assert timeouts == [timeout for scan in per_scan for timeout in scan]
     assert not startup._workers
 
