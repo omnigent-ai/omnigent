@@ -1009,20 +1009,34 @@ function FileViewerBody({
   }, [commentsOpen, project, pendingBodyRef]);
   useEffect(() => {
     if (!unsentComment || isEditorDirty || !registerLeaveGuard) return undefined;
-    return registerLeaveGuard(
+    // As for unsaved edits: a newer question, or the guard going, answers one still open.
+    const waiting = new Set<(answer: "leave" | "cancel") => void>();
+    const unregister = registerLeaveGuard(
       () =>
         new Promise((resolve) => {
+          const answer = (choice: "leave" | "cancel") => {
+            waiting.delete(answer);
+            resolve(choice);
+          };
+          waiting.add(answer);
+          const replaced = pendingActionRef.current;
           showPendingAction({
             apply: () => {
               pendingBodyRef.current = "";
-              resolve("leave");
+              answer("leave");
             },
-            cancel: () => resolve("cancel"),
+            cancel: () => answer("cancel"),
             answersHost: true,
             comment: true,
           });
+          if (replaced?.answersHost) replaced.cancel?.();
         }),
     );
+    return () => {
+      unregister();
+      if (waiting.size > 0 && pendingActionRef.current?.answersHost) showPendingAction(null);
+      for (const answer of [...waiting]) answer("cancel");
+    };
   }, [unsentComment, isEditorDirty, registerLeaveGuard, showPendingAction, pendingBodyRef]);
 
   const downloadFile = useCallback(() => {
