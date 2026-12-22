@@ -2489,6 +2489,10 @@ class SessionResponse(BaseModel):
         still reads ``"running"`` then, so older clients keep treating the run
         as unfinished; clients that know this field show the session as
         waiting, with its composer free. ``None`` otherwise.
+    :param waiting: ``True`` while the session's turn has ended but it waits on
+        background work, such as sub-agents or workers it started. :attr:`status`
+        still reads ``"running"`` then; clients that know this field treat the
+        turn as finished, so the composer is free. ``False`` otherwise.
     :param background_task_count: Background shells (claude-native) still
         running as of the last status edge, so a reload re-shows "N shells
         still running" even though the session has settled to ``"idle"``.
@@ -2758,6 +2762,7 @@ class SessionResponse(BaseModel):
     agent_name: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     background_agents: list[BackgroundTaskInfo] | None = None
+    waiting: bool = False
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
     created_at: int
@@ -5564,10 +5569,14 @@ class InjectionConsumedEvent(_SSEEventBase):
     :param injection_id: Correlation id the runner stamped on the
         forwarded injection, e.g. ``"inj_ab12cd34ef56"``. Matches the
         ``injection_id`` on the buffered message the runner drops.
+    :param delivery_unconfirmed: ``True`` when the harness may hold the
+        message but could not confirm it, so the runner tells the person to
+        check the native terminal instead of resending it.
     """
 
     type: Literal["injection.consumed"]
     injection_id: str
+    delivery_unconfirmed: bool = False
 
 
 class OutputFileDoneEvent(_SSEEventBase):

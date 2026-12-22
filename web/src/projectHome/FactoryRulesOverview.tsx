@@ -422,7 +422,7 @@ export function FactoryRulesOverview({
             </div>
             {onSettings && (
               <Button variant="outline" size="sm" onClick={onSettings}>
-                Session defaults…
+                Session defaults
               </Button>
             )}
           </div>

@@ -754,7 +754,7 @@ describe("Expanded Factory ticket", () => {
         const panel = await screen.findByTestId("factory-ticket-panel");
         const roles = await within(panel).findByRole("region", { name: "Roles and sessions" });
         const card = await within(roles).findByRole("link", {
-          name: new RegExp(`${names[index]}.*${index === 1 ? "Respond" : "Open chat"}`),
+          name: new RegExp(`^${names[index]}`),
         });
         await waitFor(() =>
           expect(within(roles).getAllByRole("link")).toHaveLength(sessionIds.length),
@@ -1363,9 +1363,12 @@ describe("Expanded Factory ticket", () => {
 });
 
 describe("Factory project home gate", () => {
-  it.each([false, true])(
+  it.each([
+    [false, "?tab=rules", "Payments · Config"],
+    [true, "", "Payments · Board"],
+  ])(
     "waits for server capabilities before mounting a board (factory=%s)",
-    async (factory) => {
+    async (factory, search, loadingTitle) => {
       const recorded = serve({ owned: true, level: LEVEL_READ });
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       function Home({ loading }: { loading: boolean }) {
@@ -1379,7 +1382,7 @@ describe("Factory project home gate", () => {
                     : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
                 }
               >
-                <MemoryRouter initialEntries={["/projects/Payments"]}>
+                <MemoryRouter initialEntries={[`/projects/Payments${search}`]}>
                   <Routes>
                     <Route
                       path="/projects/:projectName"
@@ -1399,6 +1402,8 @@ describe("Factory project home gate", () => {
       }
       const view = render(<Home loading />);
       expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
+      // Until the settings load, the tab names the view the link asks for.
+      expect(document.title).toBe(loadingTitle);
       expect(screen.queryByTestId("sessions-board")).toBeNull();
       expect(recorded).toEqual([]);
       view.rerender(<Home loading={false} />);
@@ -2643,12 +2648,14 @@ describe("Factory project navigation", () => {
     const panel = await screen.findByTestId("factory-ticket-panel");
     const draft = await within(panel).findByRole("textbox", { name: "Comment" });
     fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
+    expect(document.title).toBe("Payments · Board");
     const beforeRules = recorded.length;
     fireEvent.click(projectViews().getByRole("link", { name: "Config" }));
     const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
     const sections = within(rules().getByRole("navigation", { name: "Config sections" }));
     const rulesSections = () => sections;
     expect(rules().getByRole("heading", { name: "Config" })).toBeVisible();
+    expect(document.title).toBe("Payments · Config");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(
@@ -3898,7 +3905,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
       target: { value: "Previous project draft" },
     });
@@ -3918,7 +3925,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
   });
 
@@ -3996,7 +4003,7 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
     );
     fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     const draft = within(panel).getByRole("textbox", { name: "New folder name" });
     fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
     refuseSettings = true;
@@ -7359,7 +7366,7 @@ describe("Factory project tools", () => {
       fireEvent.scroll(laneScroller);
       // A folder draft survives a failed settings refresh.
       fireEvent.pointerDown(within(files).getByRole("button", { name: "New" }), { button: 0 });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
       const draft = within(files).getByRole("textbox", { name: "New folder name" });
       fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
       refuseSettings = true;
@@ -9396,16 +9403,24 @@ describe("Factory board groups", () => {
 });
 
 describe("Factory board retained state", () => {
-  it("keeps a legacy own project instead of selecting a shared project with the same name", async () => {
+  it("keeps an own project instead of selecting a shared project with the same name", async () => {
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+      override: (_method, path) => {
+        if (path === "/v1/sessions/projects")
+          return [200, [{ id: "project-payments", name: "Payments" }]];
+        if (path === "/v1/sessions")
+          return [
+            200,
+            sessionRowsPage([wireListRow("owned-session", { project_id: "project-payments" })]),
+          ];
+        return undefined;
+      },
     });
     renderHome(true);
     expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
-    expect(factoryRequests(recorded)).toEqual([]);
+    expect(factoryRequests(recorded)).toEqual(["/v1/projects/project-payments/factory"]);
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
@@ -10155,7 +10170,7 @@ describe("Factory board retained state", () => {
           "1",
         );
         await waitFor(() =>
-          expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+          expect(within(panel).getByRole("link", { name: /^Lead/ })).toHaveFocus(),
         );
         return;
       }
@@ -10163,9 +10178,7 @@ describe("Factory board retained state", () => {
       expect(panel).toBeVisible();
       expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
       expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
-      await waitFor(() =>
-        expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
-      );
+      await waitFor(() => expect(within(panel).getByRole("link", { name: /^Lead/ })).toHaveFocus());
       if (view === "seen" || view === "aborted") {
         fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
         fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
@@ -12826,7 +12839,7 @@ describe("Config contents", () => {
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(
+      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
         owner,
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
@@ -12909,7 +12922,7 @@ describe("Config contents", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       if (owner) {
         select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults…" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
         fireEvent.keyDown(settings, { key: "Escape" });

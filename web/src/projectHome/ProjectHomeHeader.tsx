@@ -43,9 +43,7 @@ import {
   useProjectNameResolution,
   useRenameProject,
 } from "@/hooks/useConversations";
-import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
-import { showToast } from "@/components/ui/toast";
 import { InlineRenameInput } from "@/shell/InlineRenameInput";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { ENABLED_COMPOSER_INPUT_SELECTOR } from "@/components/composer/engine/composerInput";
@@ -181,18 +179,12 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
   const projectRenames = renames.filter((operation) => {
     const target = operation.target;
     if (!target) return false;
-    if (
-      operation.status === "error" &&
-      !(operation.error instanceof ProjectMembersNotMovedError) &&
-      projectName !== target.oldName
-    )
-      return false;
+    if (operation.status === "error" && projectName !== target.oldName) return false;
     if (currentProjectId !== null && operation.projectId !== null)
       return currentProjectId === operation.projectId;
     return (
       projectName === target.oldName ||
-      ((operation.status === "success" || operation.error instanceof ProjectMembersNotMovedError) &&
-        projectName === target.newName)
+      (operation.status === "success" && projectName === target.newName)
     );
   });
   const latestRename = projectRenames.at(-1);
@@ -200,13 +192,10 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
   const renaming = projectRenames.some(
     (operation) =>
       operation.status === "pending" ||
-      ((operation.status === "success" || operation.error instanceof ProjectMembersNotMovedError) &&
-        !operation.navigationHandled.current),
+      (operation.status === "success" && !operation.navigationHandled.current),
   );
   const renameError = latestRename?.status === "error" ? latestRename.error : null;
-  const savedRename =
-    latestRename?.status === "success" ||
-    latestRename?.error instanceof ProjectMembersNotMovedError;
+  const savedRename = latestRename?.status === "success";
   useLayoutEffect(() => {
     const target = latestRename?.target;
     const requestedId = searchParams.get(PROJECT_ID_PARAM);
@@ -219,7 +208,6 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
       (latestRename.status === "success" &&
         currentName === target.oldName &&
         (projectsFailed || projectsStale)) ||
-      (latestRename.error instanceof ProjectMembersNotMovedError && projectsFetching) ||
       (!savedNameInCache && ((!projectsLoaded && !projectsFailed) || projectsFetching))
     )
       return;
@@ -262,11 +250,7 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
     try {
       await rename.mutateAsync({ id, oldName, newName });
       return true;
-    } catch (error) {
-      if (error instanceof ProjectMembersNotMovedError) {
-        showToast(error.message);
-        return true;
-      }
+    } catch {
       return false;
     }
   };
@@ -283,10 +267,7 @@ export function ProjectHomeTitle({ projectName: routeName }: { projectName: stri
         projectName={projectName}
         config={config}
         // The PATCH replaces the whole config, so editing waits until it loads.
-        // A label-only folder (`projectId === null`) has no config to lose.
-        configReady={
-          canEditIcon && !projectsLoading && (projectId === null || config !== undefined)
-        }
+        configReady={canEditIcon && !projectsLoading && projectId !== null && config !== undefined}
         small
       />
       <ProjectHomeName
@@ -395,13 +376,11 @@ function ProjectHomeName({
           savedName
         )}
       </h1>
-      {renameError &&
-        !isSupersededWrite(renameError) &&
-        !(renameError instanceof ProjectMembersNotMovedError) && (
-          <p className="text-ui text-destructive" role="alert">
-            {renameError.message}
-          </p>
-        )}
+      {renameError && !isSupersededWrite(renameError) && (
+        <p className="text-ui text-destructive" role="alert">
+          {renameError.message}
+        </p>
+      )}
     </div>
   );
 }

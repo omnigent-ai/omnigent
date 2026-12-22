@@ -951,7 +951,10 @@ side-chat message loads it into that side chat's composer, not the main one.
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
 one-row composer shares its session's draft with the full-screen composer, sends
 its tags and review comments as the full-screen composer does, and shows the
-review comments as chips. Sending while the session works queues the message on
+review comments as chips. When a Lead's newest reply ends on a question, the cell
+shows the question tray, and the question card's **Use this** sends the suggested
+answer. The cell isn't pre-filled with it, since its draft is the session's
+(`web/src/components/chat/SideChatPane.test.tsx`). Sending while the session works queues the message on
 that session, as the full-screen composer does: it waits in the cell's queue strip
 (edit, steer, remove) and sends when the turn ends. With Always steer on it steers
 into the running turn instead, and Mod+Enter queues it; with it off, Mod+Enter
