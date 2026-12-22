@@ -58,6 +58,7 @@ def _make_spec(
     profile: str | None = None,
     use_responses: object | None = None,
     reasoning_item_id_policy: object | None = None,
+    thinking_level: object | None = None,
     auth: ApiKeyAuth | DatabricksAuth | None = None,
 ) -> AgentSpec:
     """
@@ -71,6 +72,8 @@ def _make_spec(
     :param use_responses: ``spec.executor.config["use_responses"]``;
         ``None`` omits it (executor default applies). The parser normally
         supplies this as a string, while direct callers may provide a bool.
+    :param thinking_level: ``spec.executor.config["thinking_level"]``;
+        ``None`` omits it.
     :param auth: Typed auth object placed on ``spec.executor.auth``;
         ``None`` omits it (harness falls back to legacy/env-var paths).
     :returns: A populated :class:`AgentSpec`.
@@ -84,6 +87,8 @@ def _make_spec(
         config["use_responses"] = use_responses
     if reasoning_item_id_policy is not None:
         config["reasoning_item_id_policy"] = reasoning_item_id_policy
+    if thinking_level is not None:
+        config["thinking_level"] = thinking_level
     return AgentSpec(
         spec_version=1,
         name="test-openai-agents",
@@ -242,6 +247,23 @@ def test_reasoning_item_id_policy_absent_omits_env_var() -> None:
 def test_reasoning_item_id_policy_rejects_invalid_values(policy: object) -> None:
     with pytest.raises(ValueError, match="reasoning_item_id_policy"):
         _build_openai_agents_sdk_spawn_env(_make_spec(reasoning_item_id_policy=policy))
+
+
+def test_thinking_level_threads_into_env_var() -> None:
+    env = _build_openai_agents_sdk_spawn_env(_make_spec(thinking_level="medium"))
+    assert env["HARNESS_OPENAI_AGENTS_THINKING_LEVEL"] == "medium"
+
+
+def test_thinking_level_absent_clears_env_var() -> None:
+    """Always set, so a level inherited from the runner's env never reaches this agent."""
+    env = _build_openai_agents_sdk_spawn_env(_make_spec())
+    assert env["HARNESS_OPENAI_AGENTS_THINKING_LEVEL"] == ""
+
+
+@pytest.mark.parametrize("level", ["xhigh", True, ["medium"]])
+def test_thinking_level_rejects_invalid_values(level: object) -> None:
+    with pytest.raises(ValueError, match="thinking_level"):
+        _build_openai_agents_sdk_spawn_env(_make_spec(thinking_level=level))
 
 
 def test_no_model_produces_no_model_env_var() -> None:

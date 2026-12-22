@@ -31,6 +31,9 @@ CODEX_NATIVE_EFFORTS = EFFORT_VALUES
 OPENAI_AGENTS_EFFORTS = OPENAI_EFFORTS
 GEMINI_EFFORTS = frozenset({"low", "medium", "high"})
 ANTIGRAVITY_EFFORTS = GEMINI_EFFORTS
+# Gemini's native ``thinking_config.thinking_level`` values, sent instead of
+# (never with) ``reasoning_effort`` over an OpenAI-compatible endpoint.
+GEMINI_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
 # The GitHub Copilot SDK's ``create_session(reasoning_effort=...)`` accepts
 # exactly these levels (``copilot.session.ReasoningEffort`` literal); per-model
 # support is gated by the Copilot backend (``list_models()``).
@@ -298,6 +301,22 @@ def validate_effort(effort: object, provider: str, supported: Iterable[str]) -> 
             return alias
         raise ValueError(unsupported_effort_message(effort_str, provider, supported_set))
     return effort_str
+
+
+def validate_thinking_level(level: object) -> str | None:
+    """Validate a Gemini ``thinking_level`` spec value.
+
+    :param level: The configured value, e.g. ``"medium"``; ``None`` means unset.
+    :returns: The level, or ``None`` when unset.
+    :raises ValueError: If *level* is not one of :data:`GEMINI_THINKING_LEVELS`.
+    """
+    if level is None:
+        return None
+    if not isinstance(level, str) or level not in GEMINI_THINKING_LEVELS:
+        raise ValueError(
+            f"thinking_level must be one of {sorted(GEMINI_THINKING_LEVELS)}, or unset"
+        )
+    return level
 
 
 def validate_effort_for_harness(effort: str, harness: str | None) -> str:
