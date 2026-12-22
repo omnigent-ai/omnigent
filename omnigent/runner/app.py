@@ -21,6 +21,7 @@ import os
 import re
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from pathlib import Path
@@ -2251,12 +2252,14 @@ def create_runner_app(
     # Input-only reports per session not yet handed to the stream of a server that
     # accepts them. They hold the idle watchdog, as their messages did.
     _undelivered_input_reports: dict[str, list[_JsonObject]] = {}
-    _stream_sequences: dict[str, int] = {}
+    _stream_sequences: weakref.WeakKeyDictionary[asyncio.Queue[_JsonObject | None], int] = (
+        weakref.WeakKeyDictionary()
+    )
 
-    def _sequenced_frame(session_id: str, event: _JsonObject) -> bytes:
-        """Encode a streamed event with this runner's epoch and its position in the session."""
-        sequence = _stream_sequences.get(session_id, 0) + 1
-        _stream_sequences[session_id] = sequence
+    def _sequenced_frame(queue: asyncio.Queue[_JsonObject | None], event: _JsonObject) -> bytes:
+        """Encode a streamed event with this runner's epoch and its position in this queue."""
+        sequence = _stream_sequences.get(queue, 0) + 1
+        _stream_sequences[queue] = sequence
         body = {**event, "stream_epoch": _STREAM_EPOCH, "stream_seq": sequence}
         return ("data: " + json.dumps(body) + "\n\n").encode("utf-8")
 
@@ -4831,7 +4834,7 @@ def create_runner_app(
             # The server may have restarted while a harness still awaits an answer.
             # Replaying only live prompts restores its index without replaying turns.
             for pending in pending_elicitations.snapshot_for(session_id):
-                yield _encode_sse_event(pending)
+                yield _sequenced_frame(queue, pending)
             while True:
                 # Held input-only reports go only to a server that accepts them; one
                 # that does not leaves them held (and the watchdog with them).
@@ -4840,7 +4843,7 @@ def create_runner_app(
                 ):
                     report = reports[0]
                     try:
-                        yield _sequenced_frame(session_id, report)
+                        yield _sequenced_frame(queue, report)
                     except (GeneratorExit, asyncio.CancelledError):
                         return
                     if reports and reports[0] is report:
@@ -4862,7 +4865,7 @@ def create_runner_app(
                 if event.get("inferred") is True and not _server_accepts_inferred_status:
                     continue
                 try:
-                    yield _sequenced_frame(session_id, event)
+                    yield _sequenced_frame(queue, event)
                 except (GeneratorExit, asyncio.CancelledError):
                     bounded_put(
                         queue,
@@ -5123,7 +5126,6 @@ def create_runner_app(
         _last_server_item_id.pop(session_id, None)
         for pending in pending_elicitations.snapshot_for(session_id):
             pending_elicitations.resolve(session_id, pending["elicitation_id"])
-        _stream_sequences.pop(session_id, None)
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
             # A suspended event stream may still re-put its event on cancellation.
             retire_bounded_queue(torn_down_event_queue)

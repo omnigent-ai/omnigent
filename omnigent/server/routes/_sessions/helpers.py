@@ -2190,7 +2190,9 @@ def _targeted_elicitation_event(
     :returns: A shallow event copy with a copied ``params`` dict
         carrying ``target_session_id``.
     """
-    mirrored = dict(event)
+    mirrored = {
+        key: value for key, value in event.items() if key not in ("stream_epoch", "stream_seq")
+    }
     params = event.get("params")
     if isinstance(params, dict):
         mirrored["params"] = {**params, "target_session_id": target_session_id}

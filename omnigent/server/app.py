@@ -6680,7 +6680,7 @@ def create_app(
         """Whether host recovery owns the lost relay's outcome."""
         from omnigent.server.routes._sessions.orchestration import _host_recovery_owns_turn
 
-        if runner_owned_turn_status_enabled():
+        if runner_owned_turn_status_enabled() and tunnel_registry.get(runner_id) is None:
             return True
         task = _disconnect_grace_tasks.get(runner_id)
         if (task is None or task.done()) and host_session_recoverer is None:

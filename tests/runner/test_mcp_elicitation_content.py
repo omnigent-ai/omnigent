@@ -21,6 +21,7 @@ import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -528,6 +529,8 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms(
                 assert json.loads(frame.decode().removeprefix("data: ")) == {
                     **prompt,
                     "turn_id": "resp_form",
+                    "stream_epoch": ANY,
+                    "stream_seq": ANY,
                 }
                 await reconnected.aclose()
                 resolve.set()
@@ -633,9 +636,13 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
         )
         stream = (await endpoint(SESSION)).body_iterator
         await anext(stream)
-        for pending in expected:
+        for position, pending in enumerate(expected, start=1):
             frame = await anext(stream)
-            assert json.loads(frame.decode().removeprefix("data: ")) == pending
+            assert json.loads(frame.decode().removeprefix("data: ")) == {
+                **pending,
+                "stream_epoch": ANY,
+                "stream_seq": position,
+            }
         assert await anext(stream) == b"data: [DONE]\n\n"
         await stream.aclose()
     finally:
