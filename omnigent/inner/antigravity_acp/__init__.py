@@ -15,6 +15,8 @@ injected by :mod:`omnigent.inner.antigravity_acp.harness`.
   becomes a turn error.
 - A fresh agy session gets the earlier turns, tool calls included, as one budgeted
   Markdown handoff (see :mod:`omnigent.inner.acp_handoff`).
+- agy's tool calls are read on the generic protocol identity once their argument keys
+  are renamed, with agy's own name trusted only as an MCP tool's machine name.
 """
 
 from __future__ import annotations
@@ -125,11 +127,42 @@ ANTIGRAVITY_PERMISSION_STANCE = AcpPermissionStance(
         "acceptEdits": "accept-edits",
         "plan": "plan",
     },
-    read_tool_names=frozenset({"read_file", "list_dir", "grep_search", "view_file"}),
     auto_edit_modes=frozenset({"acceptEdits"}),
-    # agy's edit tools name their file TargetFile; AbsolutePath is its file-path argument.
-    edit_path_arguments=frozenset({"TargetFile", "AbsolutePath"}),
 )
+
+# agy's argument keys for a command and for a file or directory target, renamed onto the
+# keys the generic identity reads.
+_AGY_ARGUMENT_KEYS = {
+    "CommandLine": "command",
+    "AbsolutePath": "path",
+    "TargetFile": "path",
+    "DirectoryPath": "path",
+    "SearchPath": "path",
+}
+
+
+def antigravity_tool_call(tool_call: Mapping[str, object]) -> tuple[dict[str, object], str | None]:
+    """Put an agy tool call on the generic identity's keys, with agy's MCP tool name.
+
+    The identity still comes from ACP's kind. A key whose target name is already taken
+    stays as sent, so the call fails closed. A search is a read of the path it names.
+    agy's own ``name`` is offered as the machine name only for an MCP call, where it
+    names the server and tool (``mcp_<server>_<tool>``) or the generic ``call_mcp_tool``.
+    """
+    adapted = dict(tool_call)
+    raw = tool_call.get("rawInput")
+    if isinstance(raw, dict):
+        args = dict(raw)
+        for agy_key, key in _AGY_ARGUMENT_KEYS.items():
+            if agy_key in args and key not in args:
+                args[key] = args.pop(agy_key)
+        adapted["rawInput"] = args
+    if adapted.get("kind") == "search":
+        adapted["kind"] = "read"
+    name = tool_call.get("name")
+    mcp_name = isinstance(name, str) and (name == "call_mcp_tool" or name.startswith("mcp_"))
+    return adapted, name if mcp_name else None
+
 
 ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     name="antigravity",
@@ -142,6 +175,7 @@ ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
     steers_with_prompt=antigravity_steers_with_prompt,
     permission_stance=ANTIGRAVITY_PERMISSION_STANCE,
     history_handoff=render_handoff,
+    tool_call_adapter=antigravity_tool_call,
 )
 
 __all__ = ["ANTIGRAVITY_ACP_EXTENSION"]

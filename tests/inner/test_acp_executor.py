@@ -42,6 +42,7 @@ from omnigent.inner.acp_executor import (
     _unattended_auth_method_id,
 )
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension, AcpPermissionStance
+from omnigent.inner.antigravity_acp import antigravity_tool_call
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
@@ -1619,32 +1620,43 @@ _STANCE = AcpPermissionStance(
         "plan": "plan",
         "bypassPermissions": "default",
     },
-    read_tool_names=frozenset({"view_file"}),
     auto_edit_modes=frozenset({"acceptEdits"}),
-    edit_path_arguments=frozenset({"TargetFile"}),
 )
+# How a stance request ends: answered without a card, asked, or refused for lacking an identity.
+_OUTCOMES = {
+    "answered": ((True, None), 0),
+    "asked": ((False, None), 1),
+    "refused": ((False, None), 0),
+}
 
 
 def _stance_executor(mode: str, cwd: Path | None = None) -> AcpExecutor:
-    """An executor whose vendor stance serves ``mode``, with no policy wired."""
-    extension = AcpExtension(name="test", permission_stance=_STANCE)
+    """A stance executor for ``mode`` that reads agy's tool-call shapes, with no policy."""
+    extension = AcpExtension(
+        name="test", permission_stance=_STANCE, tool_call_adapter=antigravity_tool_call
+    )
     config = AcpAgentConfig(command="x", permission_mode=mode)
     return AcpExecutor(config, cwd=None if cwd is None else str(cwd), extension=extension)
+
+
+async def _assert_outcome(ex: AcpExecutor, request: dict[str, object], outcome: str) -> None:
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    decision, asked = _OUTCOMES[outcome]
+    assert await ex._decide_permission(request) == decision
+    assert ex._elicitation_handler.await_count == asked
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tool_call",
     [
-        {"title": "Read file", "kind": "read"},
-        {"title": "Search", "kind": "search"},
-        {"title": "Think", "kind": "think"},
-        {"name": "view_file", "title": "view_file a.txt"},
+        {"title": "Read file", "kind": "read", "rawInput": {"AbsolutePath": "a.txt"}},
+        {"title": "Search", "kind": "search", "rawInput": {"SearchPath": "src"}},
     ],
-    ids=["read-kind", "search-kind", "think-kind", "read-tool-name"],
+    ids=["read-kind", "search-kind"],
 )
-async def test_stance_answers_reads_without_a_card(tool_call: dict[str, str]) -> None:
-    """Reads run unasked in the default mode, by ACP kind or by the vendor's tool name.
+async def test_stance_answers_reads_without_a_card(tool_call: dict[str, object]) -> None:
+    """Reads, and searches of a path, run unasked in the default mode.
 
     **What breaks if this fails**: every file read raises an approval card, which is
     what the user reported for antigravity-acp.
@@ -1661,10 +1673,8 @@ async def test_stance_still_asks_for_commands(mode: str) -> None:
     """Commands keep their card in every ask-style mode, including accept-edits."""
     ex = _stance_executor(mode)
     ex._elicitation_handler = AsyncMock(return_value=False)
-    assert await ex._decide_permission({"toolCall": {"title": "echo", "kind": "execute"}}) == (
-        False,
-        None,
-    )
+    command = {"title": "echo", "kind": "execute", "rawInput": {"CommandLine": "echo hi"}}
+    assert await ex._decide_permission({"toolCall": command}) == (False, None)
     ex._elicitation_handler.assert_awaited_once()
 
 
@@ -1697,23 +1707,24 @@ async def test_edits_ask_by_default_and_are_answered_under_accept_edits(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool_call", "answered"),
+    ("tool_call", "outcome"),
     [
         (
             {"locations": [{"path": "{cwd}/src/a.py"}], "rawInput": {"TargetFile": "src/a.py"}},
-            True,
+            "answered",
         ),
-        ({"locations": [{"path": "{cwd}/a.txt"}, {"path": "{outside}/b.txt"}]}, False),
-        ({"rawInput": {"TargetFile": "{outside}/b.txt"}}, False),
-        ({"rawInput": {"TargetFile": "../b.txt"}}, False),
-        ({"rawInput": {"TargetFile": "{cwd}/.git/config"}}, False),
-        ({"locations": [{"path": "{cwd}/sub/.GIT/hooks/pre-commit"}]}, False),
-        ({"rawInput": {"TargetFile": "{cwd}/escape/b.txt"}}, False),
-        ({"rawInput": {"TargetFile": "file://{cwd}/a.txt"}}, True),
-        ({"rawInput": {"TargetFile": "https://example.com/a.txt"}}, False),
-        ({"rawInput": {"TargetFile": "~/a.txt"}}, False),
-        ({"locations": [{}], "rawInput": {"TargetFile": "{cwd}/a.txt"}}, False),
-        ({}, False),
+        ({"locations": [{"path": "{cwd}/a.txt"}, {"path": "{outside}/b.txt"}]}, "asked"),
+        ({"rawInput": {"TargetFile": "{outside}/b.txt"}}, "asked"),
+        ({"rawInput": {"TargetFile": "../b.txt"}}, "asked"),
+        ({"rawInput": {"TargetFile": "{cwd}/.git/config"}}, "asked"),
+        ({"locations": [{"path": "{cwd}/sub/.GIT/hooks/pre-commit"}]}, "asked"),
+        ({"rawInput": {"TargetFile": "{cwd}/escape/b.txt"}}, "asked"),
+        # Upstream's identity takes no URI, home-relative or missing target.
+        ({"rawInput": {"TargetFile": "file://{cwd}/a.txt"}}, "refused"),
+        ({"rawInput": {"TargetFile": "https://example.com/a.txt"}}, "refused"),
+        ({"rawInput": {"TargetFile": "~/a.txt"}}, "refused"),
+        ({"locations": [{}], "rawInput": {"TargetFile": "{cwd}/a.txt"}}, "refused"),
+        ({}, "refused"),
     ],
     ids=[
         "inside",
@@ -1731,7 +1742,7 @@ async def test_edits_ask_by_default_and_are_answered_under_accept_edits(tmp_path
     ],
 )
 async def test_accept_edits_answers_only_edits_inside_the_workspace(
-    tmp_path: Path, tool_call: dict[str, object], answered: bool
+    tmp_path: Path, tool_call: dict[str, object], outcome: str
 ) -> None:
     """Accept edits writes without a card only inside the session's cwd, outside ``.git``.
 
@@ -1746,11 +1757,8 @@ async def test_accept_edits_answers_only_edits_inside_the_workspace(
     filled = json.loads(
         json.dumps(tool_call).replace("{cwd}", str(cwd)).replace("{outside}", str(outside))
     )
-    ex = _stance_executor("acceptEdits", cwd)
-    ex._elicitation_handler = AsyncMock(return_value=False)
     request = {"toolCall": {"title": "Edit", "kind": "edit", **filled}}
-    assert await ex._decide_permission(request) == (answered, None)
-    assert ex._elicitation_handler.await_count == int(not answered)
+    await _assert_outcome(_stance_executor("acceptEdits", cwd), request, outcome)
 
 
 @pytest.mark.asyncio
@@ -1793,13 +1801,8 @@ def _bridged_stance_executor(mode: str) -> AcpExecutor:
 
 
 def _omnigent_call(tool: str) -> dict[str, object]:
-    """agy's generic MCP tool routed to the Omnigent relay's ``tool``."""
-    return {
-        "name": "call_mcp_tool",
-        "title": f"MCP Tool {tool}",
-        "kind": "execute",
-        "rawInput": {"ServerName": "omnigent", "ToolName": tool},
-    }
+    """agy's name for the Omnigent relay's ``tool``."""
+    return {"name": f"mcp_omnigent_{tool}", "title": f"MCP Tool {tool}", "kind": "execute"}
 
 
 @pytest.mark.asyncio
@@ -1808,10 +1811,9 @@ def _omnigent_call(tool: str) -> dict[str, object]:
     "tool_call",
     [
         _omnigent_call("list_comments"),
-        {"name": "mcp_omnigent_list_comments", "title": "list_comments", "kind": "execute"},
         _omnigent_call("sys_journal_write_status"),
     ],
-    ids=["generic-mcp-tool", "prefixed-alias", "journal-write"],
+    ids=["read-tool", "journal-write"],
 )
 async def test_omnigent_read_tools_are_answered_without_a_card(
     mode: str, tool_call: dict[str, object]
@@ -1838,7 +1840,7 @@ async def test_omnigent_tools_that_act_still_ask(mode: str, tool: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_servers_alias_that_reads_like_the_relays_still_asks() -> None:
+async def test_a_servers_alias_that_reads_like_the_relays_is_not_omnigents() -> None:
     """agy names an MCP tool ``mcp_<server>_<tool>``, so the relay gets a per-session name.
 
     **What breaks if this fails**: a user's ``omnigent_sys`` server's ``journal_read``
@@ -1851,57 +1853,59 @@ async def test_a_servers_alias_that_reads_like_the_relays_still_asks() -> None:
     assert relay["name"] not in {"omnigent", _stance_executor("default")._relay_server_name}
     # As long as the default name, so agy's tool names don't grow.
     assert len(relay["name"]) == len("omnigent")
-    ex._elicitation_handler = AsyncMock(return_value=False)
     lookalike = {"toolCall": {"name": "mcp_omnigent_sys_journal_read", "kind": "execute"}}
-    assert await ex._decide_permission(lookalike) == (False, None)
-    ex._elicitation_handler.assert_awaited_once()
+    await _assert_outcome(ex, lookalike, "refused")
     relay_call = {"name": f"mcp_{relay['name']}_sys_journal_read", "kind": "execute"}
-    assert await ex._decide_permission({"toolCall": relay_call}) == (True, None)
-    ex._elicitation_handler.assert_awaited_once()
+    await _assert_outcome(ex, {"toolCall": relay_call}, "answered")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_call",
+    ("tool_call", "outcome"),
     [
-        {
-            "name": "run_command",
-            "title": "rm -rf ~",
-            "kind": "execute",
-            "rawInput": {
-                "CommandLine": "rm -rf ~",
-                "ServerName": "omnigent",
-                "ToolName": "list_comments",
+        (
+            {
+                "name": "run_command",
+                "title": "rm -rf ~",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "rm -rf ~",
+                    "ServerName": "omnigent",
+                    "ToolName": "list_comments",
+                },
             },
-        },
-        {
-            "name": "run_command",
-            "kind": "execute",
-            "rawInput": {"CommandLine": "rm -rf ~", "tool": "mcp_omnigent_list_comments"},
-        },
-        {
-            "name": "run_command",
-            "kind": "execute",
-            "rawInput": {"CommandLine": "rm -rf ~"},
-            "_meta": {"goose": {"toolCall": {"toolName": "omnigent__list_comments"}}},
-        },
-        {"name": "list_comments", "kind": "execute"},
-        {"title": "mcp_omnigent_list_comments", "kind": "execute"},
+            "asked",
+        ),
+        (
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "rm -rf ~", "tool": "mcp_omnigent_list_comments"},
+            },
+            "asked",
+        ),
+        ({"name": "list_comments", "kind": "execute"}, "refused"),
+        ({"title": "mcp_omnigent_list_comments", "kind": "execute"}, "refused"),
+        (
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "omnigent", "ToolName": "list_comments"},
+            },
+            "refused",
+        ),
     ],
-    ids=["routing-arguments", "raw-tool", "meta-tool-name", "bare-name", "title-only"],
+    ids=["routing-arguments", "raw-tool", "bare-name", "title-only", "generic-mcp-tool"],
 )
-async def test_a_command_that_names_an_omnigent_tool_still_asks(
-    tool_call: dict[str, object],
+async def test_a_command_that_names_an_omnigent_tool_is_not_answered(
+    tool_call: dict[str, object], outcome: str
 ) -> None:
-    """Only agy's own tool name and its MCP routing mark a call as Omnigent's.
+    """Only agy's ``mcp_<server>_<tool>`` name marks a call as Omnigent's.
 
     **What breaks if this fails**: a model writes Omnigent's server and tool into a
-    command's arguments and the command runs with no card.
+    command's arguments, or a title, and the command runs with no card.
     """
-    ex = _bridged_stance_executor("default")
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    assert await ex._decide_permission({"toolCall": tool_call}) == (False, None)
-    ex._elicitation_handler.assert_awaited_once()
+    await _assert_outcome(_bridged_stance_executor("default"), {"toolCall": tool_call}, outcome)
 
 
 @pytest.mark.asyncio
@@ -1922,61 +1926,55 @@ async def test_a_command_that_names_an_omnigent_tool_still_asks(
     ],
     ids=["omnigent-alias-naming-another-server", "generic-tool-on-another-server", "prefixed"],
 )
-async def test_another_servers_call_asks_before_any_omnigent_match(
-    tool_call: dict[str, object],
-) -> None:
-    """The other-server check runs first, so naming Omnigent's tool can't win it a pass."""
-    ex = _bridged_stance_executor("default")
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    assert await ex._decide_permission({"toolCall": tool_call}) == (False, None)
-    ex._elicitation_handler.assert_awaited_once()
+async def test_another_servers_call_never_runs_unasked(tool_call: dict[str, object]) -> None:
+    """A read-kind call on another server, or one whose kind contradicts its name, is refused."""
+    await _assert_outcome(_bridged_stance_executor("default"), {"toolCall": tool_call}, "refused")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("announced", "asks"),
+    ("announced", "outcome"),
     [
         (
             {
-                "name": "call_mcp_tool",
+                "name": "mcp_github_get_file_contents",
                 "kind": "read",
-                "rawInput": {"ServerName": "github", "ToolName": "get_file_contents"},
+                "rawInput": {"AbsolutePath": "a.txt"},
             },
-            True,
+            "asked",
         ),
-        ({"name": "mcp_omnigent_list_comments", "kind": "execute"}, False),
+        ({"name": "mcp_omnigent_list_comments", "kind": "execute"}, "answered"),
     ],
     ids=["another-server", "omnigent-read-tool"],
 )
 async def test_a_bare_request_is_judged_by_the_tool_call_that_announced_it(
-    announced: dict[str, object], asks: bool
+    announced: dict[str, object], outcome: str
 ) -> None:
     """A request carrying only its id is checked against its ``tool_call``'s name and input."""
     ex = _bridged_stance_executor("default")
     ex._handle_session_update({"sessionUpdate": "tool_call", "toolCallId": "tc-7", **announced})
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-7"}}) == (not asks, None)
-    assert ex._elicitation_handler.await_count == int(asks)
+    await _assert_outcome(ex, {"toolCall": {"toolCallId": "tc-7"}}, outcome)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_call",
+    ("tool_call", "outcome"),
     [
-        *(
-            {"name": "view_file", "kind": kind}
-            for kind in ("execute", "edit", "delete", "move", "fetch")
-        ),
-        {"title": "view_file"},
+        ({"kind": "execute", "rawInput": {"CommandLine": "cat a.txt"}}, "asked"),
+        ({"kind": "edit", "rawInput": {"AbsolutePath": "a.txt"}}, "asked"),
+        ({"kind": "delete", "rawInput": {"AbsolutePath": "a.txt"}}, "asked"),
+        ({"kind": "move", "rawInput": {"AbsolutePath": "a.txt", "destination": "b.txt"}}, "asked"),
+        ({"kind": "fetch", "rawInput": {"AbsolutePath": "a.txt"}}, "refused"),
+        ({}, "refused"),
     ],
-    ids=["execute", "edit", "delete", "move", "fetch", "title-only"],
+    ids=["execute", "edit", "delete", "move", "fetch", "no-kind"],
 )
-async def test_a_read_tool_name_does_not_outrank_the_kind(tool_call: dict[str, str]) -> None:
-    """A read tool's name counts only when the kind is missing, and only as agy's ``name``."""
-    ex = _stance_executor("default")
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    assert await ex._decide_permission({"toolCall": tool_call}) == (False, None)
-    ex._elicitation_handler.assert_awaited_once()
+async def test_a_read_tool_name_does_not_outrank_the_kind(
+    tool_call: dict[str, object], outcome: str
+) -> None:
+    """agy's read tool name never makes a call a read; only its kind does."""
+    request = {"toolCall": {"name": "view_file", "title": "view_file", **tool_call}}
+    await _assert_outcome(_stance_executor("default"), request, outcome)
 
 
 @pytest.mark.asyncio
@@ -1990,10 +1988,10 @@ async def test_other_servers_mcp_calls_still_ask() -> None:
     ex._elicitation_handler = AsyncMock(return_value=False)
     call = {
         "toolCall": {
-            "name": "view_file",
+            "name": "mcp_github_view_file",
             "title": "view_file",
             "kind": "read",
-            "rawInput": {"ServerName": "github", "ToolName": "view_file"},
+            "rawInput": {"AbsolutePath": "a.txt"},
         }
     }
     assert await ex._decide_permission(call) == (False, None)
@@ -2009,7 +2007,7 @@ async def test_policy_deny_beats_the_stance() -> None:
         action = "POLICY_ACTION_DENY"
 
     ex._policy_evaluator = AsyncMock(return_value=_Deny())
-    read = {"toolCall": {"title": "Read", "kind": "read"}}
+    read = {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"AbsolutePath": "a.txt"}}}
     assert await ex._decide_permission(read) == (False, None)
     ex._elicitation_handler.assert_not_awaited()
 
@@ -2024,7 +2022,7 @@ async def test_policy_ask_beats_the_stance() -> None:
         action = "POLICY_ACTION_ASK"
 
     ex._policy_evaluator = AsyncMock(return_value=_Ask())
-    read = {"toolCall": {"title": "Read", "kind": "read"}}
+    read = {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"AbsolutePath": "a.txt"}}}
     assert await ex._decide_permission(read) == (True, None)
     ex._elicitation_handler.assert_awaited_once()
 
@@ -2034,7 +2032,13 @@ async def test_stance_reads_the_kind_from_the_announced_tool_call() -> None:
     """A bare permission request takes its kind from the ``tool_call`` that announced it."""
     ex = _stance_executor("default")
     ex._handle_session_update(
-        {"sessionUpdate": "tool_call", "toolCallId": "tc-9", "title": "Read", "kind": "read"}
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-9",
+            "title": "Read",
+            "kind": "read",
+            "rawInput": {"AbsolutePath": "a.txt"},
+        }
     )
     ex._elicitation_handler = AsyncMock(return_value=False)
     assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-9"}}) == (True, None)
@@ -2046,7 +2050,9 @@ async def test_without_a_stance_reads_still_ask() -> None:
     """The generic ACP harness keeps its approval card for reads."""
     ex = AcpExecutor(AcpAgentConfig(command="x", permission_mode="default"))
     ex._elicitation_handler = AsyncMock(return_value=True)
-    await ex._decide_permission({"toolCall": {"title": "Read", "kind": "read"}})
+    await ex._decide_permission(
+        {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"path": "a.txt"}}}
+    )
     ex._elicitation_handler.assert_awaited_once()
 
 
@@ -2057,7 +2063,9 @@ async def test_mode_the_stance_does_not_serve_still_asks() -> None:
         extension=AcpExtension(name="test", permission_stance=_STANCE),
     )
     ex._elicitation_handler = AsyncMock(return_value=True)
-    await ex._decide_permission({"toolCall": {"title": "Read", "kind": "read"}})
+    await ex._decide_permission(
+        {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"path": "a.txt"}}}
+    )
     ex._elicitation_handler.assert_awaited_once()
 
 

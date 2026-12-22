@@ -59,7 +59,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
@@ -154,10 +154,6 @@ _CLIENT_NOTIFICATION_SESSION_UPDATE = "session/update"
 # Notification sent *from* the client to the agent to abort the current turn.
 _CLIENT_NOTIFICATION_SESSION_CANCEL = "session/cancel"
 
-# ACP tool-call kinds a permission request can carry. Reads are answered without a card
-# under a permission stance; ``edit`` only under one that auto-accepts edits.
-_READ_TOOL_KINDS = frozenset({"read", "search", "think"})
-_EDIT_TOOL_KIND = "edit"
 # agy's generic MCP tool, whose input names the server and tool it routes to.
 _GENERIC_MCP_TOOL = "call_mcp_tool"
 # Omnigent tools a stance answers without a card: read-only ones, plus the journal, timer and
@@ -264,6 +260,11 @@ _APPLY_PATCH_FILE_MARKERS: tuple[str, ...] = (
 )
 
 
+# Where the executor records a vendor extension's machine name for a call. Stripped from
+# what the agent sends, so only the extension's adapter can set it.
+_VENDOR_MACHINE_TOOL_KEY = "_omnigent_vendor_tool"
+
+
 def _machine_tool_candidates(tool_call: _AcpJsonObject) -> list[str]:
     """Extract machine names supplied in harness metadata, never raw arguments."""
     meta = tool_call.get("_meta")
@@ -276,6 +277,9 @@ def _machine_tool_candidates(tool_call: _AcpJsonObject) -> list[str]:
         )
         if isinstance(meta_tool, str) and meta_tool:
             candidates.append(meta_tool)
+    vendor_tool = tool_call.get(_VENDOR_MACHINE_TOOL_KEY)
+    if isinstance(vendor_tool, str) and vendor_tool:
+        candidates.append(vendor_tool)
     return candidates
 
 
@@ -1052,18 +1056,14 @@ def _resolve_policy_cwd(
 
 
 def _inside_workspace(path: object, workspace: Path) -> bool:
-    """Whether *path* (relative to *workspace*, or a ``file://`` URI) resolves inside it.
+    """Whether *path* (relative to *workspace*, or absolute) resolves inside it.
 
     Anything under a ``.git`` directory, in any case, counts as outside.
     """
     if not isinstance(path, str) or not path:
         return False
-    if path.startswith("file://"):
-        path = unquote(urlparse(path).path)
-    elif "://" in path:
-        return False
     try:
-        target = (workspace / Path(path).expanduser()).resolve()
+        target = (workspace / path).resolve()
     except (OSError, RuntimeError, ValueError):
         return False
     if not target.is_relative_to(workspace):
@@ -1204,10 +1204,6 @@ class AcpExecutor(Executor):
         self._pending_targets: dict[str, list[str] | None] = {}
         self._tool_owners: dict[str, str] = {}
         self._tool_owner_collisions: set[str] = set()
-        # The agent's own ``name`` and ``kind`` per announced call, and the files it
-        # names, so a bare permission request is judged like a full one.
-        self._tool_fields: dict[str, dict[str, str]] = {}
-        self._tool_locations: dict[str, list[object]] = {}
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
@@ -1233,9 +1229,6 @@ class AcpExecutor(Executor):
         # from what session/new advertised. Empty means nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
         self._bridge_tool_names: dict[str, str] = {}
-        # The relay's server names and the tools it serves, from the same snapshot.
-        self._bridge_servers: frozenset[str] = frozenset()
-        self._bridge_tools: frozenset[str] = frozenset()
         # A stance trusts agy's ``mcp_<server>_<tool>`` names, which another server can mimic
         # (``omnigent_sys`` + ``journal_read``), so its relay takes a name set per session.
         # It is as long as ``omnigent``, so the tool names agy builds don't grow.
@@ -1805,8 +1798,6 @@ class AcpExecutor(Executor):
             alias: next(iter(names)) for alias, names in aliases.items() if len(names) == 1
         }
         self._bridge_tool_aliases = frozenset(self._bridge_tool_names)
-        self._bridge_servers = frozenset(servers)
-        self._bridge_tools = frozenset(tools) if servers else frozenset()
         return mcp_servers
 
     # ------------------------------------------------------------------
@@ -2067,21 +2058,30 @@ class AcpExecutor(Executor):
         cached = self._tool_names.get(call_id) if call_id else None
         return cached if cached else canonical
 
-    def _announced(self, tool_call: _AcpJsonObject, key: str) -> str | None:
-        """A permission request's ``name`` or ``kind``, from the request or its ``tool_call``."""
-        value = tool_call.get(key)
-        if isinstance(value, str) and value:
-            return value
-        call_id = tool_call.get("toolCallId")
-        return self._tool_fields.get(call_id, {}).get(key) if isinstance(call_id, str) else None
+    def _adapted_tool_call(self, tool_call: object) -> _AcpJsonObject:
+        """*tool_call* in the shape the generic identity reads, through the vendor's adapter.
+
+        The adapter renames the vendor's argument keys and may name the vendor's own machine
+        tool. Identity still comes only from the protocol kind or a recognized machine name.
+        """
+        call = dict(tool_call) if isinstance(tool_call, dict) else {}
+        call.pop(_VENDOR_MACHINE_TOOL_KEY, None)
+        adapter = self._extension.tool_call_adapter
+        if adapter is None:
+            return call
+        adapted, machine = adapter(call)
+        if machine:
+            adapted[_VENDOR_MACHINE_TOOL_KEY] = machine
+        return adapted
 
     def _stance_allows(self, params: _AcpJsonObject) -> bool:
         """Whether the vendor's permission stance answers this request without a card.
 
-        Another server's MCP tool always asks, even when its name or kind reads like a
-        read. Omnigent's read-only tools are allowed in every stance mode; its other
-        tools ask. Reads are allowed in every mode the stance serves; edits only in its
-        auto-edit modes. Called after the TOOL_CALL policy, so a DENY or ASK has won.
+        Judged on the protocol identity. An MCP call is Omnigent's only when its machine
+        name is a relay alias, and then only Omnigent's read-only tools are answered; any
+        other MCP call keeps its card, even when its kind reads like a read. Reads are
+        answered in every mode the stance serves, and edits only in its auto-edit modes.
+        Called after the TOOL_CALL policy, so a DENY or ASK has won.
         """
         stance: AcpPermissionStance | None = self._extension.permission_stance
         mode = self._config.permission_mode
@@ -2090,77 +2090,39 @@ class AcpExecutor(Executor):
         identity = self._extract_tool_call(params)
         if identity is None:
             return False
-        _, args = identity
+        tool_name, args = identity
         tool_call = params.get("toolCall") or {}
-        agent_name = self._announced(tool_call, "name")
-        if self._is_foreign_mcp_call(agent_name, args):
+        call_id = tool_call.get("toolCallId")
+        call_id = call_id if isinstance(call_id, str) else None
+        candidates = _machine_tool_candidates(tool_call)
+        machine = candidates[0] if candidates else self._tool_machines.get(call_id or "")
+        if machine in self._bridge_tool_names:
+            return self._bridge_tool_names[machine] in _STANCE_ALLOWED_OMNIGENT_TOOLS
+        if machine == _GENERIC_MCP_TOOL or (machine or "").startswith("mcp_"):
             return False
-        omnigent_tool = self._omnigent_tool(agent_name, args)
-        if omnigent_tool is not None:
-            return omnigent_tool in _STANCE_ALLOWED_OMNIGENT_TOOLS
-        kind = self._announced(tool_call, "kind")
-        if kind in _READ_TOOL_KINDS or (kind is None and agent_name in stance.read_tool_names):
+        if tool_name == "sys_os_read":
             return True
+        kind = tool_call.get("kind") or self._tool_kinds.get(call_id or "")
         return (
-            kind == _EDIT_TOOL_KIND
+            tool_name == "sys_os_edit"
+            and kind == "edit"
             and mode in stance.auto_edit_modes
-            and self._edits_stay_in_workspace(tool_call, args, stance)
+            and self._edits_stay_in_workspace(args)
         )
 
-    def _edits_stay_in_workspace(
-        self, tool_call: _AcpJsonObject, args: _AcpJsonObject, stance: AcpPermissionStance
-    ) -> bool:
-        """Whether an edit names files, all inside the session's cwd and outside ``.git``.
+    def _edits_stay_in_workspace(self, args: _AcpJsonObject) -> bool:
+        """Whether every target of an edit's identity lies inside the cwd and outside ``.git``.
 
-        Paths come from ACP's ``locations`` and the stance's path arguments, with
-        symlinks resolved. An edit naming no file, or any file elsewhere, keeps its card.
+        The identity's ``paths`` already gather every target the call names, symlinks
+        resolved. An edit naming no file, or any file elsewhere, keeps its card.
         """
-        locations = tool_call.get("locations")
-        if not isinstance(locations, list):
-            call_id = tool_call.get("toolCallId")
-            locations = self._tool_locations.get(call_id, []) if isinstance(call_id, str) else []
-        paths = [entry.get("path") if isinstance(entry, dict) else None for entry in locations]
-        paths += [args[key] for key in stance.edit_path_arguments if key in args]
+        paths = args.get("paths")
         workspace = Path(self._cwd or os.getcwd()).resolve()
-        return bool(paths) and all(_inside_workspace(path, workspace) for path in paths)
-
-    def _omnigent_tool(self, agent_name: str | None, args: _AcpJsonObject) -> str | None:
-        """The relay tool a permission request calls, judged only by names the agent gives.
-
-        Either the agent's generic MCP tool routed to the relay's server, or the agent's
-        ``mcp_<server>_<tool>`` name. Arguments, ``_meta`` and titles are model-written,
-        so a command naming the relay's tool there is not Omnigent's.
-        """
-        if agent_name == _GENERIC_MCP_TOOL:
-            server, tool = args.get("ServerName"), args.get("ToolName")
-            if not (isinstance(server, str) and server in self._bridge_servers):
-                return None
-            return tool if isinstance(tool, str) and tool in self._bridge_tools else None
-        return next(
-            (
-                tool
-                for server in self._bridge_servers
-                for tool in self._bridge_tools
-                if agent_name == f"mcp_{server}_{tool}"
-            ),
-            None,
+        return (
+            isinstance(paths, list)
+            and bool(paths)
+            and all(_inside_workspace(path, workspace) for path in paths)
         )
-
-    def _is_foreign_mcp_call(self, agent_name: str | None, args: _AcpJsonObject) -> bool:
-        """Whether a request names an MCP server or tool that isn't the Omnigent relay's.
-
-        agy's generic MCP tool names its server in its input, and its own name for an MCP
-        tool starts ``mcp_``; either one that isn't a relay tool is another server's.
-        """
-        server = args.get("ServerName")
-        if server is not None and not (isinstance(server, str) and server in self._bridge_servers):
-            return True
-        names_mcp = (
-            server is not None
-            or agent_name == _GENERIC_MCP_TOOL
-            or (agent_name or "").startswith("mcp_")
-        )
-        return names_mcp and self._omnigent_tool(agent_name, args) is None
 
     @property
     def _bypass_permissions(self) -> bool:
@@ -2260,6 +2222,7 @@ class AcpExecutor(Executor):
             picked from the agent's options, or ``None`` to let
             :meth:`_permission_outcome` choose the narrowest grant.
         """
+        params = {**params, "toolCall": self._adapted_tool_call(params.get("toolCall"))}
         identity = self._extract_tool_call(params)
         if identity is None:
             # Without a protocol identity no policy can match the call, so it is
@@ -2594,10 +2557,6 @@ class AcpExecutor(Executor):
         self._tool_owner_collisions.clear()
         self._bridge_tool_aliases = frozenset()
         self._bridge_tool_names.clear()
-        self._tool_fields.clear()
-        self._tool_locations.clear()
-        self._bridge_servers = frozenset()
-        self._bridge_tools = frozenset()
 
     def _cache_tool_announcement(self, update: _AcpJsonObject, owner: str) -> None:
         call_id = update.get("toolCallId")
@@ -2705,8 +2664,6 @@ class AcpExecutor(Executor):
         self._tool_identities.pop(call_id, None)
         self._tool_kinds.pop(call_id, None)
         self._tool_machines.pop(call_id, None)
-        self._tool_fields.pop(call_id, None)
-        self._tool_locations.pop(call_id, None)
         self._pending_targets.pop(call_id, None)
         if call_id not in self._tool_owner_collisions:
             self._tool_unresolvable.discard(call_id)
@@ -2731,7 +2688,9 @@ class AcpExecutor(Executor):
                 if isinstance(call_id, str):
                     self._tool_owner_collisions.add(call_id)
                     self._tool_unresolvable.add(call_id)
-            self._cache_tool_announcement(update, next(iter(owners)) if owners else "")
+            self._cache_tool_announcement(
+                self._adapted_tool_call(update), next(iter(owners)) if owners else ""
+            )
         if sub_events:
             call_id = update.get("toolCallId")
             if (
@@ -2776,14 +2735,6 @@ class AcpExecutor(Executor):
             raw_input = update.get("rawInput")
             args = raw_input if isinstance(raw_input, dict) else {}
             if isinstance(call_id, str) and call_id:
-                self._tool_fields[call_id] = {
-                    key: value
-                    for key in ("name", "kind")
-                    if isinstance(value := update.get(key), str) and value
-                }
-                locations = update.get("locations")
-                if isinstance(locations, list):
-                    self._tool_locations[call_id] = locations
                 metadata: _AcpJsonObject = {"call_id": call_id}
                 if not self._is_bridge_tool_call(str(name), update):
                     metadata["internally_executed"] = True
