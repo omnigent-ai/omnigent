@@ -467,9 +467,7 @@ it("keeps the All-tab dismiss cursor separate and finishes its pass across click
       id: `sug_${index}`,
       createdAt: tick,
       // Every third item is already closed history.
-      ...(index % 3 === 0
-        ? { status: "dismissed" as const, resolution: "not_now" as const }
-        : {}),
+      ...(index % 3 === 0 ? { status: "dismissed" as const, resolution: "not_now" as const } : {}),
     });
   }
   const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {

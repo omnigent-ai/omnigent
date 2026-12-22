@@ -412,9 +412,7 @@ def create_inbox_items_router(
             "marked_ids": marked,
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
             "first_cursor": (
-                f"{batch.first_cursor[0]}:{batch.first_cursor[1]}"
-                if batch.first_cursor
-                else None
+                f"{batch.first_cursor[0]}:{batch.first_cursor[1]}" if batch.first_cursor else None
             ),
             "open_count": batch.open_count,
             "unread_count": unread,

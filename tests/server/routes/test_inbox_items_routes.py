@@ -1002,31 +1002,32 @@ async def test_mark_read_newer_than_bounds_and_first_cursor(
     newest = max(items, key=lambda entry: (entry["created_at"], entry["id"]))
     assert first["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
 
-    # Post a strictly newer item (a fresh second keeps its key above the
-    # bound), then bound a walk by the first pass's position: it covers only
-    # the newer row; the dismissed originals are untouched.
-    await asyncio.sleep(1.1)
-    newer = (
-        await client.post("/v1/inbox/items", json=_body(topic="nt-newer"), headers=headers)
-    ).json()["item"]["id"]
-
+    # Reopen the newest item (resolution "none" reopens a resolved item to
+    # read), then bound a walk at the second-newest item's key: it covers
+    # only the rows strictly newer than that key that are still open — the
+    # reopened item — leaving the bound row and the dismissed originals
+    # untouched.
+    reopened = await client.patch(f"/v1/inbox/items/{newest['id']}", json={"resolution": "none"})
+    assert reopened.json()["status"] == "read"
+    listed = (await client.get("/v1/inbox/items", headers=headers)).json()["data"]
+    second_newest = sorted((entry["created_at"], entry["id"]) for entry in listed)[-2]
     bounded = (
         await client.post(
             "/v1/inbox/items/mark-read",
-            json={"dismiss": True, "newer_than": first["first_cursor"]},
+            json={"dismiss": True, "newer_than": f"{second_newest[0]}:{second_newest[1]}"},
             headers=headers,
         )
     ).json()
-    assert bounded["marked_ids"] == [newer]
+    assert bounded["marked_ids"] == [newest["id"]]
     assert bounded["first_cursor"] is not None
 
-    # The dismissed originals at or below the bound keep their state; the
-    # newer item was closed by the bounded walk.
+    # The bound row and the dismissed originals keep their state; the
+    # reopened item was closed by the bounded walk with the no-reason
+    # dismissal.
     dismissed = (
         await client.get("/v1/inbox/items", params={"status": "dismissed"}, headers=headers)
     ).json()["data"]
-    expected_dismissed = sorted([entry["id"] for entry in items] + [newer])
-    assert sorted(entry["id"] for entry in dismissed) == expected_dismissed
+    assert sorted(entry["id"] for entry in dismissed) == sorted(entry["id"] for entry in items)
 
 
 async def test_telemetry_failure_does_not_change_successful_writes(

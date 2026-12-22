@@ -173,9 +173,13 @@ describe("reconcileMarkAllRead", () => {
   ];
 
   it("reads the items the batch marked and takes the server's total", () => {
+    // The already-resolved item "d" is among the marked ids: the read batch
+    // must leave it dismissed rather than reopening it.
     const next = reconcileMarkAllRead(pages, {
-      markedIds: ["a"],
+      markedIds: ["a", "d"],
       nextCursor: null,
+      firstCursor: null,
+      openCount: null,
       unreadCount: 1,
       unreadCountCapped: false,
     })[0];

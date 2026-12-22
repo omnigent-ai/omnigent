@@ -136,9 +136,7 @@ export function fakeSuggestionServer(
     // cursor advances over closed rows too.
     const begin = cursorStart(after, all);
     const end = newerThan !== null ? cursorStart(newerThan, all) - 1 : all.length;
-    const rows = all
-      .slice(begin, Math.max(end, begin))
-      .slice(0, markReadLimit + 1);
+    const rows = all.slice(begin, Math.max(end, begin)).slice(0, markReadLimit + 1);
     const read = rows.slice(0, markReadLimit);
     const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
     const ids = read
@@ -161,8 +159,7 @@ export function fakeSuggestionServer(
       }
     }
     const nextCursor = rows.length > markReadLimit ? cursorKey(read[read.length - 1]) : null;
-    const firstCursor =
-      after === null && all.length > 0 ? cursorKey(ordered()[0]) : null;
+    const firstCursor = after === null && all.length > 0 ? cursorKey(ordered()[0]) : null;
     return respond({
       marked_ids: ids,
       next_cursor: nextCursor,

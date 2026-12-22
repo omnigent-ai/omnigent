@@ -66,6 +66,11 @@ interface ScopeState {
    */
   markAllCursors: Map<string, string>;
   /**
+   * The newest row's key each dismiss pass scanned, per the same scope keys:
+   * the bound of the pass's newer-items walk, updated as the walk advances.
+   */
+  markAllTops: Map<string, string>;
+  /**
    * An older replica rejected the dismissal field with a 422, so this page
    * session falls back to mark-read for every later run.
    */
@@ -103,9 +108,7 @@ function runDismissPrefix(dismiss: boolean): string {
  */
 function isDismissUnsupported(error: unknown): boolean {
   return (
-    error instanceof ApiError &&
-    error.status === 422 &&
-    /(^|\W)dismiss(\W|$)/.test(error.message)
+    error instanceof ApiError && error.status === 422 && /(^|\W)dismiss(\W|$)/.test(error.message)
   );
 }
 
@@ -458,16 +461,8 @@ export function useProactiveInbox(
             return "done";
           }
           if (runDismiss) {
-            scope.markAllCursors.set(cursorKey, cursor);
-            scope.markAllTops.set(cursorKey, top ?? "");
-            console.log(
-              "HOOK budget-out",
-              cursorKey,
-              cursor,
-              top,
-              "batches:",
-              MARK_ALL_READ_BATCHES,
-            );
+            if (cursor !== null) scope.markAllCursors.set(cursorKey, cursor);
+            if (top !== null) scope.markAllTops.set(cursorKey, top);
           }
           return "partial";
         })
