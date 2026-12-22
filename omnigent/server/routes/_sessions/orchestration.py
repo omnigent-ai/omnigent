@@ -612,6 +612,7 @@ async def _publish_and_wait_for_harness_elicitation(
     elicitation_id: str | None = None,
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
+    effects_applied: asyncio.Event | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -655,6 +656,9 @@ async def _publish_and_wait_for_harness_elicitation(
     :param tool_input: Gated tool input, e.g. ``{"command": "ls"}``,
         used with ``tool_name`` to disambiguate the result when several
         same-named prompts are parked at once.
+    :param effects_applied: Event the caller sets once it has applied the
+        verdict's side effects, so a joined retry answers only after them.
+        ``None`` lets joined retries answer when the wait ends.
     :returns: Web verdict, or ``None`` on terminal-side resolution,
         timeout, or disconnect.
     """
@@ -677,6 +681,7 @@ async def _publish_and_wait_for_harness_elicitation(
         tool_input=tool_input,
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
+        effects_applied=effects_applied,
     )
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
@@ -858,8 +863,9 @@ async def _join_parked_harness_elicitation(
     :param elicitation_id: The retry's id, e.g. ``"elicit_evaluate_0f3a..."``.
     :param params: The prompt the retry would publish; it joins only a prompt
         with the same fingerprint.
-    :returns: The joined outcome, or ``None`` when nothing joinable is parked
-        or the prompt ended without a verdict, so the caller asks as usual.
+    :returns: The joined outcome once the first request applied the verdict,
+        or ``None`` when nothing joinable is parked or the prompt ended without
+        a verdict, so the caller asks as usual.
     """
     if params.target_session_id is not None:
         params = params.model_copy(update={"target_session_id": None})
@@ -873,21 +879,45 @@ async def _join_parked_harness_elicitation(
     ):
         return None
     parked.joined_retries += 1
-    race_tasks = (
-        asyncio.create_task(_poll_request_disconnect(request)),
-        asyncio.create_task(parked.ended.wait()),
-    )
     try:
-        await asyncio.wait(race_tasks, return_when=asyncio.FIRST_COMPLETED)
+        settled = await _wait_for_event_unless_disconnected(request, parked.ended, elicitation_id)
+        if settled and parked.verdict is not None and parked.effects_applied is not None:
+            settled = await _wait_for_event_unless_disconnected(
+                request, parked.effects_applied, elicitation_id
+            )
     finally:
         parked.joined_retries -= 1
         parked.retry_left.set()
-        await _reap_race_tasks(race_tasks, elicitation_id)
-    if not parked.ended.is_set():
+    if not settled:
         return _JoinedHarnessElicitation(verdict=None)
     if parked.verdict is None:
         return None
     return _JoinedHarnessElicitation(verdict=parked.verdict)
+
+
+async def _wait_for_event_unless_disconnected(
+    request: Request, event: asyncio.Event, elicitation_id: str
+) -> bool:
+    """
+    Wait for an event, or until the request's client leaves.
+
+    :param request: The request whose client may leave.
+    :param event: The event to wait for.
+    :param elicitation_id: The prompt's id, for the reap warning, e.g.
+        ``"elicit_evaluate_0f3a..."``.
+    :returns: ``True`` if the event was set, ``False`` if the client left first.
+    """
+    if event.is_set():
+        return True
+    race_tasks = (
+        asyncio.create_task(_poll_request_disconnect(request)),
+        asyncio.create_task(event.wait()),
+    )
+    try:
+        await asyncio.wait(race_tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await _reap_race_tasks(race_tasks, elicitation_id)
+    return event.is_set()
 
 
 def _schedule_deferred_elicitation_clear(
@@ -3544,16 +3574,26 @@ def _spawn_native_blocked_notice_forward(
     task.add_done_callback(_native_popup_forward_tasks.discard)
 
 
+def _native_ask_content_preview(data: dict[str, Any] | str) -> str:
+    """
+    Render the gated event for a native ASK prompt's preview.
+
+    :param data: The proto event ``data``, e.g.
+        ``{"name": "Bash", "arguments": {"command": "ls"}}``.
+    :returns: The JSON-encoded data, cut to 1024 characters.
+    """
+    return json.dumps(data)[:1024]
+
+
 def _native_ask_elicitation_params(
-    phase: Phase, data: dict[str, Any] | str, result: PolicyResult
+    phase: Phase, result: PolicyResult, *, content_preview: str
 ) -> ElicitationRequestParams:
     """
     Build the approval prompt a native ASK gate publishes.
 
     :param phase: Enforcement phase being gated, e.g. :attr:`Phase.TOOL_CALL`.
-    :param data: The proto event ``data``, e.g.
-        ``{"name": "Bash", "arguments": {"command": "ls"}}``.
     :param result: The ASK result, which carries the reason and deciding policy.
+    :param content_preview: The gated event, from :func:`_native_ask_content_preview`.
     :returns: The prompt's params.
     """
     return ElicitationRequestParams(
@@ -3562,7 +3602,7 @@ def _native_ask_elicitation_params(
         requestedSchema={},
         phase=phase.value,
         policy_name=result.deciding_policy or "unknown",
-        content_preview=json.dumps(data)[:1024],
+        content_preview=content_preview,
     )
 
 
@@ -3583,6 +3623,8 @@ async def _hold_native_ask_gate_impl(
     result: PolicyResult,
     conversation_store: ConversationStore,
     elicitation_id: str | None = None,
+    content_preview: str | None = None,
+    effects_applied: asyncio.Event | None = None,
 ) -> bool:
     """
     Hold a server-side ASK gate until a human resolves it.
@@ -3632,6 +3674,13 @@ async def _hold_native_ask_gate_impl(
         used by ``POST /policies/evaluate`` retries so a hook retry after
         a transient 5xx / connect-drop does not prompt the human twice.
         ``None`` mints a fresh id (the default for non-retry callers).
+    :param content_preview: The card's preview of ``data``, from
+        :func:`_native_ask_content_preview`, when the caller already built
+        it. ``None`` builds it here.
+    :param effects_applied: Event the caller sets after this gate returns
+        and its own side effects (e.g. a decline's interrupt) are done, so a
+        hook retry joined to the card answers after them. ``None`` for
+        callers no retry can join.
     :returns: ``True`` iff a human accepted; ``False`` on cancel /
         timeout / disconnect (fail closed).
     :raises ElicitationDeclinedError: when the human explicitly
@@ -3640,7 +3689,9 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
-    params = _native_ask_elicitation_params(phase, data, result)
+    if content_preview is None:
+        content_preview = _native_ask_content_preview(data)
+    params = _native_ask_elicitation_params(phase, result, content_preview=content_preview)
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
     # Use the caller-supplied id when present (hook retries re-attach to
@@ -3660,6 +3711,7 @@ async def _hold_native_ask_gate_impl(
         conversation_store=conversation_store,
         tool_name=tool_name if isinstance(tool_name, str) else None,
         tool_input=tool_input if isinstance(tool_input, dict) else None,
+        effects_applied=effects_applied,
     )
     # Explicit user decline → raise so callers can abort the turn rather
     # than feeding a DENY message to the LLM and letting it continue.

@@ -109,6 +109,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
     _join_parked_harness_elicitation,
+    _native_ask_content_preview,
     _native_ask_elicitation_params,
     _publish_and_wait_for_harness_elicitation,
     _spawn_gateway_backed,
@@ -1519,6 +1520,8 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                # Encoded once: the join and the gate show the same event.
+                content_preview = _native_ask_content_preview(data)
                 if hook_elicitation_id is not None:
                     # A retry of a call whose card is still up waits on that
                     # card. Queuing on the lock behind its own first attempt
@@ -1527,11 +1530,13 @@ def register_hooks_routes(
                         request,
                         session_id=session_id,
                         elicitation_id=hook_elicitation_id,
-                        params=_native_ask_elicitation_params(phase, data, result),
+                        params=_native_ask_elicitation_params(
+                            phase, result, content_preview=content_preview
+                        ),
                     )
                     if joined is not None:
                         # The first attempt applies the side effects and the
-                        # decline's interrupt; this one only returns the verdict.
+                        # decline's interrupt before this one returns the verdict.
                         verdict = joined.verdict
                         add_audit_attrs(policy_ask_joined=True)
                         return _native_ask_verdict_response(
@@ -1556,6 +1561,7 @@ def register_hooks_routes(
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        effects_applied = asyncio.Event()
                         try:
                             approved = await _hold_native_ask_gate(
                                 request,
@@ -1566,6 +1572,8 @@ def register_hooks_routes(
                                 result=result,
                                 conversation_store=conversation_store,
                                 elicitation_id=hook_elicitation_id,
+                                content_preview=content_preview,
+                                effects_applied=effects_applied,
                             )
                         except ElicitationDeclinedError as exc:
                             # Explicit user decline: interrupt the native
@@ -1582,6 +1590,9 @@ def register_hooks_routes(
                             return _native_ask_verdict_response(
                                 phase, result, approved=False, decline_reason=exc.args[0]
                             )
+                        finally:
+                            # Retries joined to the card answer only after this.
+                            effects_applied.set()
                         return _native_ask_verdict_response(phase, result, approved=approved)
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling

@@ -68,6 +68,9 @@ class _ParkedHarnessElicitation:
     :param verdict: The web verdict the wait settled on, e.g.
         ``ElicitationResult(action="accept")``, or ``None`` when it ended
         without one.
+    :param effects_applied: Set by the parking caller once the verdict's side
+        effects are applied; joined retries answer only after it. ``None``
+        lets them answer as soon as the wait ends.
     """
 
     session_id: str
@@ -79,6 +82,7 @@ class _ParkedHarnessElicitation:
     retry_left: asyncio.Event = field(default_factory=asyncio.Event)
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     verdict: ElicitationResult | None = None
+    effects_applied: asyncio.Event | None = None
 
 
 @dataclass(frozen=True)

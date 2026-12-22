@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -1173,6 +1174,27 @@ class _AttemptConnections:
         await self._event(request.headers.get("x-test-attempt", "")).wait()
 
 
+class _HeldInterruptRunnerClient(CapturingRunnerClient):
+    """Runner client that holds each interrupt forward until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.interrupt_seen = asyncio.Event()
+        self.release_interrupt = asyncio.Event()
+
+    async def post(
+        self,
+        url: str,
+        json: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        """Record the event like the base client, holding an interrupt first."""
+        if (json or {}).get("type") == "interrupt":
+            self.interrupt_seen.set()
+            await self.release_interrupt.wait()
+        return await super().post(url, json=json, timeout=timeout)
+
+
 def _post_attempt(
     client: httpx.AsyncClient, session_id: str, attempt: str
 ) -> asyncio.Task[httpx.Response]:
@@ -1202,6 +1224,7 @@ async def _park_first_attempt(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     policy: str,
+    capturing: CapturingRunnerClient | None = None,
 ) -> tuple[str, _AttemptConnections, CapturingRunnerClient, asyncio.Task[httpx.Response]]:
     """Park a Bash ASK from a hook's first attempt and return its handles."""
     _patch_default_policies(monkeypatch, f"{__name__}.{policy}")
@@ -1209,7 +1232,8 @@ async def _park_first_attempt(
     monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", connections.wait_closed)
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
-    capturing = CapturingRunnerClient()
+    if capturing is None:
+        capturing = CapturingRunnerClient()
     monkeypatch.setattr("omnigent.runtime._globals._runner_client", capturing)
     first = _post_attempt(client, session_id, "first")
     await asyncio.wait_for(capturing.popup_seen.wait(), timeout=5.0)
@@ -1226,13 +1250,15 @@ async def test_tool_call_ask_retry_joins_card_and_one_decline_settles_it(
 ) -> None:
     """
     A hook retry whose id is still pending waits on that card, so one Deny
-    answers the call and interrupts the harness once.
+    answers the call and interrupts the harness once, before either attempt
+    gets its DENY.
 
     The retry used to queue on the ASK lock behind its own abandoned first
     attempt, then show the card again once the first was answered.
     """
-    session_id, connections, capturing, first = await _park_first_attempt(
-        client, monkeypatch, "_ask_for_bash"
+    capturing = _HeldInterruptRunnerClient()
+    session_id, connections, _capturing, first = await _park_first_attempt(
+        client, monkeypatch, "_ask_for_bash", capturing
     )
     # The hook gives up on its first attempt and retries with the same id;
     # the server notices the first one leaving after the retry joined.
@@ -1248,6 +1274,11 @@ async def test_tool_call_ask_retry_joins_card_and_one_decline_settles_it(
         json={"action": "decline"},
     )
     assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(capturing.interrupt_seen.wait(), timeout=5.0)
+    await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- retry must keep waiting
+    # The joined retry answers only once the harness has been interrupted.
+    assert not retry.done()
+    capturing.release_interrupt.set()
 
     denied = (await asyncio.wait_for(retry, timeout=5.0)).json()
     assert denied["result"] == "POLICY_ACTION_DENY"
@@ -1259,6 +1290,7 @@ async def test_tool_call_ask_retry_joins_card_and_one_decline_settles_it(
 
 async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -1292,6 +1324,10 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     assert verdict.status_code == 202, verdict.text
 
     assert (await asyncio.wait_for(retry, timeout=5.0)).json() == {"result": "POLICY_ACTION_ALLOW"}
+    # The approval's label is stored by the time the joined retry is allowed.
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert stored is not None
+    assert stored.labels.get(_APPROVED_BASH_LABEL) == "1"
     assert (await asyncio.wait_for(first, timeout=5.0)).json() == {"result": "POLICY_ACTION_ALLOW"}
     assert label_writes == [{_APPROVED_BASH_LABEL: "1"}]
     assert _posted_types(capturing, "cost_approval_popup") == 1
@@ -1378,6 +1414,63 @@ async def test_join_parked_harness_elicitation_joins_only_the_same_open_prompt(
         assert await asyncio.wait_for(joined, timeout=5.0) is None
         assert parked.joined_retries == 0
         assert await _join(session_id, params) is None
+    finally:
+        sessions_routes._harness_parked_elicitations.pop(_RETRY_ELICITATION_ID, None)
+        sessions_routes._harness_elicitation_owners.pop(_RETRY_ELICITATION_ID, None)
+
+
+async def test_join_parked_harness_elicitation_answers_after_effects_applied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A joined retry gets the verdict only once the first attempt has applied its
+    effects, and a retry whose client leaves before then gets no verdict.
+    """
+    from omnigent.server.routes._sessions.orchestration import (
+        _harness_elicitation_request_fingerprint,
+        _join_parked_harness_elicitation,
+        _JoinedHarnessElicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    connections = _AttemptConnections()
+    monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", connections.wait_closed)
+    session_id = "conv_join_owner"
+    params = ElicitationRequestParams(mode="form", message="Approve running Bash?")
+    parked = sessions_routes._ParkedHarnessElicitation(
+        session_id=session_id,
+        tool_name="Bash",
+        tool_input={},
+        resolved_elsewhere=asyncio.Event(),
+        request_fingerprint=_harness_elicitation_request_fingerprint(params),
+        effects_applied=asyncio.Event(),
+    )
+    sessions_routes._harness_parked_elicitations[_RETRY_ELICITATION_ID] = parked
+    sessions_routes._harness_elicitation_owners[_RETRY_ELICITATION_ID] = session_id
+
+    def _join(attempt: str) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            _join_parked_harness_elicitation(
+                SimpleNamespace(headers={"x-test-attempt": attempt}),  # type: ignore[arg-type]
+                session_id=session_id,
+                elicitation_id=_RETRY_ELICITATION_ID,
+                params=params,
+            )
+        )
+
+    try:
+        waiting, leaving = _join("waiting"), _join("leaving")
+        await poll_until_async(lambda: parked.joined_retries == 2)
+        parked.verdict = ElicitationResult(action="accept")
+        parked.ended.set()
+        connections.close("leaving")
+        assert await asyncio.wait_for(leaving, timeout=5.0) == _JoinedHarnessElicitation(None)
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- must keep waiting
+        assert not waiting.done()
+        parked.effects_applied.set()
+        joined = await asyncio.wait_for(waiting, timeout=5.0)
+        assert joined.verdict.action == "accept"
+        assert parked.joined_retries == 0
     finally:
         sessions_routes._harness_parked_elicitations.pop(_RETRY_ELICITATION_ID, None)
         sessions_routes._harness_elicitation_owners.pop(_RETRY_ELICITATION_ID, None)
@@ -1484,6 +1577,8 @@ async def test_concurrent_cost_asks_serialize_and_collapse_sibling(
         result: Any,
         conversation_store: Any,
         elicitation_id: str | None = None,
+        content_preview: str | None = None,
+        effects_applied: asyncio.Event | None = None,
     ) -> bool:
         """
         Stand-in for ``_hold_native_ask_gate`` that simulates accept.
