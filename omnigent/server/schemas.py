@@ -149,6 +149,21 @@ def _mcp_url_origin(url: str | None) -> str | None:
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
+def _hidden_mcp_url(server: MCPServerConfig) -> str | None:
+    """
+    The URL shown to a caller who may not see the endpoint.
+
+    An origin taken from an operator ``${VAR}`` is server configuration, so it is
+    not shown at all. Other URLs show their origin.
+
+    :param server: Parsed MCP server config.
+    :returns: The URL origin, or ``None``.
+    """
+    if server.url_host_from_env:
+        return None
+    return _mcp_url_origin(server.url)
+
+
 def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
     """
     Build the API summary of one MCP server.
@@ -156,7 +171,8 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
     Header values are always masked and ``env`` is never included. The URL and
     ``args`` can carry credentials, or operator ``${VAR}`` values the server
     expanded, so only callers who may edit this agent's MCP configuration see
-    them; everyone else gets the URL origin and no args.
+    them; everyone else gets the URL origin (none when the host came from the
+    server environment) and no args.
 
     :param server: Parsed MCP server config.
     :param reveal_endpoint: Whether the caller may see the full URL and args.
@@ -166,7 +182,7 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
         name=server.name,
         transport=server.transport,
         description=server.description,
-        url=server.url if reveal_endpoint else _mcp_url_origin(server.url),
+        url=server.url if reveal_endpoint else _hidden_mcp_url(server),
         headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
         command=server.command,
         args=list(server.args or []) if reveal_endpoint else [],
@@ -237,7 +253,8 @@ class LiveMCPServerStatus(BaseModel):
     :param name: Server name as the harness reports it, e.g. ``"docs"`` or
         ``"plugin:tools:docs"``.
     :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``,
-        ``"pending"``, or ``"disabled"``; other harness values pass through.
+        ``"pending"``, ``"disabled"``, or ``"enabled"`` (on, connection unknown);
+        other harness values pass through.
     :param error: The harness's reason for a failed connection, or ``None``.
     :param scope: Where the harness loaded the server from, e.g. ``"user"``.
     """
@@ -259,6 +276,11 @@ class SessionLiveMCPServers(BaseModel):
         not answer). ``None`` when ``live`` is true.
     :param detail: Readable explanation for ``"unavailable"``, or ``None``.
     :param servers: The harness's servers; empty unless ``live``.
+    :param partial: ``True`` when ``servers`` lists only some servers, e.g.
+        claude-native's disabled ones and those it has already seen enabled; an
+        omitted server is then enabled with no known connection state, not unloaded.
+    :param can_toggle: ``True`` when the harness can enable and disable servers
+        in place.
     :param reconnect_error: On a reconnect response, the harness's reason the
         reconnect failed, or ``None`` when it succeeded.
     """
@@ -267,6 +289,8 @@ class SessionLiveMCPServers(BaseModel):
     reason: Literal["not_running", "unsupported", "unavailable"] | None = None
     detail: str | None = None
     servers: list[LiveMCPServerStatus] = Field(default_factory=list)
+    partial: bool = False
+    can_toggle: bool = False
     reconnect_error: str | None = None
 
 
@@ -277,6 +301,15 @@ class ReconnectLiveMCPServerRequest(BaseModel):
 
     # A blank name can never match a server, so reject it before asking the runner.
     name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+
+class SetLiveMCPServerEnabledRequest(BaseModel):
+    """Body for enabling or disabling one MCP server in a session's running harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    enabled: bool
 
 
 class MCPServerPatch(BaseModel):
@@ -2790,8 +2823,7 @@ class SessionResponse(BaseModel):
     mcp_startup: dict[str, McpServerStartup] | None = None
     active_response_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
-    # unfiled. Distinct from the legacy ``omni_project`` label (surfaced in
-    # ``labels``); set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
+    # unfiled. Set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
     # The session whose Workspace rail lists this one as a side chat; ``None``
@@ -2915,8 +2947,7 @@ class UpdateSessionRequest(BaseModel):
         field leaves membership unchanged; an explicit ``null`` is rejected
         (400) so it can't silently unfile. Owner-only: because projects are
         owner-private, only the session owner may file it, and only into a
-        project they own — the server verifies both. Independent of the
-        legacy ``omni_project`` label, which is set via ``labels``.
+        project they own — the server verifies both.
     """
 
     runner_id: str | None = None
@@ -4168,7 +4199,7 @@ class SessionListItem(BaseModel):
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
     # unfiled. Lets the sidebar group sessions by project without a follow-up
-    # GET. Distinct from the legacy ``omni_project`` label in ``labels``.
+    # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
     pull_requests_synced: bool | None = None
@@ -4422,12 +4453,16 @@ class SideChatSummary(BaseModel):
     :param object: Fixed resource type, always ``"side_chat"``.
     :param created_at: Unix epoch seconds when the side chat was created.
     :param title: The side chat's title, when available.
+    :param source_response_id: The parent response the side chat was forked from, e.g.
+        ``"resp_abc123"``; the parent's transcript links the side chat under it. ``None``
+        when the side chat was not started from a response.
     """
 
     id: str
     object: Literal["side_chat"] = "side_chat"
     created_at: int
     title: str | None = None
+    source_response_id: str | None = None
 
 
 class SideChatList(BaseModel):
@@ -5219,8 +5254,9 @@ class SessionInterruptedPayload(BaseModel):
 
     :param requested_at: Unix epoch seconds when the interrupt
         request reached the server, e.g. ``1704067200``.
-    :param response_id: Optional active response id for terminal-backed
-        integrations, e.g. ``"codex_turn_abc123"``.
+    :param response_id: Id of the turn the Stop targeted, when the server
+        knew it, e.g. ``"resp_abc123"`` or ``"codex_turn_abc123"``. Clients
+        ignore the event for display when it names a different active turn.
     """
 
     requested_at: int
@@ -5816,12 +5852,22 @@ class BrowserActionRequestEvent(_SSEEventBase):
         ``"snapshot"``, ``"click"``, ``"type"``, ``"screenshot"``.
     :param args: Action arguments forwarded from the tool call, e.g.
         ``{"url": "https://example.com"}``.
+    :param mac_chrome_eligible: Whether the owner's Mac Chrome may run this
+        action: the session's own runner marked it eligible while
+        ``chrome_browser`` was on and no one else could add input to the
+        session. ``False``
+        for an older runner, or a request from anyone else.
+    :param bound_device: The desktop device a ``mac_chrome`` claim must come from,
+        e.g. ``"device-1"``; ``None`` unless the action is eligible and the
+        session is bound.
     """
 
     type: Literal["browser.action_request"]
     action_id: str
     action: str
     args: dict[str, Any]
+    mac_chrome_eligible: bool = False
+    bound_device: str | None = None
 
 
 class ElicitationResolvedEvent(_SSEEventBase):
@@ -6644,6 +6690,14 @@ HarnessStreamEvent = (
 # ── User settings ─────────────────────────────────────────────────
 
 
+class ManagedMemorySettings(BaseModel):
+    """The caller's workspace-wide choice, independent of service availability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
 class SessionTitleInstructionsRequest(BaseModel):
     """Replace the caller's title instructions; null or blank clears them.
 
@@ -6732,22 +6786,15 @@ class ProjectList(BaseModel):
 
 
 class SessionProjectSummary(BaseModel):
-    """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
+    """A first-class project folder in ``GET /v1/sessions/projects``.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
-
-    :param id: First-class project id when one exists, or ``None`` for a
-        label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
-    :param icon: The project's chosen emoji icon (a unicode grapheme), read
-        from its ``config``; ``None`` when unset or for a label-only folder,
-        so the sidebar falls back to the default folder glyph.
-    :param muted: Whether the owner muted notifications for every session in
-        the project, read from its ``config``; ``False`` for a label-only folder.
+    :param id: Required project id.
+    :param name: Project display name.
+    :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
+    :param muted: Whether the owner muted the project's notifications.
     """
 
-    id: str | None = None
+    id: str
     name: str
     icon: str | None = None
     muted: bool = False

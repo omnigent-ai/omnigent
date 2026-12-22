@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, Protocol
 
 import httpx
 from cachetools import LRUCache
@@ -21,10 +23,10 @@ from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Conversation, Project
 from omnigent.factory.assignees import Roles, project_roles
-from omnigent.factory.background import background_scope
+from omnigent.factory.background import OwnedProjects, ResolveProjects, background_scope
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.stages import project_stages, review_stage
+from omnigent.factory.stages import project_stages
 from omnigent.factory.stall import (
     UNTIMED_WAIT_QUIET_SECONDS,
     agent_label,
@@ -38,14 +40,17 @@ from omnigent.factory.stall import (
     stall_watched,
     system_event,
     untimed_wait_watched,
+    without_holds,
 )
 from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.server import github_pr_status
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 SCAN_SECONDS = 60
+REMINDERS_PER_PASS = 10
 SCAN_LEASE = "factory-board-stall-scan"
 SYSTEM_ACTOR = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:board-stall-scanner").hex
 #: The most linked pull requests whose state one tick reads per project.
@@ -54,7 +59,7 @@ MERGE_CHECKS_PER_TICK = 10
 MERGE_REREAD_SECONDS = 300.0
 #: How long one tick waits for GitHub before moving on.
 MERGE_READ_DEADLINE_S = 10.0
-#: Only merges this recent wake a role, so old merges don't wake every review ticket.
+#: Only merges this recent wake a role, so old merges don't wake every active ticket.
 MERGED_RECENT_SECONDS = 24 * 3600
 SYSTEM_MESSAGE_PREFIX = (
     "Automatic board check: the board stall scanner wrote this message. "
@@ -117,6 +122,113 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     return origin
 
 
+def seconds_or_off(value: object, default: float) -> float | None:
+    """*value* as a positive number of seconds, ``None`` (off) when negative, else *default*.
+
+    A deployment turns a loop off with a finite negative value. Zero, NaN, infinities and
+    non-numbers keep *default*, so an unset or malformed hook never stops the loop.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds == 0:
+        return default
+    return None if seconds < 0 else seconds
+
+
+class BoardScanDelivery(Protocol):
+    """Resolve only live sessions belonging to the project and its owner."""
+
+    async def resolve_sessions(
+        self, project: Project, session_ids: Sequence[str]
+    ) -> Mapping[str, str | None]:
+        """Map live session ids to their role id, or None for a live session without a role."""
+        ...
+
+    async def deliver(
+        self, project: Project, session_ids: Sequence[str], reminder: TurnDeliveryRequest
+    ) -> Literal["delivered", "retry", "refused"]:
+        """Recheck the recipient and accept the turn once under reminder.stable_id."""
+        ...
+
+
+@dataclass
+class _ReminderBudget:
+    remaining: int = REMINDERS_PER_PASS
+
+
+class _ScanSessions:
+    """One project's routing snapshot. Local reads stay lazy without a delivery hook."""
+
+    def __init__(
+        self,
+        runtime: FactoryRuntime,
+        project: Project,
+        roles: Roles,
+        router: Callable[[Project], Conversation | None],
+        delivery: BoardScanDelivery | None,
+    ) -> None:
+        self._runtime = runtime
+        self._project = project
+        self._roles = roles
+        self._router = router
+        self._delivery = delivery
+        self._router_loaded = False
+        self._router_id: str | None = None
+        self._checked: set[str] = set()
+        self._live: dict[str, str | None] = {}
+
+    async def resolve(self, setters: Sequence[str] = ()) -> None:
+        """Batch role sessions and any additional wait setters, including negative answers."""
+        if self._delivery is None:
+            return
+        requested = set(setters)
+        if not self._checked:
+            requested.update(session for session in self._roles.sessions.values() if session)
+        requested.difference_update(self._checked)
+        if requested:
+            live = await self._delivery.resolve_sessions(self._project, sorted(requested))
+            self._live.update((key, live[key]) for key in requested if key in live)
+            self._checked.update(requested)
+
+    async def setter(self, session_id: str) -> str | None:
+        if self._delivery is not None:
+            return session_id if session_id in self._live else None
+        session = await asyncio.to_thread(
+            self._runtime.project_session, self._project, session_id, label_keys=()
+        )
+        return session.id if session else None
+
+    async def router(self) -> str | None:
+        if self._delivery is not None:
+            return await self.role(self._roles.router)
+        if not self._router_loaded:
+            session = await asyncio.to_thread(self._router, self._project)
+            self._router_id = session.id if session else None
+            self._router_loaded = True
+        return self._router_id
+
+    async def role(self, role_id: str | None) -> str | None:
+        if not role_id or role_id in self._roles.retired or role_id not in self._roles.names:
+            return None
+        session_id = self._roles.sessions.get(role_id)
+        if not session_id:
+            return None
+        if self._delivery is not None:
+            if session_id not in self._checked:
+                await self.resolve()
+            return session_id if self._live.get(session_id) == role_id else None
+        session = await asyncio.to_thread(
+            self._runtime.project_session,
+            self._project,
+            session_id,
+            label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+        )
+        if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
+            return None
+        return session.id
+
+
 class BoardScan:
     def __init__(
         self,
@@ -126,16 +238,22 @@ class BoardScan:
         router: Callable[[Project], Conversation | None],
         *,
         enabled: Callable[[], bool] = lambda: True,
+        owned_projects: OwnedProjects | None = None,
+        delivery: BoardScanDelivery | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         github_transport: httpx.AsyncBaseTransport | None = None,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
+        scan_interval: Callable[[], float] | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
+        self._scan_interval = scan_interval
         self._digest_writes = digest_writes
         self._router = router
         self._enabled = enabled
+        self._owned_projects = owned_projects
+        self._delivery = delivery
         self._clock = clock
         self._monotonic = monotonic
         self._holder = uuid.uuid4().hex
@@ -151,20 +269,55 @@ class BoardScan:
         self._merge_read: LRUCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
             LRUCache(4096)
         )
-        # Each project's own rotation through its review tickets.
+        # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
+
+    async def _seconds_between_scans(self) -> float | None:
+        """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
+        if self._scan_interval is None:
+            return SCAN_SECONDS
+        try:
+            return seconds_or_off(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
+        except Exception:
+            _logger.warning("Could not read the Factory board scan interval", exc_info=True)
+            return SCAN_SECONDS
+
+    async def _append_reminder(self, ticket: Ticket, **fields: Any) -> bool:
+        """Append a reminder off the event loop and, once saved, wake open panels on it."""
+
+        def append() -> bool:
+            saved = self._runtime.tickets.append_scan_reminder(ticket, **fields)
+            if saved:
+                # On the worker too: the hint takes the runtime's thread lock.
+                self._runtime.ticket_activity_hinted(ticket.project_id, (ticket.id,))
+            return saved
+
+        return await asyncio.to_thread(append)
 
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
 
-    async def maybe_scan(self, *, leased: bool, renew: Callable[[], bool] | None = None) -> None:
-        """Use the notification election, or take a separate lease for sharded ticks."""
+    async def maybe_scan(
+        self,
+        *,
+        leased: bool,
+        renew: Callable[[], bool] | None = None,
+        resolve: ResolveProjects | None = None,
+    ) -> None:
+        """Scan the pod's slice or use the existing election without project ownership."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
-        self._next_at = self._monotonic() + SCAN_SECONDS
+        seconds = await self._seconds_between_scans()
+        # Off: check the setting again after the built-in interval.
+        self._next_at = self._monotonic() + (SCAN_SECONDS if seconds is None else seconds)
+        if seconds is None:
+            return
         deadline = self._monotonic() + 90
         try:
-            if leased:
+            if self._owned_projects is not None:
+                if resolve is None:
+                    resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
+            elif leased:
                 if not self._runtime.beta_ready():
                     _logger.warning("Board stall scan deferred: lease storage unavailable")
                     return
@@ -181,23 +334,42 @@ class BoardScan:
             keys = await asyncio.to_thread(
                 self._runtime.tickets.scan_project_keys, self._project_after
             )
-            for workspace, project_id in keys[:4]:
-                if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
+            candidates = keys[:4]
+            owned = None
+            if resolve is not None:
+                if not await asyncio.to_thread(self._open):
                     return
+                owned = (await resolve([project_id for _, project_id in candidates])).owned
+            budget = _ReminderBudget()
+            for workspace, project_id in candidates:
+                if (
+                    not budget.remaining
+                    or not await asyncio.to_thread(self._open)
+                    or self._monotonic() >= deadline
+                ):
+                    return
+                self._project_after = (workspace, project_id)
+                if owned is not None and project_id not in owned:
+                    continue
                 try:
                     with background_scope(workspace):
-                        await self._project(workspace, project_id, deadline)
-                except Exception:
+                        await self._project(workspace, project_id, deadline, budget)
+                except Exception as exc:
+                    # Session lookup failures may contain private hook data.
                     _logger.warning(
-                        "Board stall scan deferred project %s", project_id, exc_info=True
+                        "Board stall scan deferred project %s (%s)",
+                        project_id,
+                        type(exc).__name__,
+                        exc_info=self._delivery is None,
                     )
-                self._project_after = (workspace, project_id)
             if len(keys) <= 4:
                 self._project_after = None
         except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
             _logger.warning("Board stall scan unavailable", exc_info=True)
 
-    async def _project(self, workspace: int, project_id: str, deadline: float) -> None:
+    async def _project(
+        self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
+    ) -> None:
         project = await asyncio.to_thread(self._runtime.project, project_id)
         if project is None:
             self._cycles.pop((workspace, project_id), None)
@@ -229,22 +401,16 @@ class BoardScan:
             finished_stages = [stage.id for stage in board if stage.is_complete]
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
-            attempts = deferred = untriageable = unwritten_waits = 0
+            sessions = _ScanSessions(self._runtime, project, roles, self._router, self._delivery)
+            deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
             unreadable_tickets: list[int | None] = []
-            active_attempted = router_loaded = follow_up_loaded = False
-            router_session = follow_up_router = None
+            active_attempted = follow_up_loaded = False
+            follow_up_router = None
             resume_after = after
-            # Merge reminders go only to tickets in the project's review stage.
-            review_at = review_stage(configured, stage_list)
-            review = (
-                {review_at.id: review_at.name}
-                if review_at is not None and not review_at.is_complete
-                else {}
-            )
             for page_index in range(6):
                 finished = page_index == 0
-                if not finished and (not scan_stages or attempts >= 10):
+                if not finished and (not scan_stages or not budget.remaining):
                     break
                 if finished and not finished_stages:
                     continue
@@ -342,38 +508,45 @@ class BoardScan:
                     if candidates
                     else {}
                 )
-                for ticket in candidates:
-                    events = sorted(
-                        activity.get(ticket.id, []), key=lambda event: event.position, reverse=True
+                for events in activity.values():
+                    events.sort(key=lambda event: event.position, reverse=True)
+                waits = {ticket.id: parse_wait(ticket.labels) for ticket in candidates}
+                origins = {
+                    ticket_id: wait_origin(activity.get(ticket_id, []), wait[0])
+                    for ticket_id, wait in waits.items()
+                    if wait is not None
+                }
+                if origins and self._delivery is not None:
+                    if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
+                        return
+                    await sessions.resolve(
+                        [
+                            origin.actor.session_id
+                            for origin in origins.values()
+                            if origin and origin.actor.session_id
+                        ]
                     )
+                for ticket in candidates:
+                    events = activity.get(ticket.id, [])
                     if any(event.payload_unreadable for event in events):
                         unreadable_tickets.append(ticket.number)
-                    wait = parse_wait(ticket.labels)
+                    wait = waits[ticket.id]
                     if wait is not None:
-                        if attempts >= 10:
+                        if not budget.remaining:
                             break
                         if (
                             not await asyncio.to_thread(self._open)
                             or self._monotonic() >= deadline
                         ):
                             return
-                        origin = wait_origin(events, wait[0])
+                        origin = origins[ticket.id]
                         setter = origin.actor.session_id if origin else None
-                        target = (
-                            await asyncio.to_thread(
-                                self._runtime.project_session, project, setter, label_keys=()
-                            )
-                            if setter
-                            else None
-                        )
+                        target = await sessions.setter(setter) if setter else None
                         if target is None:
-                            if not router_loaded:
-                                router_session = await asyncio.to_thread(self._router, project)
-                                router_loaded = True
-                            target = router_session
+                            target = await sessions.router()
                         if target is None:
                             continue
-                        attempts += 1
+                        budget.remaining -= 1
                         cursor = f"{ticket.created_at}:{ticket.id}"
                         if finished:
                             self._finished_after[(workspace, project_id)] = cursor
@@ -384,8 +557,7 @@ class BoardScan:
                             origin.actor.user_id if origin else "an unknown setter"
                         )
                         quoted_note = json.dumps(wait[2][:500], ensure_ascii=False)
-                        saved = await asyncio.to_thread(
-                            self._runtime.tickets.append_scan_reminder,
+                        saved = await self._append_reminder(
                             ticket,
                             event_id=reminder_id(
                                 workspace,
@@ -401,7 +573,8 @@ class BoardScan:
                                 + f"Note from {setter_name}: {quoted_note}"
                             ),
                             waiting=wait[0],
-                            recipient=target.id,
+                            recipient=target,
+                            remote=self._delivery is not None,
                         )
                         unwritten_waits += not saved
                         continue
@@ -483,7 +656,7 @@ class BoardScan:
                     if (
                         age < minutes * 60
                         or any(event.id == follow_up_id for event in events)
-                        or attempts >= 10
+                        or not budget.remaining
                     ):
                         continue
                     # The router follow-up needs a live role's reminder and a silent threshold
@@ -499,24 +672,32 @@ class BoardScan:
                         # Read the router once per pass, even when it is offline. Its own memo:
                         # unlike the triage lookup, this one skips a retired router.
                         if not follow_up_loaded:
-                            follow_up_router = await asyncio.to_thread(
-                                self._role_session, project, roles.router, roles
-                            )
+                            follow_up_router = await sessions.role(roles.router)
                             follow_up_loaded = True
                         target = follow_up_router
                         if target is None:
                             continue
                         event_id = follow_up_id
                     else:
-                        target = await asyncio.to_thread(
-                            self._assignee_session, project, ticket, roles
-                        )
+                        assignee = assignee_role(ticket.labels)
+                        # An unaddressed digest can expire and block the first real wake.
+                        if (
+                            not triage
+                            and prose_wait is None
+                            and not roles.sessions.get(assignee)
+                            and not roles.sessions.get(roles.router or "")
+                        ):
+                            continue
+                        target = await sessions.role(assignee)
                         # The router's own reminder stays in its digest key: it heard already.
-                        reached_role = (
-                            target is not None and assignee_role(ticket.labels) != roles.router
-                        )
+                        reached_role = target is not None and assignee != roles.router
                         event_id = role_id if reached_role else digest_id
-                    attempts += 1
+                        # Remote reminders need a frozen recipient before the outbox sends them.
+                        if self._delivery is not None and target is None:
+                            target = await sessions.router()
+                            if target is None:
+                                continue
+                    budget.remaining -= 1
                     active_attempted = True
                     resume_after = f"{ticket.created_at}:{ticket.id}"
                     if triage:
@@ -538,16 +719,16 @@ class BoardScan:
                         )
                     if quiet:
                         text += " " + UNTIMED_WAIT_NOTE
-                    await asyncio.to_thread(
-                        self._runtime.tickets.append_scan_reminder,
+                    await self._append_reminder(
                         ticket,
                         event_id=event_id,
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                         text=SYSTEM_MESSAGE_PREFIX + text,
-                        recipient=None if target is None else target.id,
+                        recipient=target,
+                        remote=self._delivery is not None,
                     )
                 if finished:
-                    if attempts < 10:
+                    if budget.remaining:
                         self._finished_after[(workspace, project_id)] = page.next_cursor
                     continue
                 after = page.next_cursor
@@ -555,13 +736,13 @@ class BoardScan:
                     self._cycles.pop((workspace, project_id), None)
                     break
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if attempts >= 10 and active_attempted:
+            if not budget.remaining and active_attempted:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if attempts < 10 and review:
+            if budget.remaining and scan_stages:
                 # Merge reminders share the tick's ten-write budget with stall reminders.
-                attempts += await self._merge_wakes(
-                    workspace, project, review, roles, 10 - attempts, deadline
+                await self._merge_wakes(
+                    workspace, project, scan_stages, roles, sessions, budget, deadline
                 )
             if (
                 after is not None
@@ -589,38 +770,39 @@ class BoardScan:
         self,
         workspace: int,
         project: Project,
-        review: dict[str, str],
+        active: dict[str, str],
         roles: Roles,
-        writes: int,
+        sessions: _ScanSessions,
+        budget: _ReminderBudget,
         deadline: float,
-    ) -> int:
-        """Remind review tickets' roles once about a newly merged linked PR.
+    ) -> None:
+        """Remind each active ticket's role once about a newly merged linked PR.
 
-        Each tick reads one page of review tickets after its own cursor, at most
+        Each tick reads one page of tickets in the *active* stages after its own cursor, at most
         :data:`MERGE_CHECKS_PER_TICK` of their link lists and as many PR states, in one
-        batch as the project owner's GitHub account, and writes at most *writes*
-        reminders. It returns how many it wrote, and never moves or completes a ticket.
+        batch as the project owner's GitHub account. Reminders spend the remaining
+        scan budget and never move or complete a ticket.
         """
         if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
-            return 0
+            return
         credential, token = await self._github_credential(project.user_id)
         if credential == github_pr_status.PUBLIC_SCOPE:
             # Unauthenticated reads would spend the ticket page's shared hourly allowance.
-            return 0
+            return
         if github_pr_status.account_paused(credential, self._monotonic()):
-            return 0
+            return
         scope = (workspace, project.id)
         page = await asyncio.to_thread(
             self._runtime.tickets.scan_ticket_page,
             project.id,
-            list(review),
+            list(active),
             after=self._merge_cursor.get(scope),
         )
         self._merge_cursor[scope] = page.next_cursor
         link_ids = [
             ticket.id
             for ticket in page.items
-            if needs_link(ticket.labels, ticket.stage_id, review)
+            if needs_link(without_holds(ticket.labels), ticket.stage_id, active)
         ]
         linked = (
             await asyncio.to_thread(
@@ -635,22 +817,22 @@ class BoardScan:
             if assignee_role(ticket.labels) not in roles.retired
             and (
                 stall_watched(
-                    ticket.labels,
+                    without_holds(ticket.labels),
                     ticket.stage_id,
-                    review,
+                    active,
                     roles.names,
                     linked=ticket.id in linked,
                 )
             )
         ]
         if not wanted:
-            return 0
+            return
         with_links = await asyncio.to_thread(
             self._runtime.tickets.scan_output_tickets, project.id, [ticket.id for ticket in wanted]
         )
         ordered = [ticket for ticket in wanted if ticket.id in with_links]
         if not ordered:
-            return 0
+            return
         now = self._monotonic()
         pending: dict[str, list[Ticket]] = {}
         reused: dict[str, list[Ticket]] = {}
@@ -704,7 +886,7 @@ class BoardScan:
                 self._merge_cursor[scope] = f"{last.created_at}:{last.id}"
                 break
         if self._monotonic() >= deadline or not await asyncio.to_thread(self._open):
-            return 0
+            return
         statuses = [
             status
             for url in reused
@@ -732,12 +914,9 @@ class BoardScan:
                 self._merge_read[(credential, status["url"])] = (now, status)
             statuses.extend(fetched)
         if not statuses:
-            return 0
+            return
         for url, listed in reused.items():
             pending.setdefault(url, []).extend(listed)
-        written = 0
-        router: Conversation | None = None
-        router_loaded = False
         fresh: dict[str, Ticket] = {}
         links = Counter(ticket.id for listed in pending.values() for ticket in listed)
         for status in statuses:
@@ -755,31 +934,28 @@ class BoardScan:
             for listed in pending.get(url, []):
                 # A reminder written this pass moves the ticket's snapshot on.
                 ticket = fresh.get(listed.id, listed)
-                if written >= writes:
-                    return written
+                if not budget.remaining:
+                    return
                 if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
-                    return written
-                target = await asyncio.to_thread(self._assignee_session, project, ticket, roles)
+                    return
+                target = await sessions.role(assignee_role(ticket.labels))
                 if target is None:
-                    if not router_loaded:
-                        router = await asyncio.to_thread(self._router, project)
-                        router_loaded = True
-                    target = router
+                    target = await sessions.router()
                 if target is None:
                     continue
                 event_id = reminder_id(workspace, project.id, ticket.id, url, kind="merged")
-                saved = await asyncio.to_thread(
-                    self._runtime.tickets.append_scan_reminder,
+                saved = await self._append_reminder(
                     ticket,
                     event_id=event_id,
                     actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                     text=SYSTEM_MESSAGE_PREFIX
-                    + f'T-{ticket.number} "{ticket.title[:80]}": PR {url} merged. '
-                    "Before closing, confirm its merged head matches this ticket's approved "
-                    "SHA and that nothing else on the ticket is still open.",
-                    recipient=target.id,
+                    + f'T-{ticket.number} "{ticket.title[:80]}": linked PR {url} merged. '
+                    "Verify it delivers this ticket's approved change, then finish any duties "
+                    "still open on the ticket. This reminder doesn't move or accept the ticket.",
+                    recipient=target,
+                    remote=self._delivery is not None,
                 )
-                written += saved
+                budget.remaining -= 1
                 if (
                     saved
                     and links[ticket.id] > 1
@@ -794,10 +970,9 @@ class BoardScan:
                     self._runtime.tickets.has_event, project.id, ticket.id, event_id
                 ):
                     self._merge_reminded[(*scope, ticket.id, url)] = True
-        return written
 
     def _recent(self, merged_at: object) -> bool:
-        """A merge from the last day, so old merges don't wake every review ticket at once."""
+        """A merge from the last day, so old merges don't wake every active ticket at once."""
         if not isinstance(merged_at, str):
             return False
         try:
@@ -805,25 +980,6 @@ class BoardScan:
         except ValueError:
             return False
         return self._clock() - when <= MERGED_RECENT_SECONDS
-
-    def _assignee_session(
-        self, project: Project, ticket: Ticket, roles: Roles
-    ) -> Conversation | None:
-        """The assigned role's live session, while it still works as that role here."""
-        return self._role_session(project, assignee_role(ticket.labels), roles)
-
-    def _role_session(
-        self, project: Project, role_id: str | None, roles: Roles
-    ) -> Conversation | None:
-        """*role_id*'s live session, while it still works as that role here."""
-        if not role_id or role_id in roles.retired or role_id not in roles.names:
-            return None
-        session = self._runtime.project_session(
-            project, roles.sessions.get(role_id), label_keys=(PROJECT_IDENTITY_LABEL_KEY,)
-        )
-        if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
-            return None
-        return session
 
     @staticmethod
     def _triage_candidate(ticket: Ticket, initial: str | None) -> bool:

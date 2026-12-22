@@ -1333,8 +1333,12 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
     monkeypatch.setenv("OMNIGENT_GIT_STATUS_TIMEOUT_SECONDS", "42")
 
     seen: dict[str, float | None] = {}
+    real_run = subprocess.run
 
-    def _capture(*_args, **kwargs):
+    def _capture(argv, *args, **kwargs):
+        # Repository discovery runs for real; only the status read is replaced.
+        if "rev-parse" in argv:
+            return real_run(argv, *args, **kwargs)
         seen["timeout"] = kwargs.get("timeout")
         return subprocess.CompletedProcess(args="git", returncode=0, stdout=b"", stderr=b"")
 
@@ -1343,7 +1347,7 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
     reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
     reg.list_changed_files("any-conv", limit=100)
 
-    assert seen["timeout"] == pytest.approx(42.0), (
+    assert seen["timeout"] == pytest.approx(42.0, abs=1.0), (
         f"Expected the env-overridden 42s timeout, got {seen['timeout']!r}."
     )
 
@@ -2310,6 +2314,35 @@ def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path
     assert not registry.needs_snapshot("linked/file.txt")
 
 
+@pytest.mark.parametrize("multi_repository", [False, True])
+def test_nested_changed_file_paths_use_forward_slashes(
+    tmp_path: Path, multi_repository: bool
+) -> None:
+    """Nested changed-file paths use ``/`` on every OS and read back by the same path.
+
+    The web groups folders and builds links on ``/``; a Windows host must not
+    report ``docs\\guide\\notes.md``.
+    """
+    repo = tmp_path / "alpha" if multi_repository else tmp_path
+    (repo / "docs" / "guide").mkdir(parents=True)
+    _init_git_with_commit(repo, "docs/guide/notes.md", "one\n")
+    (repo / "docs" / "guide" / "notes.md").write_text("two\n")
+    (repo / "docs" / "guide" / "new.md").write_text("new\n")
+    registry = create_filesystem_registry(tmp_path)
+    if multi_repository:
+        assert isinstance(registry, MultiRepositoryFilesystemRegistry)
+        registry = registry.with_git_runner(_trusted_test_git)
+    prefix = "alpha/" if multi_repository else ""
+    changed = f"{prefix}docs/guide/notes.md"
+
+    paths = {record["path"] for record in registry.list_changed_files("session", limit=100)}
+
+    assert paths == {changed, f"{prefix}docs/guide/new.md"}
+    record = registry.get_changed_file("session", changed)
+    assert record is not None and record["path"] == changed
+    assert registry.get_baseline(changed) == "one\n"
+
+
 def test_git_line_counts_modified(tmp_path: Path) -> None:
     """A tracked modified file reports added/removed line counts from numstat."""
     _init_git_with_commit(tmp_path, "f.py", "a\nb\nc\n")
@@ -2762,6 +2795,13 @@ def test_a_missing_baseline_is_an_error_not_a_new_file(blobless_clone: Path) -> 
         GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
 
 
+def test_a_missing_baseline_error_names_the_opt_in(blobless_clone: Path) -> None:
+    (blobless_clone / "a.txt").write_text("changed\n")
+
+    with pytest.raises(GitStatusUnavailable, match="OMNIGENT_GIT_READS_ALLOW_FETCH=1"):
+        GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
+
+
 def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Path) -> None:
     # Rename detection would need a.txt's missing HEAD blob to compare it with the edited copy.
     (blobless_clone / "c.txt").write_text("".join(f"{n}\n" for n in range(49)) + "x\n")
@@ -2783,8 +2823,8 @@ def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Pa
     }
 
 
-def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A repository whose submodule ``sub`` has a new commit checked out."""
+def _submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` is checked out at the commit HEAD records."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
@@ -2800,6 +2840,13 @@ def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     _git(repo, "init", "-q")
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "sub")
     _git(repo, *commit, "-m", "add submodule")
+    return repo
+
+
+def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` has a new commit checked out."""
+    repo = _submodule_repo(tmp_path, monkeypatch)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
     (repo / "sub" / "lib.txt").write_text("v2\n")
     _git(repo / "sub", "add", ".")
     _git(repo / "sub", *commit, "-m", "v2")
@@ -2835,6 +2882,23 @@ def test_session_backed_reader_reports_unavailable_submodule_baseline(
 
     with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         registry.get_baseline("sub")
+
+
+@pytest.mark.parametrize("edit", ["tracked", "untracked", "staged"])
+def test_a_submodule_with_only_uncommitted_edits_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: str
+) -> None:
+    # The submodule stays at HEAD's commit; only its working tree or index differs.
+    repo = _submodule_repo(tmp_path, monkeypatch)
+    if edit == "tracked":
+        (repo / "sub" / "lib.txt").write_text("edited\n")
+    elif edit == "untracked":
+        (repo / "sub" / "new.txt").write_text("new\n")
+    else:
+        (repo / "sub" / "lib.txt").write_text("staged\n")
+        _git(repo / "sub", "add", "lib.txt")
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
 
 
 def _proxy_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:

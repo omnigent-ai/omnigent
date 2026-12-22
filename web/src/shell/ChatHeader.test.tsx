@@ -89,7 +89,7 @@ function renderHeader(props: {
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
-  showProjectName?: boolean;
+  projectLinkTo?: string;
   titleLinkTo?: string;
   boundAgent?: Agent;
   wrapperLabel?: string | null;
@@ -102,7 +102,6 @@ function renderHeader(props: {
   hasAgentInfo?: boolean;
   hasRailContent?: boolean;
   rightPanelOpen?: boolean;
-  rightPanelCollapsesItself?: boolean;
   showFilesPanel?: boolean;
   pending?: boolean;
   mobileMenu?: typeof mobileMenu;
@@ -130,7 +129,7 @@ function renderHeader(props: {
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
-            showProjectName={props.showProjectName}
+            projectLinkTo={props.projectLinkTo}
             titleLinkTo={props.titleLinkTo}
             boundAgent={props.boundAgent}
             wrapperLabel={props.wrapperLabel ?? null}
@@ -148,7 +147,6 @@ function renderHeader(props: {
             hasRailContent={props.hasRailContent ?? true}
             rightPanelOpen={props.rightPanelOpen ?? false}
             onToggleRightPanel={() => {}}
-            rightPanelCollapsesItself={props.rightPanelCollapsesItself}
             pending={props.pending}
             mobileMenu={props.mobileMenu ?? mobileMenu}
           />
@@ -464,7 +462,7 @@ describe("ChatHeader — conversation breadcrumb", () => {
         conversationId: "lead-session",
         conversationTitle: "Lead",
         projectName: "Example Factory",
-        showProjectName: true,
+        projectLinkTo: "/projects/Example%20Factory?projectId=example",
       });
       if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
       else
@@ -1403,32 +1401,22 @@ describe("ChatHeader — UI feature overrides", () => {
   });
 });
 
-describe("ChatHeader — right panel toggle beside a sidebar that collapses itself", () => {
-  const toggle = (name: string) => screen.queryByRole("button", { name });
-
-  it("hides while the sidebar is open, so its own Collapse button is the only one", () => {
+describe("ChatHeader — right panel toggle beside Share", () => {
+  // Open or collapsed, the toggle is the control right after Share, with the same geometry.
+  it.each([
+    { rightPanelOpen: true, label: "Collapse right panel" },
+    { rightPanelOpen: false, label: "Expand right panel" },
+  ])("shows $label right after Share", ({ rightPanelOpen, label }) => {
     renderHeader({
       sidebarOpen: true,
       conversationId: "conv_tabs",
-      rightPanelOpen: true,
-      rightPanelCollapsesItself: true,
+      canShare: true,
+      rightPanelOpen,
     });
-    expect(toggle("Collapse right panel")).toBeNull();
-    expect(toggle("Expand right panel")).toBeNull();
-  });
-
-  it("shows Expand right panel while the sidebar is collapsed", () => {
-    renderHeader({
-      sidebarOpen: true,
-      conversationId: "conv_tabs",
-      rightPanelOpen: false,
-      rightPanelCollapsesItself: true,
-    });
-    expect(toggle("Expand right panel")).not.toBeNull();
-  });
-
-  it("keeps Collapse right panel when the sidebar has no corner button of its own", () => {
-    renderHeader({ sidebarOpen: true, conversationId: "conv_tabs", rightPanelOpen: true });
-    expect(toggle("Collapse right panel")).not.toBeNull();
+    const share = screen.getByRole("button", { name: "Share session" });
+    const toggle = screen.getByRole("button", { name: label });
+    expect(share.nextElementSibling).toBe(toggle);
+    expect(toggle).toHaveAttribute("data-size", "icon-xs");
+    expect(toggle).toHaveClass("hidden", "md:inline-flex");
   });
 });

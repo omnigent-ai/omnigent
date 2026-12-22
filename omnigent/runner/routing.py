@@ -322,7 +322,9 @@ class RunnerRouter:
             code=ErrorCode.CONFLICT,
         )
 
-    def client_for_existing_conversation(self, conversation_id: str) -> RoutedRunner | None:
+    def client_for_existing_conversation(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> RoutedRunner | None:
         """
         Return the pinned runner client for an already-started conversation.
 
@@ -334,11 +336,16 @@ class RunnerRouter:
 
         :param conversation_id: Conversation id, e.g.
             ``"conv_0123456789abcdef"``.
+        :param conversation: An already-authorized conversation, when available.
         :returns: A routed runner when the conversation is pinned;
             ``None`` when it is not pinned or not found.
         :raises OmnigentError: If the pinned runner is offline.
         """
-        conv = self._conversation_store.get_conversation(conversation_id)
+        if conversation is not None and conversation.id != conversation_id:
+            raise ValueError(
+                f"conversation id mismatch: expected {conversation_id!r}, got {conversation.id!r}"
+            )
+        conv = conversation or self._conversation_store.get_conversation(conversation_id)
         if conv is None or not conv.runner_id:
             return None
         session = self._registry.get(conv.runner_id)

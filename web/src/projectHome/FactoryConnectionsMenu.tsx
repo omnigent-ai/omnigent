@@ -2,7 +2,7 @@ import { lazy, Suspense, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
@@ -40,16 +40,44 @@ interface ConnectionsProps {
   owner: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
+  panel?: {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    onCloseAutoFocus: (event: Event) => void;
+  };
+}
+
+/** The header button and phone menu share the same availability gates. */
+export function useFactoryConnectionsAvailable(owner: boolean, slackAvailable = false) {
+  const info = useServerInfo();
+  const automations = useAutomationsEnabled();
+  const sharedFactoryOn = useFactoryFeature();
+  const factoryOn = owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
+  const sourcesAvailable =
+    automations &&
+    info !== "loading" &&
+    info.scheduled_task_projects === true &&
+    info.scheduled_task_session_modes === true &&
+    isFeatureEnabled(info, "session_orchestration");
+  return {
+    factoryOn,
+    sourcesAvailable,
+    available: factoryOn && (!owner || sourcesAvailable || slackAvailable),
+  };
 }
 
 /** Queries live inside the open panel, so a closed control never starts polling. */
 export function FactoryConnectionsMenu(props: ConnectionsProps) {
-  const info = useServerInfo();
-  const automations = useAutomationsEnabled();
+  const { factoryOn, sourcesAvailable, available } = useFactoryConnectionsAvailable(
+    props.owner,
+    props.slackAvailable,
+  );
   const rebasePath = useRebasePath();
   const titleId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = props.panel?.open ?? localOpen;
+  const setOpen = props.panel?.onOpenChange ?? setLocalOpen;
   const [slackOpen, setSlackOpen] = useState(false);
   const [source, setSource] = useState<Source | null>(null);
   const preset =
@@ -60,14 +88,6 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
       { id: props.projectId, name: props.projectName },
       props.initialStage,
     );
-  const sourcesAvailable =
-    automations &&
-    info !== "loading" &&
-    info.scheduled_task_projects === true &&
-    info.scheduled_task_session_modes === true &&
-    isFeatureEnabled(info, "session_orchestration");
-  const sharedFactoryOn = useFactoryFeature();
-  const factoryOn = props.owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   const connections = useQuery({
     queryKey: factoryKeys.connections(props.projectId),
     queryFn: () => getProjectConnections(props.projectId),
@@ -76,28 +96,35 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     staleTime: 30_000,
   });
   if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);
-  if (!factoryOn || (props.owner && !sourcesAvailable && !props.slackAvailable)) return null;
+  if (!available) return null;
   return (
     <>
       <Popover open={open} onOpenChange={setOpen}>
-        <PopoverTrigger asChild>
-          <Button
-            ref={triggerRef}
-            size={props.compact ? "icon-sm" : "sm"}
-            variant="outline"
-            aria-label="Connections"
-          >
-            <PlugIcon className="size-4" />
-            {!props.compact && "Connections"}
-            {!props.owner && connections.data && connections.data.configured_count > 0 && (
-              <span aria-hidden className="rounded bg-muted px-1.5 text-xs">
-                {connections.data.configured_count}
-                {connections.data.configured_count_more ? "+" : ""}
-              </span>
-            )}
-          </Button>
-        </PopoverTrigger>
+        {props.panel ? (
+          <PopoverAnchor asChild>
+            <span aria-hidden className="absolute right-0 bottom-0" />
+          </PopoverAnchor>
+        ) : (
+          <PopoverTrigger asChild>
+            <Button
+              ref={triggerRef}
+              size={props.compact ? "icon-sm" : "sm"}
+              variant="outline"
+              aria-label="Connections"
+            >
+              <PlugIcon className="size-4" />
+              {!props.compact && "Connections"}
+              {!props.owner && connections.data && connections.data.configured_count > 0 && (
+                <span aria-hidden className="rounded bg-muted px-1.5 text-xs">
+                  {connections.data.configured_count}
+                  {connections.data.configured_count_more ? "+" : ""}
+                </span>
+              )}
+            </Button>
+          </PopoverTrigger>
+        )}
         <PopoverContent
+          onCloseAutoFocus={props.panel?.onCloseAutoFocus}
           align="end"
           aria-labelledby={titleId}
           className="max-h-[75vh] w-[min(26rem,calc(100vw-2rem))] overflow-y-auto p-4"
@@ -141,7 +168,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             aria-describedby={undefined}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
-              triggerRef.current?.focus();
+              if (props.panel) props.panel.onCloseAutoFocus(event);
+              else triggerRef.current?.focus();
             }}
           >
             <DialogHeader>
@@ -166,7 +194,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
-              triggerRef.current?.focus();
+              if (props.panel) props.panel.onCloseAutoFocus(event);
+              else triggerRef.current?.focus();
             }}
           />
         </Suspense>

@@ -36,7 +36,9 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
+    SqlProjectShare,
     SqlProjectTicket,
+    SqlProjectTicketEvent,
     current_workspace_id,
 )
 from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
@@ -86,17 +88,23 @@ from omnigent.factory.stages import (
 )
 from omnigent.factory.ticket_store import (
     EventActor,
+    TicketEvent,
+    flushed_event,
     lock_stage_tickets,
     move_locked_ticket,
     parse_id,
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
-    check_work_rules_change,
+    KindEdit,
+    WorkRules,
+    project_work_rules,
+    store_work_rules,
     validate_work_rules,
+    work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store import APPROVAL_MEMBERSHIP, FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.factory_seal import (
     PLAIN_SETTINGS_KEYS,
@@ -123,6 +131,7 @@ LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {
         STAGES_SETTING: LEVEL_EDIT,
+        WORK_RULES_SETTING: LEVEL_MANAGE,
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
@@ -328,7 +337,9 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
-        return validate_work_rules(value).document()
+        if isinstance(value, KindEdit):
+            return value
+        return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
         # Only turning Factory on opens it; a change can only remove it.
         raise _invalid(f"{REVIEWER_CHOICE_OPEN_SETTING} can only be removed")
@@ -344,6 +355,55 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
     return value
+
+
+def _member_levels(session: Session, project_id: str, members: set[str]) -> dict[str, int]:
+    return {
+        user: level
+        for user, level in session.execute(
+            select(SqlProjectShare.user_id, SqlProjectShare.level).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+                SqlProjectShare.user_id.in_(members),
+                SqlProjectShare.level.in_([LEVEL_EDIT, LEVEL_MANAGE]),
+            )
+        )
+        if user in members
+    }
+
+
+def _check_approvers(
+    session: Session,
+    row: SqlProject,
+    config: dict[str, Any],
+    settings: dict[str, Any],
+    previous: dict[str, Any],
+    enabled: Callable[[], bool],
+) -> None:
+    """Check new selections in one bounded read while membership changes are serialized."""
+    from uuid import uuid4
+
+    def selections(config: dict[str, Any]) -> dict[str, set[str]]:
+        work = project_work_rules(config)
+        if not isinstance(work, WorkRules):
+            return {}
+        return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
+
+    selected = selections(settings)
+    if not selected:
+        config.pop(APPROVAL_MEMBERSHIP, None)
+        return
+    if not enabled():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
+    old = selections(previous)
+    revision = config.get(APPROVAL_MEMBERSHIP)
+    if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
+        config[APPROVAL_MEMBERSHIP] = uuid4().hex
+    added = {user for key, users in selected.items() for user in users - old.get(key, set())}
+    if added:
+        eligible = _member_levels(session, row.id, added)
+        if row.user_id in added or added - set(eligible):
+            raise _invalid("Choose project members with Editor or Manager access")
 
 
 def _check_identity_settings(session: Session, project_id: str, settings: dict[str, Any]) -> None:
@@ -453,8 +513,13 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(
-        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+        self,
+        storage_location: str,
+        *,
+        session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        approval_delegation_enabled: Callable[[], bool] | None = None,
     ) -> None:
+        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -468,6 +533,15 @@ class SqlAlchemyFactorySettingsStore:
             get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
         )
+
+    def approver_levels(
+        self, project_id: str, members: set[str], session: Session | None
+    ) -> dict[str, int]:
+        """Recheck at most one signer per rule, including changes by older writers."""
+        if session is not None:
+            return _member_levels(session, project_id, members)
+        with self._read_session("approval_signers") as reader:
+            return _member_levels(reader, project_id, members)
 
     def lead_exists(self, project_id: str) -> bool:
         """Whether the project has its Lead. Opens no Factory settings."""
@@ -557,7 +631,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_user_id: str | None,
         changes: Mapping[str, Any],
         actor_level: int | None = None,
-        expected_config: Mapping[str, Any] | None = None,
+        expected_config: Mapping[str, Any] | str | None = None,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -571,6 +645,8 @@ class SqlAlchemyFactorySettingsStore:
         same transaction. The first enable discards settings accepted before owner
         opt-in; other settings writes require an existing Lead.
 
+        :param expected_config: The full project config for opt-in, or the quoted work rules
+            ETag for a registry edit. Both are checked under the project lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -603,13 +679,22 @@ class SqlAlchemyFactorySettingsStore:
             if authorize is not None:
                 authorize(project_entity(row), session)
             config = decode_config(row.config)
-            if expected_config is not None and config != expected_config:
+            if isinstance(expected_config, Mapping) and config != expected_config:
                 raise OmnigentError(
                     "Project settings changed; reload and try again",
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            if (
+                isinstance(expected_config, str)
+                and f'"{work_rules_fingerprint(settings)}"' != expected_config
+            ):
+                raise OmnigentError(
+                    "Work rules changed elsewhere. Reload before saving.",
+                    code=ErrorCode.CONFLICT,
+                )
             unchanged = dict(settings)
+            previous_membership = config.get(APPROVAL_MEMBERSHIP)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
                     "Project deletion is in progress; retry deletion before changing settings",
@@ -630,11 +715,28 @@ class SqlAlchemyFactorySettingsStore:
                 # A project set up from here may have the Lead choose its first reviewers.
                 fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
                 settings = fresh
-            if WORK_RULES_SETTING in checked:
-                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
+                if key == WORK_RULES_SETTING:
+                    if (
+                        isinstance(value, KindEdit)
+                        or (isinstance(value, dict) and value["format"] == 2)
+                    ) and not isinstance(expected_config, str):
+                        raise OmnigentError(
+                            "Reload work rules before saving", code=ErrorCode.CONFLICT
+                        )
+                    store_work_rules(settings, value, owner=row.user_id == actor_user_id)
+                    if not isinstance(value, KindEdit):
+                        _check_approvers(
+                            session,
+                            row,
+                            config,
+                            settings,
+                            unchanged,
+                            self._approval_delegation_enabled,
+                        )
+                    continue
                 if value is None:
                     settings.pop(key, None)
                 else:
@@ -653,7 +755,9 @@ class SqlAlchemyFactorySettingsStore:
                 RETIRED_SETTING,
             } & checked.keys():
                 _check_identity_settings(session, project_id, settings)
-            if _changed(unchanged, settings):
+            if _changed(unchanged, settings) or previous_membership != config.get(
+                APPROVAL_MEMBERSHIP
+            ):
                 config[FACTORY_CONFIG_KEY] = settings
                 encoded = (
                     _encode_within_room(config, "the mandate", "it or the stages")
@@ -778,6 +882,7 @@ class SqlAlchemyFactorySettingsStore:
         moves: Mapping[str, str],
         actor_level: int | None = None,
         authority: FactoryAuthority | None = None,
+        recorded: list[TicketEvent] | None = None,
     ) -> Stages | None:
         """Replace the project's stages with *document*, moving removed stages' tickets.
 
@@ -790,6 +895,8 @@ class SqlAlchemyFactorySettingsStore:
         describes.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
         ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
+
+        *recorded*, when given, receives the ``updated`` events of the committed moves.
 
         :returns: The new stages, or ``None`` when the project doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` when the actor may not edit stages;
@@ -806,6 +913,8 @@ class SqlAlchemyFactorySettingsStore:
         writer = authority.user_id if authority is not None else actor.user_id
 
         def write(session: Session) -> Stages | None:
+            # A retried transaction starts over.
+            moved_rows: list[SqlProjectTicketEvent] = []
             found.clear()
             require_active_account(session, writer)
             row = session.get(
@@ -849,7 +958,7 @@ class SqlAlchemyFactorySettingsStore:
                     )
             for stage_id, ticket in moving:
                 target = change.moves[stage_id]
-                move_locked_ticket(
+                moved_row = move_locked_ticket(
                     session,
                     ticket,
                     target.id,
@@ -863,6 +972,8 @@ class SqlAlchemyFactorySettingsStore:
                     actor=actor,
                     session_ids=self._session_ids,
                 )
+                if moved_row is not None:
+                    moved_rows.append(moved_row)
             settings[STAGES_SETTING] = change.stages.document()
             # Outside the document, which an older server's format-1 reader must still parse.
             outcomes = change.stages.outcomes()
@@ -877,9 +988,14 @@ class SqlAlchemyFactorySettingsStore:
                     row.config = encoded
                     row.updated_at = now_epoch()
             flush_envelope_rows(session)
+            # The flush gives each new event its workspace, which the push's checks need.
+            committed_events[:] = [flushed_event(row, self._session_ids) for row in moved_rows]
             return change.stages
 
+        committed_events: list[TicketEvent] = []
         stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if recorded is not None:
+            recorded.extend(committed_events)
         if stages is not None:
             log_stored_redactions(project_id, found)
         return stages

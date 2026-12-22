@@ -46,7 +46,7 @@ import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -120,11 +120,13 @@ import { relativeTime } from "@/lib/relativeTime";
 import { describeSendFailure } from "@/lib/sendFailure";
 import { ApiError, HOST_OFFLINE_CODE, SANDBOX_STARTING_CODE, postEvent } from "@/lib/sessionsApi";
 import { Link, useNavigate } from "@/lib/routing";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { Conversation } from "@/hooks/useConversations";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
@@ -250,6 +252,39 @@ export function InboxPage() {
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
   // persistent failures surface in the error banner below.
   const { items, snapshotQueries } = usePendingApprovalItems(allRows);
+  // Off, the Inbox reads no sub-agent sessions: a mirrored prompt follows its listed session.
+  const subagentReadOnlyChecks = isFeatureEnabled(serverInfo, "inbox_subagent_read_only");
+  const targetSessionQueries = useQueries({
+    queries: subagentReadOnlyChecks
+      ? items.map((item) => ({
+          ...sessionQueryOptions(item.resolveSessionId),
+          enabled: item.resolveSessionId !== item.row.id,
+        }))
+      : [],
+  });
+  // Kept apart so the card can say whether the session or the viewer's access stops an answer.
+  // The server authorizes a sub-agent's approval through its parent, so the listed row's
+  // access decides it, not the sub-agent's own grant.
+  const approvalAccess = items.map((item, index) => {
+    const answerable = isEditorLevel(item.row.permission_level);
+    if (item.resolveSessionId === item.row.id) {
+      return {
+        structurallyReadOnly: readOnlyReasonForSessionLabels(null, item.row) !== null,
+        answerable,
+      };
+    }
+    if (!subagentReadOnlyChecks) {
+      return { structurallyReadOnly: false, answerable };
+    }
+    const target = targetSessionQueries[index]?.data;
+    return {
+      structurallyReadOnly: target == null || readOnlyReasonForSessionLabels(target, null) !== null,
+      answerable,
+    };
+  });
+  const approvalAccessById = new Map(
+    items.map((item, index) => [item.elicitation.elicitationId, approvalAccess[index]]),
+  );
 
   const showApprovals = filter === "all" || filter === "awaiting";
   // File comments, automation results, and interrupted runs.
@@ -736,6 +771,9 @@ export function InboxPage() {
     if (entry.kind === "approval") {
       const { item } = entry;
       const verdict = verdictFor(item);
+      const access = approvalAccessById.get(item.elicitation.elicitationId);
+      const structurallyReadOnly = access?.structurallyReadOnly ?? true;
+      const answerable = access?.answerable ?? false;
       // Same display mapping the sidebar uses: native-wrapper sessions read
       // "Claude Code" / "Codex", never the internal agent name. Hidden when
       // it would just repeat the title (untitled native sessions).
@@ -763,7 +801,9 @@ export function InboxPage() {
             item={item}
             verdict={verdict}
             sendFailure={failureFor(item)}
-            onSubmit={makeSubmit(item)}
+            onSubmit={structurallyReadOnly || !answerable ? () => {} : makeSubmit(item)}
+            readOnly={structurallyReadOnly}
+            answerable={answerable}
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>
