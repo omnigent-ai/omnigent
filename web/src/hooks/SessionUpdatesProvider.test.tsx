@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   clearSessionTombstones,
+  keepStreamedLiveness,
   useArchiveConversation,
   useConversations,
   useMoveToProject,
@@ -2405,5 +2406,18 @@ describe("SessionUpdatesProvider liveness ledger", () => {
     act(() => handler({ type: "removed", ids: ["conv_asleep"] }));
     expect(streamLiveness("conv_asleep")).toBeUndefined();
     expect(streamLiveness("conv_local")).toBeDefined();
+    const reconciled = keepStreamedLiveness(
+      {
+        data: [conv("conv_asleep"), conv("conv_local")],
+        first_id: "conv_asleep",
+        last_id: "conv_local",
+        has_more: false,
+      },
+      0,
+    );
+    expect(reconciled.data[0]?.runner_online).toBeUndefined();
+    expect(reconciled.data[0]?.host_online).toBeUndefined();
+    expect(reconciled.data[1]?.runner_online).toBe(true);
+    expect(reconciled.data[1]?.host_online).toBeNull();
   });
 });

@@ -4,7 +4,6 @@ import { authenticatedFetch } from "@/lib/identity";
 import type * as IdentityModule from "@/lib/identity";
 import {
   currentLivenessOrder,
-  forgetStreamLiveness,
   noteStreamLiveness,
   resetLivenessLedgerForTests,
 } from "@/lib/livenessLedger";
@@ -159,27 +158,6 @@ describe("keepStreamedLiveness", () => {
     );
   }
 
-  it("fills omitted runner_online and host_online from a prior stream report", () => {
-    noteStreamLiveness([
-      {
-        id: "sess_asleep",
-        runner_online: false,
-        host_online: true,
-        runner_id: "runner_1",
-        host_id: "host_1",
-      },
-    ]);
-    const since = currentLivenessOrder();
-
-    const result = keepStreamedLiveness(
-      page([livenessRow("sess_asleep", { runner_id: "runner_1", host_id: "host_1" })]),
-      since,
-    );
-
-    expect(result.data[0]?.runner_online).toBe(false);
-    expect(result.data[0]?.host_online).toBe(true);
-  });
-
   it("preserves explicit host_online: null and lets it clear a prior host_online: true", () => {
     noteStreamLiveness([{ id: "sess_local", runner_online: true, host_online: true }]);
     const sinceBeforeNull = currentLivenessOrder();
@@ -226,14 +204,6 @@ describe("keepStreamedLiveness", () => {
     expect(result.data[0]?.host_online).toBe(true);
   });
 
-  it("drops forgotten sessions so removed rows do not keep stale liveness", () => {
-    noteStreamLiveness([{ id: "sess_removed", runner_online: false, host_online: true }]);
-    forgetStreamLiveness(["sess_removed"]);
-
-    const fetched = page([livenessRow("sess_removed")]);
-    expect(keepStreamedLiveness(fetched, 0)).toBe(fetched);
-  });
-
   it("preserves streamed liveness across main, pinned, and project-folder list fetches", async () => {
     noteStreamLiveness([
       {
@@ -259,37 +229,77 @@ describe("keepStreamedLiveness", () => {
       },
     ]);
 
-    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
-      jsonListResponse([livenessRow("sess_main", { runner_id: "runner_1", host_id: "host_1" })]),
-    );
-    const mainPage = await fetchConversationsPage({
+    function deferredFetch(): { respond: (rows: Conversation[]) => void } {
+      let resolveResponse: ((response: Response) => void) | undefined;
+      vi.mocked(authenticatedFetch).mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveResponse = resolve;
+          }),
+      );
+      return {
+        respond: (rows) => {
+          expect(resolveResponse).toBeDefined();
+          resolveResponse!(jsonListResponse(rows));
+        },
+      };
+    }
+
+    // Each fetcher captures the liveness order before awaiting HTTP: prior reports
+    // fill omitted fields, and in-flight stream updates supersede conflicting HTTP fields.
+    const mainFetch = deferredFetch();
+    const mainRequest = fetchConversationsPage({
       queryClient: new QueryClient(),
       searchQuery: "",
       includeArchived: false,
       visibility: "mine",
       limit: 10,
     });
+    noteStreamLiveness([{ id: "sess_main_race", runner_online: false, host_online: true }]);
+    mainFetch.respond([
+      livenessRow("sess_main", { runner_id: "runner_1", host_id: "host_1" }),
+      livenessRow("sess_main_race", { runner_online: true, host_online: true }),
+    ]);
+    const mainPage = await mainRequest;
     expect(mainPage.data[0]?.runner_online).toBe(false);
     expect(mainPage.data[0]?.host_online).toBe(true);
+    expect(mainPage.data[1]?.runner_online).toBe(false);
 
-    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
-      jsonListResponse([
-        livenessRow("sess_pin", {
-          runner_id: "runner_2",
-          host_id: "host_1",
-          labels: { [PINNED_LABEL_KEY]: "1" },
-        }),
-      ]),
-    );
-    const pinned = await fetchPinnedConversations(false, 10);
-    expect(pinned.conversations[0]?.runner_online).toBe(false);
-    expect(pinned.conversations[0]?.host_online).toBe(true);
+    const pinFetch = deferredFetch();
+    const pinRequest = fetchPinnedConversations(false, 10);
+    noteStreamLiveness([{ id: "sess_pin_race", runner_online: false, host_online: true }]);
+    pinFetch.respond([
+      livenessRow("sess_pin", {
+        runner_id: "runner_2",
+        host_id: "host_1",
+        labels: { [PINNED_LABEL_KEY]: "2" },
+      }),
+      livenessRow("sess_pin_race", {
+        runner_online: true,
+        host_online: true,
+        labels: { [PINNED_LABEL_KEY]: "1" },
+      }),
+    ]);
+    const pinned = await pinRequest;
+    expect(pinned.conversations.find((c) => c.id === "sess_pin")).toMatchObject({
+      runner_online: false,
+      host_online: true,
+    });
+    expect(pinned.conversations.find((c) => c.id === "sess_pin_race")).toMatchObject({
+      runner_online: false,
+      host_online: true,
+    });
 
-    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
-      jsonListResponse([livenessRow("sess_proj", { runner_id: "runner_3", host_id: "host_1" })]),
-    );
-    const projectPage = await fetchProjectSessionsPage("Alpha");
+    const projFetch = deferredFetch();
+    const projRequest = fetchProjectSessionsPage("Alpha");
+    noteStreamLiveness([{ id: "sess_proj_race", runner_online: false, host_online: true }]);
+    projFetch.respond([
+      livenessRow("sess_proj", { runner_id: "runner_3", host_id: "host_1" }),
+      livenessRow("sess_proj_race", { runner_online: true, host_online: true }),
+    ]);
+    const projectPage = await projRequest;
     expect(projectPage.data[0]?.runner_online).toBe(false);
     expect(projectPage.data[0]?.host_online).toBe(true);
+    expect(projectPage.data[1]?.runner_online).toBe(false);
   });
 });
