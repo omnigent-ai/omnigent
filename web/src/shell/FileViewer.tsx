@@ -1647,12 +1647,15 @@ function FileViewerBody({
       ? fileContent
       : null,
     (selection) => {
-      setCommentLinkFileView(true);
       commentsInitializedRef.current = true;
       setCommentsOpen(true);
-      // A new selection would clear the unsent comment's text, so it stays.
-      if (pendingBodyRef.current.trim()) toast.error(FINISH_COMMENT_FIRST);
-      else setActiveSelection(withMatchingComment(selection, openComments));
+      // A new selection would clear the unsent comment's text, so it stays, in the same view.
+      if (pendingBodyRef.current.trim()) {
+        toast.error(FINISH_COMMENT_FIRST);
+        return;
+      }
+      setCommentLinkFileView(true);
+      setActiveSelection(withMatchingComment(selection, openComments));
     },
   );
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
