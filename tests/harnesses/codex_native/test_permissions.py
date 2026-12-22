@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Any
 
 import httpx
 import pytest
 
+import omnigent.harnesses.codex_native.permissions as permissions
 from omnigent.harnesses.codex_native.permissions import (
     _post_external_elicitation_resolved,
     _request_hook_review,
@@ -24,23 +26,12 @@ _HOOK_REVIEW = (
 )
 
 
-class _Response:
-    def __init__(self, payload: dict[str, Any], content: bytes = b"{}") -> None:
-        self.status_code = 200
-        self.content = content
-        self.text = ""
-        self._payload = payload
-
-    def json(self) -> dict[str, Any]:
-        return self._payload
-
-
 class _Client:
-    def __init__(self, response: _Response) -> None:
+    def __init__(self, response: httpx.Response) -> None:
         self.response = response
         self.posts: list[tuple[str, dict[str, Any]]] = []
 
-    async def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> _Response:
+    async def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
         self.posts.append((url, json))
         return self.response
 
@@ -72,6 +63,10 @@ class _Terminal:
             self.selected_option += 1
         elif keys == "Up":
             self.selected_option -= 1
+        elif keys.isdigit():
+            self.selected_option = int(keys)
+        elif keys == "Enter":
+            self.screens = ["Codex is ready"]
         return {"status": "sent"}
 
 
@@ -83,6 +78,9 @@ def test_parse_hook_review_screen_with_options_and_count() -> None:
     assert prompt.trust_option == 2
     assert prompt.continue_option == 3
     assert "Approve trusts the listed hooks" in prompt.message
+
+    single = parse_codex_hook_review_prompt(_HOOK_REVIEW.replace("3 hooks are", "1 hook is"))
+    assert single is not None and single.hook_count == 1
 
 
 def test_does_not_classify_partial_or_unrelated_terminal_text() -> None:
@@ -100,7 +98,7 @@ def test_does_not_classify_partial_or_unrelated_terminal_text() -> None:
 async def test_web_verdict_selects_codex_hook_review_option(
     action: str, expected_keys: list[str]
 ) -> None:
-    client = _Client(_Response({"action": action}))
+    client = _Client(httpx.Response(200, json={"action": action}))
     terminal = _Terminal(_HOOK_REVIEW)
     prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
     assert prompt is not None
@@ -120,9 +118,10 @@ async def test_web_verdict_selects_codex_hook_review_option(
     assert payload["policy_name"] == "codex_native_hook_review"
 
 
-async def test_verdict_does_not_send_keys_after_terminal_prompt_changes() -> None:
-    client = _Client(_Response({"action": "accept"}))
-    terminal = _Terminal("Codex is ready")
+@pytest.mark.parametrize("screen", ["Codex is ready", _HOOK_REVIEW.replace("3 hooks", "4 hooks")])
+async def test_verdict_does_not_send_keys_after_terminal_prompt_changes(screen: str) -> None:
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+    terminal = _Terminal(screen)
     prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
     assert prompt is not None
 
@@ -136,6 +135,33 @@ async def test_verdict_does_not_send_keys_after_terminal_prompt_changes() -> Non
 
     assert not delivered
     assert terminal.sent == []
+
+
+@pytest.mark.parametrize("lost_arrow", [False, True])
+async def test_approval_waits_for_codex_to_redraw_the_selection(lost_arrow: bool) -> None:
+    class SlowTerminal(_Terminal):
+        stale_frame = True
+
+        async def read(self, *, join_wrapped: bool) -> dict[str, str]:
+            if self.sent == ["Down"] and self.stale_frame:
+                self.stale_frame = False
+                if lost_arrow:
+                    self.selected_option = 1
+                return {"screen": _HOOK_REVIEW}
+            return await super().read(join_wrapped=join_wrapped)
+
+    terminal = SlowTerminal(_HOOK_REVIEW)
+    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    assert prompt is not None
+    delivered = await _request_hook_review(
+        _Client(httpx.Response(200, json={"action": "accept"})),  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        prompt=prompt,
+        elicitation_id="elicit_test",
+    )
+    assert delivered
+    assert terminal.sent == (["Down", "2", "Enter"] if lost_arrow else ["Down", "Enter"])
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -196,34 +222,128 @@ async def test_rate_limited_resolution_is_retried(monkeypatch: pytest.MonkeyPatc
     assert calls == 2
 
 
-async def test_supervisor_clears_card_after_terminal_resolution(
+@pytest.mark.parametrize("interruption", ["disconnect", "gateway", "empty"])
+async def test_supervisor_reconnects_the_same_card_and_applies_its_verdict(
     monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
 ) -> None:
-    import omnigent.harnesses.codex_native.permissions as permissions
+    terminal = _Terminal(_HOOK_REVIEW)
+    requests: list[dict[str, Any]] = []
+    resolved: list[str] = []
 
-    terminal = _Terminal(_HOOK_REVIEW, "Codex is ready")
-    client = _Client(_Response({}, content=b""))
-    sleeps = 0
-    real_sleep = asyncio.sleep
+    async def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if request.url.path.endswith("/events"):
+            resolved.append(payload["data"]["elicitation_id"])
+            return httpx.Response(200)
+        requests.append(payload)
+        if len(requests) == 1:
+            if interruption == "disconnect":
+                raise httpx.ReadError("lost response")
+            return httpx.Response(504 if interruption == "gateway" else 200)
+        return httpx.Response(200, json={"action": "accept"})
 
-    async def stop_after_resolution(_delay: float) -> None:
-        nonlocal sleeps
-        sleeps += 1
-        await real_sleep(0)
-        if sleeps == 2:
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(permissions.asyncio, "sleep", stop_after_resolution)
-    with pytest.raises(asyncio.CancelledError):
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    monkeypatch.setattr(permissions, "retry_wait_seconds", lambda *_args, **_kwargs: 0)
+    async with (
+        httpx.AsyncClient(
+            base_url="https://example.test", transport=httpx.MockTransport(respond)
+        ) as client,
+        asyncio.timeout(5),
+    ):
         await permissions.supervise_codex_hook_review_mirror(
-            client=client,  # type: ignore[arg-type]
+            client=client,
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
-            poll_interval_s=0,
+            poll_interval_s=0.01,
         )
 
-    assert [url for url, _ in client.posts] == [
-        "/v1/sessions/conv_test/hooks/native-permission-request",
-        "/v1/sessions/conv_test/events",
+    assert len(requests) == 2
+    assert requests[0] == requests[1]
+    assert terminal.sent == ["Down", "Enter"]
+    assert resolved == [requests[0]["elicitation_id"]]
+
+
+async def test_failed_delivery_does_not_reopen_the_same_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class UnresponsiveTerminal(_Terminal):
+        async def send(self, *, keys: str) -> dict[str, str]:
+            self.sent.append(keys)
+            return {"error": "key not delivered"}
+
+    later = _HOOK_REVIEW.replace("3 hooks", "4 hooks")
+    terminal = UnresponsiveTerminal(*[_HOOK_REVIEW] * 6, *[later] * 6, "Codex is ready")
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    await permissions.supervise_codex_hook_review_mirror(
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0,
+    )
+
+    first, second = [
+        payload for url, payload in client.posts if url.endswith("/native-permission-request")
     ]
-    assert client.posts[-1][1]["type"] == "external_elicitation_resolved"
+    assert first["elicitation_id"] != second["elicitation_id"]
+    assert "3 new or changed hooks" in first["message"]
+    assert "4 new or changed hooks" in second["message"]
+    assert terminal.sent == ["Down", "Down"]
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_supervisor_releases_the_pending_card(
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown: bool,
+) -> None:
+    terminal = _Terminal(_HOOK_REVIEW) if shutdown else _Terminal(_HOOK_REVIEW, "Codex is ready")
+    parked = asyncio.Event()
+    released = asyncio.Event()
+    events: list[tuple[str, str]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if request.url.path.endswith("/events"):
+            events.append((payload["type"], payload["data"]["elicitation_id"]))
+            released.set()
+        else:
+            events.append(("parked", payload["elicitation_id"]))
+            parked.set()
+            try:
+                await released.wait()
+            finally:
+                events.append(("disconnected", payload["elicitation_id"]))
+        return httpx.Response(200)
+
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    monkeypatch.setattr(permissions, "retry_wait_seconds", lambda *_args, **_kwargs: 0)
+    async with (
+        httpx.AsyncClient(
+            base_url="https://example.test", transport=httpx.MockTransport(respond)
+        ) as client,
+        asyncio.timeout(5),
+    ):
+        supervisor = asyncio.create_task(
+            permissions.supervise_codex_hook_review_mirror(
+                client=client,
+                session_id="conv_test",
+                terminal=terminal,  # type: ignore[arg-type]
+                poll_interval_s=0,
+            )
+        )
+        await parked.wait()
+        if shutdown:
+            supervisor.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await supervisor
+        else:
+            await supervisor
+
+    elicitation_id = events[0][1]
+    assert events == [
+        ("parked", elicitation_id),
+        ("external_elicitation_resolved", elicitation_id),
+        ("disconnected", elicitation_id),
+    ]
+    assert terminal.sent == []
