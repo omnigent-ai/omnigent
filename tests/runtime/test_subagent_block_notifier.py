@@ -1314,6 +1314,7 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
         "unanswered",
         "overlapping",
         "legacy_parent",
+        "ancestor_failure",
     ],
 )
 async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome: str) -> None:
@@ -1355,8 +1356,30 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
                 },
             )
             await family.offer(event, "claude-native")
-        if outcome == "human":
+        if outcome == "ancestor_failure":
+            from sqlite3 import OperationalError
+
+            from sqlalchemy import event as sqlalchemy_event
+
+            from omnigent.db.utils import get_or_create_engine
+
+            engine = get_or_create_engine(db_uri)
+
+            def unavailable(*args: Any) -> None:
+                assert handoff.state == "human"
+                raise OperationalError("Ancestor publish unavailable")
+
+            sqlalchemy_event.listen(engine, "before_cursor_execute", unavailable)
+            try:
+                with pytest.raises(OperationalError, match="Ancestor publish unavailable"):
+                    await _resolve_elicitation(family.child_id, verdict, None, family.store)
+            finally:
+                sqlalchemy_event.remove(engine, "before_cursor_execute", unavailable)
+            assert family.answer_deliveries == []
+        if outcome in ("human", "ancestor_failure"):
             await _resolve_elicitation(family.child_id, verdict, None, family.store)
+            assert len(family.answer_deliveries) == 1
+            assert family.answer_deliveries[0]["data"] == verdict
         if answer_gate is not None:
             answering = asyncio.create_task(family.answer())
             try:
@@ -1378,11 +1401,11 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             if outcome == "pass_up"
             else {
                 "error": "stale"
-                if outcome in ("human", "unanswered", "legacy_parent")
+                if outcome in ("human", "unanswered", "legacy_parent", "ancestor_failure")
                 else outcome
             }
         )
-        if outcome not in ("answer", "human", "overlapping"):
+        if outcome not in ("answer", "human", "overlapping", "ancestor_failure"):
             pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
             assert pending is not None and "assigned_parent" not in pending[1]["params"]
             if outcome == "pass_up":

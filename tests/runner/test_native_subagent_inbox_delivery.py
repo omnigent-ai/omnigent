@@ -1317,8 +1317,9 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_state", ["ready", "disabled_during_reload"])
 async def test_child_question_queues_and_wakes_without_completing_child(
-    _clean_subagent_registry: None,
+    _clean_subagent_registry: None, delivery_state: str
 ) -> None:
     import time
     import uuid
@@ -1327,6 +1328,9 @@ async def test_child_question_queues_and_wakes_without_completing_child(
 
     posted = asyncio.Event()
     notices = []
+    reload_spec = False
+    resolving = asyncio.Event()
+    release_resolver = asyncio.Event()
 
     class QuestionServer(_SnapshotServerClient):
         async def post(self, url: str, **kwargs: Any) -> Any:
@@ -1336,6 +1340,9 @@ async def test_child_question_queues_and_wakes_without_completing_child(
             return await super().post(url, **kwargs)
 
     async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        if reload_spec:
+            resolving.set()
+            await release_resolver.wait()
         return AgentSpec(
             spec_version=1,
             name="parent",
@@ -1346,7 +1353,8 @@ async def test_child_question_queues_and_wakes_without_completing_child(
         process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
         spec_resolver=resolver,
         server_client=QuestionServer(
-            _child_snapshot(sub_agent_name="worker", parent_session_id=PARENT_SESSION_ID)
+            _child_snapshot(sub_agent_name="worker", parent_session_id=PARENT_SESSION_ID),
+            {"agent_id": "parent", "harness": "claude-sdk"},
         ),
     )
     async with _runner_client(app) as client:
@@ -1384,15 +1392,37 @@ async def test_child_question_queues_and_wakes_without_completing_child(
         assert "Blue" in await _drain_inbox(inbox)
         assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
         assert entry.status == "running" and not entry.delivered
-        response = await client.post(
-            f"/v1/sessions/{PARENT_SESSION_ID}/events",
-            json={**payload, "child_questions_to_parent": False},
-        )
-        assert response.status_code == 204
-        response = await client.post(
-            f"/v1/sessions/{PARENT_SESSION_ID}/events",
-            json={
-                key: value for key, value in payload.items() if key != "child_questions_to_parent"
-            },
-        )
-        assert response.status_code == 204
+        try:
+            if delivery_state == "disabled_during_reload":
+                reload_spec = True
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={
+                        "type": "message",
+                        "agent_id": "parent",
+                        "agent_revision": uuid.uuid4().hex,
+                        "harness_override": "claude-sdk",
+                        "content": [{"type": "text", "text": "Continue"}],
+                    },
+                )
+                assert response.status_code == 202
+                await asyncio.wait_for(resolving.wait(), 3)
+            payload["generation"] = uuid.uuid4().hex
+            async with asyncio.timeout(3):
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={**payload, "child_questions_to_parent": False},
+                )
+                assert response.status_code == 204
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={
+                        key: value
+                        for key, value in payload.items()
+                        if key != "child_questions_to_parent"
+                    },
+                )
+                assert response.status_code == 204
+            assert inbox.empty() and len(notices) == 1
+        finally:
+            release_resolver.set()
