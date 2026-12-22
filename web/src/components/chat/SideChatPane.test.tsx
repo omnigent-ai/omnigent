@@ -188,6 +188,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   // The declared set lets the in-process harness below run its slash menu beside "@".
   useFileMentionHarnesses: (enabled = true) => {
     mentionListing.catalogEnabled.push(enabled);
@@ -413,6 +415,35 @@ describe("side-chat working indicator", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
   });
+  it.each([
+    ['"No messages yet"', undefined],
+    ["the status of a send on its way", "Starting your project’s Lead…"],
+  ] as const)(
+    "titles a full session's empty transcript with %s until its first message shows",
+    (_case, emptyStatus) => {
+      const entry = conversationRegistry.acquire(childId);
+      entry.setState({ sessionStatus: "idle" });
+      renderPane(<SideChatPane childId={childId} fullSession emptyStatus={emptyStatus} />);
+      const title = emptyStatus ?? "No messages yet";
+      // A status is announced; the plain empty state isn't.
+      const announced = screen.getByText(title).closest('[role="status"]') !== null;
+      expect(announced).toBe(emptyStatus !== undefined);
+
+      act(() =>
+        entry.setState({
+          pendingUserMessages: [
+            {
+              tempId: "pend_brief",
+              content: [{ type: "input_text", text: "Triage escalations." }],
+            },
+          ],
+        }),
+      );
+      expect(screen.getByText("Triage escalations.")).toBeInTheDocument();
+      expect(screen.queryByText(title)).toBeNull();
+    },
+  );
+
   it("shows progress before a native child's first transcript bubble arrives", () => {
     renderPane(<SideChatPane childId={childId} />);
 
@@ -1442,6 +1473,34 @@ describe("side-chat interrupt", () => {
       pinnedConversationId: childId,
     });
     expect(useChatStore.getState().sessionStatus).toBe("running");
+  });
+
+  it("offers Send, not a dead Interrupt, while a generic side chat only waits on its workers", () => {
+    // A reload reads the turn as waiting from the snapshot; the worker it started still runs.
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "claude-sdk",
+      sessionStatus: "waiting",
+      status: "idle",
+      activeResponse: { responseId: "resp_side_done", state: "completed", error: null },
+    });
+    renderPane(<SideChatPane childId={childId} />);
+
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Working…");
+    expect(screen.queryByRole("button", { name: "Interrupt side chat" })).toBeNull();
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(sessionsApi.interrupt).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "Stop the worker, please" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Stop the worker, please",
+      "agent_side",
+      undefined,
+      {
+        pinnedConversationId: childId,
+      },
+    );
   });
 
   it("interrupts from Escape and keeps the draft", () => {

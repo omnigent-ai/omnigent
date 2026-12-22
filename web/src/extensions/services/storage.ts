@@ -1,3 +1,5 @@
+import { requestResult, transactionDone } from "@/lib/indexedDbRequests";
+
 export const EXTENSION_STORAGE_DATABASE = "omnigent-extensions";
 export const EXTENSION_STORAGE_STORE = "values";
 export const EXTENSION_STORAGE_MAX_BYTES = 256 * 1024;
@@ -24,21 +26,6 @@ export class ExtensionStorageError extends Error {
     this.code = code;
     this.name = "ExtensionStorageError";
   }
-}
-
-function requestResult<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
-  });
-}
-
-function transactionDone(transaction: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB failed"));
-    transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB aborted"));
-  });
 }
 
 let databasePromise: Promise<IDBDatabase> | null = null;
