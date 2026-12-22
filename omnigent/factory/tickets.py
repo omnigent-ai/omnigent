@@ -86,6 +86,7 @@ from omnigent.factory.signoffs import (
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
     RISK_LABEL,
+    SIGN_OFFS,
     given_sign_offs,
     pending_sign_offs,
 )
@@ -1014,7 +1015,7 @@ def create_ticket(
             description=description,
             choose_stage=choose,
             check_project=check_project
-            if source_id is not None or APPROVED_LABEL in {label["key"] for label in stored}
+            if source_id is not None or any(label["key"] in SIGN_OFFS for label in stored)
             else None,
             actor=caller.actor,
             labels=stored,
@@ -1100,7 +1101,7 @@ def update_ticket(
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     current, current_reads = caller, reads
-    approving = APPROVED_LABEL in {label["key"] for label in added}
+    approving = any(label["key"] in SIGN_OFFS for label in added)
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads

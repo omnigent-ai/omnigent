@@ -39,7 +39,6 @@ import {
   approvedText,
   assigneeEdit,
   assigneeIsRole,
-  defaultAssigneeRoleId,
   labelAddEdit,
   labelProblem,
   isCommitSha,
@@ -474,9 +473,8 @@ export function TicketLabelEditor({
 }
 
 /**
- * Picks the role a ticket is assigned to, shown with its avatar. "(default)" leaves it
- * unassigned, for the role that takes unassigned tickets; picking a role assigns it, the
- * default one included. Retired roles aren't offered; a person or removed role still shows.
+ * Picks a role or leaves the ticket unassigned for the project's default role.
+ * Retired roles aren't offered; a person or removed role still shows.
  */
 export function TicketAssigneePicker({
   labels,
@@ -498,8 +496,6 @@ export function TicketAssigneePicker({
     .sort(
       (left, right) => Number(right.id === LEAD_IDENTITY_ID) - Number(left.id === LEAD_IDENTITY_ID),
     );
-  const defaultRoleId = defaultAssigneeRoleId(identities?.router_identity_id);
-  const defaultRole = roles.find((role) => role.id === defaultRoleId);
   const chosen = assignee ? roles.find((role) => assigneeIsRole(assignee, role)) : undefined;
   if (!canEdit || roles.length === 0) {
     return assignee ? (
@@ -510,11 +506,10 @@ export function TicketAssigneePicker({
   }
   // Unassigned is its own choice, so a ticket assigned to the default role can be cleared.
   let value = "";
-  if (!assignee) value = defaultRole ? UNASSIGNED : "";
+  if (!assignee) value = UNASSIGNED;
   else if (chosen) value = chosen.id;
   let placeholder = "Unassigned";
   if (assignee) placeholder = `${assignee.value}${assignee.retired ? " (retired)" : ""}`;
-  const shown = value === UNASSIGNED ? defaultRole : chosen;
   return (
     <span className="flex min-w-0 flex-col gap-1">
       <Select
@@ -532,25 +527,16 @@ export function TicketAssigneePicker({
         >
           {/* Without a matching role, the select shows its placeholder: who has it instead. */}
           <SelectValue placeholder={placeholder}>
-            {shown && (
+            {chosen && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar name={shown.name} colorKey={shown.id} />
-                <span className="truncate">
-                  {value === UNASSIGNED ? `${shown.name} (default)` : shown.name}
-                </span>
+                <FactoryAvatar name={chosen.name} colorKey={chosen.id} />
+                <span className="truncate">{chosen.name}</span>
               </span>
             )}
           </SelectValue>
         </SelectTrigger>
         <SelectContent position="popper" side="bottom" align="start">
-          {defaultRole && (
-            <SelectItem value={UNASSIGNED}>
-              <span className="flex items-center gap-1.5">
-                <FactoryAvatar name={defaultRole.name} colorKey={defaultRole.id} />
-                {defaultRole.name} (default)
-              </span>
-            </SelectItem>
-          )}
+          <SelectItem value={UNASSIGNED}>Unassigned</SelectItem>
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">
