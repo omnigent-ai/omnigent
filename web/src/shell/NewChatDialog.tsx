@@ -4317,10 +4317,13 @@ function NewChatLandingContent({
   // Genie's picker shows wherever the summary has a Permission row; a hidden pick isn't sent.
   // A host whose runners predate Genie's modes would ignore the pick and run with full
   // access, so its sessions get no picker (and no flag) rather than a mode they won't apply.
+  // A sandbox's runner is the server's to vouch for, so it needs the server's support.
   const geniePermissionPickable =
     isGenieAgent &&
     !(sandboxHasModelCatalog && selectedNativeHarness === null) &&
-    (sandboxSelected || selectedHost?.genie_permission_modes_supported === true);
+    (sandboxSelected
+      ? info !== "loading" && info.genie_permission_modes === true
+      : selectedHost?.genie_permission_modes_supported === true);
   const supportsApprovalMode =
     nativeAgentHasCapability(selectedAgent, "approvalMode") || geniePermissionPickable;
   // The agent and harness the Genie mode was last seeded for. A restored Genie draft starts

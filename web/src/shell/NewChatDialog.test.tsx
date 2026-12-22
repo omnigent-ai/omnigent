@@ -6746,6 +6746,29 @@ describe("NewChatLandingScreen", () => {
     },
   );
 
+  it.each([
+    ["supports them", true],
+    ["reports no support", false],
+    ["predates the field", undefined],
+  ])("offers Genie's modes in a sandbox only on a server that %s", async (_why, supported) => {
+    // The sandbox's runner comes from the server, which vouches for the modes.
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    renderLanding({
+      managed_sandboxes_enabled: true,
+      ...(supported === undefined ? {} : { genie_permission_modes: supported }),
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-host-chip").getAttribute("aria-label")).toContain(
+        "New Sandbox",
+      ),
+    );
+    expect(!!screen.queryByTestId("new-chat-landing-permission-chip")).toBe(supported === true);
+  });
+
   it("orders native built-ins together in the agent picker", () => {
     mockAgents([
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),

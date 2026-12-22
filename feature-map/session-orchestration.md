@@ -104,7 +104,8 @@ MCP independent creation.
   (Claude Code Auto → Codex Approve for me), unless its agent spec or an automation
   sets a mode. Approval-skipping, plan and default parent modes aren't passed on,
   and Claude Code flags after `--` are prompt text, not options. A child of a Codex
-  or other parent keeps its agent's default.
+  or other parent keeps its agent's default, except a Genie child: it takes its
+  Genie parent's mode when that mode asks, and Ask for approval otherwise.
   A `config_path` child gets the same, except an undeclared Codex or Cursor child
   keeps its headless full-bypass default. A named sub-agent (`sub_agent_name`) keeps
   the launch settings its sub-spec declares.
