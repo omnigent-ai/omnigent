@@ -4,6 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
+import { fetchConversationById } from "@/hooks/useOpenSessionRow";
+import { ApiError } from "@/lib/apiError";
+import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
@@ -381,7 +384,7 @@ it("shows a working session's loaded harness and icon without fetching its detai
   expect(screen.getByTitle("Future Harness")).toHaveTextContent("Future Harness");
   expect(reads).toEqual([]);
   const cached = client.getQueryCache().find({ queryKey: ["session", "worker"], exact: true })!;
-  act(() => cached.setState({ error: new Error("403 Forbidden"), status: "error" }));
+  act(() => cached.setState({ error: new ApiError("Access denied", 403, null), status: "error" }));
   expect(screen.queryByTitle("Future Harness")).toBeNull();
   act(() => cached.setState({ error: null, status: "success" }));
   expect(screen.getByTitle("Future Harness")).toBeInTheDocument();
@@ -408,4 +411,38 @@ it("shows a working session's loaded harness and icon without fetching its detai
     </QueryClientProvider>,
   );
   expect(screen.queryByTitle("Future Harness")).toBeNull();
+});
+
+it("hides cached harnesses after a session detail read is refused", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(["session", "worker"], { id: "worker", harness: "claude-native" });
+  client.setQueryData(["conversation-backfill", "worker"], {
+    id: "worker",
+    harness: "codex-native",
+  });
+  const reads: string[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    reads.push(String(input));
+    return Response.json({ detail: "Access denied" }, { status: 403 });
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryCachedHarnessLabel sessionId="worker" />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTitle("Codex")).toBeInTheDocument();
+  expect(reads).toEqual([]);
+  await act(async () => {
+    await expect(
+      client.fetchQuery({
+        queryKey: ["conversation-backfill", "worker"],
+        queryFn: () => fetchConversationById("worker", client),
+      }),
+    ).rejects.toThrow("403");
+  });
+  expect(screen.queryByTitle("Codex")).toBeNull();
+  expect(screen.queryByTitle("Claude Code")).toBeNull();
+  expect(reads).toEqual([
+    expect.stringContaining("/v1/sessions/worker?include_items=false&include_usage=false"),
+  ]);
 });
