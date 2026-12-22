@@ -227,8 +227,8 @@ the header menu), and each place is a separate entry point.
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
   Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
-  files the ticket. To focus the comment box, choose **Reply** on a question
-  without suggested replies or **Or reply in your own words** below the suggestions.
+  files the ticket. To focus the comment box, choose **Reply** on a question for
+  you; choices the agent offered show as buttons above it.
   Unsent comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
@@ -952,7 +952,7 @@ browser.
   key shows a replacement note. Escape cancels the form first, then closes the
   picker. The 20-label limit and server permissions for protected labels still
   apply. They pick the role from **Assignee**. The person an open question waits on answers it
-  with one of its choice buttons. Related tickets open in the panel, and file paths
+  with **Reply**, or with a choice button when the agent offered choices. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
   Draft, Open, Closed or Merged state with conflict and CI pills once GitHub

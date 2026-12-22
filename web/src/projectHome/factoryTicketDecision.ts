@@ -1,5 +1,5 @@
 // Reading a ticket's open ask: whom it waits on, from the viewer's side, and the
-// structured answer choices.
+// comment that one of the agent's offered choices posts.
 
 import type { TicketAsk } from "@/lib/factoryApi";
 import { personName } from "./factoryTicketLabels";

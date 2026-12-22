@@ -193,8 +193,8 @@ export function FactoryTicketDecision({
     responders.length === 0 || (responders.length === 1 && responders[0] === viewerId)
       ? null
       : NAME_LIST.format(responders.map((id) => personLabel(id, viewerId)));
-  // A sign-off ask is answered by adding its label, so its choices aren't buttons here;
-  // someone who can't answer keeps the choices in the question.
+  // Buttons come only from the agent's structured options, for a question this viewer
+  // can answer. A sign-off ask is answered by approval, and Reply is always offered.
   const options = needsViewer && isQuestion && canAnswer ? (ask.options ?? []) : [];
   return (
     <TicketAttentionCard

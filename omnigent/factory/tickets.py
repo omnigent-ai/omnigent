@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -328,6 +329,10 @@ def _scanned(
     return stored[:max_chars]
 
 
+# Control, format (bidi, zero-width) and line or paragraph separator characters.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
 def _ask_options(options: Sequence[str] | None) -> tuple[str, ...]:
     """Validate choices before and after scanning, counting Unicode code points."""
     if options is None or options == [] or options == ():
@@ -339,7 +344,16 @@ def _ask_options(options: Sequence[str] | None) -> tuple[str, ...]:
     trimmed = tuple(option.strip() for option in options)
     if any(not 1 <= len(option) <= ASK_OPTION_MAX_CHARS for option in trimmed):
         raise _invalid("Each ask_options choice needs 1–120 Unicode code points after trimming")
-    if len(set(trimmed)) != len(trimmed):
+    # A click posts the choice as the person's own comment, so it must read exactly as shown.
+    if any(
+        unicodedata.category(char) in _HIDDEN_CATEGORIES for option in trimmed for char in option
+    ):
+        raise _invalid(
+            "ask_options choices must be one line with no control or invisible characters"
+        )
+    if len({unicodedata.normalize("NFC", option).casefold() for option in trimmed}) != len(
+        trimmed
+    ):
         raise _invalid("ask_options choices must be unique after trimming and secret scanning")
     return trimmed
 

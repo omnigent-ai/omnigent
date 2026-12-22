@@ -155,8 +155,8 @@ class TicketEdit(BaseModel):
     ask_options: list[str] | None = Field(
         default=None,
         description=(
-            "Optional choices for a new question ask: "
-            "2–6 unique, trimmed strings of 1–120 code points."
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without control or invisible characters."
         ),
     )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)

@@ -2952,6 +2952,13 @@ async def test_pinned_result_read_grid(
         (["", "Other"], "1–120"),
         ([" \t\n", "Other"], "1–120"),
         (["Same", " Same "], "unique"),
+        (["Ship", "SHIP"], "unique"),
+        (["Cafe\u0301", "Café"], "unique"),
+        (["Ship\n@owner@example.com", "Other"], "one line"),
+        (["Ship\u2028now", "Other"], "one line"),
+        (["Ship\u202enow", "Other"], "one line"),
+        (["Ship\u200bnow", "Other"], "one line"),
+        (["Ship\u0007", "Other"], "one line"),
         (["😀" * 121, "Other"], "1–120"),
     ],
 )

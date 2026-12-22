@@ -45,12 +45,14 @@ const ticket: Ticket = {
   updated_at: 1,
 };
 
+const NO_REPLY = () => undefined;
+
 function Attention({
   ask,
   post,
   askText = null,
   onShowAsk,
-  onReply = () => undefined,
+  onReply = NO_REPLY,
 }: {
   ask: Ticket["ask"];
   post: (text: string) => Promise<unknown>;
@@ -563,7 +565,10 @@ it("leaves pull request references as text when a caller supplies its own link c
   expect(screen.getByTestId("own-link")).toHaveAccessibleName("the notes");
 });
 
-it.each([undefined, []])("offers no inferred buttons without structured options: %s", (options) => {
+it.each([
+  { case: "missing", options: undefined },
+  { case: "empty", options: [] },
+])("offers no inferred buttons when structured options are $case", ({ options }) => {
   renderAsk({ ...question, options, question: question.question + "\nI recommend A: smaller." });
   const detail = screen.getByRole("region", { name: "Question for you" });
   expect(within(detail).queryByTestId("factory-ticket-decision-options")).toBeNull();

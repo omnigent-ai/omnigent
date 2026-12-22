@@ -1842,6 +1842,6 @@ def test_ask_options_are_accepted_and_advertised(service: Any) -> None:
     tool = next(tool for tool in FactoryTools(factory).tools() if tool["name"] == "ticket_update")
     assert "ask_options" in tool["inputSchema"]["properties"]
     assert (
-        "Pass choices in ask_options; keep them readable in the question too."
+        "Pass one-line choices in ask_options; keep them readable in the question too."
         in tool["description"]
     )
