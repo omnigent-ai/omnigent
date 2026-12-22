@@ -382,20 +382,20 @@ it.each(["shared", "owned"] as const)(
       return header.closest("section")!;
     };
     let folder = await expandFolder();
-    await userEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
     await within(folder).findByText("Lead session");
-    expect(within(folder).getByText("Sessions")).toHaveClass("text-xs", "text-muted-foreground");
+    let team = within(screen.getByRole("list", { name: "Team members" }));
+    expect(within(folder).queryByText("Sessions")).toBeNull();
     expect(within(folder).queryByText("Reviewer session")).toBeNull();
     expect(
       Object.keys(localStorage).filter((key) => key.startsWith("omnigent:factory-role-pins:")),
     ).toEqual([]);
     const locationBeforePin = screen.getByTestId("opened-location").textContent;
-    // Tab reaches the sibling pin button; its key activation never opens the session.
-    screen.getByRole("link", { name: "Reviewer" }).focus();
-    await userEvent.tab();
-    expect(screen.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
+    // Keyboard activation changes pins without opening the session.
+    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
-    expect(screen.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -404,10 +404,10 @@ it.each(["shared", "owned"] as const)(
     await userEvent.click(within(folder).getByRole("link", { name: /Reviewer session/ }));
     expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
     // The session link took focus; return to the pin to verify Space too.
-    screen.getByRole("button", { name: "Pin Reviewer" }).focus();
+    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
     await userEvent.keyboard(" ");
     await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
-    await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
     const awaiting = roster.map((member) =>
       member.id === reviewer.id
         ? {
@@ -419,25 +419,30 @@ it.each(["shared", "owned"] as const)(
     act(() =>
       client.setQueryData(factoryKeys.identities(projectId), { data: awaiting, next_cursor: null }),
     );
-    await waitFor(() => expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1));
-    await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
+    await waitFor(() => {
+      expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
+      const row = within(folder).getByText("Reviewer session").closest("li")!;
+      expect(within(row).getByText("Needs response")).toBeVisible();
+    });
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
     expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Pin Writer" }));
+    fireEvent.click(team.getByRole("button", { name: "Pin Writer" }));
     expect(within(folder).queryByText("Writer session")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Pin Lead" }));
+    fireEvent.click(team.getByRole("button", { name: "Pin Lead" }));
     await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
     remount();
     folder =
       scope === "shared"
         ? (await screen.findByTitle(`Shared project: ${other.name}`)).closest("section")!
         : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
-    await userEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
-    expect(await screen.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
+    fireEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
+    team = within(screen.getByRole("list", { name: "Team members" }));
+    expect(await team.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
       "aria-pressed",
       "false",
     );
     expect(within(folder).queryByText("Lead session")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
     act(() =>
       client.setQueryData(factoryKeys.identities(projectId), {
         data: roster.map((member) =>
@@ -774,7 +779,7 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
 it.each([false, true, "legacy"] as const)(
   "shows awaiting Factory roles without extra indent (folder: %s)",
   async (folder) => {
-    const { namesake, mine, sharing } = renderSharedProjects("all", true);
+    const { namesake, own, mine, sharing } = renderSharedProjects("all", true);
     const projectId = folder ? namesake.id : "f".repeat(32);
     sharing.ownedRoleProjectId = projectId;
     sharing.ownedFactory = true;
@@ -799,6 +804,11 @@ it.each([false, true, "legacy"] as const)(
     sharing.loadedOwnedSessions = folder
       ? [lead, ordinary, idle, child]
       : [lead, waiting, ordinary, idle, child];
+    const otherProjectSession = wireListRow("other-project-session", {
+      owner: mine.owner,
+      project_id: own.id,
+    });
+    if (folder) sharing.loadedOwnedSessions.push(otherProjectSession);
     sharing.ownedProjectSessions = [lead, waiting, ordinary, idle, child];
     sharing.ownedIdentities = [lead, waiting, idle].map((row) => ({
       id: row.id === "lead" ? "orchestrator" : row.id,
@@ -825,7 +835,14 @@ it.each([false, true, "legacy"] as const)(
       );
     await waitFor(() => expect(screen.queryByText(idle.title!)).toBeNull());
     const ordinaryRow = (await screen.findByText(ordinary.title!)).closest("li")!;
+    if (folder) {
+      const ordinaryHeader = screen.getByRole("button", { name: own.name });
+      fireEvent.click(ordinaryHeader.querySelector("[data-section-toggle]")!);
+      await screen.findByText(otherProjectSession.title!);
+    }
     await screen.findByRole("link", { name: new RegExp(waiting.title!) });
+    if (!folder)
+      await waitFor(() => expect(screen.getAllByTestId("factory-avatar")).toHaveLength(2));
     for (const session of [lead, waiting]) {
       const link = screen.getByRole("link", { name: new RegExp(session.title!) });
       expect(link).toHaveAttribute("href", `/c/${session.id}`);
@@ -833,6 +850,20 @@ it.each([false, true, "legacy"] as const)(
       expect(row).not.toHaveAttribute("data-sibling-session");
       expect(row.className).toBe(ordinaryRow.className);
       expect(row.parentElement).toBe(ordinaryRow.parentElement);
+      if (folder) {
+        const ordinaryLink = within(ordinaryRow).getByRole("link");
+        const otherProjectLink = screen.getByRole("link", {
+          name: new RegExp(otherProjectSession.title!),
+        });
+        expect(link.classList.contains("pl-8")).toBe(ordinaryLink.classList.contains("pl-8"));
+        expect(link.classList.contains("pl-8")).toBe(otherProjectLink.classList.contains("pl-8"));
+        expect(row.parentElement).toHaveClass("pl-6");
+        expect(otherProjectLink.closest("ul")).toHaveClass("pl-6");
+        expect(link).toHaveClass("flex-col", "justify-center");
+        expect(within(link).queryByTestId("factory-avatar")).toBeNull();
+      } else {
+        expect(within(link).getByTestId("factory-avatar")).toBeVisible();
+      }
     }
     expect(
       within(screen.getByText(waiting.title!).closest("li")!).getByText("Needs response"),

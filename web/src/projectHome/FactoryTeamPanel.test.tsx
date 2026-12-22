@@ -181,20 +181,61 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   reads.mockRestore();
 });
 
-it("keeps the pin toggle's name fixed and describes its action in a tooltip", async () => {
+it("overlays pin actions and moves pinned roles under Pinned without losing keyboard focus", async () => {
+  setMembers([
+    { ...REVIEWER, id: "orchestrator", name: "Lead", is_lead: true, active_session_id: null },
+    REVIEWER,
+    { ...REVIEWER, id: "writer", name: "Writer", active_session_id: null },
+  ]);
   setSession({ status: "idle" });
   renderTeam(true);
   const pin = screen.getByRole("button", { name: "Pin Reviewer" });
   await waitFor(() => expect(pin).toBeEnabled());
+  const leadPin = screen.getByRole("button", { name: "Pin Lead" });
+  const pinnedHeading = screen.getByRole("heading", { name: "Pinned" }).closest("li")!;
+  expect(pinnedHeading.nextElementSibling).toContainElement(leadPin);
+  expect(
+    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
+  ).toContainElement(pin);
+  expect(pin).toHaveClass(
+    "absolute",
+    "right-1",
+    "opacity-0",
+    "pointer-events-none",
+    "group-hover/team-member:opacity-100",
+    "group-has-[:focus-visible]/team-member:opacity-100",
+    "focus-visible:opacity-100",
+    "pointer-coarse:opacity-100",
+    "pointer-coarse:pointer-events-auto",
+  );
+  expect(pin.closest("li")).toHaveClass("relative");
+  expect(pin.closest("li")).not.toHaveClass("flex");
+  expect(reviewer()).toHaveClass("w-full");
+  expect(pin.querySelector("svg")).not.toHaveClass("fill-current");
+  expect(leadPin).toHaveClass("absolute", "opacity-0");
   expect(pin).toHaveAttribute("aria-pressed", "false");
   await userEvent.hover(pin);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
-  await userEvent.click(pin);
+  reviewer().focus();
+  await userEvent.tab();
+  expect(pin).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(screen.getByRole("button", { name: "Pin Reviewer" })).toBe(pin);
+  expect(pin).toHaveFocus();
   expect(pin).toHaveAccessibleName("Pin Reviewer");
   expect(pin).toHaveAttribute("aria-pressed", "true");
+  expect(pinnedHeading.nextElementSibling!.nextElementSibling).toContainElement(pin);
   await userEvent.unhover(pin);
   await userEvent.hover(pin);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Unpin from sidebar");
+  await userEvent.keyboard(" ");
+  expect(pin).toHaveFocus();
+  expect(pin).toHaveAttribute("aria-pressed", "false");
+  expect(
+    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
+  ).toContainElement(pin);
+  await userEvent.click(leadPin);
+  expect(screen.queryByRole("heading", { name: "Pinned" })).toBeNull();
   expect(reviewer()).toHaveAccessibleDescription("Idle");
   expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
 });

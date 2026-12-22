@@ -507,9 +507,7 @@ import {
 import {
   resolvedSharedProjectId,
   sharedProjectLookupOptions,
-  useFactoryFeature,
 } from "@/projectHome/useFactoryProject";
-import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -2414,8 +2412,6 @@ function ProjectFolder({
   ) => void;
 }) {
   const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
-  const factoryAvailable = useFactoryFeature();
-  const serverInfo = useServerInfo();
   const query = useProjectSessions(name, expanded && !placeholder && !shared, sortBy, archived);
   const sharedRows = useSidebarSharedTeamSessions(
     shared ? projectId : null,
@@ -2760,14 +2756,6 @@ function ProjectFolder({
           marker={marker}
           muted={menuActions.mute?.muted}
           conversations={folderRows}
-          afterHeader={
-            expanded &&
-            factoryAvailable &&
-            (shared || isFeatureEnabled(serverInfo, "factory")) &&
-            (shared ? sharedRows.sessions.length > 0 : visibleRows.some(isFactoryRoleSession)) ? (
-              <div className="pb-1 pl-6 text-xs text-muted-foreground">Sessions</div>
-            ) : undefined
-          }
           familyConversations={conversations}
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           // Only a paginated folder slides rows open; an unpaginated one can be windowed.
@@ -7899,6 +7887,8 @@ function ConversationRowImpl({
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
   const enclosingFolder = useContext(EnclosingProjectFolderContext);
+  // Inside project folders, roles use the same icon column setting as ordinary sessions.
+  const showRowIcon = showHarness || (factoryRole !== null && enclosingFolder === null);
   const inOwnProjectFolder =
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);
   const metaProject =
@@ -8186,7 +8176,7 @@ function ConversationRowImpl({
           "relative flex text-left text-foreground transition-colors",
           // With the harness icon the row takes a project row's shape: a leading
           // icon centered against the title and meta column.
-          showHarness || factoryRole ? "items-center" : "flex-col justify-center",
+          showRowIcon ? "items-center" : "flex-col justify-center",
           SIDEBAR_HOVER_HIGHLIGHT,
           // Full width (not 100%+1rem) so the highlight stays inset from the
           // right edge, aligning with the project/folder rows above.
@@ -8284,7 +8274,7 @@ function ConversationRowImpl({
         }}
         title={isMobile ? (conversation.title ?? conversation.id) : undefined}
       >
-        {showHarness || factoryRole ? (
+        {showRowIcon ? (
           <>
             <span className="flex size-4 shrink-0 items-center justify-center">
               {factoryRole ? (

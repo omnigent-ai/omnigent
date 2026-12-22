@@ -268,8 +268,11 @@ the header menu), and each place is a separate entry point.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles. Selecting any member with an active session opens
   its chat beside the board; the row remains a normal full-session link for new-tab
-  and modified-click actions. Each row has a **Pin** toggle on hover or keyboard
-  focus, always shown on touch and filled while pinned. Its tooltip says **Pin to sidebar**
+  and modified-click actions. Pinned roles appear first under **Pinned**, with the
+  remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
+  Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
+  focus; it reserves no column or extra row width while hidden. On touch it stays
+  at the right edge over the status area. Its tooltip says **Pin to sidebar**
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
@@ -1434,8 +1437,9 @@ per shared project. Its expand control toggles the session list without opening 
 project. Expanding a shared folder loads only the role roster, showing pinned roles
 (the Lead by default) plus roles that need a response or whose session failed without fetching
 session pages. An unpinned Lead follows the same response/failure rule as other roles.
-A small muted **Sessions** label distinguishes the folder's session list from board tickets
-when role rows are shown. Pins come from the Team panel; pinned roles without an active
+Role and session rows use the same folder and title indentation as ordinary project sessions,
+with no extra label row. Role avatars inside folders follow the same Harness property visibility
+setting as ordinary session icons. Pins come from the Team panel; pinned roles without an active
 session and retired or removed roles add no row, and pinned roles that need attention appear once.
 Coverage: `web/src/projectHome/FactoryTeamPanel.test.tsx`,
 `web/src/projectHome/useFactorySessionRole.test.tsx`,

@@ -11,8 +11,9 @@ import {
   useSyncExternalStore,
   type MouseEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, PinIcon, UserPlusIcon, XIcon } from "lucide-react";
+import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -267,6 +268,13 @@ export function FactoryTeamPanel({
   const all = identities.data?.data ?? [];
   // Retired roles start no sessions, so they stay in the full editor only.
   const members = teamMembers(all);
+  const pinnedMembers = featureOn ? members.filter((role) => isPinned(projectId, role)) : [];
+  const groups = pinnedMembers.length
+    ? [
+        { name: "Pinned", members: pinnedMembers },
+        { name: "Other roles", members: members.filter((role) => !isPinned(projectId, role)) },
+      ]
+    : [{ name: null, members }];
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
@@ -314,46 +322,57 @@ export function FactoryTeamPanel({
         )}
         {identities.data !== undefined && (
           <ul aria-label="Team members" className="flex flex-col gap-1">
-            {members.map((identity) => (
-              <li key={identity.id} className="group/team-member flex items-center gap-1">
-                <TeamMemberRow
-                  identity={identity}
-                  listed={
-                    identity.active_session_id ? rows.get(identity.active_session_id) : undefined
-                  }
-                  onOpenInTeam={() => onEditTeam(identity.id)}
-                  onOpenSession={() => onOpenSession(identity)}
-                />
-                {featureOn && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        size="icon-sm"
-                        variant="ghost"
-                        disabled={viewerId === null}
-                        aria-label={`Pin ${identity.name}`}
-                        aria-pressed={isPinned(projectId, identity)}
-                        className={
-                          isPinned(projectId, identity)
-                            ? "shrink-0 text-muted-foreground"
-                            : "shrink-0 text-muted-foreground opacity-0 group-hover/team-member:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
-                        }
-                        onClick={() => togglePin(projectId, identity)}
-                      >
-                        <PinIcon
-                          aria-hidden
-                          className={isPinned(projectId, identity) ? "fill-current" : undefined}
-                        />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">
-                      {isPinned(projectId, identity) ? "Unpin from sidebar" : "Pin to sidebar"}
-                    </TooltipContent>
-                  </Tooltip>
-                )}
-              </li>
-            ))}
+            {groups.flatMap(({ name, members: groupMembers }) => [
+              name && groupMembers.length > 0 ? (
+                <li key={`heading:${name}`} role="presentation">
+                  <h3 className="px-2 pt-2 pb-1 text-xs font-medium text-muted-foreground">
+                    {name}
+                  </h3>
+                </li>
+              ) : null,
+              ...groupMembers.map((identity) => (
+                <li key={`member:${identity.id}`} className="group/team-member relative">
+                  <TeamMemberRow
+                    identity={identity}
+                    listed={
+                      identity.active_session_id ? rows.get(identity.active_session_id) : undefined
+                    }
+                    onOpenInTeam={() => onEditTeam(identity.id)}
+                    onOpenSession={() => onOpenSession(identity)}
+                  />
+                  {featureOn && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          size="icon-sm"
+                          variant="ghost"
+                          disabled={viewerId === null}
+                          aria-label={`Pin ${identity.name}`}
+                          aria-pressed={isPinned(projectId, identity)}
+                          className="pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 bg-background text-muted-foreground opacity-0 transition-opacity group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+                          onClick={(event) => {
+                            const button = event.currentTarget;
+                            // Moving a focused row can blur its button.
+                            flushSync(() => togglePin(projectId, identity));
+                            button.focus({ preventScroll: true });
+                          }}
+                        >
+                          {isPinned(projectId, identity) ? (
+                            <PinOffIcon aria-hidden />
+                          ) : (
+                            <PinIcon aria-hidden />
+                          )}
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {isPinned(projectId, identity) ? "Unpin from sidebar" : "Pin to sidebar"}
+                      </TooltipContent>
+                    </Tooltip>
+                  )}
+                </li>
+              )),
+            ])}
           </ul>
         )}
       </div>
@@ -386,7 +405,7 @@ function TeamMemberRow({
     return (
       <button
         type="button"
-        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 flex-1 text-left`}
+        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 w-full text-left`}
         onClick={onOpenInTeam}
       >
         {name}
@@ -403,7 +422,7 @@ function TeamMemberRow({
   return (
     <Link
       to={`/c/${encodeURIComponent(sessionId)}`}
-      className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 flex-1`}
+      className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 w-full`}
       aria-label={identity.name}
       aria-describedby={statusId}
       title="Open session"
