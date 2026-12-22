@@ -993,6 +993,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         {"board_readers": [other]},
         {"review_stage": "review"},
         {"home_space_id": "overview_1"},
+        {"home_space_id": None, "expected_home_space_id": "overview_1"},
     ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
@@ -1058,7 +1059,7 @@ async def test_home_space_unlink_compares_the_expected_id(
     if status == 409:
         error = unlinked.json()["error"]
         assert error["code"] == "conflict"
-        assert error["message"] == "The Home space changed; reload to see the current one"
+        assert error["message"] == "The Home space changed."
         assert error["details"] == {"home_space_id": current_id}
     else:
         assert unlinked.json()["home_space_id"] is None

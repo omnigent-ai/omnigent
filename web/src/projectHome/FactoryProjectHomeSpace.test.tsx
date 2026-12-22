@@ -8,7 +8,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, setHomeSpace } from "@/lib/factoryApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import type { Space } from "@/spaces/api/spaceApi";
@@ -114,6 +114,7 @@ function serverInfo({ spaces = true }: { spaces?: boolean } = {}) {
 function stubServer({
   homeSpaceId,
   omitHomeSpaceField = false,
+  refusesExpectedHomeSpace = false,
   spaces = [
     makeSpace("overview_1", "Project Overview"),
     makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
@@ -123,6 +124,7 @@ function stubServer({
 }: {
   homeSpaceId: string | null;
   omitHomeSpaceField?: boolean;
+  refusesExpectedHomeSpace?: boolean;
   spaces?: Space[];
   missingSpaceIds?: Set<string>;
 }) {
@@ -182,6 +184,12 @@ function stubServer({
           home_space_id?: string | null;
           expected_home_space_id?: string;
         };
+        if (refusesExpectedHomeSpace && "expected_home_space_id" in patch) {
+          return Response.json(
+            { detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
+            { status: 422 },
+          );
+        }
         if (
           patch.expected_home_space_id !== undefined &&
           patch.expected_home_space_id !== state.homeSpaceId
@@ -190,7 +198,7 @@ function stubServer({
             {
               error: {
                 code: "conflict",
-                message: "The Home space changed; reload to see the current one",
+                message: "The Home space changed.",
                 details: { home_space_id: state.homeSpaceId },
               },
             },
@@ -756,6 +764,59 @@ describe("Factory Home Space", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("retries an older server's expected-id refusal once and unlinks Home", async () => {
+    const server = stubServer({ homeSpaceId: "overview_1", refusesExpectedHomeSpace: true });
+    renderWithProviders(
+      <FactoryHomeSpaceDialog projectId={PROJECT_ID} projectName="Payments" onClose={vi.fn()} />,
+    );
+    fireEvent.click(await screen.findByRole("radio", { name: "Project Overview" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Home space" }));
+    const confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    await waitFor(() => {
+      expect(server.homeSpaceId).toBeNull();
+      expect(server.requests.filter((request) => request.method === "PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: null, expected_home_space_id: "overview_1" },
+        },
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: null },
+        },
+      ]);
+      expect(screen.queryByRole("dialog", { name: "Remove Home space?" })).not.toBeInTheDocument();
+    });
+  });
+
+  it.each([
+    { status: 422, detail: [{ type: "extra_forbidden", loc: ["body", "another_field"] }] },
+    { status: 422, detail: [{ type: "value_error", loc: ["body", "expected_home_space_id"] }] },
+    { status: 409, detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
+    { status: 422, detail: null },
+  ])("does not retry an unrelated refusal: $status $detail", async ({ status, detail }) => {
+    const fetch = vi.fn(async () => Response.json({ detail }, { status }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(setHomeSpace(PROJECT_ID, null, "overview_1")).rejects.toMatchObject({ status });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry again when an older server also refuses the fallback", async () => {
+    const fetch = vi.fn(async () =>
+      Response.json(
+        { detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
+        { status: 422 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetch);
+    await expect(setHomeSpace(PROJECT_ID, null, "overview_1")).rejects.toMatchObject({
+      status: 422,
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["home", "missing", "picker"])(
     "refreshes the current Home and shows a removal conflict from %s",
     async (entryPoint) => {
@@ -804,13 +865,9 @@ describe("Factory Home Space", () => {
 
       if (entryPoint === "picker") {
         const picker = within(await screen.findByRole("dialog", { name: "Home space" }));
-        expect(picker.getByRole("alert")).toHaveTextContent(
-          "The Home space changed; reload to see the current one",
-        );
+        expect(picker.getByRole("alert")).toHaveTextContent("The Home space changed.");
       } else {
-        expect(
-          await screen.findAllByText(/The Home space changed; reload to see the current one/),
-        ).not.toHaveLength(0);
+        expect(await screen.findAllByText(/The Home space changed./)).not.toHaveLength(0);
       }
       expect(server.requests.filter((request) => request.method === "PATCH")).toEqual([
         {

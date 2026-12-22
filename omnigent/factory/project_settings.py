@@ -699,7 +699,7 @@ class SqlAlchemyFactorySettingsStore:
                 current = home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
                 if current != expected_home_space_id:
                     raise OmnigentError(
-                        "The Home space changed; reload to see the current one",
+                        "The Home space changed.",
                         code=ErrorCode.CONFLICT,
                         details={"home_space_id": current},
                     )
