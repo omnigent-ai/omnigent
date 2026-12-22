@@ -1,6 +1,6 @@
 /** Standard mounted Sidebar with a fresh query cache for each test; `setOpen` rerenders it. */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import { getBasePath } from "@/lib/basePath";
@@ -11,6 +11,35 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { Sidebar } from "@/shell/Sidebar";
+import { resetSidebarWidthStoreForTesting } from "@/hooks/useResizableSidebar";
+import { writePanelSizePreference } from "@/lib/panelSizePreferences";
+
+/** Set the real resize store before rendering or resizing a mounted sidebar. */
+export function setSidebarWidth(width: number) {
+  act(() => {
+    writePanelSizePreference("sidebarWidthPx", width);
+    resetSidebarWidthStoreForTesting();
+  });
+}
+
+export function hoverIntoActionsPanel(link: HTMLElement) {
+  fireEvent.pointerEnter(link, { pointerType: "mouse" });
+  const panel = screen.getByTestId("session-actions-panel");
+  fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: panel });
+  fireEvent.pointerEnter(panel, { pointerType: "mouse", relatedTarget: link });
+  return panel;
+}
+
+export function openActionsPanelMore(panel: HTMLElement) {
+  // Leave the panel before any interaction inside it: jsdom's React leave
+  // synthesis skips a panel pointerleave once a descendant handled a click.
+  fireEvent.pointerLeave(panel, { pointerType: "mouse", relatedTarget: document.body });
+  fireEvent.pointerDown(within(panel).getByTestId("conversation-actions"), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  return screen.getByRole("menu");
+}
 
 /**
  * `info` is the server info served; else `features` serves the fallback info with
@@ -20,6 +49,7 @@ export function renderSidebar(
   props: {
     open?: boolean;
     onClose?: () => void;
+    onOpen?: () => void;
     route?: string;
     browserHistory?: boolean;
     routing?: RoutingApi;
@@ -30,9 +60,11 @@ export function renderSidebar(
     info?: ServerInfo;
     /** Rendered inside the router after the sidebar, e.g. a location probe. */
     children?: ReactNode;
+    queryClient?: QueryClient;
   } = {},
 ) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const qc =
+    props.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const info =
     props.info ??
     (props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading");
@@ -52,12 +84,22 @@ export function renderSidebar(
                   <Route
                     path={props.routePattern}
                     element={
-                      <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                      <Sidebar
+                        open={open}
+                        onClose={onClose}
+                        onOpen={props.onOpen}
+                        dragProgress={props.dragProgress}
+                      />
                     }
                   />
                 </Routes>
               ) : (
-                <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                <Sidebar
+                  open={open}
+                  onClose={onClose}
+                  onOpen={props.onOpen}
+                  dragProgress={props.dragProgress}
+                />
               )}
               {props.children}
             </Router>

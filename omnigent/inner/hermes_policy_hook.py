@@ -63,29 +63,31 @@ def main() -> None:
         json.dump({}, sys.stdout)
         return
 
-    # Build the evaluation request matching the server's EvaluationRequest
-    # schema.
-    eval_body: dict[str, object] = {
-        "event": {
-            "type": "PHASE_TOOL_CALL",
-            "target": "",
-            "data": {
-                "name": tool_name,
-                "arguments": tool_input if isinstance(tool_input, dict) else {},
-            },
-            "context": {},
-        },
-    }
-
     try:
         from omnigent.native.native_policy_hook import (
             _RELAY_TOKEN_ENV,
             _RELAY_URL_ENV,
+            decode_json_object_arguments,
             policy_hook_reauth,
             policy_hook_request_headers,
             post_evaluate_with_retry,
             relay_policy_evaluate_url,
         )
+
+        # Build the evaluation request matching the server's EvaluationRequest
+        # schema; a JSON-object argument string is sent decoded.
+        arguments = decode_json_object_arguments(tool_input)
+        eval_body: dict[str, object] = {
+            "event": {
+                "type": "PHASE_TOOL_CALL",
+                "target": "",
+                "data": {
+                    "name": tool_name,
+                    "arguments": arguments if isinstance(arguments, dict) else {},
+                },
+                "context": {},
+            },
+        }
 
         relay_url = os.environ.get(_RELAY_URL_ENV, "")
         relay_token = os.environ.get(_RELAY_TOKEN_ENV, "")
@@ -109,8 +111,12 @@ def main() -> None:
             hook_label="hermes pre_tool_call",
             reauth=reauth,
         )
-    except Exception:  # noqa: BLE001 -- fail open on import / unexpected error
-        json.dump({}, sys.stdout)
+    except Exception as exc:  # noqa: BLE001
+        # The session is governed, so a call the hook could not evaluate is blocked.
+        json.dump(
+            {"decision": "block", "reason": f"Policy evaluation failed: {type(exc).__name__}"},
+            sys.stdout,
+        )
         return
 
     if resp is None:

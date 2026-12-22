@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import {
@@ -209,6 +210,18 @@ describe("splitPullRequestRefs", () => {
     expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
   });
 
+  it.each(["example/repo.test", "docs/project"])(
+    "allows %s only when repository paths are allowlisted",
+    (repository) => {
+      const text = `${repository}#42`;
+      expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
+      const links = splitPullRequestRefs(text, null, { allowRepositoryPaths: true }).flatMap(
+        (node) => (node.type === "link" ? [node.url] : []),
+      );
+      expect(links).toEqual([`${PULL_REQUEST_REF_HREF_PREFIX}${repository}/42`]);
+    },
+  );
+
   it("doesn't hang on a long run of PR lists", () => {
     const text = "PRs 1, ".repeat(20_000);
     expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(20_000);
@@ -366,6 +379,31 @@ describe("remarkPullRequestRefs", () => {
       children: [{ type: "paragraph", children: [{ type: "text", value, position }] }],
     };
     remarkPullRequestRefs()(tree, { value: source });
+    const urls = tree.children[0].children.flatMap((node) => ("url" in node ? [node.url] : []));
+    expect(urls).toEqual(linked.map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}${number}`));
+  });
+
+  it.each([
+    ["#42", []],
+    ["owner/repo#42", []],
+    ["PR 12", []],
+    ["#4242.", []],
+    ["PR 1,", []],
+    ["PR 12:", []],
+    ["PR 12/", []],
+    ["PR 12\\", []],
+    ["PR 12-", []],
+    ["#42..", []],
+    ["\\#7 then #42.", []],
+    ["#42...", ["42"]],
+  ])("respects the cut and its lookahead window in %j", (source, linked) => {
+    const value = source.replace(/\\#/g, "#");
+    const position = { start: { offset: 0 }, end: { offset: source.length } };
+    const tree = {
+      type: "root",
+      children: [{ type: "paragraph", children: [{ type: "text", value, position }] }],
+    };
+    remarkPullRequestRefs({ incompleteAt: source.length })(tree, { value: source });
     const urls = tree.children[0].children.flatMap((node) => ("url" in node ? [node.url] : []));
     expect(urls).toEqual(linked.map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}${number}`));
   });

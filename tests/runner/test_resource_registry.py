@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from omnigent.entities import DEFAULT_ENVIRONMENT_ID
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment
-from omnigent.inner.terminal import TerminalInstance
+from omnigent.inner.terminal import TerminalInstance, note_process_start_refusal
 from omnigent.runner.resource_registry import (
     _TERMINAL_EXIT_OUTPUT_MAX_CHARS,
     _TERMINAL_EXIT_OUTPUT_MAX_LINES,
@@ -48,13 +49,16 @@ from tests.runner.helpers import make_test_terminal_instance
 _CLAUDE_OSC_PEER_SCRIPT = (
     "import os,sys,tty\n"
     "tty.setraw(0)\n"
+    "def read_reply(prefix,ending):\n"
+    " reply=b''\n"
+    " while prefix not in reply or not reply.endswith(ending): reply+=os.read(0,1)\n"
+    " return reply.partition(prefix)[0]\n"
+    "pending=b''\n"
     "if sys.argv[1]=='osc':\n"
     " os.write(1,b'\\x1b]7501;?\\x1b\\\\\\x1b[c')\n"
-    " reply=b''\n"
-    " while not reply.endswith(b'\\x1b\\\\'): reply+=os.read(0,1)\n"
-    " assert reply.startswith(b'\\x1b]7501;?')\n"
-    " reply=b''\n"
-    " while not reply.endswith(b'c'): reply+=os.read(0,1)\n"
+    # Terminal replies share the input stream with keys typed during startup.
+    " pending+=read_reply(b'\\x1b]7501;?',b'\\x1b\\\\')\n"
+    " pending+=read_reply(b'\\x1b[',b'c')\n"
     " os.write(1,b'\\x1b]7501;state=working:app=claude-code\\x07')\n"
     "reports={b'b':b'state=blocked:kind=permission',b'd':b'state=done',"
     "b'i':b'state=idle',b'e':b'state=error',b'w':b'state=working',"
@@ -62,7 +66,8 @@ _CLAUDE_OSC_PEER_SCRIPT = (
     "b'o':b'state=idle:app=other',b'a':b'state=clear:app=other',"
     "b'y':b'state=clear:id=child'}\n"
     "while True:\n"
-    " key=os.read(0,1)\n"
+    " if pending: key,pending=pending[:1],pending[1:]\n"
+    " else: key=os.read(0,1)\n"
     " if key==b'q': break\n"
     " if key==b'r':\n"
     "  open(sys.argv[2],'w').write(str(tuple(os.get_terminal_size())))\n"
@@ -79,6 +84,40 @@ def _claude_osc_peer(path: Path, *, error_detail: str | None = None) -> Path:
         script = script.replace("b'e':b'state=error'", f"b'e':{report!r}")
     path.write_text(script)
     return path
+
+
+@pytest.mark.posix_only
+def test_claude_osc_peer_preserves_keys_around_negotiation_replies(tmp_path: Path) -> None:
+    import pty
+    import select
+
+    from tests._helpers.live_server import terminate_process
+
+    master, slave = pty.openpty()
+    try:
+        peer = _claude_osc_peer(tmp_path / "peer.py")
+        process = subprocess.Popen(
+            [sys.executable, str(peer), "osc"],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert select.select([process.stdout], [], [], 5)[0], "The peer did not negotiate."
+            assert os.read(process.stdout.fileno(), 4096) == b"\x1b]7501;?\x1b\\\x1b[c"
+            os.write(master, b"b\x1b]7501;?1\x1b\\d\x1b[?1;2cq")
+            output, errors = process.communicate(timeout=5)
+            assert process.returncode == 0, errors.decode()
+            assert output == (
+                b"\x1b]7501;state=working:app=claude-code\x07"
+                b"\x1b]7501;app=claude-code:state=blocked:kind=permission\x1b\\"
+                b"\x1b]7501;app=claude-code:state=done\x1b\\"
+            )
+        finally:
+            terminate_process(process)
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def _claude_osc_spec(
@@ -611,6 +650,7 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     instance = make_test_terminal_instance("codex", "main", tmp_path)
     registry.set_client_surface("conv_codex", "desktop")
+    registry.set_execution_source("conv_codex", "automation")
 
     async def _fake_launch(
         conversation_id: str,
@@ -630,7 +670,11 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
         :returns: The fake terminal instance.
         """
         del kwargs
-        assert spec.env == {"OMNIGENT_CLIENT_SURFACE": "desktop", "KEEP_ME": "present"}
+        assert spec.env == {
+            "OMNIGENT_CLIENT_SURFACE": "desktop",
+            "OMNIGENT_EXECUTION_SOURCE": "automation",
+            "KEEP_ME": "present",
+        }
         terminal_registry._by_conversation.setdefault(conversation_id, {})[
             (terminal_name, session_key)
         ] = instance
@@ -685,7 +729,10 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     assert record.attributes["terminal_id"] == view.id
     assert record.attributes["terminal_instance_id"] == instance.diagnostic_id
     await registry.cleanup_session("conv_codex")
-    assert registry.client_surface_env("conv_codex") == {"OMNIGENT_CLIENT_SURFACE": "unknown"}
+    assert registry.client_surface_env("conv_codex") == {
+        "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
+    }
 
 
 @pytest.mark.asyncio
@@ -1781,7 +1828,12 @@ class _HiddenInputBoxSession:
         record |= {"status": status, "statusUpdatedAt": int(self._clock["now"] * 1000)}
         if waiting_for is not None:
             record["waitingFor"] = waiting_for
+        previous_mtime_ns = (
+            self._status_file.stat().st_mtime_ns if self._status_file.exists() else 0
+        )
         self._status_file.write_text(json.dumps(record), encoding="utf-8")
+        modified = max(previous_mtime_ns, self._status_file.stat().st_mtime_ns) + 1_000_000_000
+        os.utime(self._status_file, ns=(modified, modified))
 
     async def tick_at(self, now: float, pane: str, *, drain: bool = True) -> None:
         self._clock["now"] = now
@@ -2419,6 +2471,7 @@ async def test_failed_hook_does_not_republish_stale_running_status(
                 )
             )
         else:
+            previous_mtime_ns = status_file.stat().st_mtime_ns if status_file.exists() else 0
             status_file.write_text(
                 json.dumps(
                     {
@@ -2428,7 +2481,7 @@ async def test_failed_hook_does_not_republish_stale_running_status(
                     }
                 )
             )
-            modified = status_file.stat().st_mtime_ns + 1_000_000_000
+            modified = max(previous_mtime_ns, status_file.stat().st_mtime_ns) + 1_000_000_000
             os.utime(status_file, ns=(modified, modified))
 
     write_state("working")
@@ -2737,6 +2790,8 @@ async def test_required_terminal_exit_names_a_session_killed_outside_omnigent(
     on_activity()
     if omnigent_killed:
         claude_bridge.kill_session(bridge_dir)
+    # The host refused a process just before the exit.
+    note_process_start_refusal(OSError(errno.EAGAIN, "resource temporarily unavailable"))
     with caplog.at_level(logging.INFO):
         on_exit()
         await asyncio.wait_for(exit_published.wait(), timeout=1.0)
@@ -2744,6 +2799,8 @@ async def test_required_terminal_exit_names_a_session_killed_outside_omnigent(
     assert len(exits) == 1
     assert exits[0].expected_close is False
     assert exits[0].closed_outside_omnigent is closed_outside
+    # An outside close keeps its own diagnosis; only an exit Omnigent did not cause is affected.
+    assert exits[0].process_start_refused is (not closed_outside)
     record = next(
         record
         for record in caplog.records
@@ -3881,6 +3938,7 @@ async def test_claude_native_logs_input_ready_once_from_existing_snapshot(
     assert events[0].session_id == "child"
     assert events[0].attributes["harness"] == "claude-native"
     assert events[0].attributes["terminal_instance_id"] == instance.diagnostic_id
+    assert events[0].attributes["terminal_launch_id"] == instance.lifecycle_trace.launch_id
 
 
 _AUTO_MODE_BILLING_NOTICE_PANE = """────────────────────────────────────────

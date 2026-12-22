@@ -73,13 +73,29 @@ const LAYOUT = {
   change_note: "Added a lane for reviews",
 };
 
-/** The template with its view region replaced, as the space session publishes a design. */
-function withView(style: string, script: string): string {
+/** The template with its view region replaced by the given markup. */
+function withRegion(region: string): string {
   const start = WHERE_WAS_I_HTML.indexOf(WHERE_WAS_I_VIEW_START);
   const end = WHERE_WAS_I_HTML.indexOf(WHERE_WAS_I_VIEW_END) + WHERE_WAS_I_VIEW_END.length;
-  const region = `${WHERE_WAS_I_VIEW_START}\n<style id="lanes-style">${style}</style>\n<script>${script}</script>\n${WHERE_WAS_I_VIEW_END}`;
-  return WHERE_WAS_I_HTML.slice(0, start) + region + WHERE_WAS_I_HTML.slice(end);
+  return (
+    WHERE_WAS_I_HTML.slice(0, start) +
+    `${WHERE_WAS_I_VIEW_START}\n${region}\n${WHERE_WAS_I_VIEW_END}` +
+    WHERE_WAS_I_HTML.slice(end)
+  );
 }
+
+/** The template with its view region replaced, as the space session publishes a design. */
+function withView(style: string, script: string): string {
+  return withRegion(`<style id="lanes-style">${style}</style>\n<script>${script}</script>`);
+}
+
+/**
+ * The card-based page: the kit's plain view in the template's region. The card tests below pin
+ * this layout; the timeline is the template's default, and its tests use WHERE_WAS_I_HTML.
+ */
+const PLAIN_HTML = withRegion(
+  '<style id="radar-view-style"></style>\n<script id="radar-view">Radar.view(Radar.plainView);</script>',
+);
 
 const LANES_VIEW = withView(
   ".lane { display: block; }",
@@ -96,7 +112,7 @@ const LANES_VIEW = withView(
 // SDK faked at window.omnigent, the external boundary. As in a browser, a script that throws
 // reports the error to the window's error listeners and the next script still runs.
 function startRadar({
-  html = WHERE_WAS_I_HTML,
+  html = PLAIN_HTML,
   preview = false,
   canAct = true,
   canWrite = true,
@@ -104,6 +120,7 @@ function startRadar({
   allowErrors = false,
   listSessions = () => Promise.resolve({ items: [] }),
   pendingInput = false,
+  noInitialActions = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -117,6 +134,7 @@ function startRadar({
   listSessions?: (params: { limit?: number; after?: string }) => Promise<unknown>;
   /** Whether the host reports the sessions waiting for the viewer's answer. */
   pendingInput?: boolean;
+  noInitialActions?: boolean;
 } = {}) {
   // The SDK's pending-input listeners and the answer UIs the page asked Omnigent to show.
   const pendingListeners = new Set<(items: unknown[]) => void>();
@@ -129,6 +147,8 @@ function startRadar({
   let actionListener: Listener | null = null;
   const requests: { action: string; params: unknown }[] = [];
   const automations: unknown[] = [];
+  const openedSessions: string[] = [];
+  const openDisplays: unknown[] = [];
   // Whether the viewer's space session is being created, as the host tells the SDK.
   let sessionStarting = false;
   const startingListeners = new Set<(starting: boolean) => void>();
@@ -173,7 +193,11 @@ function startRadar({
         : {}),
     },
     navigation: {
-      openSession: () => Promise.resolve({ opened: true }),
+      openSession: (sessionId: string, options?: { display?: unknown }) => {
+        openedSessions.push(sessionId);
+        openDisplays.push(options?.display);
+        return Promise.resolve({ opened: true });
+      },
       newAutomation: (params: unknown) => {
         automations.push(params);
         return Promise.resolve({ opened: true });
@@ -186,6 +210,7 @@ function startRadar({
       },
       watch: (listener: Listener) => {
         actionListener = listener;
+        if (!noInitialActions) listener({ status: "live", items: [] });
         return { dispose: () => undefined, refresh: () => undefined };
       },
       starting: () => sessionStarting,
@@ -199,7 +224,7 @@ function startRadar({
   const emit = (name: string, items: Doc[]) => listeners[name]?.({ status: "live", items });
   const emitSnapshot = (name: string, snapshot: { status: string; items: unknown[] }) =>
     listeners[name]?.(snapshot);
-  const emitActions = (items: unknown[]) => actionListener?.({ status: "live", items });
+  const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
   const reports = () => writes.filter((write) => write.collection === "render_reports");
   return {
     emit,
@@ -212,6 +237,8 @@ function startRadar({
     reports,
     requests,
     automations,
+    openedSessions,
+    openDisplays,
     setPendingInput,
     failPendingInput: (error: unknown) => {
       for (const onError of pendingErrorListeners) onError(error);
@@ -243,6 +270,56 @@ describe("where was I template", () => {
 
     byId("scan-empty").click();
     expect(requests).toEqual([{ action: "scan", params: { window_days: 3 } }]);
+  });
+
+  it.each(["running", "stale"])(
+    "checks action progress before enabling actions after a remount (%s)",
+    async (status) => {
+      const { emit, emitActions, ready } = startRadar({ noInitialActions: true });
+      await waitFor(() => expect(ready()).toBe(true));
+      emit("step_runs", [
+        { id: "ramp-10", version: "v1", value: { state: "done", outcome: "Finished" } },
+        { id: "review-fix", version: "v1", value: { state: "failed", outcome: "Unavailable" } },
+      ]);
+      emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+      await waitFor(() => expect(byId("content").hidden).toBe(false));
+      expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+      expect(byId("scan").textContent).toBe("Checking…");
+      expect(document.getElementById("next-ramp-10")).toBeNull();
+      const failed = byId("next-review-fix").querySelector("button") as HTMLButtonElement;
+      expect(failed.getAttribute("data-run")).toBe("failed");
+      expect(failed.disabled).toBe(true);
+      expect((byId("next-check-p95").querySelector("button") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      emitActions([], "loading");
+      expect(byId("scan").textContent).toBe("Checking…");
+      expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+      if (status === "running") {
+        emitActions([{ id: "a1", action: "scan", status: "running" }]);
+        await waitFor(() => expect(byId("scan").textContent).toBe("Scanning…"));
+        expect((byId("scan") as HTMLButtonElement).disabled).toBe(true);
+        emitActions([{ id: "a1", action: "scan", status: "done" }]);
+      } else {
+        emitActions([], "stale");
+      }
+      await waitFor(() => expect((byId("scan") as HTMLButtonElement).disabled).toBe(false));
+      await waitFor(() =>
+        expect(
+          (byId("next-review-fix").querySelector("button") as HTMLButtonElement).disabled,
+        ).toBe(false),
+      );
+      expect(document.getElementById("next-ramp-10")).toBeNull();
+    },
+  );
+
+  it("shows the scan's own range in the window select, up to 30 days", async () => {
+    const { emit, ready } = startRadar();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: { ...RADAR, window_days: 30 } }]);
+
+    await waitFor(() => expect((byId("window") as HTMLSelectElement).value).toBe("30"));
+    expect(byId("window").querySelector("option:checked")?.textContent).toBe("30 days");
   });
 
   it("shows the first scan's progress, then that it is designing the page", async () => {
@@ -390,6 +467,9 @@ describe("where was I template", () => {
     // instead of stopping at the first page created before the window.
     expect(WHERE_WAS_I_GUIDE).toContain("at most 4 pages");
     expect(WHERE_WAS_I_GUIDE).not.toContain("until rows were created before the window");
+    // The scan keeps at most 30 sessions; the guide states that cap wherever it promises coverage.
+    expect(WHERE_WAS_I_GUIDE).toContain("every session the scan kept (at most 30 in a scan");
+    expect(WHERE_WAS_I_GUIDE).not.toMatch(/every kept session/);
   });
 
   it("asks the viewer to start the space session when a scan waits for it", async () => {
@@ -595,6 +675,23 @@ describe("where was I template", () => {
 
     await waitFor(() => expect(byId("notice").textContent).toBe("Loading the new look…"));
     expect(byId("notice").getAttribute("data-kind")).toBeNull();
+  });
+
+  it("keeps loading, not the empty state, when its first read of the work fails", async () => {
+    const { emit, emitSnapshot, ready } = startRadar();
+    await waitFor(() => expect(ready()).toBe(true));
+    emitSnapshot("radar", {
+      status: "stale",
+      items: [],
+      error: { code: "UNAVAILABLE", message: "The server is unreachable." },
+    } as { status: string; items: unknown[] });
+
+    await waitFor(() => expect(byId("notice").getAttribute("data-kind")).toBe("error"));
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("loading").hidden).toBe(false);
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
   });
 
   it("leaves out next steps the viewer hid", async () => {
@@ -1017,6 +1114,10 @@ describe("where was I tasks", () => {
       dot.getAttribute("data-s"),
     );
     expect(dots).toEqual(["done", "done", "blocked", "todo", "na", "na"]);
+    // Each dot's meaning is in the track's label and the legend above the tasks.
+    expect(
+      [...byId("track-legend").querySelectorAll("li")].map((item) => item.textContent?.trim()),
+    ).toEqual(["Done", "Now", "Blocked", "To do", "Not needed"]);
     expect(byId("card-cache-fix").querySelector(".track")?.getAttribute("aria-label")).toBe(
       "Commit and push done, Get approval done, Merge dependencies blocked, Merge to do",
     );
@@ -1267,6 +1368,39 @@ describe("where was I tasks", () => {
     },
   );
 
+  it("offers Answer on a waiting session under its task and among the others, not only in Keep an eye on", async () => {
+    const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
+      pendingInput: true,
+      listSessions: () =>
+        Promise.resolve({
+          items: [
+            { id: "s2", status: "idle", needsInput: true },
+            { id: "s3", status: "idle", needsInput: true },
+          ],
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: TRACKED }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([
+      { sessionId: "s2", kind: "question", count: 1, since: 1 },
+      { sessionId: "s3", kind: "question", count: 1, since: 1 },
+    ]);
+
+    await waitFor(() => expect(byId("card-client").querySelector("button.answer")).not.toBeNull());
+    await waitFor(() => expect(byId("others-list").querySelector("button.answer")).not.toBeNull());
+    expect(
+      byId("card-client").querySelector('.session-link[data-omnigent-label="Client CI"]'),
+    ).not.toBeNull();
+    (byId("card-client").querySelector("button.answer") as HTMLButtonElement).click();
+    expect(shown.map((entry) => entry.sessionId)).toEqual(["s2"]);
+    (byId("others-list").querySelector("button.answer") as HTMLButtonElement).click();
+    expect(shown.map((entry) => entry.sessionId)).toEqual(["s2", "s3"]);
+    expect(shown[1].anchor.classList.contains("answer")).toBe(true);
+  });
+
   it("takes Answer from Omnigent's report and the status from the space's own polls", async () => {
     let waiting = true;
     const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
@@ -1364,6 +1498,378 @@ describe("where was I tasks", () => {
       action: "do_next_step",
       params: { next_step: "rerun-ci", label: "Rerun the UI shard", task: "client" },
     });
+  });
+});
+
+describe("where was I timeline", () => {
+  const TIMELINE = {
+    scanned_at: "2026-11-19T10:00:00Z",
+    window_days: 3,
+    sessions_read: 4,
+    tasks: [
+      {
+        id: "ci-fix",
+        title: "CI fix",
+        state: "active",
+        stage: "post_pr",
+        step: "ci",
+        summary: "Retrying the flaky job.",
+        session_ids: ["s-ci"],
+      },
+      {
+        id: "ramp",
+        title: "Checkout ramp",
+        state: "blocked",
+        stage: "post_merge",
+        step: "flag_rollout",
+        waiting_on: "Reviews",
+      },
+      { id: "loose", title: "Loose end", state: "active", stage: "pre_pr", step: "open_pr" },
+      { id: "old-fix", title: "Old fix", state: "done", stage: "done", step: "impact" },
+      { id: "closed", title: "Closed out", state: "done", stage: "post_rollout", step: "metrics" },
+    ],
+    sessions: [
+      { id: "s-ci", title: "CI session", task: "ci-fix" },
+      { id: "s-ramp-1", title: "Ramp session 1", task: "ramp" },
+      { id: "s-ramp-2", title: "Ramp session 2", task: "ramp" },
+    ],
+  };
+
+  const timelineRow = (label: string) =>
+    [...document.querySelectorAll<HTMLElement>(".tl-row")].find(
+      (row) => row.querySelector(".tl-label")?.textContent === label,
+    );
+  const chipTitles = (row: HTMLElement | undefined) =>
+    [...(row?.querySelectorAll(".tl-chip b") ?? [])].map((node) => node.textContent);
+  const chipOf = (label: string) =>
+    timelineRow(label)?.querySelector<HTMLButtonElement>(".tl-chip");
+
+  it("lands each open change on the step it is at, under its stage", async () => {
+    const { emit, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
+
+    await waitFor(() => expect(timelineRow("Pass CI")).toBeDefined());
+    expect(chipTitles(timelineRow("Pass CI"))).toEqual(["CI fix"]);
+    expect(chipTitles(timelineRow("Ramp flag"))).toEqual(["Checkout ramp"]);
+    expect(chipTitles(timelineRow("Open PR"))).toEqual(["Loose end"]);
+    expect(timelineRow("Ramp flag")?.classList.contains("has")).toBe(true);
+    expect(timelineRow("Merge")?.classList.contains("has")).toBe(false);
+    expect(timelineRow("Merge")?.querySelector(".tl-chips")).toBeNull();
+    expect([...document.querySelectorAll(".tl-stage")].map((stage) => stage.textContent)).toEqual([
+      "Pre PR",
+      "Post PR",
+      "Post merge",
+      "Post rollout",
+    ]);
+    // The chip shows the state label, what the change waits on, or its summary.
+    expect(chipOf("Ramp flag")?.querySelector("em")?.textContent).toBe("Blocked");
+    expect(timelineRow("Ramp flag")?.querySelector(".tl-chip span")?.textContent).toBe(
+      "Waiting on Reviews",
+    );
+    expect(timelineRow("Pass CI")?.querySelector(".tl-chip span")?.textContent).toBe(
+      "Retrying the flaky job.",
+    );
+  });
+
+  it("renders the empty state when nothing is in flight, skips done changes, and recovers", async () => {
+    const { emit, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    // Start populated: open changes render and done changes are omitted.
+    emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
+    await waitFor(() => expect(timelineRow("Pass CI")).toBeDefined());
+    const titles = [...document.querySelectorAll(".tl-chip b")].map((node) => node.textContent);
+    expect(titles).toHaveLength(3);
+    expect(titles).not.toContain("Old fix");
+    expect(titles).not.toContain("Closed out");
+
+    // Transition to done-only: rows disappear and the empty state appears.
+    emit("radar", [
+      {
+        id: "current",
+        version: "v2",
+        value: { ...TIMELINE, tasks: [TIMELINE.tasks[3], TIMELINE.tasks[4]] },
+      },
+    ]);
+    await waitFor(() => expect(document.querySelectorAll(".tl-row")).toHaveLength(0));
+    expect(document.querySelector(".tl-empty")?.textContent).toBe("No changes in flight.");
+
+    // Transition back to populated: empty state clears and timeline rows return.
+    emit("radar", [{ id: "current", version: "v3", value: TIMELINE }]);
+    await waitFor(() => expect(document.querySelector(".tl-empty")).toBeNull());
+    expect(document.querySelectorAll(".tl-row")).toHaveLength(14);
+    expect(chipTitles(timelineRow("Pass CI"))).toEqual(["CI fix"]);
+  });
+
+  it("puts a change with an unknown step on the first step of its stage, without failing the view", async () => {
+    const { emit, reports, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [
+      {
+        id: "current",
+        version: "v1",
+        value: {
+          ...TIMELINE,
+          tasks: [
+            {
+              id: "deploy",
+              title: "Deploy gate",
+              state: "active",
+              stage: "post_merge",
+              step: "canary_wave",
+            },
+            { id: "loose", title: "Loose end", state: "active" },
+          ],
+        },
+      },
+    ]);
+
+    await waitFor(() => expect(timelineRow("Roll out binary")).toBeDefined());
+    expect(chipTitles(timelineRow("Roll out binary"))).toEqual(["Deploy gate"]);
+    expect(chipTitles(timelineRow("Commit and push"))).toEqual(["Loose end"]);
+    await waitFor(() =>
+      expect(reports()).toEqual([
+        expect.objectContaining({
+          value: expect.objectContaining({ state: "ok", view: "One timeline" }),
+        }),
+      ]),
+    );
+  });
+
+  it("keeps a change whose own track names a step the timeline lacks, and a step named like an object property", async () => {
+    const { emit, reports, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [
+      {
+        id: "current",
+        version: "v1",
+        value: {
+          ...TIMELINE,
+          tasks: [
+            {
+              id: "custom",
+              title: "Custom track",
+              state: "active",
+              stage: "post_merge",
+              step: "deploy",
+              track: [{ id: "deploy", label: "Deploy", stage: "post_merge", status: "current" }],
+            },
+            {
+              id: "proto",
+              title: "Proto track",
+              state: "active",
+              stage: "post_pr",
+              step: "constructor",
+              track: [
+                { id: "constructor", label: "Constructor", stage: "post_pr", status: "current" },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+
+    await waitFor(() => expect(timelineRow("Roll out binary")).toBeDefined());
+    expect(chipTitles(timelineRow("Roll out binary"))).toEqual(["Custom track"]);
+    expect(chipTitles(timelineRow("Request review"))).toEqual(["Proto track"]);
+    expect(byId("radar-view-style").getAttribute("media")).toBeNull();
+    await waitFor(() =>
+      expect(reports()).toEqual([
+        expect.objectContaining({ value: expect.objectContaining({ state: "ok" }) }),
+      ]),
+    );
+  });
+
+  it("opens a change's first session on a click, and keeps a sessionless chip inert while allowing Alt+click", async () => {
+    const { emit, openedSessions, openDisplays, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
+
+    await waitFor(() => expect(chipOf("Ramp flag")).toBeDefined());
+    chipOf("Ramp flag")?.click();
+    expect(openedSessions).toEqual(["s-ramp-1"]);
+    // The session opens as its own page, without this space in its side panel.
+    expect(openDisplays).toEqual(["page"]);
+
+    const sessionless = chipOf("Open PR")!;
+    expect(sessionless.disabled).toBe(false);
+    expect(sessionless.getAttribute("aria-disabled")).toBe("true");
+    sessionless.click();
+    expect(openedSessions).toEqual(["s-ramp-1"]);
+
+    // Because the chip is not natively disabled, a document-level Alt+click capture listener
+    // (used by the SDK's element-selection reply) still receives clicks on the chip itself.
+    const captured: string[] = [];
+    const onCapture = (event: MouseEvent) => {
+      if (!event.altKey) return;
+      const target = (event.target as Element | null)?.closest("[data-omnigent-ref]");
+      if (target) captured.push(target.getAttribute("data-omnigent-ref") ?? "");
+    };
+    document.addEventListener("click", onCapture, true);
+    try {
+      sessionless.dispatchEvent(new MouseEvent("click", { bubbles: true, altKey: true }));
+    } finally {
+      document.removeEventListener("click", onCapture, true);
+    }
+    expect(captured).toEqual(["radar/current#tasks/loose"]);
+  });
+
+  it("offers Answer under a change's chip for a session waiting on the viewer", async () => {
+    const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
+      html: WHERE_WAS_I_HTML,
+      pendingInput: true,
+      listSessions: () =>
+        Promise.resolve({ items: [{ id: "s-ramp-2", status: "idle", needsInput: true }] }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: TIMELINE }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([{ sessionId: "s-ramp-2", kind: "question", count: 1, since: 1 }]);
+
+    await waitFor(() =>
+      expect(timelineRow("Ramp flag")?.querySelector("button.answer")).not.toBeNull(),
+    );
+    expect(timelineRow("Pass CI")?.querySelector("button.answer")).toBeNull();
+    const answer = timelineRow("Ramp flag")?.querySelector<HTMLButtonElement>("button.answer");
+    answer?.click();
+    expect(shown.map((entry) => entry.sessionId)).toEqual(["s-ramp-2"]);
+  });
+
+  it("preserves overflow next-step actions and restores hidden actions under timeline items", async () => {
+    const { emit, requests, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    const step = (id: string, label: string) => ({
+      id,
+      label,
+      kind: "act",
+      confidence: 0.9,
+      why: `Ready to ${label}.`,
+    });
+    emit("radar", [
+      {
+        id: "current",
+        version: "v1",
+        value: {
+          ...TIMELINE,
+          tasks: [
+            {
+              id: "alpha",
+              title: "Alpha rollout",
+              state: "blocked",
+              stage: "post_merge",
+              step: "flag_rollout",
+              next_steps: [
+                step("a1", "Alpha step 1"),
+                step("a2", "Alpha step 2"),
+                step("a3", "Alpha step 3"),
+              ],
+            },
+            {
+              id: "beta",
+              title: "Beta fix",
+              state: "active",
+              stage: "post_pr",
+              step: "ci",
+              next_steps: [
+                step("b1", "Beta step 1"),
+                step("b2", "Beta step 2"),
+                step("b3", "Beta step 3"),
+                step("b-hidden", "Hidden beta step"),
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    emit("dismissed", [{ id: "b-hidden", version: "v1", value: { at: "2026-11-19T11:00:00Z" } }]);
+
+    // Next up takes five of the six eligible actions; the sixth stays actionable under Beta fix.
+    await waitFor(() => expect(timelineRow("Pass CI")?.textContent).toContain("Beta step 3"));
+    expect(byId("next-section").textContent).not.toContain("Beta step 3");
+    const overflowButton = [...(timelineRow("Pass CI")?.querySelectorAll("button") ?? [])].find(
+      (btn) => btn.textContent?.includes("Beta step 3"),
+    );
+    expect(overflowButton).toBeDefined();
+    overflowButton?.click();
+    expect(requests).toEqual([
+      {
+        action: "do_next_step",
+        params: { next_step: "b3", label: "Beta step 3", task: "beta" },
+      },
+    ]);
+
+    // The hidden step can be restored from the timeline item via "Show again".
+    expect(timelineRow("Pass CI")?.textContent).toContain("You hid a next step here.");
+    expect(timelineRow("Pass CI")?.textContent).not.toContain("Hidden beta step");
+    const showAgain = [...(timelineRow("Pass CI")?.querySelectorAll("button") ?? [])].find(
+      (btn) => btn.textContent === "Show again",
+    );
+    expect(showAgain).toBeDefined();
+    showAgain?.click();
+    await waitFor(() => expect(timelineRow("Pass CI")?.textContent).toContain("Hidden beta step"));
+    expect(timelineRow("Pass CI")?.textContent).not.toContain("You hid a next step here.");
+    const restoredButton = [...(timelineRow("Pass CI")?.querySelectorAll("button") ?? [])].find(
+      (btn) => btn.textContent?.includes("Hidden beta step"),
+    );
+    expect(restoredButton).toBeDefined();
+    restoredButton?.click();
+    expect(requests).toContainEqual({
+      action: "do_next_step",
+      params: { next_step: "b-hidden", label: "Hidden beta step", task: "beta" },
+    });
+  });
+
+  it("shows depends_on relationships on the timeline and focuses the target change on click", async () => {
+    const { emit, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [
+      {
+        id: "current",
+        version: "v1",
+        value: {
+          ...TIMELINE,
+          tasks: [
+            {
+              id: "change-a",
+              title: "Change A",
+              state: "blocked",
+              stage: "post_pr",
+              step: "ci",
+              depends_on: ["change-b"],
+            },
+            {
+              id: "change-b",
+              title: "Change B",
+              state: "active",
+              stage: "post_pr",
+              step: "ci",
+            },
+          ],
+        },
+      },
+    ]);
+
+    // Both changes share the Pass CI row (ordered dependency-first), with visible and navigable
+    // dependency chips.
+    await waitFor(() =>
+      expect(chipTitles(timelineRow("Pass CI"))).toEqual(["Change B", "Change A"]),
+    );
+    const cardA = byId("card-change-a");
+    const cardB = byId("card-change-b");
+    expect(cardA.textContent).toContain("Waits on Change B");
+    expect(cardB.textContent).toContain("Blocks Change A");
+
+    const scrollIntoView = vi.fn();
+    cardB.scrollIntoView = scrollIntoView;
+    const waitsButton = [...cardA.querySelectorAll("button")].find(
+      (btn) => btn.textContent === "Waits on Change B",
+    );
+    expect(waitsButton).toBeDefined();
+    waitsButton?.click();
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(cardB.getAttribute("data-focused")).toBe("true");
   });
 });
 

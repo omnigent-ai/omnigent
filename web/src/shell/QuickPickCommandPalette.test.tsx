@@ -180,6 +180,39 @@ describe("QuickPickCommandPalette's Show more", () => {
     press(input, "ArrowDown");
     expect(activeLabel(input)).toContain("Message match 3");
   });
+  it("ranks the first page of title matches, then lists later pages below them", async () => {
+    pagedSessionSearch({
+      title: {
+        total: 2,
+        page: (n) =>
+          n === 1
+            ? [
+                { id: "t1", title: "Notes on kestrel", agent_name: null },
+                { id: "t2", title: "Kestrel plan", agent_name: null },
+              ]
+            : [{ id: "t3", title: "Kestrel", agent_name: null }],
+      },
+    });
+    const sessionNames = () =>
+      within(screen.getByRole("group", { name: "Sessions" }))
+        .getAllByRole("option")
+        .map((option) => option.textContent ?? "");
+    const { input } = renderPalette();
+    fireEvent.change(input, { target: { value: "kestrel" } });
+    await screen.findByRole("option", { name: /Show more/ });
+    expect(activeLabel(input)).toContain("Kestrel plan");
+
+    press(input, "ArrowDown");
+    press(input, "ArrowDown");
+    press(input, "Enter");
+    await waitFor(() => expect(screen.queryByRole("option", { name: /Show more/ })).toBeNull());
+    expect(sessionNames()).toEqual([
+      expect.stringContaining("Kestrel plan"),
+      expect.stringContaining("Notes on kestrel"),
+      expect.stringContaining("Kestrel"),
+    ]);
+    expect(activeLabel(input)).toContain("Notes on kestrel");
+  });
   /** Searches "kestrel" and takes Show more twice, which parks the keyboard on match 2. */
   async function parkOnSecondPage(input: HTMLElement) {
     fireEvent.change(input, { target: { value: "kestrel" } });

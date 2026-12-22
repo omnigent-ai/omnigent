@@ -35,10 +35,10 @@ import type { TreeFolderAction } from "./useTreeFolderActions";
 
 export const TREE_OPTIONS_LABEL = "Tree options";
 export const FILTER_BY_NAME_LABEL = "Filter by name";
-export const SHOW_HIDDEN_FILES_LABEL = "Show Hidden Files";
-export const HIDE_HIDDEN_FILES_LABEL = "Hide Hidden Files";
-export const SHOW_IGNORED_FILES_LABEL = "Show Git-Ignored Files";
-export const HIDE_IGNORED_FILES_LABEL = "Hide Git-Ignored Files";
+export const SHOW_HIDDEN_FILES_LABEL = "Show hidden files";
+export const HIDE_HIDDEN_FILES_LABEL = "Hide hidden files";
+export const SHOW_IGNORED_FILES_LABEL = "Show git-ignored files";
+export const HIDE_IGNORED_FILES_LABEL = "Hide git-ignored files";
 
 /** The tree's view settings, kept by the sidebar and shared with the classic Files panel. */
 export interface FilesTreeOptions {
@@ -58,7 +58,7 @@ export function filesTreeOptionCommands(options: FilesTreeOptions): PaletteComma
   return [
     ...CHANGED_SORT_OPTIONS.map(({ value, label, Icon }) => ({
       id: `files-tree-sort:${value}`,
-      label: `Sort Files Tree by ${label}`,
+      label: `Sort Files tree by ${label.toLowerCase()}`,
       icon: Icon,
       keywords: ["sort", "order", "files", "tree", label.toLowerCase()],
       availability: value === sort ? HIDDEN : undefined,

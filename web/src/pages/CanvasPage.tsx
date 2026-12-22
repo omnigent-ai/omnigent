@@ -24,6 +24,7 @@
  *   is remembered per server so coming back to `/canvas` reopens it.
  */
 
+import { DocumentTitle, joinTitle } from "@/lib/documentTitle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   applyNodeChanges,
@@ -74,8 +75,10 @@ import { useProjects, type Conversation, type ProjectSummary } from "@/hooks/use
 import { useHosts } from "@/hooks/useHosts";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useOmnigentAnalytics } from "@/lib/analytics";
+import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { NewProjectButton } from "@/shell/NewProjectButton";
 import { ProjectRowIcon } from "@/shell/ProjectPicker";
 
@@ -151,6 +154,7 @@ function CanvasControls({
 
 function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | null }) {
   const navigate = useNavigate();
+  const projectKanban = useProjectKanbanEnabled();
   const [searchParams, setSearchParams] = useSearchParams();
   const { trackClick } = useOmnigentAnalytics();
   const { fitView, getViewport, setViewport } = useReactFlow();
@@ -207,6 +211,10 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
   const activeProject = useMemo(
     () => projects.find((project) => projectCanvasId(project) === activeCanvas) ?? null,
     [projects, activeCanvas],
+  );
+  // An open conversation titles the tab while the canvas stays mounted beside it.
+  const tabTitle = !selectedSessionId && (
+    <DocumentTitle title={joinTitle(activeProject?.name, "Canvas")} />
   );
 
   const persist = useCallback(
@@ -549,6 +557,7 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
   if (!loaded) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center" data-testid="canvas-page">
+        {tabTitle}
         {error ? (
           <div role="alert" className="flex flex-col items-center gap-2 p-6 text-center">
             <TriangleAlertIcon aria-hidden className="size-5 text-muted-foreground" />
@@ -586,6 +595,7 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
         paddingBottom: "var(--omnigent-inset-bottom)",
       }}
     >
+      {tabTitle}
       {/* Keep the mobile menu's space reserved while the sidebar overlays it. */}
       <header className="canvas-page-heading flex items-start justify-between gap-4 px-6 pt-2 max-md:pt-3 max-md:pl-16">
         <div>
@@ -632,8 +642,10 @@ function CanvasSurface({ selectedSessionId }: { selectedSessionId?: string | nul
           hostId={defaultProjectHostId}
           hosts={hosts}
           hostsLoading={hostsLoading}
-          onCreated={(name) => {
-            pendingProjectNameRef.current = name;
+          onCreated={(name, { id, factory, leadSessionId }) => {
+            const path = factory && projectLeadLandingPath(name, id, leadSessionId, projectKanban);
+            if (path) void navigate(path);
+            else pendingProjectNameRef.current = name;
           }}
         />
       </nav>

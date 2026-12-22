@@ -3,15 +3,17 @@
 Modeled on the workflow share routes. Whoever manages the space (its owner, or
 someone granted Can manage) may list, grant or revoke, and agents may not call
 these routes. Grants are Can view (read), Can edit (records and versions) or Can
-manage, and never public.
+manage, and never public. While the ``space_sharing`` feature is off, grants are
+refused but listing and revoking still work, so existing shares can be seen and ended.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
@@ -21,6 +23,7 @@ from omnigent.entities import SpacePermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.scheduled_task_permissions import (
     display_names_or_ids,
     request_from_agent,
@@ -43,6 +46,11 @@ from omnigent.stores.permission_store import (
 from omnigent.stores.space_store import NotFound, Space, SpaceStore, is_space_id
 
 _logger = logging.getLogger(__name__)
+
+
+def _log_revoke_failure(task: asyncio.Future[None]) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        _logger.warning("a space grant revoke failed", exc_info=task.exception())
 
 
 class SpacePermissionObject(BaseModel):
@@ -128,8 +136,14 @@ def register_space_permissions_routes(
     space_access: SpaceAccess,
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
+    on_access_revoked: Callable[[Request, str], None] | None = None,
 ) -> None:
-    """Register the space share routes on the spaces *router*."""
+    """Register the space share routes on the spaces *router*.
+
+    :param on_access_revoked: Called with the request and the space ID after a revoke is
+        committed, so the sockets of the viewers who lost read access are closed at once.
+        A grant never removes read access, so grants call nothing.
+    """
 
     def require_sharing(request: Request) -> PermissionStore:
         """Refuse an agent, then a server that cannot keep space grants."""
@@ -142,6 +156,13 @@ def register_space_permissions_routes(
             raise space_sharing_unsupported()
         assert permission_store is not None
         return permission_store
+
+    def require_granting(request: Request) -> PermissionStore:
+        """:func:`require_sharing`, and refuse new or changed grants while space sharing is off."""
+        store = require_sharing(request)
+        if not request.app.state.space_sharing_available():
+            raise space_sharing_unsupported()
+        return store
 
     def load_manageable(request: Request, space_id: str) -> Space:
         """The space, once the caller may manage it. Blocking.
@@ -183,7 +204,11 @@ def register_space_permissions_routes(
             next_cursor=next_cursor,
         )
 
-    @router.put("/spaces/{space_id}/permissions", response_model=SpacePermissionObject)
+    @router.put(
+        "/spaces/{space_id}/permissions",
+        response_model=SpacePermissionObject,
+        dependencies=[Depends(require_trusted_origin)],
+    )
     async def grant_space_permission(
         request: Request, space_id: str, body: SpaceGrantRequest
     ) -> SpacePermissionObject:
@@ -193,10 +218,11 @@ def register_space_permissions_routes(
         Auto-creates the grantee user if they don't exist yet.
 
         :raises OmnigentError: 403 for an agent, the sharing policy, a server that
-            cannot share spaces or a caller who cannot manage it; 400 for an empty
-            or over-long ID, the owner, ``__public__`` or the local user.
+            cannot share spaces (including while the ``space_sharing`` feature is off)
+            or a caller who cannot manage it; 400 for an empty or over-long ID, the
+            owner, ``__public__`` or the local user.
         """
-        store = require_sharing(request)
+        store = require_granting(request)
         space = await asyncio.to_thread(load_manageable, request, space_id)
         # IDs come from people typing them; whitespace around one is never part of it.
         user_id = body.user_id.strip()
@@ -277,6 +303,7 @@ def register_space_permissions_routes(
         "/spaces/{space_id}/permissions/{target_user_id:path}",
         status_code=204,
         response_model=None,
+        dependencies=[Depends(require_trusted_origin)],
     )
     async def revoke_space_permission(
         request: Request, space_id: str, target_user_id: str
@@ -291,5 +318,16 @@ def register_space_permissions_routes(
         add_audit_attrs(target_user_id=target_user_id)
         grantee = await asyncio.to_thread(_grantee_to_remove, store, space.id, target_user_id)
         add_audit_attrs(target_user_id=grantee)
-        await asyncio.to_thread(store.revoke_for_space, grantee, space.id)
+
+        async def revoke_and_invalidate() -> None:
+            # Once the revoke commits, schedule its socket re-check even if the request is
+            # cancelled.
+            await asyncio.to_thread(store.revoke_for_space, grantee, space.id)
+            if on_access_revoked is not None:
+                on_access_revoked(request, space.id)
+
+        revoking = asyncio.ensure_future(revoke_and_invalidate())
+        # A cancelled request leaves the task running; its failure is still logged.
+        revoking.add_done_callback(_log_revoke_failure)
+        await asyncio.shield(revoking)
         return Response(status_code=204)
