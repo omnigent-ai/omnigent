@@ -446,7 +446,7 @@ def reviewer_identities(
 
 def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
     """The first of the project's reviewers, if any, for work that goes to just one,
-    such as handing over a ticket that moves into review."""
+    such as relaying a worker's comment on a ticket in review to the Reviewer."""
     reviewers = reviewer_identities(settings)
     return reviewers[0] if reviewers else None
 

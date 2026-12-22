@@ -19,6 +19,7 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
@@ -45,6 +46,7 @@ SESSION_SCOPE_LABEL_KEYS = (
 SessionOperation = Literal["read", "change", "own"]
 # Where a request keeps its resolved agent origins.
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
+_EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 
 
 @dataclass(frozen=True)
@@ -234,7 +236,8 @@ class AgentSessionScope:
         """Check a path or secondary session reference before any side effect."""
         if not agent_scope_enabled(connection):
             return
-        cache: dict[str, Any] = {}
+        ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
+        cache: dict[str, Any] = {} if ancestry is None else ancestry
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache):
             return
@@ -253,6 +256,7 @@ class AgentSessionScope:
             self._conversations,
             conversation=target,
             label_keys=(),
+            ancestry=ancestry,
         ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if operation == "read":
@@ -498,7 +502,13 @@ class AgentSessionScope:
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"
             if method == "POST" and path.endswith(
-                ("/mcp", "/policies/evaluate", "/hooks/route-turn", "/recovery/admit")
+                (
+                    "/mcp",
+                    f"/mcp{PI_ASK_MCP_PATH_SUFFIX}",
+                    "/policies/evaluate",
+                    "/hooks/route-turn",
+                    "/recovery/admit",
+                )
             ):
                 operation = "own"
             elif connection.scope["type"] == "websocket":
@@ -630,10 +640,19 @@ def _scope_connection(context: Any) -> HTTPConnection:
     )
 
 
-async def require_session_events(connection: Any, session_id: str, events: Sequence[Any]) -> None:
-    """Check parsed events at both the HTTP and internal dispatch boundaries."""
+async def require_session_events(
+    connection: Any,
+    session_id: str,
+    events: Sequence[Any],
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> None:
+    """Check parsed events, optionally reusing rows loaded with SESSION_SCOPE_LABEL_KEYS."""
     if agent_scope_enabled(connection):
         connection = _scope_connection(connection)
+        if ancestry is not None:
+            # Keep these rows local to this check, even when a retry uses the same request.
+            connection = HTTPConnection({**connection.scope, _EVENT_ANCESTRY_KEY: ancestry})
         await asyncio.to_thread(
             connection.app.state.agent_session_scope.require_events, connection, session_id, events
         )

@@ -87,6 +87,8 @@ export interface PullRequestRefOptions {
   allowRepositoryPaths?: boolean;
   /** Source offset where the server may have cut a reference short. */
   incompleteAt?: number;
+  /** Trusted mentions take precedence over references within their text ranges. */
+  protectedRanges?: (text: string) => readonly { start: number; end: number }[];
 }
 
 /** Remark plugin parking every pull request reference in a text node on a fragment link. */
@@ -163,11 +165,15 @@ export function splitPullRequestRefs(
 ): MarkdownNode[] {
   if (!MAY_HOLD_REF.test(text)) return [{ type: "text", value: text }];
   const nodes: MarkdownNode[] = [];
+  const protectedRanges = options.protectedRanges?.(text) ?? [];
   let last = 0;
   // `#`s before `scanned`; matches only move forward, so counting stays one pass.
   let hashesBefore = 0;
   let scanned = 0;
   const park = (start: number, value: string, href: string) => {
+    if (protectedRanges.some((range) => start < range.end && start + value.length > range.start)) {
+      return;
+    }
     if (
       options.incompleteAt !== undefined &&
       start + value.length >= options.incompleteAt - REFERENCE_LOOKAHEAD_CHARACTERS

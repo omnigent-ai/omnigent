@@ -313,6 +313,10 @@ class _SignerRelay(EgressProxy):
         if task is not None:
             self._tls_sni_by_task.pop(task, None)
 
+    def _allows_http2(self, host: str) -> bool:
+        del host
+        return False
+
     def _parse_inner_request_line(self, raw: bytes) -> tuple[str, str]:
         return _parse_strict_request_line(raw, self._route)
 

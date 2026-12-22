@@ -1060,6 +1060,8 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
           : {},
+      macChromeEligible: data.mac_chrome_eligible === true,
+      boundDevice: typeof data.bound_device === "string" ? data.bound_device : null,
     } satisfies BrowserActionRequestEvent;
   }
 
