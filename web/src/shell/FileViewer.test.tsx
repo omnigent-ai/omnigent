@@ -338,6 +338,7 @@ interface RenderProps {
   shareDisabledReason?: string;
   linkedCommentId?: string;
   initialSelection?: ComponentProps<typeof FileViewer>["initialSelection"];
+  onInitialSelectionEnd?: () => void;
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
@@ -376,6 +377,7 @@ function viewerTree({
   registerLeaveGuard,
   linkedCommentId,
   initialSelection,
+  onInitialSelectionEnd,
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -408,6 +410,7 @@ function viewerTree({
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
           initialSelection={initialSelection}
+          onInitialSelectionEnd={onInitialSelectionEnd}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
         />
@@ -727,33 +730,66 @@ describe("FileViewer comments panel open/close semantics", () => {
     const selection = { start_index: 0, end_index: 5, anchor_content: "hello" };
     writeFileViewPreferences({ ...readFileViewPreferences(), diffActive: true });
     const mockFile = vi.mocked(useFileContent);
-    mockFile.mockReturnValue({ data: undefined } as ReturnType<typeof useFileContent>);
-    const props = { open: true, initialSelection: selection, initialSearch: "comment=c1" };
-    const { rerender } = renderViewer(props);
-    expect(screen.queryByTestId("comments-panel")).toBeNull();
-    mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
-      typeof useFileContent
-    >);
-    rerender(viewerTree(props));
-    expect(screen.getByTestId("comments-panel")).toHaveAttribute(
-      "data-selection",
-      JSON.stringify(selection),
-    );
-    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
-    useCommentsMock.mockReturnValue(
-      makeCommentsQuery([
-        { ...makeComment("c1"), start_index: 6, end_index: 11, anchor_content: "world" },
-      ]),
-    );
-    rerender(viewerTree(props));
-    expect(screen.getByTestId("comments-panel")).toHaveAttribute(
-      "data-selection",
-      JSON.stringify(selection),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
-    rerender(viewerTree(props));
-    expect(screen.queryByTestId("comments-panel")).toBeNull();
-    mockFile.mockReset();
+    try {
+      mockFile.mockReturnValue({ data: undefined } as ReturnType<typeof useFileContent>);
+      const onInitialSelectionEnd = vi.fn();
+      const props = {
+        open: true,
+        initialSelection: selection,
+        onInitialSelectionEnd,
+        initialSearch: "comment=c1",
+      };
+      const { rerender } = renderViewer(props);
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify(selection),
+      );
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
+      useCommentsMock.mockReturnValue(
+        makeCommentsQuery([
+          { ...makeComment("c1"), start_index: 6, end_index: 11, anchor_content: "world" },
+        ]),
+      );
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify(selection),
+      );
+      expect(onInitialSelectionEnd).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+      rerender(viewerTree(props));
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      expect(onInitialSelectionEnd).toHaveBeenCalledTimes(1);
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
+  it("waits for the comments to open an initial selection on an open comment's thread", () => {
+    const pending = { ...makeCommentsQuery(undefined), isPending: true };
+    useCommentsMock.mockReturnValue(pending as ReturnType<typeof useComments>);
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      const props = {
+        open: true,
+        initialSelection: { start_index: 0, end_index: 5, anchor_content: "hello" },
+      };
+      const { rerender } = renderViewer(props);
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    } finally {
+      mockFile.mockReset();
+    }
   });
 
   it("keeps the panel closed on fresh open even when the file has comments", () => {

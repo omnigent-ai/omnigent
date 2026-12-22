@@ -425,6 +425,8 @@ interface FileViewerProps {
   linkedCommentId?: string;
   /** A new comment selection to activate once the file loads. */
   initialSelection?: ActiveSelection;
+  /** The initial selection's comment was posted or dismissed, or the Comments pane closed. */
+  onInitialSelectionEnd?: () => void;
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -496,6 +498,18 @@ interface FileViewerProps {
 }
 
 /** The preview can't show comment anchors, so a linked or picked comment opens Source. */
+/** The selection, tied to the open comment whose range it matches exactly, if any. */
+function withMatchingComment(
+  selection: ActiveSelection,
+  comments: readonly Comment[],
+): ActiveSelection {
+  if (selection.comment_id != null) return selection;
+  const comment = comments.find(
+    (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
+  );
+  return comment ? { ...selection, comment_id: comment.id } : selection;
+}
+
 function previewHidesComments(path: string): boolean {
   return isDataTablePath(path) || isVegaLitePath(path);
 }
@@ -543,6 +557,7 @@ function FileViewerBody({
   syncUrl = true,
   linkedCommentId,
   initialSelection,
+  onInitialSelectionEnd,
   position,
   open,
   mediaActive = true,
@@ -1366,13 +1381,7 @@ function FileViewerBody({
     (selection: ActiveSelection | null, explicitSelection = false) => {
       // Comment navigation supersedes a citation, including clicks outside the editor.
       if (selection && filePosition) stopFilePosition(filePosition);
-      let nextSelection = selection;
-      if (selection && selection.comment_id == null) {
-        const comment = openComments.find(
-          (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
-        );
-        if (comment) nextSelection = { ...selection, comment_id: comment.id };
-      }
+      let nextSelection = selection && withMatchingComment(selection, openComments);
       if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
       // Reading another comment must not move an unsent draft's anchor.
       if (
@@ -1952,13 +1961,26 @@ function FileViewerBody({
     viewModeInitializedRef.current = true;
   }, [viewMode, handleDirtyChange, projectDocument]);
 
+  // Waits for the comments too, so a selection on an open comment's range opens its thread.
+  // Set directly rather than through handleSetActiveSelection, which would stop the reveal.
+  const commentsPending = commentsQuery.isPending;
   useEffect(() => {
-    if (!open || !initialSelection || !fileQuery.data || initialSelectionAppliedRef.current) return;
+    if (!open || !initialSelection || !fileQuery.data || commentsPending) return;
+    if (initialSelectionAppliedRef.current) return;
     initialSelectionAppliedRef.current = true;
     commentsInitializedRef.current = true;
     setCommentsOpen(true);
-    setActiveSelection(initialSelection);
-  }, [open, initialSelection, fileQuery.data]);
+    setActiveSelection(withMatchingComment(initialSelection, openComments));
+  }, [open, initialSelection, fileQuery.data, commentsPending, openComments]);
+  const initialSelectionShownRef = useRef(false);
+  useEffect(() => {
+    if (!initialSelectionAppliedRef.current) return;
+    if (activeSelection && commentsOpen) initialSelectionShownRef.current = true;
+    else if (initialSelectionShownRef.current) {
+      initialSelectionShownRef.current = false;
+      onInitialSelectionEnd?.();
+    }
+  }, [activeSelection, commentsOpen, onInitialSelectionEnd]);
 
   // Sync diff state to URL. Skip when already in sync to avoid clobbering ?file=
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,

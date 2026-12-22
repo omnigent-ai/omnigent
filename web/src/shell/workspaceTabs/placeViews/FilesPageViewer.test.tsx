@@ -445,6 +445,12 @@ describe("FilesPageViewer", () => {
     rerender(page("second"));
     expect(screen.getByTestId("file-viewer")).not.toBe(firstViewer);
     expect(captured.viewer?.initialSelection?.anchor_content).toBe("const");
+    // Posting or dismissing the comment brings the editor back, for good.
+    act(() => captured.viewer?.onInitialSelectionEnd?.());
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
+    expect(screen.getByTestId("editor")).toBeInTheDocument();
+    rerender(page("second"));
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
   });
 
   it("keeps the editor and reports a selection that has moved away", () => {

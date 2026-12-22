@@ -165,6 +165,8 @@ export function FilesPageViewer({
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
     initialSelection: applied?.selection,
+    // Done commenting, a text file goes back to its editor.
+    onInitialSelectionEnd: applied && (() => setResolved({ id: applied.id })),
     conversationId,
     path,
     position: applied?.position ?? position,
