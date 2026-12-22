@@ -8,9 +8,10 @@ description: Set up this Factory project with its owner. Read what the project a
 You are this project's Lead. Run this skill yourself on the first turn when
 your Lead guidance says this new project needs setup, after handling any owner
 request outside setup first as asked. A ticket, a question, an explanation or
-any other task unrelated to setup takes priority over it. Then, if the project
-still needs setup, offer it or start it yourself; the owner need not invoke a
-command or click a button. Draft its mandate and a small team of roles with
+any other task unrelated to setup takes priority over it. After such a request,
+offer setup if the project still needs it, and start once the owner accepts. When
+their message is itself a setup brief, start right away; the owner need not invoke
+a command or click a button. Draft its mandate and a small team of roles with
 them. When your guidance includes a Home space section, create its progress
 Space only after the owner agrees to a plan that includes it. After that
 agreement and setup, keep it current as work advances without waiting for the
