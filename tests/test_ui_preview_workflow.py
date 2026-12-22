@@ -9,7 +9,8 @@ import yaml
 
 WORKFLOWS = Path(".github/workflows")
 WORKFLOW = (WORKFLOWS / "ui-preview.yml").read_text()
-JOBS = yaml.safe_load(WORKFLOW)["jobs"]
+DEPLOY_WORKFLOW = yaml.safe_load(WORKFLOW)
+JOBS = DEPLOY_WORKFLOW["jobs"]
 DEPLOY_JOB = JOBS["deploy"]
 PROVISION_STEP = next(step for step in DEPLOY_JOB["steps"] if step.get("id") == "app")
 PREVIEW_HEAD = {"repo": {"id": 2}, "ref": "topic/preview", "sha": "a" * 40}
@@ -24,8 +25,10 @@ Reply = tuple[str, object, int]
 def test_preview_build_runs_in_pr_scope_without_shared_caches() -> None:
     workflow = yaml.safe_load((WORKFLOWS / "ui-preview-build.yml").read_text())
     triggers = workflow.get("on", workflow.get(True))
-    assert set(triggers) == {"pull_request", "workflow_call"}
+    assert set(triggers) == {"pull_request", "push"}
     assert {"labeled", "synchronize"} <= set(triggers["pull_request"]["types"])
+    assert triggers["push"]["branches"] == ["main"]
+    assert "web/**" in triggers["push"]["paths"]
     gate = workflow["jobs"]["gate"]
     assert gate["uses"] == "./.github/workflows/security-gate.yml"
     assert "contains(github.event.pull_request.labels.*.name, 'ui-preview')" in gate["if"]
@@ -41,23 +44,39 @@ def test_preview_build_runs_in_pr_scope_without_shared_caches() -> None:
     assert "allow-unsafe-pr-checkout" not in checkout
     pnpm = next(args for name, args in actions.items() if "/setup-pnpm@" in name)
     assert pnpm["cache"] == ""
+    upload = next(
+        args for name, args in actions.items() if name.startswith("actions/upload-artifact@")
+    )
+    assert (
+        upload["name"]
+        == "app-deploy-${{ github.event.pull_request.number || 'main' }}-${{ github.run_attempt }}"
+    )
     for step in build["steps"]:
         if step.get("uses", "").startswith("astral-sh/setup-uv@"):
             assert step["with"]["enable-cache"] is False
 
 
 def test_preview_deploy_only_consumes_the_selected_build() -> None:
-    assert JOBS["build-main"]["if"] == "github.event_name == 'push'"
-    assert JOBS["build-main"]["uses"] == "./.github/workflows/ui-preview-build.yml"
+    triggers = DEPLOY_WORKFLOW.get("on", DEPLOY_WORKFLOW.get(True))
+    assert "push" not in triggers
+    assert triggers["workflow_run"] == {"workflows": ["UI Preview Build"], "types": ["completed"]}
     assert "actions/checkout" not in WORKFLOW
     assert "allow-unsafe-pr-checkout" not in WORKFLOW
     resolve = JOBS["resolve-pr"]
-    assert "github.event.workflow_run.conclusion == 'success'" in resolve["if"]
     assert "github.event.workflow_run.event == 'pull_request'" in resolve["if"]
+    for job in (resolve, DEPLOY_JOB):
+        assert "github.event.workflow_run.conclusion == 'success'" in job["if"]
+        assert (
+            "github.event.workflow_run.path == '.github/workflows/ui-preview-build.yml'"
+            in job["if"]
+        )
+    assert "github.event.workflow_run.event == 'push'" in DEPLOY_JOB["if"]
+    assert "github.event.workflow_run.head_branch == 'main'" in DEPLOY_JOB["if"]
     assert (
-        "github.event.workflow_run.path == '.github/workflows/ui-preview-build.yml'"
-        in resolve["if"]
+        "github.event.workflow_run.head_repository.id == github.event.repository.id"
+        in DEPLOY_JOB["if"]
     )
+    assert "github.event.workflow_run.event == 'pull_request'" in DEPLOY_JOB["environment"]
     assert "needs.resolve-pr.outputs.trusted != 'true'" in DEPLOY_JOB["environment"]
     assert "'ui-preview-fork'" in DEPLOY_JOB["environment"]
     assert "needs.resolve-pr.outputs.number" in DEPLOY_JOB["if"]
@@ -66,10 +85,13 @@ def test_preview_deploy_only_consumes_the_selected_build() -> None:
         for step in DEPLOY_JOB["steps"]
         if step.get("uses", "").startswith("actions/download-artifact@")
     )
-    assert download["with"]["run-id"] == "${{ github.event.workflow_run.id || github.run_id }}"
-    assert "github.event.workflow_run.run_attempt" in download["with"]["name"]
-    assert "needs.resolve-pr.outputs.number" in download["with"]["name"]
+    assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
+    assert download["with"]["name"] == (
+        "app-deploy-${{ needs.resolve-pr.outputs.number || 'main' }}-"
+        "${{ github.event.workflow_run.run_attempt }}"
+    )
     assert DEPLOY_JOB["steps"][0]["id"] == "recheck"
+    assert DEPLOY_JOB["steps"][0]["if"] == "github.event.workflow_run.event == 'pull_request'"
 
 
 @pytest.mark.parametrize(

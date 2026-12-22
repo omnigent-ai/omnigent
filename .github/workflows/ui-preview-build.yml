@@ -1,11 +1,17 @@
 name: UI Preview Build
 
-# Keep PR code and its Actions cache scope separate from preview deployment.
-# The main branch calls the same build directly from ui-preview.yml.
+# Only build in the triggering PR or push's cache scope. The privileged
+# deployment workflow consumes the completed run's artifact.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, ready_for_review]
-  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - web/**
+      - .github/workflows/ui-preview.yml
+      - .github/workflows/ui-preview-build.yml
+      - .github/ui-preview/**
 
 permissions: {}
 
@@ -169,7 +175,7 @@ jobs:
       - name: Upload app files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ${{ github.event_name == 'pull_request' && format('app-deploy-{0}-{1}', github.event.pull_request.number, github.run_attempt) || 'app-deploy' }}
+          name: app-deploy-${{ github.event.pull_request.number || 'main' }}-${{ github.run_attempt }}
           path: /tmp/app-deploy/
           retention-days: 1
           if-no-files-found: error
