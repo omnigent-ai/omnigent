@@ -1,7 +1,11 @@
 // Guards when a Lead's newest reply leaves a question open for the owner.
 import { describe, expect, it } from "vitest";
 import { type AnyBlock, type BlockContext, LIVE_ITEM_PREFIX } from "./blocks";
-import { newestReplyFactoryFences, openFactoryQuestion } from "./factoryReply";
+import {
+  newestReplyFactoryFences,
+  openFactoryQuestion,
+  openFactoryQuestionText,
+} from "./factoryReply";
 
 const ctx: BlockContext = {
   agent: null,
@@ -78,6 +82,16 @@ describe("openFactoryQuestion", () => {
     ["there's no reply", [], 0],
   ])("is null when %s", (_case, blocks, pending) => {
     expect(openFactoryQuestion(blocks, pending)).toBeNull();
+  });
+});
+
+describe("openFactoryQuestionText", () => {
+  it("is the text of the reply that ends on the open question, or null when none is open", () => {
+    const reply = ask("Who is it for?");
+    const blocks = [user("Go"), text("Reading."), text(reply), marker("response_end")];
+    expect(openFactoryQuestionText(blocks, 0)).toBe(reply);
+    expect(openFactoryQuestionText(blocks, 1)).toBeNull();
+    expect(openFactoryQuestionText([user("Go"), text("Thanks.")], 0)).toBeNull();
   });
 });
 

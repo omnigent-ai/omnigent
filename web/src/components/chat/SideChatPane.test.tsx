@@ -24,11 +24,13 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import {
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   SHELL_MENTION_REFUSAL,
   SHELL_OWNER_REFUSAL,
   SHELL_QUOTE_REFUSAL,
   SHELL_REVIEW_COMMENT_REFUSAL,
 } from "@/components/composer/composerHighlight";
+import { resetFactoryQuestionAnswers } from "@/lib/factoryQuestionAnswer";
 import type { Comment } from "@/hooks/useComments";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
@@ -4185,20 +4187,73 @@ describe("side-chat Factory question tray", () => {
     return entry;
   }
 
-  it("shows the question and outlines the composer until the owner sends an answer", async () => {
+  const input = () => screen.getByTestId("side-chat-input");
+  const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
+  const useThis = () => screen.queryByTestId("factory-question-use-suggestion");
+  const sentTexts = (post: { mock: { calls: unknown[][] } }) =>
+    post.mock.calls.map(
+      (call) => (call[1] as { data: { content: { text: string }[] } }).data.content[0]?.text,
+    );
+
+  afterEach(() => resetFactoryQuestionAnswers());
+
+  it("shows the question and outlines the composer until the owner sends the pre-filled answer", async () => {
+    useChatStore.setState({ send: initialStoreState.send });
+    const post = vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
     const entry = renderLead();
     expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
     expect(composerCard()).toHaveClass("ring-brand-accent");
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
+    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
 
-    useChatStore.setState({ send: initialStoreState.send });
-    vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
-    fireEvent.change(screen.getByTestId("side-chat-input"), {
-      target: { value: "The billing service" },
-    });
     fireEvent.click(screen.getByTestId("side-chat-send"));
     await waitFor(() => expect(entry.getState().pendingUserMessages).toHaveLength(1));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    expect(sentTexts(post)).toEqual(["The billing service"]);
     expect(tray()).toBeNull();
     expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it("drops the suggestion's mark once edited, and doesn't fill a cleared one again", () => {
+    renderLead();
+    fireEvent.change(input(), { target: { value: "The billing service and its jobs" } });
+    expect(suggestionNote()).toBeNull();
+    expect(composerCard()).not.toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(tray()).toBeVisible();
+
+    fireEvent.change(input(), { target: { value: "" } });
+    expect(input()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+  });
+
+  it("takes back an unedited suggestion when a newer reply moves on", () => {
+    const entry = renderLead();
+    expect(input()).toHaveValue("The billing service");
+    const answered = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", "Done.")];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(input()).toHaveValue("");
+  });
+
+  it("leaves a draft alone, and Use this sends exactly the suggestion beside it", async () => {
+    useChatStore
+      .getState()
+      .updateSideChatComposer(childId, (current) => ({ ...current, text: "My own notes" }));
+    useChatStore.setState({ send: initialStoreState.send });
+    const post = vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
+    const entry = renderLead();
+    expect(input()).toHaveValue("My own notes");
+    expect(suggestionNote()).toBeNull();
+
+    fireEvent.click(useThis()!);
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    expect(sentTexts(post)).toEqual(["The billing service"]);
+    expect(entry.getState().pendingUserMessages).toHaveLength(1);
+    expect(input()).toHaveValue("My own notes");
+    expect(useThis()).toBeNull();
+    expect(tray()).toBeNull();
   });
 
   it("clears for a newer reply without a question, and shows a newer reply's question", () => {
@@ -4221,6 +4276,11 @@ describe("side-chat Factory question tray", () => {
       entry.setState({ blocks: itemsToBlocks(next as Parameters<typeof itemsToBlocks>[0]) }),
     );
     expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
+    // Only the open question's card takes "Use this".
+    const cards = screen.getAllByTestId("factory-question-card");
+    expect(cards).toHaveLength(2);
+    expect(within(cards[0]!).queryByTestId("factory-question-use-suggestion")).toBeNull();
+    expect(within(cards[1]!).getByTestId("factory-question-use-suggestion")).toBeVisible();
   });
 
   it("shows no tray for a question only in the history a fork copied", () => {

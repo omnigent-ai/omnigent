@@ -60,6 +60,12 @@ describe("a factory-question block in a reply", () => {
     expect(container.querySelectorAll(".chat-code-block")).toHaveLength(1);
   });
 
+  it("offers no Use this without a composer to send it", () => {
+    renderReply(QUESTION);
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
   it("accepts the Lead's stored role id too", () => {
     renderReply(QUESTION, { identity: "00000000000000000000000000000001" });
     expect(screen.getByTestId("factory-question-card")).toBeVisible();

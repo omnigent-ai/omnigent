@@ -115,3 +115,12 @@ export function openFactoryQuestion(
   const trailing = ending === null ? null : textFences(ending).trailing;
   return trailing?.kind === "question" ? trailing : null;
 }
+
+/** The finished text the open question (`openFactoryQuestion`) ends, or `null` when none is open. */
+export function openFactoryQuestionText(
+  blocks: readonly AnyBlock[],
+  pendingUserMessageCount: number,
+): string | null {
+  if (openFactoryQuestion(blocks, pendingUserMessageCount) === null) return null;
+  return endingText(blocks)?.fullText ?? null;
+}

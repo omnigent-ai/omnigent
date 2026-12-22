@@ -10,6 +10,7 @@ import {
 } from "@/lib/localReviewContext";
 import { create } from "zustand";
 import {
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   SHELL_MENTION_REFUSAL,
   SHELL_OWNER_REFUSAL,
   SHELL_QUOTE_REFUSAL,
@@ -86,6 +87,9 @@ import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { BlockRenderer } from "@/components/blocks/BlockRenderer";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { resetFactoryQuestionAnswers } from "@/lib/factoryQuestionAnswer";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import * as host from "@/lib/host";
@@ -10519,30 +10523,50 @@ describe("Composer Factory question tray", () => {
     itemsToBlocks(items as Parameters<typeof itemsToBlocks>[0]);
   const tray = () => screen.queryByTestId("composer-factory-question-tray");
   const composerCard = () => document.querySelector("[data-composer-card]");
+  const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
+  const QUESTION = "What should agents leave alone?";
 
   afterEach(() => {
     cleanup();
     composerSessionSnapshot.labels = {};
-    useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+    useChatStore.setState({ blocks: [], pendingUserMessages: [], queuedMessages: [] });
+    clearSessionDrafts();
+    resetFactoryQuestionAnswers();
   });
 
   function renderLead({
     factory = true,
     roleId = "orchestrator",
     subAgentLabel = null as string | null,
+    question = QUESTION,
+    withCard = false,
   } = {}) {
     composerSessionSnapshot.labels = roleId ? { "omnigent.project_identity_id": roleId } : {};
     setComposerState({
       conversationId: "conv_test",
       skills: [],
-      blocks: blocks(message("r1", "assistant", asks("What should agents leave alone?"))),
+      blocks: blocks(message("r1", "assistant", asks(question))),
       pendingUserMessages: [],
+      queuedMessages: [],
     });
+    const props = composerProps({ subAgentLabel });
     renderWithTooltips(
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
-        <Composer {...composerProps({ subAgentLabel })} />
+        {/* The reply's question card, as the transcript above the composer draws it. */}
+        {withCard && (
+          <MemoryRouter>
+            <ConversationScopeContext.Provider value="conv_test">
+              <BlockRenderer
+                items={[{ kind: "text", itemId: "r1", text: asks(question), final: true }]}
+                sessionStatus="idle"
+              />
+            </ConversationScopeContext.Provider>
+          </MemoryRouter>
+        )}
+        <Composer {...props} />
       </CapabilitiesProvider>,
     );
+    return props;
   }
 
   it("shows the question above the workspace bar and outlines the composer until an answer is pending", () => {
@@ -10561,6 +10585,99 @@ describe("Composer Factory question tray", () => {
     );
     expect(tray()).toBeNull();
     expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it("shows the whole question, wrapping, while the sub-agent tray stays on one line", () => {
+    // Long, but under the block's 300-character question limit.
+    const long = `${"Which of the billing, payments and invoicing services ".repeat(4)}should agents leave alone?`;
+    renderLead({ question: long });
+    expect(tray()).toHaveTextContent(long);
+    const text = tray()!.querySelector("strong")!.parentElement!;
+    expect(text).toHaveClass("break-words");
+    expect(text).not.toHaveClass("truncate");
+    cleanup();
+    renderLead({ subAgentLabel: "check-account-eligibility" });
+    expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
+  });
+
+  it("pre-fills the suggested answer, marked, without saving it as a draft", () => {
+    const props = renderLead();
+    expect(textarea()).toHaveValue("Billing");
+    expect(suggestionNote()).toBeVisible();
+    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+
+    // Enter sends it as it is.
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("Billing", undefined);
+  });
+
+  it("drops the mark on an edit, saves the edit as a draft, and doesn't fill a cleared one again", () => {
+    renderLead();
+    fireEvent.change(textarea(), { target: { value: "Billing and payments" } });
+    expect(suggestionNote()).toBeNull();
+    expect(composerCard()).not.toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(getSessionDraft("conv_test")?.text).toBe("Billing and payments");
+
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(textarea()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+    expect(tray()).toBeVisible();
+  });
+
+  it("doesn't fill the suggestion over a saved draft", () => {
+    setSessionDraft("conv_test", { text: "My own notes", files: [] });
+    renderLead();
+    expect(textarea()).toHaveValue("My own notes");
+    expect(suggestionNote()).toBeNull();
+    expect(tray()).toBeVisible();
+  });
+
+  it("takes back an unedited suggestion once the question is answered", () => {
+    renderLead();
+    act(() =>
+      useChatStore.setState({
+        queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+      }),
+    );
+    expect(tray()).toBeNull();
+    expect(textarea()).toHaveValue("");
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+  });
+
+  it("sends exactly the suggestion from Use this on the open question's card, leaving the draft alone", () => {
+    setSessionDraft("conv_test", { text: "My own notes", files: [] });
+    const props = renderLead({ withCard: true });
+    fireEvent.click(screen.getByTestId("factory-question-use-suggestion"));
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("Billing");
+    expect(textarea()).toHaveValue("My own notes");
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
+  it("shows no Use this in a read-only Lead session", () => {
+    composerSessionSnapshot.labels = { "omnigent.project_identity_id": "orchestrator" };
+    setComposerState({
+      conversationId: "conv_test",
+      skills: [],
+      blocks: blocks(message("r1", "assistant", asks(QUESTION))),
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
+    renderWithTooltips(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <MemoryRouter>
+          <ConversationScopeContext.Provider value="conv_test">
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "r1", text: asks(QUESTION), final: true }]}
+              sessionStatus="idle"
+            />
+          </ConversationScopeContext.Provider>
+        </MemoryRouter>
+        <Composer {...composerProps({ readOnlyReason: "Shared with you to view" })} />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
   });
 
   it("clears for a newer reply without a question", () => {

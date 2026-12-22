@@ -1,10 +1,12 @@
 // The question a Lead's `factory-question` block renders as: the question, and the answer the
 // Lead suggests. The composer's tray (`FactoryQuestionTray`) shows the open one too.
 import { MessageCircleQuestionMarkIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useContext, useState } from "react";
 import { useScopedConversationId } from "@/components/chat/conversationScope";
+import { Button } from "@/components/ui/button";
 import { useSession } from "@/hooks/useSession";
 import type { QuestionFence } from "@/lib/factoryFences";
+import { FactoryReplyTextContext, useFactoryQuestionAnswer } from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
@@ -22,10 +24,38 @@ export function FactoryQuestionCard({
   // With Factory off, nothing is read and the block stays code.
   const { session } = useSession(useFactoryFeature() ? sessionId : null);
   const isLead = useIsFactoryLeadSession(session);
-  return isLead ? <FactoryQuestionCardView fence={fence} /> : fallback;
+  const answer = useFactoryQuestionAnswer(isLead ? sessionId : null);
+  const replyText = useContext(FactoryReplyTextContext);
+  // Held after a click, so a second one can't send it again before the send shows.
+  const [used, setUsed] = useState(false);
+  const { suggestion } = fence;
+  // Only the open question takes "Use this": its reply's text, and the block that reply ends on.
+  const isOpen =
+    answer !== undefined &&
+    answer.replyText === replyText &&
+    answer.question === fence.question &&
+    answer.suggestion === (suggestion ?? null);
+  const sendSuggestion =
+    isOpen && suggestion !== undefined && !used
+      ? () => {
+          if (answer.send(suggestion)) setUsed(true);
+        }
+      : undefined;
+  return isLead ? (
+    <FactoryQuestionCardView fence={fence} onUseSuggestion={sendSuggestion} />
+  ) : (
+    fallback
+  );
 }
 
-export function FactoryQuestionCardView({ fence }: { fence: Omit<QuestionFence, "kind"> }) {
+export function FactoryQuestionCardView({
+  fence,
+  onUseSuggestion,
+}: {
+  fence: Omit<QuestionFence, "kind">;
+  /** Sends the suggested answer; the button shows only with it. */
+  onUseSuggestion?: () => void;
+}) {
   return (
     <section
       aria-label="Question"
@@ -43,9 +73,23 @@ export function FactoryQuestionCardView({ fence }: { fence: Omit<QuestionFence, 
         <span className="min-w-0 font-medium">{fence.question}</span>
       </div>
       {fence.suggestion !== undefined && (
-        <p className="m-0 pl-5 text-muted-foreground">
-          <span className="font-medium text-foreground">Suggested answer:</span> {fence.suggestion}
-        </p>
+        <div className="flex items-start gap-2 pl-5">
+          <p className="m-0 min-w-0 flex-1 text-muted-foreground">
+            <span className="font-medium text-foreground">Suggested answer:</span>{" "}
+            {fence.suggestion}
+          </p>
+          {onUseSuggestion && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="factory-question-use-suggestion"
+              onClick={onUseSuggestion}
+            >
+              Use this
+            </Button>
+          )}
+        </div>
       )}
     </section>
   );
