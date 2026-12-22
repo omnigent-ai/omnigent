@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
@@ -304,6 +305,9 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
 
     requests: list[tuple[str, str]] = []
     delivered: list[dict[str, Any]] = []
+    # An earlier run's paste, older than this client's first read, doesn't mean on.
+    record_native_images_delivered(tmp_path)
+    os.utime(tmp_path / "native_images_delivered", (1.0, 1.0))
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))

@@ -6826,7 +6826,9 @@ def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response)
         record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: stamped == "1"})
 
 
-# The bridge's last native-image delivery each client has taken as an on answer.
+# Per client, the bridge marker's mtime when it first mirrored a message with images, then
+# that of each delivery it took as on; only a later paste means on, so an earlier run's
+# marker in a reused bridge directory never does.
 _native_delivery_heard: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
 
 
@@ -6837,8 +6839,9 @@ def _heard_native_image_delivery(client: httpx.AsyncClient, bridge_dir: Path | N
     The server records native delivery only while its flag is on, so a delivery the
     client hasn't yet heard of means on, even before a stamped reply says so.
     """
+    baseline = _native_delivery_heard.get(client)
     delivered_at = native_images_delivered_at(bridge_dir) if bridge_dir is not None else None
-    if delivered_at is None or delivered_at <= _native_delivery_heard.get(client, 0.0):
+    if baseline is None or delivered_at is None or delivered_at <= baseline:
         return False
     _native_delivery_heard[client] = delivered_at
     from omnigent.runner.journal_tools import record_server_features
@@ -6922,6 +6925,8 @@ async def _reference_user_images(
     content = _user_image_content(item)
     if content is None:
         return item
+    if bridge_dir is not None and client not in _native_delivery_heard:
+        _native_delivery_heard[client] = native_images_delivered_at(bridge_dir) or 0.0
     labelled = _labelled_content(item, content)
     if not await _server_attaches_claude_images(client) and not _heard_native_image_delivery(
         client, bridge_dir
