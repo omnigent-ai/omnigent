@@ -83,6 +83,7 @@ import {
   type TicketReadPages,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
+import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
@@ -155,6 +156,7 @@ import {
   PROJECT_PANEL_CHAT_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_OPEN_LEAD_PARAM,
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
@@ -358,6 +360,122 @@ function FactoryProjectHome({
   const splitRef = useRef<HTMLDivElement>(null);
   const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
+  const sessionPreference = useMemo(
+    () =>
+      viewerId === null
+        ? null
+        : createStoredPreference(
+            `omnigent.factoryBoard.sessionPanel.${viewerId}.${projectId}`,
+            (stored) => stored,
+            "",
+          ),
+    [viewerId, projectId],
+  );
+  const ticketPreference = useMemo(
+    () =>
+      viewerId === null
+        ? null
+        : createStoredPreference(
+            `omnigent.factoryBoard.ticketPanel.${viewerId}.${projectId}`,
+            (stored) => stored,
+            "",
+          ),
+    [viewerId, projectId],
+  );
+  const ticketPanelSearch = new URLSearchParams();
+  if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
+    ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
+    if (chatSessionId !== null) ticketPanelSearch.set(PROJECT_PANEL_CHAT_PARAM, chatSessionId);
+  }
+  const ticketPanelChoice = ticketPanelSearch.toString();
+  const panelRestore = useRef({
+    preference: sessionPreference,
+    handled: false,
+    restoredTicket: null as string | null,
+    unavailableTicket: null as string | null,
+  });
+  const restorePanels = useCallback(() => {
+    if (panelRestore.current.preference !== sessionPreference) {
+      panelRestore.current = {
+        preference: sessionPreference,
+        handled: false,
+        restoredTicket: null,
+        unavailableTicket: null,
+      };
+    }
+    if (sessionPreference === null || ticketPreference === null) return;
+    if (searchParams.has("tab")) {
+      panelRestore.current.handled = false;
+      return;
+    }
+    if (sessionPanelId !== null) {
+      panelRestore.current.handled = true;
+      panelRestore.current.restoredTicket = null;
+      if (ticketPreference.read()) ticketPreference.write("");
+      if (sessionPreference.read() !== sessionPanelId) sessionPreference.write(sessionPanelId);
+      return;
+    }
+    if (ticketId !== null) {
+      panelRestore.current.handled = true;
+      if (ticketId === FACTORY_NEW_TICKET) return;
+      if (panelRestore.current.restoredTicket !== ticketId)
+        panelRestore.current.restoredTicket = null;
+      if (panelRestore.current.unavailableTicket !== ticketId) {
+        panelRestore.current.unavailableTicket = null;
+        if (ticketPreference.read() !== ticketPanelChoice)
+          ticketPreference.write(ticketPanelChoice);
+      }
+      if (sessionPreference.read()) sessionPreference.write("");
+      return;
+    }
+    if (
+      searchParams.has(PROJECT_PANEL_SESSION_PARAM) ||
+      searchParams.has(PROJECT_PANEL_TICKET_PARAM) ||
+      searchParams.has(PROJECT_OPEN_LEAD_PARAM) ||
+      searchParams.has(PROJECT_TOOL_PARAM) ||
+      searchParams.has("view") ||
+      composerOpen
+    ) {
+      panelRestore.current.handled = true;
+      return;
+    }
+    if (panelRestore.current.handled) return;
+    const rememberedTicket = new URLSearchParams(ticketPreference.read());
+    const rememberedTicketId = rememberedTicket.get(PROJECT_PANEL_TICKET_PARAM);
+    if (rememberedTicketId && rememberedTicketId !== FACTORY_NEW_TICKET) {
+      panelRestore.current.handled = true;
+      panelRestore.current.restoredTicket = rememberedTicketId;
+      const next = new URLSearchParams(searchParams);
+      next.set(PROJECT_PANEL_TICKET_PARAM, rememberedTicketId);
+      const chat = rememberedTicket.get(PROJECT_PANEL_CHAT_PARAM);
+      if (chat !== null) next.set(PROJECT_PANEL_CHAT_PARAM, chat);
+      replaceSearchParams(next);
+      return;
+    }
+    const remembered = sessionPreference.read();
+    if (remembered && (!identities.isSuccess || identities.isFetching)) return;
+    panelRestore.current.handled = true;
+    if (!remembered) return;
+    if (liveRoleForSession(identities.data?.data, remembered) === null) {
+      sessionPreference.write("");
+      return;
+    }
+    replaceSearchParams(
+      new URLSearchParams(projectBoardSessionPanelSearch(searchParams, remembered)),
+    );
+  }, [
+    sessionPreference,
+    ticketPreference,
+    ticketId,
+    ticketPanelChoice,
+    searchParams,
+    sessionPanelId,
+    composerOpen,
+    identities.isSuccess,
+    identities.isFetching,
+    identities.data,
+    replaceSearchParams,
+  ]);
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
@@ -651,14 +769,31 @@ function FactoryProjectHome({
     }
   }, [ticketId]);
   const closePanel = useCallback(() => {
+    ticketPreference?.write("");
+    panelRestore.current.restoredTicket = null;
     if (ticketId === FACTORY_NEW_TICKET) returnToNewTicket.current = true;
     const next = new URLSearchParams(searchParams);
     next.delete(PROJECT_PANEL_TICKET_PARAM);
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams, ticketId]);
+  }, [searchParams, replaceSearchParams, ticketId, ticketPreference]);
+  const ticketAvailabilityChanged = useCallback(
+    (available: boolean) => {
+      if (ticketPreference === null || !ticketPanelChoice || ticketId === null) return;
+      panelRestore.current.unavailableTicket = available ? null : ticketId;
+      if (available) {
+        if (ticketPreference.read() !== ticketPanelChoice)
+          ticketPreference.write(ticketPanelChoice);
+      } else {
+        ticketPreference.write("");
+        if (panelRestore.current.restoredTicket === ticketId) closePanel();
+      }
+    },
+    [ticketPreference, ticketPanelChoice, ticketId, closePanel],
+  );
   const closeSessionPanel = useCallback(() => {
     if (sessionPanelId === null || sessionPanelIdentity === null) return;
+    sessionPreference?.write("");
     const returnTo = sessionPanelReturnTarget(sessionPanelId, sessionPanelIdentity.is_lead);
     teamOpenedSession.current = null;
     returnTo?.focus();
@@ -671,6 +806,7 @@ function FactoryProjectHome({
     sessionPanelId,
     sessionPanelIdentity,
     sessionPanelReturnTarget,
+    sessionPreference,
   ]);
   // Closing a chat returns focus to the role card that opened it.
   const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
@@ -892,6 +1028,7 @@ function FactoryProjectHome({
                 ) : null
               }
               viewerId={viewerId}
+              restorePanels={restorePanels}
               ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
                 canManageShares(level) && settings.data.ticket_owner_handoffs === true
@@ -1082,6 +1219,7 @@ function FactoryProjectHome({
                 kinds={settings.data.work_rules?.kinds}
                 projectId={projectId}
                 ticketId={ticketId}
+                onAvailabilityChange={ticketAvailabilityChanged}
                 stages={stages}
                 stageSettingsFingerprint={settings.data.stage_settings_fingerprint}
                 canEdit={canEditBoard(level)}
@@ -1212,6 +1350,7 @@ export function FactoryTicketBoard({
   viewerId = null,
   ownerCandidatesAvailable = false,
   ownerEligibilityReady = true,
+  restorePanels,
   searchQuery,
   selectedTicketId,
   scrollPaused,
@@ -1233,6 +1372,7 @@ export function FactoryTicketBoard({
   viewerId?: string | null;
   ownerCandidatesAvailable?: boolean;
   ownerEligibilityReady?: boolean;
+  restorePanels?: () => void;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
   homeOpen?: boolean;
@@ -1459,6 +1599,9 @@ export function FactoryTicketBoard({
       setArrival({ ...arrival, restored: true });
       // A return that names no filters takes the saved choice into the URL, so Back keeps it.
       replaceSearchParams(withTicketFilters(searchParams, appliedRef.current));
+    } else {
+      // Restore panels after filters settle, so their URL replacements keep both choices.
+      restorePanels?.();
     }
   }, [
     searchParams,
@@ -1487,6 +1630,7 @@ export function FactoryTicketBoard({
     requestedKey,
     savedKey,
     arrival,
+    restorePanels,
   ]);
   const selectionAtRequest = selectionGeneration.current;
   // The choice commits to the entry its replace lands on; any other entry ends it.
