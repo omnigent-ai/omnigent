@@ -388,22 +388,23 @@ async def test_an_image_alone_delivered_after_turn_off_settles_its_queued_messag
 
 
 @pytest.mark.parametrize(
-    ("queued_images", "queued_while_on", "recorded"),
+    ("queued_images", "uploaded_while_on", "recorded"),
     [(1, True, True), (0, True, False), (2, True, False), (1, False, False)],
-    ids=["one-queued", "none-queued", "two-queued", "queued-while-off"],
+    ids=["one-queued", "none-queued", "two-queued", "uploaded-while-off"],
 )
 async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
     app: FastAPI,
     client: httpx.AsyncClient,
     queued_images: int,
-    queued_while_on: bool,
+    uploaded_while_on: bool,
     recorded: bool,
 ) -> None:
     """
     Off, a marked image-only echo from a host that couldn't tell it came from the chat is
-    recorded only when exactly one queued image-only message posted while on matches it.
-    With none it is a terminal paste and stays unrecorded, two are ambiguous, and an image
-    posted while off reached Claude Code as a file path, so a terminal paste can't settle it.
+    recorded only when exactly one queued image-only message matches it and its image was
+    uploaded for native delivery, even when it is queued after the turn-off. With none it
+    is a terminal paste and stays unrecorded, two are ambiguous, and an image uploaded while
+    off reached Claude Code as a file path, so a terminal paste can't settle it.
     """
     agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
@@ -414,7 +415,9 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
     )
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.CLAUDE_NATIVE_IMAGES}))
+    app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.CLAUDE_NATIVE_IMAGES}) if uploaded_while_on else frozenset()
+    )
     images = []
     for index in range(queued_images):
         uploaded = await client.post(
@@ -428,12 +431,7 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
     pending_inputs.reset_for_tests()
     try:
         for image in images:
-            pending_inputs.record(
-                session_id,
-                [image],
-                created_by="sender@example.test",
-                native_images=queued_while_on,
-            )
+            pending_inputs.record(session_id, [image], created_by="sender@example.test")
         pending_inputs.record(
             session_id,
             [{"type": "input_text", "text": "and now this"}],
@@ -487,8 +485,8 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
                 item["content"] == [{"type": "input_text", "text": "[Image #1]"}]
                 for item in messages
             )
-            if not queued_while_on:
-                # The terminal echo left the chat message posted while off waiting for its own.
+            if not uploaded_while_on:
+                # The terminal echo left the chat message uploaded while off waiting for its own.
                 assert after_image_echo[0] == images
     finally:
         pending_inputs.reset_for_tests()

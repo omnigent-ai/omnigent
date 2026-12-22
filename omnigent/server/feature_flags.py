@@ -1020,22 +1020,6 @@ def chrome_browser_stamp() -> bool | None:
         return False
 
 
-def claude_native_images_stamp() -> bool:
-    """
-    Whether ``claude_native_images`` is on right now, recorded on a queued chat message
-    so a later image-only echo can tell an on-era native delivery from a terminal paste.
-    Off outside a server; a failing provider answers the flag's default, off.
-    """
-    current = _serving_feature_flags
-    if current is None:
-        return False
-    try:
-        return current().enabled(Feature.CLAUDE_NATIVE_IMAGES)
-    except Exception:  # off is the safe side: the echo then stays unrecorded, as before
-        _logger.warning("Couldn't read claude_native_images; recording off", exc_info=True)
-        return False
-
-
 def github_read_budget_stamp() -> bool | None:
     """
     Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server
