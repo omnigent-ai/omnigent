@@ -59,10 +59,9 @@ interface ScopeState {
    * id, or ``""`` for every agent), when it stopped before the oldest item.
    * Dismiss continuation is kept for every scope: the dismiss walk scans
    * closed rows too, so a fresh pass from the newest would re-walk history the
-   * budget already spent. Mark-read continuation stays agent-scoped
-   * (origin/main's contract): its walk only ever reads unread rows, so
-   * previously marked rows never block progress and a fresh pass from the
-   * newest is always correct.
+   * budget already spent. Mark-read continuation stays agent-scoped: its
+   * walk only ever reads unread rows, so previously marked rows never block
+   * progress and a fresh pass from the newest is always correct.
    */
   markAllCursors: Map<string, string>;
   /**
@@ -336,7 +335,7 @@ export function useProactiveInbox(
           // included), so a capped run always makes forward progress. Dismiss
           // mode keeps its continuation cursor for every scope, including All,
           // because its walk scans closed history; mark-read mode keeps
-          // origin/main's agent-scoped cursors because its walk only reads
+          // agent-scoped cursors only, because its walk only reads
           // unread rows, so a fresh pass from the newest never loses progress.
           const cursorKey = agentId ?? "";
           let cursor = scope.markAllCursors.get(cursorKey) ?? null;
