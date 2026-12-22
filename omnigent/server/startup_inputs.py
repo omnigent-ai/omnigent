@@ -35,7 +35,12 @@ from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
-from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
+from omnigent.server.feature_flags import (
+    Feature,
+    claude_native_images_stamp,
+    factory_may_be_enabled,
+    resolve_feature_flags,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.scheduled.telemetry import (
@@ -269,6 +274,7 @@ async def restore_pending_inputs(
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                native_images=claude_native_images_stamp(),
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.

@@ -349,6 +349,8 @@ class _Entry:
     origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
+    # Posted while claude_native_images was on, so its images go to Claude Code natively.
+    native_images: bool = False
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
     # resolved at construction time rather than bound at class def.
     created_at: float = field(default_factory=lambda: _now())
@@ -461,6 +463,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    native_images: bool = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -487,6 +490,8 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param native_images: Whether the message was posted while ``claude_native_images``
+        was on, so its images go to Claude Code as images rather than file paths.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -512,6 +517,7 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            native_images=native_images,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -1212,7 +1218,8 @@ def has_pending(conversation_id: str) -> bool:
 
 def has_one_images_only_input(conversation_id: str, image_count: int) -> bool:
     """
-    Whether exactly one pending message holds *image_count* images and no text.
+    Whether exactly one pending message posted while the flag was on holds *image_count*
+    images and no text.
 
     In memory, so an image-only echo can be told apart from a queued chat message it
     settles without a read; two such messages are ambiguous and count as none.
@@ -1228,7 +1235,13 @@ def has_one_images_only_input(conversation_id: str, image_count: int) -> bool:
         _evict_stale_locked(conversation_id, now)
         matches = 0
         for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
-            if entry.interrupted or _content_text(entry.content).strip():
+            # Only an on-era native delivery can echo as an image alone; an image posted
+            # while off reaches Claude Code as a file path, so a terminal paste can't settle it.
+            if (
+                not entry.native_images
+                or entry.interrupted
+                or _content_text(entry.content).strip()
+            ):
                 continue
             images = sum(
                 isinstance(block, dict) and block.get("type") == "input_image"
