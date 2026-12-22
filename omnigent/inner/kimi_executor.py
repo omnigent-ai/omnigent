@@ -28,6 +28,10 @@ Kimi runs its own agent loop and its own tools (Bash, edit, read, web,
 ``role:"tool"`` events from kimi's transcript as informational
 :class:`ToolCallRequest` / :class:`ToolCallComplete` so the Omnigent
 UI can render them, but the Session layer does not dispatch them.
+``-p`` auto-approves those tools, so a turn with a TOOL_CALL policy
+evaluator installed runs through ``kimi acp`` instead, where Kimi asks
+before every tool (:class:`~omnigent.inner.kimi_acp_executor.KimiAcpExecutor`).
+That path needs Kimi Code 2.6.0 or newer; see :data:`KIMI_UNSUPPORTED_POLICY_MODE`.
 
 Env-var contract (read once at construction by
 :mod:`omnigent.inner.kimi_harness`):
@@ -70,6 +74,7 @@ from pathlib import Path
 
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
+from omnigent.inner import _proc
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -86,6 +91,11 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+)
+from omnigent.inner.kimi_acp_executor import (
+    GOVERNED_BRIDGE_ATTRS,
+    KimiAcpExecutor,
+    _fail_closed_evaluator,
 )
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 
@@ -132,6 +142,80 @@ _SESSION_RESUME_RE = re.compile(
     r"To resume this session:\s+\S+\s+-r\s+(\S+)",
     re.IGNORECASE,
 )
+
+
+#: Kimi Code release whose ``ask`` rule also covers the tools Kimi approves by default.
+KIMI_TOOL_POLICY_MIN_VERSION: tuple[int, int, int] = (2, 6, 0)
+
+#: What a turn does when tool-call policies apply but the installed Kimi is older
+#: than :data:`KIMI_TOOL_POLICY_MIN_VERSION` or its version is unknown. ``"warn"``
+#: runs ``kimi -p`` as before and logs once per session; ``"refuse"`` fails the turn.
+KIMI_UNSUPPORTED_POLICY_MODE: str = "warn"
+
+_KIMI_VERSION_PROBE_TIMEOUT_S = 5.0
+# A bare release triple on the first output line; a pre-release suffix does not match.
+_KIMI_VERSION_RE = re.compile(r"(?<![\w.])v?(\d+)\.(\d+)\.(\d+)(?![\w.-])")
+# Clean installed-version probe results per binary path, for the life of the process.
+_kimi_version_cache: dict[str, tuple[int, int, int] | None] = {}
+
+
+def _parse_kimi_version(text: str) -> tuple[int, int, int] | None:
+    """The ``X.Y.Z`` on the first non-empty line of ``kimi --version`` output, or ``None``."""
+    first_line = next((line for line in text.splitlines() if line.strip()), "")
+    match = _KIMI_VERSION_RE.search(first_line)
+    if match is None:
+        return None
+    return int(match[1]), int(match[2]), int(match[3])
+
+
+async def _kimi_version(binary_path: str) -> tuple[int, int, int] | None:
+    """The installed Kimi Code version, probed once per binary path.
+
+    A probe that fails, times out, or prints an unparseable version gives ``None``,
+    which counts as older than :data:`KIMI_TOOL_POLICY_MIN_VERSION`. Only a probe
+    that exits cleanly is cached, so a transient failure is retried on the next turn.
+    """
+    if binary_path in _kimi_version_cache:
+        return _kimi_version_cache[binary_path]
+    version: tuple[int, int, int] | None = None
+    process: asyncio.subprocess.Process | None = None
+    try:
+        env = clean_agent_env(allow_prefixes=("KIMI_", "MOONSHOT_"))
+        env["KIMI_CODE_NO_AUTO_UPDATE"] = "1"
+        process = await _create_subprocess_exec(
+            binary_path,
+            "--version",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            cwd=None,
+            env=env,
+            limit=_STREAM_LIMIT,
+        )
+        stdout, _ = await asyncio.wait_for(
+            process.communicate(), timeout=_KIMI_VERSION_PROBE_TIMEOUT_S
+        )
+        if process.returncode == 0:
+            version = _parse_kimi_version(stdout.decode("utf-8", errors="replace"))
+            _kimi_version_cache[binary_path] = version
+    except TimeoutError:
+        _logger.warning(
+            "kimi: '%s --version' timed out; treating the Kimi version as unknown", binary_path
+        )
+        if process is not None:
+            _proc.kill_tree(process)
+    except Exception as exc:  # noqa: BLE001 — an unusable binary counts as an unknown version
+        _logger.warning("kimi: could not probe the version of %r: %s", binary_path, exc)
+    return version
+
+
+def _unsupported_policy_message(version: tuple[int, int, int] | None) -> str:
+    found = ".".join(map(str, version)) if version is not None else "unknown"
+    required = ".".join(map(str, KIMI_TOOL_POLICY_MIN_VERSION))
+    return (
+        f"Tool-call policies are not applied to this headless Kimi turn: Kimi Code {required} or "
+        f"newer is required (found {found}); upgrade with `kimi upgrade`."
+    )
 
 
 #: One-shot log guard keys (schema drift logs once per process, not per row).
@@ -575,6 +659,13 @@ class KimiExecutor(Executor):
         self._warned_tools_without_bridge = False
         # Active subprocess handle, captured so interrupt can target it.
         self._active_process: asyncio.subprocess.Process | None = None
+        # Declared so the adapter installs its bridges for governed turns.
+        self._policy_evaluator = None
+        self._elicitation_handler = None
+        self._elicitation_choice_handler = None
+        # The ``kimi acp`` executor for turns with tool-call policies; created on first use.
+        self._governed: KimiAcpExecutor | None = None
+        self._warned_policies_unapplied = False
 
     # -- capabilities --------------------------------------------------------
 
@@ -929,9 +1020,28 @@ class KimiExecutor(Executor):
         self,
         messages: list[Message],
         tools: list[ToolSpec],
-        system_prompt: str,  # noqa: ARG002 — kimi's own agent spec carries instructions
-        config: ExecutorConfig | None = None,  # noqa: ARG002 — per-turn override not yet plumbed
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        if self._tool_policies_may_apply():
+            version = await _kimi_version(self._binary_path)
+            if version is not None and version >= KIMI_TOOL_POLICY_MIN_VERSION:
+                try:
+                    governed = self._governed_executor()
+                except Exception as exc:  # noqa: BLE001 — surfaced as a turn error
+                    yield ExecutorError(message=f"kimi harness: {exc}", retryable=False)
+                    return
+                async for event in governed.run_turn(messages, tools, system_prompt, config):
+                    yield event
+                return
+            message = _unsupported_policy_message(version)
+            if KIMI_UNSUPPORTED_POLICY_MODE == "refuse":
+                yield ExecutorError(message=f"kimi harness: {message}", retryable=False)
+                return
+            if not self._warned_policies_unapplied:
+                _logger.warning("kimi harness: %s Running `kimi -p` without them.", message)
+                self._warned_policies_unapplied = True
+
         if tools and not self._warned_tools_without_bridge:
             _logger.warning(
                 "kimi executor received %d declared tool(s) but Omnigent has no "
@@ -1098,23 +1208,60 @@ class KimiExecutor(Executor):
             usage=self._collect_turn_usage(turn_start_ms),
         )
 
+    def _tool_policies_may_apply(self) -> bool:
+        """Whether this turn's tool calls must pass the TOOL_CALL gate.
+
+        The adapter installs an evaluator on every harness turn, and whether a
+        policy matches is only known per tool call on the server. ``-p`` cannot be
+        gated per call and policies can be added mid-session, so an installed
+        evaluator counts as policies applying.
+        """
+        return getattr(self, "_policy_evaluator", None) is not None
+
+    def _governed_executor(self) -> KimiAcpExecutor:
+        """The ``kimi acp`` executor for governed turns, sharing this one's bridges."""
+        if self._governed is None:
+            if self._continue_last_session:
+                _logger.warning(
+                    "kimi executor: HARNESS_KIMI_CONTINUE_LAST is ignored for governed turns"
+                )
+            self._governed = KimiAcpExecutor(
+                binary_path=self._binary_path,
+                cwd=self._cwd,
+                os_env=self._os_env,
+                model=self._model,
+                plan=self._plan,
+                skills_dirs=self._skills_dirs,
+            )
+        for name in GOVERNED_BRIDGE_ATTRS:
+            value = getattr(self, name, None)
+            # The evaluator denies when it fails, so an outage never skips a policy.
+            if name == "_policy_evaluator" and value is not None:
+                value = _fail_closed_evaluator(value)
+            setattr(self._governed, name, value)
+        return self._governed
+
     # -- session lifecycle ---------------------------------------------------
 
-    async def close_session(self, session_key: str) -> None:  # noqa: ARG002 — per-session id is the kimi UUID, no extra teardown
+    async def close_session(self, session_key: str) -> None:
         """Drop the captured session id so the next turn starts fresh.
 
-        The kimi subprocess is per-turn, so there is no long-lived
-        resource to release. We just forget the cached session id.
+        The ``-p`` subprocess is per-turn, so only the cached id is forgotten;
+        a governed ``kimi acp`` process is stopped.
         """
         self._session_id = None
+        if self._governed is not None:
+            await self._governed.close_session(session_key)
 
-    async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — best-effort process terminate
+    async def interrupt_session(self, session_key: str) -> bool:
         """Terminate the active kimi process, if any.
 
         Returns True when a process was actually signalled. The next
         ``run_turn`` will start a fresh process (and a fresh ``-S``
         resume if the cached id is still valid).
         """
+        if self._governed is not None:
+            return await self._governed.interrupt_session(session_key)
         process = self._active_process
         if process is None or process.returncode is not None:
             return False
@@ -1122,6 +1269,21 @@ class KimiExecutor(Executor):
             process.terminate()
             return True
         return False
+
+    def max_context_tokens(self) -> int | None:
+        return self._governed.max_context_tokens() if self._governed is not None else None
+
+    def close_timeout(self) -> float:
+        return (
+            self._governed.close_timeout()
+            if self._governed is not None
+            else super().close_timeout()
+        )
+
+    async def close(self) -> None:
+        """Stop the governed ``kimi acp`` process, if one was started."""
+        if self._governed is not None:
+            await self._governed.close()
 
     async def enqueue_session_message(
         self,

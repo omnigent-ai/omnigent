@@ -1453,7 +1453,7 @@ describe("SessionUpdatesProvider list invalidation", () => {
       act(() =>
         handler({
           type: "changed",
-          items: [{ ...conv("conv_new"), labels: { omni_project: "Sprint 42" } }],
+          items: [{ ...conv("conv_new"), project_id: "proj_42", labels: {} }],
         }),
       );
       act(() => vi.advanceTimersByTime(300)); // past the debounce

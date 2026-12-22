@@ -23,6 +23,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 
 _TASK_ID = "0123456789abcdef0123456789abcdef"
+_CLAUDE_LAUNCH_MEMORY_LABEL = "omnigent.claude_native.launch_permission_mode"
 _CREATE_ARGS = {
     "name": "nightly triage",
     "prompt": "Triage new issues.",
@@ -84,6 +85,9 @@ async def test_scheduled_change_uses_the_callers_launch_mode(
     )
     if mode == "bypass":
         conversation_store.set_labels(conv.id, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"})
+    if harness == "claude-native" and mode:
+        # The owner chose this mode, as an owner-created session records.
+        conversation_store.set_labels(conv.id, {_CLAUDE_LAUNCH_MEMORY_LABEL: mode})
     engine = build_policy_engine(
         spec=spec, conversation_id=conv.id, conversation_store=conversation_store
     )
@@ -139,6 +143,33 @@ async def test_scheduled_change_uses_the_callers_launch_mode(
             )
         )
         assert result.action == verdict, (tool, arguments, result.reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
+async def test_claude_native_mode_without_owner_choice_is_reviewed(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    mode: str,
+) -> None:
+    spec, conv = _no_guardrails_spec(tmp_path, conversation_store)
+    conversation_store.update_conversation(
+        conv.id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"][mode],
+    )
+    engine = build_policy_engine(
+        spec=spec, conversation_id=conv.id, conversation_store=conversation_store
+    )
+    arguments = {**_CREATE_ARGS, "session_mode": "continue"}
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            tool_name="sys_scheduled_task_create",
+            content={"name": "sys_scheduled_task_create", "arguments": arguments},
+        )
+    )
+    assert result.action == PolicyAction.ASK, result.reason
 
 
 def _admin_approval(event: dict) -> dict:

@@ -50,6 +50,7 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX, ask_only_mcp_path
 from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.spec.types import AgentSpec
 from omnigent.util.http_retry import wait_out_rate_limits
@@ -440,7 +441,7 @@ class ProxyMcpManager:
         service, separator, upstream_name = tool_name.partition("__")
         managed = bool(separator and service in self._registry_services)
         wire_name = upstream_name if managed else tool_name
-        url = mcp_service_path(service) if managed else self._mcp_url
+        url = ask_only_mcp_path(mcp_service_path(service) if managed else self._mcp_url)
         headers = self._turn_context.headers() if self._turn_context is not None else {}
         if managed:
             headers["X-Omnigent-Session-Id"] = self._session_id
@@ -637,6 +638,16 @@ class ProxyMcpManager:
                     raise RuntimeError(
                         f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
                         "session. Try again shortly."
+                    ) from exc
+                if (
+                    resp is not None
+                    and resp.status_code == 404
+                    and url.endswith(PI_ASK_MCP_PATH_SUFFIX)
+                    and not reattaching
+                ):
+                    raise RuntimeError(
+                        f"Tool {tool_name!r} wasn't run: this Omnigent server can't ask "
+                        "before it in Pi's ask mode. Update the server."
                     ) from exc
                 raise RuntimeError(
                     f"MCP proxy call failed for tool {tool_name!r} in session "

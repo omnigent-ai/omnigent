@@ -945,6 +945,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
         # Preserve the Claude config-edit guard switch in spawned runners.
         "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        # The runner's tunnel connect reads this non-secret listener-owner kill switch, so it
+        # must survive both hops.
+        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK",
         "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
@@ -1021,6 +1024,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Non-secret boolean kill switch read by the runner's sys_terminal tools,
         # so it must survive both hops.
         "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
@@ -6680,11 +6686,17 @@ class HostProcess:
         # Fresh per-connection markers for the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
-        if self._server_still_ours is not None and not self._server_still_ours():
-            # Our local server exited; another data dir's server may now own the
-            # port, and registering there steals that host's same-name row.
+        # The listener check reads /proc or runs psutil, so keep it off the event loop.
+        if self._server_still_ours is not None and not await asyncio.to_thread(
+            self._server_still_ours
+        ):
+            # Our local server exited, or its listener is not ours; another data dir's or
+            # user's server may now own the port, and registering there steals that host's
+            # same-name row or hands it the token.
             raise ConnectionRefusedError(
-                errno.ECONNREFUSED, f"the local server at {self._server_url} is no longer running"
+                errno.ECONNREFUSED,
+                f"the local server at {self._server_url} is no longer running or its listener "
+                "is not verifiably ours",
             )
         url = self._tunnel_url()
         # Credential discovery may invoke the Databricks CLI. Keep it off the
