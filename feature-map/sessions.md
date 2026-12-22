@@ -248,7 +248,7 @@ the header menu), and each place is a separate entry point.
   detail, activity and mention flows).
   When beta is available, the **Total spend** control in the project title row on
   desktop and the board controls row on phones shows the last seven UTC days of
-  spend; its popover heading is marked **Beta**. Its daily breakdown identifies
+  spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -316,7 +316,7 @@ the header menu), and each place is a separate entry point.
   **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
   Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Connections to link or unlink a channel immediately.
+  channels** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
