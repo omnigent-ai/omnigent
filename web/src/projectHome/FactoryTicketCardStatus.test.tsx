@@ -446,3 +446,32 @@ it("hides cached harnesses after a session detail read is refused", async () => 
     expect.stringContaining("/v1/sessions/worker?include_items=false&include_usage=false"),
   ]);
 });
+
+it("does not reread a label's snapshot for unrelated cache updates", () => {
+  const client = new QueryClient();
+  client.setQueryData(["session", "worker"], { id: "worker", harness: "claude-native" });
+  const snapshotReads = vi.spyOn(client, "getQueryState");
+  const labelReads = () =>
+    snapshotReads.mock.calls.filter(([key]) => key[0] === "session" && key[1] === "worker").length;
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryCachedHarnessLabel sessionId="worker" />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
+  const before = labelReads();
+  expect(before).toBeGreaterThan(0);
+  act(() => {
+    client.setQueryData(["unrelated"], "updated");
+    client.setQueryData(["session", "another-worker"], { harness: "codex-native" });
+    client.setQueryData(["conversation-backfill", "another-worker"], { harness: "codex-native" });
+  });
+  expect(labelReads()).toBe(before);
+  expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
+  act(() => {
+    client.setQueryData(["session", "worker"], { id: "worker", harness: "codex-native" });
+  });
+  expect(labelReads()).toBeGreaterThan(before);
+  expect(screen.getByTitle("Codex")).toBeInTheDocument();
+  snapshotReads.mockRestore();
+});

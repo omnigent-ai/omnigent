@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQueryClient } from "@tanstack/react-query";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
@@ -32,10 +32,7 @@ function useCachedFactorySession(sessionId: string | null) {
   );
   return useSyncExternalStore(subscribe, () => {
     if (!sessionId) return undefined;
-    const detailQuery = client.getQueryCache().find({
-      queryKey: ["conversation-backfill", sessionId],
-      exact: true,
-    });
+    const detailQuery = client.getQueryCache().get(hashKey(["conversation-backfill", sessionId]));
     const detail = detailQuery?.state.data as Conversation | null | undefined;
     const session = client.getQueryState<Session | null>(["session", sessionId]);
     if (
