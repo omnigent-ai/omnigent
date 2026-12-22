@@ -4058,14 +4058,9 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        # Apart from the bounded orphan-suspect probe above, the list does not
-        # compute per-item liveness
-        # (runner_online / host_online). No list consumer reads it: the
-        # sidebar no longer surfaces connection state, and the only live
-        # consumer — the open-session view — sources liveness from the
-        # single-session snapshot, the WS stream, and the /health poll, not
-        # from list rows. Skipping it here removes the session-connectivity
-        # and hosts-table queries from every GET /v1/sessions.
+        # Skip per-item liveness (runner_online / host_online) to keep connectivity
+        # and host queries off GET /v1/sessions; web clients get liveness from WS
+        # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
             listed = [conv for batch in reads.batches for conv in batch.conversations]
