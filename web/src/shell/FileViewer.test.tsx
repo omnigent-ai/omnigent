@@ -717,6 +717,31 @@ describe("FileViewer mobile keyboard inset", () => {
 });
 
 describe("FileViewer comments panel open/close semantics", () => {
+  it("opens the thread of a comment a handed selection exactly covers", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      renderViewer({
+        open: true,
+        path: "file1.py",
+        commentSelection: {
+          id: "on-c1",
+          path: "file1.py",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "hello",
+          text: "hello world",
+        },
+      });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
   it("starts a comment on a handed selection once the file loads, over a stale comment link", () => {
     useCommentsMock.mockReturnValue(
       makeCommentsQuery([

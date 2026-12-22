@@ -500,6 +500,18 @@ interface FileViewerProps {
   sort?: ChangedSort;
 }
 
+/** The selection, tied to the open comment whose range it matches exactly, if any. */
+function withMatchingComment(
+  selection: ActiveSelection,
+  comments: readonly Comment[],
+): ActiveSelection {
+  if (selection.comment_id != null) return selection;
+  const comment = comments.find(
+    (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
+  );
+  return comment ? { ...selection, comment_id: comment.id } : selection;
+}
+
 /** The preview can't show comment anchors, so a linked or picked comment opens Source. */
 function previewHidesComments(path: string): boolean {
   return isDataTablePath(path) || isVegaLitePath(path);
@@ -1362,13 +1374,7 @@ function FileViewerBody({
     (selection: ActiveSelection | null, explicitSelection = false) => {
       // Comment navigation supersedes a citation, including clicks outside the editor.
       if (selection && filePosition) stopFilePosition(filePosition);
-      let nextSelection = selection;
-      if (selection && selection.comment_id == null) {
-        const comment = openComments.find(
-          (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
-        );
-        if (comment) nextSelection = { ...selection, comment_id: comment.id };
-      }
+      let nextSelection = selection && withMatchingComment(selection, openComments);
       if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
       // Reading another comment must not move an unsent draft's anchor.
       if (
@@ -1632,15 +1638,17 @@ function FileViewerBody({
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
   const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  // Not through handleSetActiveSelection, which would stop the handoff's cited lines from
+  // showing; the comments load first, so an exact match opens that comment's thread.
   useCommentSelectionRequest(
     commentSelection,
     path,
-    fileQuery.data && !fileQuery.isFetching ? fileContent : null,
+    fileQuery.data && !fileQuery.isFetching && !commentsQuery.isPending ? fileContent : null,
     (selection) => {
       setCommentLinkFileView(true);
       commentsInitializedRef.current = true;
       setCommentsOpen(true);
-      setActiveSelection(selection);
+      setActiveSelection(withMatchingComment(selection, openComments));
     },
   );
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;

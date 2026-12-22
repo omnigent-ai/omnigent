@@ -540,6 +540,20 @@ describe("FilesPageViewer", () => {
     expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
   });
 
+  it("leaves a comment being typed, and its selection, as they are through saved edits", async () => {
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    const selection = { start_index: 0, end_index: 5, anchor_content: "const" };
+    act(() => captured.editor!.commentOptions!.onSetActiveSelection(selection));
+    await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "// x\nconst a = 1;\n"),
+    } as FileResult);
+    act(() => captured.editor!.onSaveStatusChange!("saved"));
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+  });
+
   it("moves a new comment's selection with saved edits, or drops it when its words go", () => {
     vi.mocked(toast.error).mockClear();
     const { rerender, onClose } = renderViewer("src/app.ts", {

@@ -404,20 +404,26 @@ function TextFile({
     settled && !dirty ? content : null,
     startComment,
   );
-  // Saved edits can move the words a new comment is on: it follows them, or is dropped.
+  // Saved edits can move the words a new comment is on: it follows them, or is dropped. Once
+  // its comment is being typed it stays, since the box resets on a move; its words anchor it.
   const selectionText = useRef(content);
   useEffect(() => {
     const previous = selectionText.current;
+    if (!selection) selectionText.current = content;
+    if (!selection || previous === content || pendingBodyRef.current.trim()) return;
     selectionText.current = content;
-    if (previous === content || !selection) return;
     const outcome = resolveCommentSelection(
       { id: "", path, ...selection, text: previous },
       content,
     );
-    if (outcome.kind === "apply") setSelection(outcome.selection);
-    else {
+    if (outcome.kind === "moved") {
       toast.error(COMMENT_SELECTION_MOVED);
       setSelection(null);
+    } else if (
+      outcome.selection.start_index !== selection.start_index ||
+      outcome.selection.end_index !== selection.end_index
+    ) {
+      setSelection(outcome.selection);
     }
   }, [content, path, selection]);
   // Once shown, the comments stay mounted while hidden, so a comment being written survives.
