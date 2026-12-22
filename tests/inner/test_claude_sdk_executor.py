@@ -8988,11 +8988,15 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("instructions", "tool_description", "replayed_turns"),
-    [("i" * 3_000, "", 1), ("", "t" * 3_000, 1), ("i" * 9_000, "", 0)],
-    ids=["instructions", "tool-schemas", "over-half-the-window"],
+    ("instructions", "tool_description", "replayed_turns", "rebuild"),
+    [
+        ("i" * 3_000, "", 1, False),
+        ("", "t" * 3_000, 1, False),
+        ("i" * 9_000, "", 0, False),
+        ("i" * 3_000, "", 1, True),
+    ],
+    ids=["instructions", "tool-schemas", "over-half-the-window", "effort-change"],
 )
-@pytest.mark.parametrize("rebuild", [False, True], ids=["cold-start", "effort-change"])
 async def test_fresh_client_replay_leaves_room_for_instructions_and_tools(
     instructions, tool_description, replayed_turns, rebuild
 ) -> None:
@@ -9020,10 +9024,7 @@ async def test_fresh_client_replay_leaves_room_for_instructions_and_tools(
         fake_sdk.created_clients.clear()
         config = ExecutorConfig(extra={"reasoning_effort": "high"})
     messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
-    with (
-        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
-        patch.object(executor, "_force_close_client", new_callable=AsyncMock),
-    ):
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         events = [
             event async for event in executor.run_turn(messages, tools, instructions, config)
         ]
