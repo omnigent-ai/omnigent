@@ -14,7 +14,7 @@ import re
 import time
 import weakref
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
@@ -36,12 +36,10 @@ from omnigent.entities.conversation import (
 from omnigent.errors import WrongReplicaError
 from omnigent.harness_capabilities import ForkHistory
 from omnigent.harness_plugins import (
-    ANTIGRAVITY_NATIVE_CODING_AGENT,
     CLAUDE_NATIVE_CODING_AGENT,
     CODEX_NATIVE_CODING_AGENT,
     CURSOR_NATIVE_CODING_AGENT,
     DEVIN_NATIVE_CODING_AGENT,
-    KIMI_NATIVE_CODING_AGENT,
     KIRO_NATIVE_CODING_AGENT,
     OPENCODE_NATIVE_CODING_AGENT,
     PI_NATIVE_CODING_AGENT,
@@ -49,7 +47,19 @@ from omnigent.harness_plugins import (
 )
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.runner.routing import RunnerRouter
+from omnigent.runtime.conversation_events import (
+    TERMINAL_RESPONSE_EVENT_TYPES as _TERMINAL_RESPONSE_EVENT_TYPES,
+)
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.launch_resolver import (
+    _ANTIGRAVITY_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_HARNESS,
+    _CODEX_NATIVE_HARNESS,
+    _CURSOR_NATIVE_HARNESS,
+    _KIMI_NATIVE_HARNESS,
+    _MAX_TERMINAL_LAUNCH_ARG_LEN,
+    _MAX_TERMINAL_LAUNCH_ARGS,
+)
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     McpServerStartup,
@@ -93,6 +103,10 @@ _STOP_SESSION_TYPE: str = "stop_session"
 
 
 _RETRY_SESSION_TYPE: str = "retry_session"
+
+
+# Moves a native session's running tasks to the background (Claude Code's Ctrl+B).
+_RUN_IN_BACKGROUND_TYPE: str = "run_in_background"
 
 
 _EXTERNAL_ASSISTANT_MESSAGE_TYPE: str = "external_assistant_message"
@@ -366,16 +380,10 @@ _CLAUDE_NATIVE_UI_LABEL_KEY = "omnigent.ui"
 _CLAUDE_NATIVE_UI_LABEL_VALUE = "terminal"
 
 
-_CLAUDE_NATIVE_HARNESS = CLAUDE_NATIVE_CODING_AGENT.harness
-
-
 _CLAUDE_NATIVE_MODEL = CLAUDE_NATIVE_CODING_AGENT.agent_name
 
 
 _CODEX_NATIVE_WRAPPER_LABEL_VALUE = CODEX_NATIVE_CODING_AGENT.wrapper_label
-
-
-_CODEX_NATIVE_HARNESS = CODEX_NATIVE_CODING_AGENT.harness
 
 
 _CODEX_NATIVE_MODEL = CODEX_NATIVE_CODING_AGENT.agent_name
@@ -385,15 +393,6 @@ _OPENCODE_NATIVE_WRAPPER_LABEL_VALUE = OPENCODE_NATIVE_CODING_AGENT.wrapper_labe
 
 
 _CURSOR_NATIVE_WRAPPER_LABEL_VALUE = CURSOR_NATIVE_CODING_AGENT.wrapper_label
-
-
-_CURSOR_NATIVE_HARNESS = CURSOR_NATIVE_CODING_AGENT.harness
-
-
-_KIMI_NATIVE_HARNESS = KIMI_NATIVE_CODING_AGENT.harness
-
-
-_ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 
 
 _KIRO_NATIVE_WRAPPER_LABEL_VALUE = KIRO_NATIVE_CODING_AGENT.wrapper_label
@@ -496,6 +495,25 @@ _browser_action_claims: dict[str, str] = {}
 _browser_action_claim_events: dict[str, asyncio.Event] = {}
 
 
+@dataclass
+class _BrowserMacChromeAction:
+    """An action the session owner's Mac Chrome may run, from the session's own runner."""
+
+    # The session's binding label when the action was issued (device and generation),
+    # and the device it names; ``None`` when it had none.
+    binding: str | None
+    bound_device: str | None
+    # Set to end the head start early: the bound device claimed, was refused or
+    # declined, or there is no bound device to wait for. Running out of time is
+    # ``head_start_ends_at``, which the waiting claim times out on.
+    head_start_over: asyncio.Event
+    head_start_ends_at: float
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- server-minted action_id
+_browser_action_mac_chrome: dict[str, _BrowserMacChromeAction] = {}
+
+
 # The Electron relay claims before doing browser work, so this only budgets
 # event delivery plus the claim round-trip. Keep it short enough that a generic
 # stream subscriber cannot recreate the old 30-second no-renderer stall.
@@ -503,6 +521,12 @@ _BROWSER_ACTION_CLAIM_GRACE_S = 2.0
 
 
 _BROWSER_ACTION_AWAIT_S = 30.0
+
+
+# An embedded claim on a bound, eligible action briefly waits for the bound device's
+# ``mac_chrome`` claim, a round trip on a remote link; well under the claim grace above.
+# That device's decline or refusal ends the wait early.
+_BROWSER_ACTION_MAC_CHROME_HEAD_START_S = 0.75
 
 
 _BROWSER_ACTION_NO_RENDERER_RESULT: dict[str, Any] = {"error": "no browser renderer is connected"}
@@ -601,6 +625,7 @@ CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.key
     _CLEAR_TYPE,
     _STOP_SESSION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUN_IN_BACKGROUND_TYPE,
     # The web posts this when the user closes its /btw side chat.
     _EXTERNAL_BTW_DISMISS_TYPE,
 }
@@ -658,9 +683,33 @@ _status_intake_sequence = count(1)
 
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+# Intake of the latest applied running or waiting edge, changed status or not, so a new
+# turn that starts on a stale cached running is still seen as newer.
+_session_last_running_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
     WorkspaceScopedCache()
 )
+# Intake of the latest failure-label write, and a lock per session while one runs, so a
+# delayed failure record can't restore labels a newer status edge already cleared.
+_session_error_label_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+
+
+@dataclass
+class _ErrorLabelWriteLock:
+    """A session's failure-label write lock, kept while any writer holds or awaits it."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    writers: int = 0
+
+
+_session_error_label_locks: WorkspaceScopedCache[str, _ErrorLabelWriteLock] = (
+    WorkspaceScopedCache()
+)
+
+
+def running_session_ids() -> list[tuple[int, str]]:
+    """Snapshot this replica's running sessions across workspaces without SQL."""
+    return [key for key, status in _session_status_cache.all_items() if status == "running"]
 
 
 def _next_status_intake() -> int:
@@ -696,6 +745,14 @@ _runner_status_probe_inflight: WorkspaceScopedCache[str, asyncio.Task[str | None
 
 
 _session_active_response_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Pending forwards survive response end for queued turns; idle/failure and handoff drop them.
+# Bound both the pending IDs per session and the number of retained sessions.
+_session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=1024)
+)
+_session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
+    WorkspaceScopedCache()
+)
 
 
 _session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
@@ -728,6 +785,11 @@ _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCach
 _read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
 
 
+# Session -> viewer -> epoch-us revision: removing a session must not scan viewers.
+# Revisions order updates from the user's other devices.
+_read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
+
+
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 
@@ -742,16 +804,6 @@ _intentional_stop_sessions: WorkspaceScopedCache[str, str] = WorkspaceScopedCach
 
 _intentional_runner_stop_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceScopedCache(
     weakref.WeakValueDictionary
-)
-
-
-_TERMINAL_RESPONSE_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        "response.completed",
-        "response.failed",
-        "response.cancelled",
-        "response.incomplete",
-    }
 )
 
 
@@ -799,6 +851,17 @@ _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
+
+
+# Failure holds on runner-backed catalog fetches (see
+# ``_hold_model_options_after_failure``): session id -> (hold in seconds, monotonic
+# time it ends). Snapshot invalidation leaves them alone, because the web invalidates
+# on every snapshot read.
+_model_options_failure_hold: WorkspaceScopedCache[str, tuple[float, float]] = (
+    WorkspaceScopedCache()
+)
+_MODEL_OPTIONS_FAILURE_HOLD_S = 15.0
+_MODEL_OPTIONS_FAILURE_HOLD_MAX_S = 120.0
 
 
 # Strong references to fire-and-forget catalog prefetches, so a task cannot be
@@ -871,6 +934,7 @@ class _PendingPolicyAskWrites:
     state_updates: list[StateUpdate] | None
     set_labels: dict[str, str] | None
     from_mcp: bool = False
+    reviewed_task_change: bool = False
     reviewed_arguments: dict[str, Any] | None = None
     transformed_arguments: dict[str, Any] | None = None
     mcp_call_identity: tuple[str, str, str | None, str | None] | None = None
@@ -991,6 +1055,11 @@ _managed_launch_tasks: set[asyncio.Task[None]] = set()
 # session is bound, whichever replica its host tunnels to finishes the launch.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+# The subset server shutdown cancelled. Only these may hand their session to a host
+# they started; another caller's cancel (a scheduled run's registration timeout)
+# settles the launch itself.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_shutdown_cancelled_managed_launch_tasks: set[asyncio.Task[Any]] = set()
 _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
@@ -1033,10 +1102,11 @@ _CURSOR_FORK_HISTORY_HARNESSES: frozenset[str] = _fork_history_harness_ids(ForkH
 _DENY_SENTINEL_PREFIX = "[Denied by policy: "
 
 
-_MAX_TERMINAL_LAUNCH_ARGS = 256
-
-
-_MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
+def deny_sentinel(reason: str) -> str:
+    """Bracket denial text without repeating an existing policy prefix."""
+    if reason.startswith("Denied by policy '"):
+        return f"[{reason}]"
+    return f"{_DENY_SENTINEL_PREFIX}{reason}]"
 
 
 COST_CONTROL_OVERRIDE_VALUES = frozenset({"on", "off"})
@@ -1161,6 +1231,7 @@ __all__ = [
     "_APPROVAL_TYPE",
     "_BROWSER_ACTION_AWAIT_S",
     "_BROWSER_ACTION_CLAIM_GRACE_S",
+    "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S",
     "_BROWSER_ACTION_NO_RENDERER_RESULT",
     "_BROWSER_ACTION_TIMEOUT_RESULT",
     "_CHILD_PREVIEW_LIMIT",
@@ -1272,6 +1343,8 @@ __all__ = [
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
     "_MODEL_OPTIONS_ENDPOINT_BY_WRAPPER",
+    "_MODEL_OPTIONS_FAILURE_HOLD_MAX_S",
+    "_MODEL_OPTIONS_FAILURE_HOLD_S",
     "_MODEL_OPTIONS_RETRY_DELAYS_S",
     "_MODEL_TOKEN_KEYS",
     "_NATIVE_PERMISSION_HOOK_TIMEOUT_S",
@@ -1289,6 +1362,7 @@ __all__ = [
     "_RUNNER_FORWARD_TIMEOUT",
     "_RUNNER_RELAY_READY_TIMEOUT_S",
     "_RUNNER_SESSION_INIT_TIMEOUT_S",
+    "_RUN_IN_BACKGROUND_TYPE",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
     "_SESSION_TURN_END_HISTORY_LIMIT",
@@ -1308,6 +1382,7 @@ __all__ = [
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",
+    "_BrowserMacChromeAction",
     "_MirroredToolCall",
     "_PendingPolicyAskWrites",
     "_RelayHandle",
@@ -1315,6 +1390,7 @@ __all__ = [
     "_RunnerStatusProbeBackoff",
     "_browser_action_claim_events",
     "_browser_action_claims",
+    "_browser_action_mac_chrome",
     "_browser_action_owners",
     "_browser_action_registry",
     "_catalog_prefetch_tasks",
@@ -1326,6 +1402,7 @@ __all__ = [
     "_logger",
     "_managed_launch_tasks",
     "_model_options_cache",
+    "_model_options_failure_hold",
     "_model_options_inflight",
     "_model_options_stale",
     "_native_ask_gate_locks",
@@ -1335,6 +1412,7 @@ __all__ = [
     "_pushed_model_options_cache",
     "_read_explicit_unread",
     "_read_last_seen",
+    "_read_state_revision",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
     "_runner_status_probe_backoff",
@@ -1346,16 +1424,23 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_error_label_intake",
+    "_session_error_label_locks",
+    "_session_forwarded_input_ids",
     "_session_last_applied_intake",
     "_session_mcp_startup_cache",
+    "_session_response_opener_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
+    "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
+    "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
+    "running_session_ids",
     "set_server_host_registry",
     "set_server_runner_router",
 ]

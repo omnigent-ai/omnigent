@@ -784,7 +784,7 @@ const PAGE_SCRIPT = `
   const primaryOf = (c) => { const all = mine("series", c); return all.find((s) => s.value.role === "primary") || all[0] || null; };
   // A waiting task's session asks the person; Answer shows that session's own question there.
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
-  const waiting = (t) => NEEDS.includes(t.value.status);
+  const waiting = (t) => pendingInput.taskWaits(t, NEEDS.includes(t.value.status));
   const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (c) => mine("tasks", c), getRelated: (t) => t.value.hypothesis_id && store.hypotheses.get(t.value.hypothesis_id),
@@ -1031,9 +1031,9 @@ const PAGE_SCRIPT = `
           v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null),
         h("h2", { style: "margin-top:6px" }, v.title),
         v.description ? md(v.description, "sub") : null),
-      stepper(v.stage),
+      climbing ? null : stepper(v.stage),
       climbing ? renderClimbing(c) : renderPre(c),
-      otherSuggestions(),
+      climbing ? null : otherSuggestions(),
     ];
   }
   function evidenceCard(v) {

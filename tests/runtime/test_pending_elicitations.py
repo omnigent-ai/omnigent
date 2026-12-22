@@ -387,6 +387,75 @@ def test_pending_session_ids_tracks_publish_and_resolve() -> None:
     assert pending_elicitations.pending_session_ids() == ["conv_b"]
 
 
+@pytest.mark.parametrize("resolution", ["resolve", "resolved_event"])
+def test_recorded_root_lasts_as_long_as_the_pending_entry(resolution: str) -> None:
+    """
+    A session's recorded root is dropped with its last outstanding prompt.
+
+    Snapshots skip pending sessions recorded under another root without
+    reading them, so a root must not outlive the entry it describes: a later
+    prompt on the session starts unrecorded until its mirror records again.
+    """
+
+    def resolve(elicitation_id: str) -> None:
+        if resolution == "resolve":
+            pending_elicitations.resolve("conv_a", elicitation_id)
+        else:
+            pending_elicitations.record_publish(
+                "conv_a",
+                {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+            )
+
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+    pending_elicitations.record_root("conv_a", "conv_root")
+    assert pending_elicitations.roots_for(["conv_a", "conv_untracked"]) == {"conv_a": "conv_root"}
+
+    resolve("elicit_1")
+    assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root"}
+
+    resolve("elicit_2")
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_3"))
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
+def test_record_root_without_a_pending_entry_leaves_nothing() -> None:
+    """
+    Recording a root for a session with nothing pending is a no-op.
+
+    The ancestor mirror records after the publish, on a worker thread, so the
+    prompt may already be resolved by then. A later prompt on the session must
+    not inherit what that late mirror recorded.
+    """
+    pending_elicitations.record_root("conv_a", "conv_root")
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
+def test_recorded_roots_are_workspace_scoped() -> None:
+    """Session ids collide across workspaces, so each workspace keeps its own roots."""
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(1):
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+        pending_elicitations.record_root("conv_a", "conv_root_1")
+    with workspace_scope(2):
+        # Nothing is pending for conv_a in this workspace, so nothing records.
+        pending_elicitations.record_root("conv_a", "conv_root_2")
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+        pending_elicitations.record_root("conv_a", "conv_root_2")
+    with workspace_scope(1):
+        assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_1"}
+        pending_elicitations.resolve("conv_a", "elicit_1")
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+    with workspace_scope(2):
+        assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_2"}
+        pending_elicitations.reset_for_tests()
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
 def test_record_publish_ignores_tool_observations_for_pending_prompt() -> None:
     """
     Forwarded tool transcript events do not resolve pending prompts.
@@ -810,3 +879,24 @@ def test_counts_and_revisions_come_from_one_read() -> None:
         "conv_x": pending_elicitations.revision_for("conv_x"),
         "conv_none": 0,
     }
+
+
+def test_count_callback_revision_is_scoped_and_monotonic_across_sessions() -> None:
+    seen: list[tuple[str, int, int]] = []
+
+    def capture(conversation_id: str, count: int) -> None:
+        seen.append((conversation_id, count, pending_elicitations.count_notification_revision()))
+        if conversation_id == "failing":
+            raise RuntimeError("callback failed")
+
+    pending_elicitations.set_count_persist_hook(capture)
+    try:
+        pending_elicitations.record_publish("first", _elicit_event("a"))
+        pending_elicitations.record_publish("second", _elicit_event("b"))
+        with pytest.raises(RuntimeError, match="callback failed"):
+            pending_elicitations.record_publish("failing", _elicit_event("c"))
+        assert [entry[:2] for entry in seen] == [("first", 1), ("second", 1), ("failing", 1)]
+        assert 0 < seen[0][2] < seen[1][2] < seen[2][2]
+        assert pending_elicitations.count_notification_revision() == 0
+    finally:
+        pending_elicitations.set_count_persist_hook(None)

@@ -20,6 +20,8 @@ interface SpaceComposerDockState {
   open: boolean;
   /** The selection it last opened by; null opens it at the bottom of the space. */
   anchor: SpaceSelectionRect | null;
+  /** Where the viewer moved it, in the space's coordinates; null keeps it by the anchor. */
+  moved: { left: number; top: number } | null;
   /** Where the session page renders its composer while the dock is open. */
   element: HTMLElement | null;
 }
@@ -29,6 +31,7 @@ export const useSpaceComposerDock = create<SpaceComposerDockState>(() => ({
   spaceId: null,
   open: false,
   anchor: null,
+  moved: null,
   element: null,
 }));
 
@@ -38,7 +41,8 @@ export function openSpaceComposerDock(
   spaceId: string,
   anchor: SpaceSelectionRect | null,
 ): void {
-  useSpaceComposerDock.setState({ sessionId, spaceId, open: true, anchor });
+  // A new Reply opens it by its selection again, wherever it was moved before.
+  useSpaceComposerDock.setState({ sessionId, spaceId, open: true, anchor, moved: null });
 }
 
 /** Opens it again where it last was; the draft is the session's, so nothing else changes. */
@@ -50,7 +54,13 @@ export function reopenSpaceComposerDock(sessionId: string, spaceId: string): voi
     spaceId,
     open: true,
     anchor: sameDock ? state.anchor : null,
+    moved: sameDock ? state.moved : null,
   });
+}
+
+/** Moves the open popover to `position`, or back by its selection for null. */
+export function moveSpaceComposerDock(position: { left: number; top: number } | null): void {
+  useSpaceComposerDock.setState({ moved: position });
 }
 
 /** Closes it; the composer goes back to the session page, keeping its draft. */
@@ -62,12 +72,13 @@ export function closeSpaceComposerDock(): void {
  * `handler` (a send, or a skill sent as a slash command) followed by closing the dock: sending from
  * the popover closes it. The composer stays mounted, so its cleared draft goes back with it.
  */
-export function thenCloseSpaceComposerDock<Args extends unknown[]>(
-  handler: (...args: Args) => void,
-): (...args: Args) => void {
+export function thenCloseSpaceComposerDock<Args extends unknown[], Result>(
+  handler: (...args: Args) => Result,
+): (...args: Args) => Result {
   return (...args) => {
-    handler(...args);
+    const result = handler(...args);
     closeSpaceComposerDock();
+    return result;
   };
 }
 
@@ -78,6 +89,7 @@ export function resetSpaceComposerDock(): void {
     spaceId: null,
     open: false,
     anchor: null,
+    moved: null,
     element: null,
   });
 }
@@ -139,6 +151,20 @@ export function spaceComposerPosition(
   const top =
     below + size.height + MARGIN <= area.height ? below : above >= MARGIN ? above : maxTop;
   return { left, top: clamp(top, MARGIN, maxTop) };
+}
+
+/** `position` kept inside the space's `area` with the popover's margin, as far as it fits. */
+export function clampSpaceComposerPosition(
+  position: { left: number; top: number },
+  area: { width: number; height: number },
+  size: { width: number; height: number },
+): { left: number; top: number } {
+  const clamp = (value: number, max: number) =>
+    MARGIN > max ? MARGIN : Math.min(Math.max(value, MARGIN), max);
+  return {
+    left: clamp(position.left, area.width - size.width - MARGIN),
+    top: clamp(position.top, area.height - size.height - MARGIN),
+  };
 }
 
 /** The heights the composer's scrolling regions get, so the whole popover fits. */

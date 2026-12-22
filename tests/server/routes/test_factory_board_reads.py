@@ -229,9 +229,20 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         return result
 
     monkeypatch.setattr(store, "record_board_read", audit)
+
+    def audit_counts() -> tuple[int, int]:
+        today = day_of(store.now())
+        events = store.read_events(
+            board.target, "board_reads", first_day=today - 1, last_day=today, limit=100
+        ).items
+        return len(recorded), len(events)
+
     paging = {"limit": 1} if action == "stages" else {}
+    recorded_before, persisted_before = audit_counts()
     response = await board.client.get(board.url(action), headers=board.agent, params=paging)
     assert response.status_code == 200, response.text
+    assert audit_counts() == (recorded_before + 1, persisted_before + 1)
+    recorded_before, persisted_before = audit_counts()
     failed, tool = await _call(
         board.client,
         board.agent,
@@ -242,6 +253,7 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         **paging,
     )
     assert not failed, tool
+    assert audit_counts() == (recorded_before + 1, persisted_before + 1)
     data = _data(response.json())
     assert data == _data(tool)
     reads = 2
@@ -256,10 +268,13 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
                 break
             assert isinstance(data["next_cursor"], str) and data["next_cursor"]
             paging["after"] = data["next_cursor"]
+            recorded_before, persisted_before = audit_counts()
             response = await board.client.get(
                 board.url(action), headers=board.agent, params=paging
             )
             assert response.status_code == 200, response.text
+            assert audit_counts() == (recorded_before + 1, persisted_before + 1)
+            recorded_before, persisted_before = audit_counts()
             failed, tool = await _call(
                 board.client,
                 board.agent,
@@ -269,6 +284,7 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
                 **paging,
             )
             assert not failed, tool
+            assert audit_counts() == (recorded_before + 1, persisted_before + 1)
             data = _data(response.json())
             assert data == _data(tool)
             records.extend(data["stages"])
@@ -487,10 +503,8 @@ async def test_exhausted_quota_refuses_http_and_mcp_before_reading_data(
     )
 
 
-async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
-    board: Board, db_uri: str
-) -> None:
-    """A role turn loses board authority when its acting user's source grant is revoked."""
+async def test_turn_actor_grants_do_not_limit_the_role_owner(board: Board, db_uri: str) -> None:
+    """Revoking the asker's grant does not revoke the source project's board authority."""
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_labels(board.session_id, {_TURN_ACTOR_LABEL: BOB})
     # Bob owns the target and has READ on the source, despite the role running as Alice.
@@ -498,7 +512,7 @@ async def test_turn_actor_grants_are_checked_instead_of_the_role_owner(
     assert response.status_code == 200, response.text
     _grant(db_uri, board.source, ALICE, BOB, None)
     response = await board.client.get(board.url("get"), headers=board.agent)
-    assert response.status_code == 404, response.text
+    assert response.status_code == 200, response.text
 
 
 async def test_audit_requires_a_human_manager_and_hides_unshared_source_names(
@@ -570,19 +584,26 @@ async def test_a_designated_router_replaces_the_default_leads_read_authority(
     assert response.status_code == 200, response.text
 
 
-async def test_a_role_turn_needs_its_own_target_grant_but_not_a_personal_creation_flag(
-    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("author", [ALICE, BOB, "carol@example.com"])
+async def test_board_links_and_owner_grants_bound_every_asker(
+    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, author: str
 ) -> None:
-    """Shared role actors need their own target grant but inherit the project owner's rollout."""
-    user = "carol@example.com"
+    """An asker's grants cannot substitute for the source owner's grant or reader link."""
+    user = author
     SqlAlchemyPermissionStore(db_uri).ensure_user(user)
-    _grant(db_uri, board.source, ALICE, user, LEVEL_READ)
+    if user != ALICE:
+        _grant(db_uri, board.source, ALICE, user, LEVEL_READ)
     SqlAlchemyConversationStore(db_uri).set_labels(board.session_id, {_TURN_ACTOR_LABEL: user})
     monkeypatch.setattr(board.factory, "_enabled_for", lambda owner: owner in (ALICE, BOB))
-    assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 404
-    _grant(db_uri, board.target, BOB, user, LEVEL_READ)
     response = await board.client.get(board.url("get"), headers=board.agent)
     assert response.status_code == 200, response.text
+    board.factory.settings.update(board.target, actor_user_id=BOB, changes={"board_readers": []})
+    assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 404
+    board.factory.settings.update(
+        board.target, actor_user_id=BOB, changes={"board_readers": [board.source]}
+    )
+    _grant(db_uri, board.target, BOB, ALICE, None)
+    assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 404
 
 
 @pytest.mark.parametrize(
