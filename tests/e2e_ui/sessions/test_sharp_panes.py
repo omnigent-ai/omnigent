@@ -155,8 +155,12 @@ def test_the_header_toggle_beside_share_opens_and_closes_the_sidebar_from_one_sp
         page.screenshot(
             path=str(Path(target, "sidebar-collapsed-light.png")), animations="disabled"
         )
+    # Single-user mode hides Share, so the menu that precedes it is the toggle's neighbour.
     # Same neighbour, same end of the header, same row and size: the toggle never jumps.
-    assert open_spot["before"] == collapsed_spot["before"], (open_spot, collapsed_spot)
+    assert open_spot["before"] == collapsed_spot["before"] == "Session actions", (
+        open_spot,
+        collapsed_spot,
+    )
     for key in ("fromHeaderEnd", "top", "width", "height"):
         assert abs(open_spot[key] - collapsed_spot[key]) <= 0.5, (key, open_spot, collapsed_spot)
 
