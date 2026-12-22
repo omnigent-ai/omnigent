@@ -7,6 +7,8 @@ import base64
 import contextlib
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -50,6 +52,27 @@ def ca_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     cert_path, key_path = ensure_ca(cache_dir=tmp_path)
     bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
     return cert_path, key_path, bundle_path
+
+
+@pytest.mark.parametrize("missing_h2", [False, True])
+def test_terminal_and_egress_import_without_loading_h2(missing_h2: bool) -> None:
+    script = """
+import sys
+if sys.argv[1] == "True":
+    sys.modules["h2"] = None
+import omnigent.inner.terminal
+import omnigent.inner.egress
+if sys.argv[1] == "True":
+    del sys.modules["h2"]
+assert not any(name == "h2" or name.startswith("h2.") for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(missing_h2)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.asyncio
@@ -1724,12 +1747,18 @@ async def test_connect_relays_http2_for_unrestricted_host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "proxy_kind", ["generic", "gateway-transform", "model-relay", "unknown-transform"]
+    "proxy_kind",
+    ["generic", "gateway-transform", "model-relay", "unknown-transform", "missing-h2"],
 )
 async def test_connect_advertises_http2_only_for_safe_passthrough(
     ca_paths: tuple[Path, Path, Path],
     proxy_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    if proxy_kind == "missing-h2":
+        monkeypatch.setitem(sys.modules, "h2", None)
+        monkeypatch.setitem(sys.modules, "h2.connection", None)
     cert_path, key_path, bundle_path = ca_paths
     unrestricted_host = "unrestricted.example.com"
     restricted_host = "restricted.example.com"
@@ -1753,6 +1782,7 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
                 f"POST {restricted_host}/allowed/**",
                 f"* {credential_host}/**",
                 f"* {model_host}/**",
+                "* 127.0.0.1/**",
             ]
         ),
         cert_path,
@@ -1778,6 +1808,8 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
             (credential_host, "http/1.1" if proxy_kind == "unknown-transform" else "h2"),
             (model_host, "h2" if proxy_kind == "generic" else "http/1.1"),
         ):
+            if proxy_kind == "missing-h2":
+                expected = "http/1.1"
             selected = await asyncio.wait_for(
                 asyncio.to_thread(
                     _mitm_client_selected_alpn,
@@ -1789,8 +1821,66 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
                 timeout=15,
             )
             assert selected == expected, host
+        if proxy_kind == "missing-h2":
+            assert proxy._alpn_protocols == ["http/1.1"]
+            async with await _start_capturing_upstream([]) as upstream:
+                response = await _proxied_http_get(
+                    proxy_port=proxy_port,
+                    upstream_port=upstream.sockets[0].getsockname()[1],
+                    authorization=None,
+                )
+                assert response.startswith(b"HTTP/1.1 200 OK")
+            assert caplog.text.count("HTTP/2 unavailable because h2 isn't installed") == 1
     finally:
         await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_without_h2_an_unnegotiated_http2_preface_is_refused_before_any_upstream(
+    ca_paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "h2", None)
+    monkeypatch.setitem(sys.modules, "h2.connection", None)
+    cert_path, key_path, bundle_path = ca_paths
+    host = "agent.example.com"
+    accepted: list[bool] = []
+
+    async def _upstream(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        accepted.append(True)
+        writer.close()
+
+    upstream = await asyncio.start_server(_upstream, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules([f"* {host}/**"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
+
+    try:
+        # The client offers no ALPN and sends the HTTP/2 preface anyway.
+        observed = await asyncio.wait_for(
+            asyncio.to_thread(
+                _mitm_client_send_inner,
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                bundle_path,
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            ),
+            timeout=15,
+        )
+        assert b"403 Forbidden" in observed
+        assert b"omnigent[linux-bwrap]" in observed
+        assert accepted == []
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
 
 
 @pytest.mark.asyncio

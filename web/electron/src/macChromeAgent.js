@@ -48,6 +48,8 @@ class MacChromePageContents extends EventEmitter {
     this.loading = false;
     this.mainFrameId = null;
     this.loaderId = null;
+    // Main-frame documents committed since the tab was attached.
+    this.commits = 0;
     this.destroyed = false;
     page.on("message", (_event, method, params, sessionId) => {
       if (!sessionId || sessionId === page.sessionId) this.onEvent(method, params);
@@ -78,6 +80,7 @@ class MacChromePageContents extends EventEmitter {
       this.loading = false;
       void this.refreshTitle();
     } else if (method === "Page.frameNavigated" && !params.frame.parentId) {
+      this.commits += 1;
       this.mainFrameId = params.frame.id;
       this.loaderId = params.frame.loaderId;
       this.url = params.frame.url + (params.frame.urlFragment ?? "");
@@ -170,45 +173,82 @@ function live(deadlineAt, message = LATE_ERROR) {
 }
 
 // Agents open web pages only: a data: or blob: document is a code channel the policy refuses.
-// Localhost only where the session's host may use it, as in the in-app browser.
-function agentNavigationRefusal(url, allowLocalhost) {
+// The Mac's own loopback is always allowed, whichever host the session runs on (`allowLoopback`).
+function agentNavigationRefusal(url) {
   if (url === "about:blank") return null;
-  const verdict = isAgentNavigationAllowed(url, { allowLocalhost });
+  const verdict = isAgentNavigationAllowed(url, { allowLoopback: true });
   return verdict.ok ? null : verdict;
 }
 
-/** A navigation refused by the policy, keeping `localhostBlocked` for the localhost recovery. */
+/** A navigation refused by the policy. */
 function refusedNavigation(verdict) {
-  return {
-    ok: false,
-    error: verdict.error,
-    ...(verdict.localhostBlocked ? { localhostBlocked: true } : {}),
-  };
+  return { ok: false, error: verdict.error };
 }
-
-// Where the session's host may open localhost, for one action; none by default.
-const NO_LOCALHOST = Object.freeze({
-  allowsLocalhost: () => false,
-  sourceHostId: null,
-  hostLocal: false,
-});
-const HOST_CHANGED_ERROR = "Session host changed; the previous browser page is no longer available";
-const REVOKED_ERROR = "The previous browser page is no longer available";
-const CLEAR_FAILED_ERROR = "Unable to clear the previous browser page";
-// Long enough for about:blank to commit; a tab that can't is left refusing.
-const CLEAR_TIMEOUT_MS = 5000;
 
 class ActionRefusal extends Error {}
 
+// Actions whose result main itself builds, from no page script's answer: trusted input
+// (agentBrowserActions.js), whose bare acknowledgement says nothing of a page. Others' results
+// (a snapshot, a script's) are made in the page's own realm, where a page can shape them.
+const PAGE_FREE_ACTIONS = new Set(["click", "hover", "press_key", "drag"]);
+const ACKNOWLEDGEMENTS = new Set([undefined, "{}", '{"ok":true}']);
+
+/**
+ * Whether a result is known to say nothing of a page: decided by the action the desktop sent,
+ * and then only for its exact acknowledgement. Anything else counts as page data.
+ */
+function pageFreeResult(action, params, result) {
+  const mainBuilt =
+    PAGE_FREE_ACTIONS.has(action) || (action === "type" && params?.provenance?.realInput === true);
+  return mainBuilt && result?.ok === true && !result.dataUrl && ACKNOWLEDGEMENTS.has(result.result);
+}
+
+const CHANGED_DURING_READ_ERROR =
+  "the page changed more than once while the action read it; take a snapshot to see where it is";
+
+// An idle tab that still hasn't moved this long after a history step didn't take it.
+const HISTORY_UNMOVED_MS = 1000;
+const HISTORY_STAYED_ERROR = "the page stayed where it was; take a snapshot to see where it is";
+const HISTORY_SLOW_ERROR =
+  "the page didn't finish loading in time; take a snapshot to see where it is";
+
+/** Whether the tab's current history entry is `entryId`. */
+async function atHistoryEntry(page, entryId) {
+  const history = await page.sendCommand("Page.getNavigationHistory").catch(() => null);
+  return history?.entries?.[history.currentIndex]?.id === entryId;
+}
+
+/**
+ * Evidence a history step happened, not just an idle page, as the in-app browser asks
+ * (agentNavigation.js): the tab is at the entry it was sent to, or for a reload a new document
+ * committed, and it has stopped loading. Otherwise the step failed, and says how.
+ */
+async function historyStepCommitted(page, contents, { entryId, beforeLoader }, deadlineAt) {
+  const startedAt = Date.now();
+  while (Date.now() < deadlineAt) {
+    if (contents.isDestroyed()) return { ok: false, error: TAB_GONE_ERROR };
+    if (!contents.isLoading() && Date.now() - startedAt >= NAVIGATION_START_MS) {
+      const moved =
+        entryId === null
+          ? contents.loaderId !== beforeLoader
+          : // oxlint-disable-next-line no-await-in-loop -- asked again until it moves
+            await atHistoryEntry(page, entryId);
+      if (moved) return { ok: true };
+      if (Date.now() - startedAt >= HISTORY_UNMOVED_MS) {
+        return { ok: false, error: HISTORY_STAYED_ERROR };
+      }
+    }
+    // oxlint-disable-next-line no-await-in-loop -- polls until the step shows
+    await sleep(LOAD_POLL_MS);
+  }
+  return { ok: false, error: HISTORY_SLOW_ERROR };
+}
+
 /** One agent tab: its page contents, watch and the registry methods agentBrowserActions.js calls. */
-async function guardAgentPage(
-  page,
-  { resolveHost, resolveProxy, onBlocked, log, paused = false, policy = NO_LOCALHOST },
-) {
+async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log, paused = false }) {
   const targetId = page.targetId;
   const contents = new MacChromePageContents(page);
   const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
-  watch.setAllowLocalhost(policy.allowsLocalhost);
   // An open dialog stops the page's script, so every action would wait out its time: each is
   // dismissed (a "leave this page?" accepted). The agent hears of a few, with the document that
   // showed each: what one said is page data (see withDialogs).
@@ -253,16 +293,23 @@ async function guardAgentPage(
         entryId = entry.id;
       }
       // A navigation like any other: the page it loads is held to the policy before it's asked for.
-      const refusal = agentNavigationRefusal(destination, watch.localhostAllowed());
+      const refusal = agentNavigationRefusal(destination);
       if (refusal) return refusedNavigation(refusal);
       if (destination !== "about:blank") {
         const verdict = await watch.verdictFor(destination);
         if (!verdict.ok) return refusedNavigation(verdict);
       }
+      const beforeLoader = contents.loaderId;
       live(deadlineAt);
       if (entryId === null) await page.sendCommand("Page.reload");
       else await page.sendCommand("Page.navigateToHistoryEntry", { entryId });
-      await contents.settled(deadlineAt, { atLeastMs: NAVIGATION_START_MS });
+      const step = await historyStepCommitted(
+        page,
+        contents,
+        { entryId, beforeLoader },
+        deadlineAt,
+      );
+      if (!step.ok) return step;
       // Page data: the agent gets it only once the document it loaded may be read (pageResult).
       return { ok: true, url: contents.getURL(), title: contents.getTitle() };
     },
@@ -275,7 +322,6 @@ async function guardAgentPage(
     registry,
     dialogs,
     downloads,
-    policy,
     entry: { view: { webContents: contents } },
   };
 }
@@ -312,23 +358,6 @@ function createMacChromeAgent(
     return pending;
   }
 
-  /**
-   * Whether a browser-level worker of `workerUrl`'s origin may open localhost now: its clients
-   * are that origin's pages, so only if some agent tab shows that origin and every one that
-   * does may. With none it may not, as a worker in a partition with no agent view in-app.
-   */
-  function workerMayUseLocalhost(workerUrl) {
-    const origin = originOf(workerUrl);
-    const clients = [...guarded].filter((tab) => originOf(tab.contents.getURL()) === origin);
-    return clients.length > 0 && clients.every((tab) => tab.watch.localhostAllowed());
-  }
-
-  /** Follow the session's localhost rule from this action on, asked live; none while revoked. */
-  function applyPolicy(tab, policy) {
-    tab.policy = policy;
-    tab.watch.setAllowLocalhost(() => !tab.revoked && policy.allowsLocalhost() === true);
-  }
-
   // A tab, or one of its frames or workers, the agent acts in: what it opens is the agent's too.
   async function agentOpener(targetId) {
     if (!targetId) return null;
@@ -341,7 +370,7 @@ function createMacChromeAgent(
   }
 
   // Every new page starts paused (browser-level auto-attach): a pop-up an agent tab opened is
-  // guarded before its first request, so a click can't send it to the Mac's localhost.
+  // guarded before its first request, so a click can't send it to a private address.
   async function onPageAttached({ sessionId, targetInfo, waitingForDebugger }) {
     // A page's service or shared worker runs on after the tab leaves its scope or closes, so
     // it is held here too, not only under the tab: a new one paused, and one already running
@@ -353,7 +382,6 @@ function createMacChromeAgent(
         {
           resolveHost,
           resolveProxy,
-          allowLocalhost: () => workerMayUseLocalhost(targetInfo.url),
           log,
           onRefused: (error) =>
             refuseWorker(sessionId, targetInfo, error, { running: !waitingForDebugger }),
@@ -373,11 +401,7 @@ function createMacChromeAgent(
     let page;
     try {
       page = connection.adoptSession(sessionId, targetInfo.targetId);
-      // A pop-up follows its opener's localhost rule.
-      await remember(
-        targetInfo.targetId,
-        guardAgentPage(page, { ...guardOptions, paused: true, policy: opener.policy }),
-      );
+      await remember(targetInfo.targetId, guardAgentPage(page, { ...guardOptions, paused: true }));
     } catch (error) {
       // Fail closed: a pop-up that couldn't be held never runs.
       log(`Mac Chrome closed an agent pop-up it couldn't guard: ${error.message}`);
@@ -489,13 +513,10 @@ function createMacChromeAgent(
   }
 
   /**
-   * Why the agent, under this action's `policy`, may not see one of the tab's documents (the
-   * current one by default), or null when it may: a cleared or previous host's page, a
-   * refused worker's origin, or one the watch withholds.
+   * Why the agent may not see one of the tab's documents (the current one by default), or
+   * null when it may: a refused worker's origin, or one the watch withholds.
    */
-  function readRefusal(tab, policy, loaderId = tab.watch.currentLoaderId) {
-    if (tab.revoked) return REVOKED_ERROR;
-    if (hostChangedFor(tab, policy)) return HOST_CHANGED_ERROR;
+  function readRefusal(tab, loaderId = tab.watch.currentLoaderId) {
     const origin = originOf(tab.watch.documentUrl(loaderId) ?? tab.contents.getURL());
     for (const worker of refusedWorkers.values()) {
       if (worker.origin === origin) return worker.error;
@@ -510,15 +531,23 @@ function createMacChromeAgent(
    * of the page. `navigation`: the result is the document the action loads, so the page the
    * tab showed before needn't be readable.
    */
-  async function pageResult(tab, policy, read, { navigation = false } = {}) {
+  async function pageResult(tab, read, { navigation = false, pageFree = () => false } = {}) {
     const from = tab.watch.currentLoaderId;
+    const commitsBefore = tab.contents.commits;
     if (!navigation) {
-      const refused = readRefusal(tab, policy);
-      if (refused) return withDialogs(tab, policy, { ok: false, error: refused });
+      const refused = readRefusal(tab);
+      if (refused) return withDialogs(tab, { ok: false, error: refused });
     }
-    const refusalNow = () =>
-      readRefusal(tab, policy) ??
-      (navigation || from === tab.watch.currentLoaderId ? null : readRefusal(tab, policy, from));
+    // A read that saw the page change more than once may hold a document in between, which
+    // neither check below is about: it is withheld whole.
+    // An action whose result says nothing of a page (a click's bare ok) stays done; only what
+    // it read is withheld.
+    const refusalNow = (result) =>
+      (!navigation && tab.contents.commits - commitsBefore > 1 && !pageFree(result)
+        ? CHANGED_DURING_READ_ERROR
+        : null) ??
+      readRefusal(tab) ??
+      (navigation || from === tab.watch.currentLoaderId ? null : readRefusal(tab, from));
     let result;
     try {
       result = await read();
@@ -532,11 +561,11 @@ function createMacChromeAgent(
         throw error;
       }
       const refused = refusalNow();
-      if (refused) return withDialogs(tab, policy, { ok: false, error: refused });
+      if (refused) return withDialogs(tab, { ok: false, error: refused });
       throw error;
     }
-    const refused = refusalNow();
-    return withDialogs(tab, policy, refused ? { ok: false, error: refused } : result);
+    const refused = refusalNow(result);
+    return withDialogs(tab, refused ? { ok: false, error: refused } : result);
   }
 
   connection.on("event", (method, params, sessionId) => {
@@ -576,6 +605,16 @@ function createMacChromeAgent(
         ],
       }),
       connection.send("Browser.setDownloadBehavior", { behavior: "deny", eventsEnabled: true }),
+      // The Mac's loopback is always the agent's to open: Chrome's own Local Network Access
+      // checks let a public page reach it only with this grant (a sign-in's local check, such
+      // as Okta FastPass's). Its checks for other private addresses stay on. A Chrome without
+      // the permission keeps refusing loopback to public pages; the agent still runs.
+      connection
+        .send("Browser.setPermission", {
+          permission: { name: "loopback-network" },
+          setting: "granted",
+        })
+        .catch((error) => log(`Mac Chrome couldn't grant loopback access: ${error.message}`)),
     ])
       .then(() => Promise.allSettled([...ending]))
       .catch((error) => {
@@ -586,58 +625,25 @@ function createMacChromeAgent(
   }
   ready().catch(() => {});
 
-  async function tabFor(targetId, policy) {
+  async function tabFor(targetId) {
     await ready();
     let pending = open.get(targetId);
     if (!pending) {
       pending = remember(
         targetId,
-        connection
-          .attachToTarget(targetId)
-          .then((page) => guardAgentPage(page, { ...guardOptions, policy })),
+        connection.attachToTarget(targetId).then((page) => guardAgentPage(page, guardOptions)),
       );
     }
     return pending;
   }
 
-  /**
-   * Clear a tab's page from the session's previous host, as the in-app browser's
-   * revokeAgentView does: refused from the start, and released only once about:blank has
-   * loaded; whether it did. Its watch records the blank page as the tab's document then.
-   */
-  async function clearTab(tab) {
-    tab.revoked = true;
-    try {
-      const answer = await tab.page.sendCommand("Page.navigate", { url: "about:blank" });
-      if (answer.errorText) return false;
-      const deadlineAt = Date.now() + CLEAR_TIMEOUT_MS;
-      const loaded = answer.loaderId
-        ? await tab.contents.loaded(answer.loaderId, deadlineAt)
-        : await tab.contents.settled(deadlineAt);
-      if (!loaded || tab.contents.isDestroyed() || tab.contents.getURL() !== "about:blank") {
-        return false;
-      }
-      tab.revoked = false;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Whether the tab shows a page from the session's previous host's localhost. */
-  function hostChangedFor(tab, policy) {
-    return (
-      tab.policy.hostLocal && (!policy.hostLocal || policy.sourceHostId !== tab.policy.sourceHostId)
-    );
-  }
-
   /** List metadata only for the unchanged page the agent may currently read; others are withheld. */
-  async function listedTab(sessionId, { targetId, url: before }, current, policy) {
+  async function listedTab(sessionId, { targetId, url: before }, current) {
     const listed = { tab_id: targetId, url: "", title: "", current: targetId === current };
     const withheld = { ...listed, withheld: true };
     try {
-      const tab = await tabFor(targetId, policy);
-      if (readRefusal(tab, policy)) return withheld;
+      const tab = await tabFor(targetId);
+      if (readRefusal(tab)) return withheld;
       const now = tabs.sessionTabs(sessionId).find((t) => t.targetId === targetId);
       if (!now || now.url !== before || tab.contents.getURL() !== before) return withheld;
       return { ...listed, url: now.url, title: now.title };
@@ -646,24 +652,11 @@ function createMacChromeAgent(
     }
   }
 
-  /**
-   * The session's tab to act in, under this action's localhost rule. A page from the
-   * session's previous host's localhost is cleared, as the in-app browser clears its view:
-   * only a navigation may go on from there.
-   */
-  async function agentTab(sessionId, policy = NO_LOCALHOST, { navigating = false } = {}) {
+  /** The session's tab to act in. */
+  async function agentTab(sessionId) {
     const targetId = await tabs.agentTab(sessionId);
-    const tab = await tabFor(targetId, policy);
+    const tab = await tabFor(targetId);
     tabs.markUsed(sessionId, targetId);
-    // A tab still showing an uncleared page refuses everything but a navigation, which clears it.
-    if (hostChangedFor(tab, policy) || tab.revoked) {
-      if (!navigating && tab.revoked) throw new ActionRefusal(REVOKED_ERROR);
-      const cleared = await clearTab(tab);
-      if (!cleared) throw new ActionRefusal(CLEAR_FAILED_ERROR);
-      applyPolicy(tab, policy);
-      if (!navigating) throw new ActionRefusal(HOST_CHANGED_ERROR);
-    }
-    applyPolicy(tab, policy);
     // Headless Chrome throttles a hidden tab: a click there takes seconds, not a fraction of
     // one. Each session's tabs have their own window, so only its own tab (a pop-up) can hide
     // it, and it is brought to the front only then.
@@ -679,7 +672,7 @@ function createMacChromeAgent(
   }
 
   async function navigateTab(tab, url, deadlineAt) {
-    const refusal = agentNavigationRefusal(url, tab.watch.localhostAllowed());
+    const refusal = agentNavigationRefusal(url);
     if (refusal) return refusedNavigation(refusal);
     const verdict = await tab.watch.verdictFor(url);
     if (!verdict.ok) return refusedNavigation(verdict);
@@ -723,7 +716,7 @@ function createMacChromeAgent(
     tabs.markUsed(sessionId, targetId);
   }
 
-  async function manageTabs(sessionId, args, deadlineAt, policy) {
+  async function manageTabs(sessionId, args, deadlineAt) {
     const current = await tabs.agentTab(sessionId);
     switch (args?.action ?? "list") {
       case "list":
@@ -731,7 +724,7 @@ function createMacChromeAgent(
           ok: true,
           data: {
             tabs: await Promise.all(
-              tabs.sessionTabs(sessionId).map((tab) => listedTab(sessionId, tab, current, policy)),
+              tabs.sessionTabs(sessionId).map((tab) => listedTab(sessionId, tab, current)),
             ),
             current_tab_id: current,
           },
@@ -739,9 +732,9 @@ function createMacChromeAgent(
       case "new": {
         const url = typeof args.url === "string" && args.url ? args.url : null;
         if (url) {
-          const refusal = agentNavigationRefusal(url, policy.allowsLocalhost() === true);
+          const refusal = agentNavigationRefusal(url);
           if (refusal) return refusedNavigation(refusal);
-          const tab = await agentTab(sessionId, policy, { navigating: true });
+          const tab = await agentTab(sessionId);
           const verdict = await tab.watch.verdictFor(url);
           if (!verdict.ok) return refusedNavigation(verdict);
         }
@@ -750,8 +743,7 @@ function createMacChromeAgent(
         choose(sessionId, targetId);
         if (url) {
           // The new tab itself, whatever the session showed before.
-          const opened = await tabFor(targetId, policy);
-          applyPolicy(opened, policy);
+          const opened = await tabFor(targetId);
           const navigated = await navigateTab(opened, url, deadlineAt);
           if (!navigated.ok) return navigated;
         }
@@ -804,11 +796,10 @@ function createMacChromeAgent(
       }
     };
 
-  function performInTab(tab, sessionId, action, params, deadlineAt, policy) {
+  function performInTab(tab, sessionId, action, params, deadlineAt) {
     // A history move loads another document: what it returns is that document's.
     return pageResult(
       tab,
-      policy,
       async () => {
         live(deadlineAt);
         const agent = await performAgentBrowserAction(
@@ -828,7 +819,10 @@ function createMacChromeAgent(
         );
         return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
       },
-      { navigation: HISTORY_ACTIONS.has(action) },
+      {
+        navigation: HISTORY_ACTIONS.has(action),
+        pageFree: (result) => pageFreeResult(action, params, result),
+      },
     );
   }
 
@@ -836,14 +830,14 @@ function createMacChromeAgent(
    * The result, telling the agent of the dialogs the desktop dismissed in the tab meanwhile:
    * what each said only while the document that showed it may be read, at most a few.
    */
-  function withDialogs(tab, policy, result) {
+  function withDialogs(tab, result) {
     const { shown, omitted } = tab.dialogs;
     const notices = [];
     if (shown.length > 0 || omitted > 0) {
       const told = shown
         .splice(0)
         .map(({ type, message, loaderId }) =>
-          readRefusal(tab, policy, loaderId) ? `a dialog (${type})` : `${type} "${message}"`,
+          readRefusal(tab, loaderId) ? `a dialog (${type})` : `${type} "${message}"`,
         );
       tab.dialogs.omitted = 0;
       if (omitted > 0) told.push(`${omitted} more dialog${omitted === 1 ? "" : "s"}`);
@@ -862,28 +856,25 @@ function createMacChromeAgent(
     return notices.length > 0 ? { ...result, notice: notices.join(" ") } : result;
   }
 
-  async function screenshotAction(sessionId, { deadlineAt, policy }) {
-    const tab = await agentTab(sessionId, policy);
-    return pageResult(tab, policy, () => screenshot(tab, deadlineAt));
+  async function screenshotAction(sessionId, { deadlineAt }) {
+    const tab = await agentTab(sessionId);
+    return pageResult(tab, () => screenshot(tab, deadlineAt));
   }
 
-  async function performAction(sessionId, action, params, { deadlineAt, policy }) {
-    // A history move is a navigation: it may leave a page from the previous host.
-    const tab = await agentTab(sessionId, policy, { navigating: HISTORY_ACTIONS.has(action) });
-    return performInTab(tab, sessionId, action, params, deadlineAt, policy);
+  async function performAction(sessionId, action, params, { deadlineAt }) {
+    const tab = await agentTab(sessionId);
+    return performInTab(tab, sessionId, action, params, deadlineAt);
   }
 
   return {
-    navigate: timed(async (sessionId, url, { deadlineAt, policy }) => {
-      const tab = await agentTab(sessionId, policy, { navigating: true });
+    navigate: timed(async (sessionId, url, { deadlineAt }) => {
+      const tab = await agentTab(sessionId);
       // A navigation's result is the policy's word or Chrome's, nothing of a page; its dialogs are.
-      return withDialogs(tab, policy, await navigateTab(tab, url, deadlineAt));
+      return withDialogs(tab, await navigateTab(tab, url, deadlineAt));
     }),
     screenshot: timed(screenshotAction),
     perform: timed(performAction),
-    tabs: timed((sessionId, args, { deadlineAt, policy = NO_LOCALHOST }) =>
-      manageTabs(sessionId, args, deadlineAt, policy),
-    ),
+    tabs: timed((sessionId, args, { deadlineAt }) => manageTabs(sessionId, args, deadlineAt)),
   };
 }
 

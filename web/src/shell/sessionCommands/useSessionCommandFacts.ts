@@ -15,7 +15,7 @@ import { canCreateAutomationFromSession } from "@/lib/automationFromSession";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
-import { PIN_WRITE_MUTATION_KEY, PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { isInMutedProject, isSessionMuted, useMutedProjects } from "@/lib/sessionMute";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -57,9 +57,7 @@ export function useSessionCommandFacts(
     const currentProject =
       (conversation.project_id != null
         ? projects?.find((project) => project.id === conversation.project_id)?.name
-        : undefined) ??
-      conversation.labels?.[PROJECT_LABEL_KEY] ??
-      null;
+        : undefined) ?? null;
     // The open session's dot shows only once it's explicitly marked unread, as on its row.
     const active = routedRoot === conversation.id;
     return {

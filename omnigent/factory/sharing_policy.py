@@ -51,8 +51,8 @@ def factory_sharing_mode(state: Any) -> SharingMode:
 def require_factory_sharing_allowed(
     state: Any, owner_id: str | None, *, actor: str | None = None
 ) -> None:
-    """Refuse a new project share or Slack link unless the deployment's pilot hook allows
-    *owner_id*. With no hook set, everyone is allowed; a hook that raises or doesn't return
+    """Gate Editor/Manager grants and new Slack links on the owner's pilot, not Viewer grants.
+    With no hook set, everyone is allowed; a hook that raises or doesn't return
     ``True`` refuses. The message speaks to *actor* as "you" when they are the owner.
 
     :raises OmnigentError: ``FORBIDDEN`` when the owner is not allowed.
@@ -179,8 +179,9 @@ class SharingPolicyProvider:
     def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
         return self.inner.grants(project, after=after, limit=limit)
 
-    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
-        require_factory_sharing_allowed(self._state, project.user_id, actor=actor)
+    def _require_grant_allowed(self, project: Project, level: int, *, actor: str | None) -> None:
+        if level != LEVEL_READ:
+            require_factory_sharing_allowed(self._state, project.user_id, actor=actor)
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.
@@ -189,6 +190,22 @@ class SharingPolicyProvider:
                 level=level,
                 load_workspace=lambda: None,
             )
+
+    def grantable_levels(self, project: Project, *, actor: str | None) -> tuple[int, ...]:
+        """Levels the live deployment policy permits, lowest first, without writing."""
+        allowed = []
+        for level in GRANTABLE_LEVELS:
+            try:
+                self._require_grant_allowed(project, level, actor=actor)
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.FORBIDDEN:
+                    raise
+            else:
+                allowed.append(level)
+        return tuple(allowed)
+
+    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        self._require_grant_allowed(project, level, actor=actor)
         self.inner.grant(project, user_id, level, actor=actor)
 
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:

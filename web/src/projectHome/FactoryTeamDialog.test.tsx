@@ -8,12 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import {
-  factoryKeys,
-  startIdentitySession,
-  type FactoryKpiValue,
-  type FactoryKpiValues,
-} from "@/lib/factoryApi";
+import { factoryKeys, startIdentitySession } from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
@@ -73,43 +68,6 @@ interface Recorded {
 
 type Reply = [status: number, body: unknown];
 
-function kpi(
-  name: string,
-  value: number,
-  metric = "tickets_shipped",
-  overrides: Partial<FactoryKpiValue> = {},
-): FactoryKpiValue {
-  return {
-    name,
-    why: "Track the role's work",
-    metric,
-    target: null,
-    direction: null,
-    not_measured_reason: null,
-    value,
-    sample_size: null,
-    status: "met",
-    unavailable_reason: null,
-    by_day: [],
-    trend: null,
-    ...overrides,
-  };
-}
-
-function kpiValues(kpis: FactoryKpiValue[]): FactoryKpiValues {
-  return {
-    revision: 1,
-    first_day: 20000,
-    last_day: 20006,
-    kpis,
-    approximate: false,
-    approximation_reasons: [],
-    partial: false,
-    skipped: 0,
-    skipped_by_source: {},
-  };
-}
-
 function identity(overrides: Record<string, unknown>) {
   return {
     object: "project.identity",
@@ -159,14 +117,11 @@ function serve({
   projectConfig = {},
   betaAvailable = false,
   leadSessionControls = true,
-  roleKpis = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
   leadSessionControls?: boolean;
-  /** Each role's own KPI values, by identity id; a role left out has none. */
-  roleKpis?: Record<string, FactoryKpiValue[]>;
   optedIn?: boolean;
   mandate?: string;
   level?: number;
@@ -213,24 +168,6 @@ function serve({
     if (fromOverride) return fromOverride;
     if (path === "/v1/agents") return [200, list(search.has("scope") ? [] : AGENTS)];
     if (path === "/v1/harnesses") return [200, list([])];
-    if (betaAvailable && path === `${PROJECT}/kpis/values`) {
-      const identityId = search.get("identity_id");
-      if (identityId === null) return [200, kpiValues([])];
-      // As the server does, a role read lists every approximation and how roles are counted.
-      return [
-        200,
-        {
-          ...kpiValues(roleKpis[identityId] ?? []),
-          approximate: true,
-          approximation_reasons: [
-            "lossy_spend_collection",
-            "cached_pr_snapshot",
-            "undated_prs_excluded",
-          ],
-          role_scope: "Current assignee identity IDs and root-session role labels",
-        },
-      ];
-    }
     if (path === "/v1/sessions/projects") {
       return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
     }
@@ -598,6 +535,50 @@ describe("a role's session settings", () => {
     expect(identityPermissionModes(null)).toEqual([]);
   });
 
+  it("offers Pi's ask mode only once the server declares it", () => {
+    expect(identityPermissionModes("pi-native")).toEqual([]);
+    expect(identityPermissionModes("pi-native", { "claude-native": "default" })).toEqual([]);
+    expect(identityPermissionModes("native-pi", { "pi-native": "ask" })).toEqual([
+      { value: "ask", label: "Ask before Pi’s changes" },
+    ]);
+  });
+
+  it("waits for the server's role modes before it refuses a Pi role or offers it a mode", async () => {
+    let answerCatalog: () => void = () => {};
+    const catalog = new Promise<Reply>((resolve) => {
+      answerCatalog = () =>
+        resolve([200, { object: "list", data: [], factory_role_modes: { "pi-native": "ask" } }]);
+    });
+    serve({
+      owned: true,
+      projectConfig: { agent_id: "ag_pi" },
+      override: (_, path) =>
+        path === "/v1/agents"
+          ? [
+              200,
+              { data: [...AGENTS, { id: "ag_pi", name: "pi-native-ui", harness: "pi-native" }] },
+            ]
+          : path === "/v1/harnesses"
+            ? catalog
+            : undefined,
+    });
+    const settings = renderSettings(null, {});
+    // Project default shows Pi's icon once the project and its agents have loaded.
+    const agent = within(settings).getByRole("combobox", { name: "Agent" });
+    await waitFor(() => expect(agent.querySelector('[data-harness-icon="pi"]')).not.toBeNull());
+    expect(within(settings).getByRole("status")).toHaveTextContent(
+      "Loading session defaults and agents…",
+    );
+    expect(within(settings).queryByRole("alert")).toBeNull();
+
+    await act(async () => answerCatalog());
+    expect(await optionsOf(settings, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Ask before Pi’s changes",
+    ]);
+    expect(within(settings).queryByRole("alert")).toBeNull();
+  });
+
   it.each(["modern", "legacy", "redacted"])(
     "keeps owner settings unchanged on a Manager save (response: %s)",
     async (representation) => {
@@ -626,7 +607,7 @@ describe("a role's session settings", () => {
         recorded.find(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
-      ).toBe(`${PROJECT}/identities?limit=100`);
+      ).toBe(`${PROJECT}/identities?limit=100&include_sessions=true`);
       if (legacyAgent) {
         expect(dialog).toHaveTextContent("Set by owner: Agent, Permission mode, Workspace.");
       } else {
@@ -1533,8 +1514,8 @@ describe("the Factory Team", () => {
       expect(within(dialog).getByRole("button", { name: /^Save$/ })).toBeInTheDocument();
     }
     pick(dialog, "Designer");
-    expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeInTheDocument();
-    expect(within(dialog).getByRole("button", { name: "Delete…" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Retire" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Delete" })).toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
       target: { value: "Own the layouts and the copy." },
@@ -1699,7 +1680,7 @@ describe("the Factory Team", () => {
     const dialog = await screen.findByTestId("factory-team-dialog");
     expect(await within(dialog).findByText("Couldn’t load this project’s team.")).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
-    expect(within(dialog).queryByText(/Rules are unavailable/)).toBeNull();
+    expect(within(dialog).queryByText(/Config is unavailable/)).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {
@@ -1876,7 +1857,7 @@ describe("the Factory Team", () => {
     const dialog = await openTeam();
     if (kind === "role") {
       pick(dialog, "Designer");
-      fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     }
     if (kind === "create") {
       pick(dialog, "New team member");
@@ -1891,7 +1872,7 @@ describe("the Factory Team", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(field()).toHaveAttribute("readonly");
     if (kind === "role") {
-      expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Retire" })).toBeDisabled();
       expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
       expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
     }
@@ -1902,7 +1883,7 @@ describe("the Factory Team", () => {
     await waitFor(() => expect(refreshing).toBe(true));
     expect(field()).toHaveAttribute("readonly");
     if (kind === "role") {
-      expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Retire" })).toBeDisabled();
       expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
       expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
     }
@@ -1963,13 +1944,13 @@ describe("the Factory Team", () => {
         target: { value: "Unsaved draft" },
       });
       if (action === "retire") {
-        fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retire" }));
         fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
           target: { value: "Paused" },
         });
         fireEvent.click(within(dialog).getByRole("button", { name: "Retire Designer" }));
       } else if (action === "delete") {
-        fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
       } else fireEvent.click(within(dialog).getByRole("button", { name: "Restore Designer" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
@@ -1982,14 +1963,14 @@ describe("the Factory Team", () => {
         "readonly",
       );
       expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
-      expect(within(dialog).getByRole("button", { name: "Delete…" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Delete" })).toBeDisabled();
       await act(async () => finishWrite());
       await waitFor(() => expect(refreshing).toBe(true));
       if (action !== "delete") {
         expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
           "readonly",
         );
-        expect(within(dialog).getByRole("button", { name: "Delete…" })).toBeDisabled();
+        expect(within(dialog).getByRole("button", { name: "Delete" })).toBeDisabled();
       }
       await act(async () => finishRefresh());
       await within(dialog).findByText(/Your changes are kept/);
@@ -2013,7 +1994,7 @@ describe("the Factory Team", () => {
         );
         expect(
           within(dialog).getByRole("button", {
-            name: action === "retire" ? "Restore Designer" : "Retire…",
+            name: action === "retire" ? "Restore Designer" : "Retire",
           }),
         ).toBeEnabled();
       }
@@ -2293,7 +2274,7 @@ describe("the Factory Team", () => {
     expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
 
     pick(dialog, "Designer");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retire" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
       target: { value: "Design is done " },
     });
@@ -2302,7 +2283,7 @@ describe("the Factory Team", () => {
     await within(dialog).findByRole("button", { name: "Restore Designer" });
     expect(within(dialog).getByText("Retired: Design is done")).toBeInTheDocument();
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(3));
     await waitFor(() =>
@@ -2369,10 +2350,10 @@ describe("the Factory Team", () => {
       if (action === "restore") {
         fireEvent.click(within(dialog).getByRole("button", { name: "Restore Designer" }));
       } else if (action === "delete") {
-        fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
       } else {
-        fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retire" }));
         fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
           target: { value: "Paused" },
         });
@@ -2413,11 +2394,11 @@ describe("the Factory Team", () => {
         await waitFor(() =>
           expect(within(dialog).getByRole("button", { name: "Restore Designer" })).toBeEnabled(),
         );
-        expect(within(dialog).queryByRole("button", { name: "Retire…" })).toBeNull();
+        expect(within(dialog).queryByRole("button", { name: "Retire" })).toBeNull();
       } else {
         expect(within(dialog).queryByText("Retired: Paused")).toBeNull();
         await waitFor(() =>
-          expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeEnabled(),
+          expect(within(dialog).getByRole("button", { name: "Retire" })).toBeEnabled(),
         );
       }
       if (action !== "delete") {
@@ -2489,7 +2470,7 @@ describe("the Factory Team", () => {
 
 function OwnershipProbe() {
   const { owner, pending } = useFactoryProject("Payments");
-  return <output>{!pending && owner ? "Owned legacy folder" : "Resolving folder"}</output>;
+  return <output>{!pending && owner ? "Owned project" : "Resolving folder"}</output>;
 }
 
 describe("Factory routing and opt-in", () => {
@@ -2682,37 +2663,13 @@ describe("Factory routing and opt-in", () => {
         </CapabilitiesProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText("Owned legacy folder");
+    await screen.findByText("Owned project");
     failed = true;
     await act(async () => {
       await client.refetchQueries({ queryKey: ["projects"] });
     });
     expect(client.getQueryState(["projects"])?.status).toBe("error");
-    expect(screen.getByText("Owned legacy folder")).toBeInTheDocument();
-  });
-
-  it("recognizes caller-owned legacy folders independently of their null project ID", async () => {
-    const recorded = serve({
-      owned: true,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
-    });
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={client}>
-        <CapabilitiesProvider
-          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
-        >
-          <MemoryRouter initialEntries={["/projects/Payments"]}>
-            <OwnershipProbe />
-          </MemoryRouter>
-        </CapabilitiesProvider>
-      </QueryClientProvider>,
-    );
-    await screen.findByText("Owned legacy folder");
-    expect(recorded.some((call) => call.path.startsWith("/v1/factory/shared-projects"))).toBe(
-      false,
-    );
+    expect(screen.getByText("Owned project")).toBeInTheDocument();
   });
 
   // The standard picker must preserve role and default payloads even when refresh is refused.
@@ -3083,7 +3040,7 @@ describe("Factory routing and opt-in", () => {
       path: `${PROJECT}/identities/${DESIGNER_ID}/restore`,
       body: undefined,
     });
-    await within(dialog).findByRole("button", { name: "Retire…" });
+    await within(dialog).findByRole("button", { name: "Retire" });
     expect(within(dialog).queryByText("Retired: Paused")).toBeNull();
   });
 
@@ -3338,7 +3295,7 @@ describe("the Team's layout", () => {
     );
 
     // Retiring moves it to the Retired group, which restores it in place.
-    fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retire" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
       target: { value: "Paused" },
     });
@@ -3712,84 +3669,5 @@ describe("the Team's layout", () => {
       "Choose a supported permission mode under Agent & model to save these settings.",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
-  });
-});
-
-describe("a role's KPIs in the Team", () => {
-  const kpiRequests = (recorded: Recorded[]) =>
-    recorded
-      .filter((call) => call.path.startsWith(`${PROJECT}/kpis/values`))
-      .map((call) => call.path);
-
-  it("shows the selected role's own KPI values, and none for the Lead", async () => {
-    const recorded = serve({
-      owned: true,
-      betaAvailable: true,
-      roleKpis: {
-        [DESIGNER_ID]: [
-          kpi("Layouts shipped", 4, "tickets_shipped", {
-            target: 3,
-            direction: "at_least",
-            by_day: [{ day: 20000, value: 4 }],
-            // The Summary would show this; the compact tile must not.
-            trend: {
-              first_day: 20000,
-              last_day: 20006,
-              value: 4,
-              sample_size: null,
-              status: "met",
-              by_day: [],
-            },
-          }),
-        ],
-        [REVIEWER_ID]: [kpi("Reviews done", 9)],
-      },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    // The Team opens on the Lead, which has no role KPIs of its own.
-    expect(within(dialog).queryByRole("region", { name: /KPIs$/ })).toBeNull();
-
-    pick(dialog, "Designer");
-    const designer = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    const tile = await within(designer).findByRole("region", { name: "Layouts shipped" });
-    expect(tile).toHaveTextContent("Target: At least 3");
-    expect(tile).toHaveTextContent("Target met");
-    // The value itself, not its copy in the folded daily table.
-    expect(
-      within(tile)
-        .getAllByText("4")
-        .filter((node) => !node.closest("details")),
-    ).toHaveLength(1);
-    expect(within(tile).getByText("Daily values").closest("details")).not.toHaveAttribute("open");
-    expect(designer).not.toHaveTextContent("Reviews done");
-    // A compact tile, with only the caveats that bear on this role's measures.
-    expect(designer).not.toHaveTextContent("Selected window");
-    expect(designer).not.toHaveTextContent("Trend");
-    expect(designer).toHaveTextContent(
-      "Counts work by the role’s current assignees; past ownership isn’t reconstructed.",
-    );
-    expect(designer).not.toHaveTextContent("Spend may miss usage.");
-    expect(designer).not.toHaveTextContent("Merged PRs come from saved records.");
-    pick(dialog, "Reviewer");
-    const reviewer = await within(dialog).findByRole("region", { name: "Reviewer KPIs" });
-    expect(await within(reviewer).findByText("Reviews done")).toBeInTheDocument();
-    expect(kpiRequests(recorded)).toEqual([
-      `${PROJECT}/kpis/values?days=7&identity_id=${DESIGNER_ID}`,
-      `${PROJECT}/kpis/values?days=7&identity_id=${REVIEWER_ID}`,
-    ]);
-  });
-
-  it("shows no role KPIs, and asks for none, without beta features", async () => {
-    const recorded = serve({
-      owned: true,
-      roleKpis: { [DESIGNER_ID]: [kpi("Layouts shipped", 4)] },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toBeInTheDocument();
-    expect(within(dialog).queryByRole("region", { name: "Designer KPIs" })).toBeNull();
-    expect(kpiRequests(recorded)).toEqual([]);
   });
 });
