@@ -187,59 +187,13 @@ async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
             )
             clock[0] += 120.0
 
-    # An off answer stands until a reconnect; an unreadable one is read again a minute on.
-    assert reads == (3 if unreadable else 1)
+    # The first image message reads the flag once; after that each reply gives it, so an off
+    # or unreadable answer is never read again: an unstamped reply counts as off.
+    assert reads == 1
     assert [event["data"]["item_data"]["content"] for event in delivered] == [
         [{"type": "input_text", "text": text}]
     ] * 3
     assert [event["data"]["native_image_count"] for event in delivered] == [1] * 3
-
-
-@pytest.mark.asyncio
-async def test_turning_the_flag_off_stops_the_mirror_after_a_reconnect() -> None:
-    """An on answer stands until a reconnect, which reads the flag again for the next image."""
-    item = ClaudeTranscriptItem(
-        source_id="flag-turned-off",
-        item_type="message",
-        response_id="turn",
-        data={
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": "[Image #1] describe"},
-                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
-            ],
-        },
-    )
-    flag = True
-    requests: list[tuple[str, str]] = []
-    delivered: list[dict[str, Any]] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        requests.append((request.method, request.url.path))
-        if request.url.path == "/v1/info":
-            return _server_info(flag)
-        if request.method == "GET":
-            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
-        delivered.append(json.loads(request.content))
-        return httpx.Response(202)
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle), base_url="http://example.test"
-    ) as client:
-        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
-        flag = False
-        journal_tools.invalidate_server_features(client)
-        requests.clear()
-        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
-
-    assert requests == [("GET", "/v1/info"), ("POST", "/v1/sessions/parent/events")]
-    assert [event["data"]["item_data"]["content"] for event in delivered] == [
-        [
-            {"type": "input_text", "text": "describe"},
-            {"type": "input_image", "file_id": "stored-image", "filename": "image.png"},
-        ],
-        [{"type": "input_text", "text": "[Image #1] describe"}],
-    ]
 
 
 @pytest.mark.asyncio
@@ -336,14 +290,15 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
         requests.clear()
         await post(client, session_id="parent", item=image_alone("first"), bridge_dir=tmp_path)
         events = "/v1/sessions/parent/events"
+        # The text's reply already gave the flag, so the image message reads nothing.
         if server == "stamping":
-            assert requests == [("GET", "/v1/info"), ("POST", events)]
+            assert requests == [("POST", events)]
             assert delivered[-1]["data"]["native_images_only"] is True
             assert delivered[-1]["data"]["item_data"]["content"] == [
                 {"type": "input_text", "text": "[Image #1]"}
             ]
         else:
-            assert requests == [("GET", "/v1/info")]
+            assert requests == []
         # A chat image the server recorded for native delivery is pasted.
         record_native_images_delivered(tmp_path)
         requests.clear()
@@ -447,7 +402,8 @@ async def test_an_unstamped_reply_stops_image_only_echoes_until_a_stamp_returns(
         requests.clear()
         await post(client, session_id="parent", item=image_alone, bridge_dir=tmp_path)
 
-    assert requests == [("GET", "/v1/info")]
+    # The unstamped reply already says off, so nothing is read or posted.
+    assert requests == []
 
 
 def _image_message(source_id: str, *, text: str | None = "describe") -> ClaudeTranscriptItem:

@@ -1210,6 +1210,35 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
+def has_one_images_only_input(conversation_id: str, image_count: int) -> bool:
+    """
+    Whether exactly one pending message holds *image_count* images and no text.
+
+    In memory, so an image-only echo can be told apart from a queued chat message it
+    settles without a read; two such messages are ambiguous and count as none.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param image_count: Images the echo carried, e.g. ``1``.
+    :returns: ``True`` iff exactly one live, uninterrupted entry matches.
+    """
+    if image_count <= 0:
+        return False
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        matches = 0
+        for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+            if entry.interrupted or _content_text(entry.content).strip():
+                continue
+            images = sum(
+                isinstance(block, dict) and block.get("type") == "input_image"
+                for block in entry.content
+            )
+            if images == image_count:
+                matches += 1
+        return matches == 1
+
+
 def has_recent_web_input(conversation_id: str) -> bool:
     """
     Report whether a web prompt recorded within the TTL is still awaiting its mirror.

@@ -6808,10 +6808,13 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     """
     Read the server's ``claude_native_images`` flag for a message with images.
 
-    The answer is cached per client until a reconnect, and shared with the other
-    ``/v1/info`` flag checks, so neither state adds a read per message. Servers that
-    predate the flag omit it, and an unreadable ``/v1/info`` counts as off.
+    The flag the client's last mirrored-item reply gave stands, so a client that has had a
+    reply reads nothing. Only an image message before any reply reads ``/v1/info``, once,
+    cached per client until a reconnect. Servers that predate the flag omit it, and an
+    unreadable ``/v1/info`` counts as off.
     """
+    if client in _replied_flag:
+        return _replied_flag[client]
     from omnigent.runner.journal_tools import server_features_all_on
 
     return await server_features_all_on(
@@ -6822,6 +6825,9 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     )
 
 
+# Per client, the flag its last mirrored-item reply gave: the stamp, or off for a reply
+# without one, as from an older server.
+_replied_flag: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
 # Clients whose server stamps the flag, so it acknowledges an off-flag image-only echo unrecorded.
 _stamping_servers: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
 # Clients that have had any stamped reply; never cleared, so a later unstamped reply can't
@@ -6839,6 +6845,7 @@ def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response)
         # A reply from an older server, after a rollback or from an older replica, has no
         # image flag: off, and no image-only echo goes until a stamp comes back.
         _stamping_servers.pop(client, None)
+    _replied_flag[client] = stamped == "1"
     from omnigent.runner.journal_tools import record_server_features
 
     record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: stamped == "1"})

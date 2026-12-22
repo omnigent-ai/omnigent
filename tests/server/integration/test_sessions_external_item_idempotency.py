@@ -385,3 +385,93 @@ async def test_an_image_alone_delivered_after_turn_off_settles_its_queued_messag
         assert pending_inputs.snapshot_for(session_id) == []
     finally:
         pending_inputs.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    ("queued_images", "recorded"),
+    [(1, True), (0, False), (2, False)],
+    ids=["one-queued", "none-queued", "two-queued"],
+)
+async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
+    app: FastAPI, client: httpx.AsyncClient, queued_images: int, recorded: bool
+) -> None:
+    """
+    Off, a marked image-only echo from a host that couldn't tell it came from the chat is
+    recorded only when exactly one queued image-only message matches it; with none it is
+    a terminal paste and stays unrecorded, and two are ambiguous.
+    """
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {"omnigent.wrapper": "claude-code-native-ui"}},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.CLAUDE_NATIVE_IMAGES}))
+    images = []
+    for index in range(queued_images):
+        uploaded = await client.post(
+            f"/v1/sessions/{session_id}/resources/files",
+            files={"file": (f"image{index}.png", _PNG + bytes([index]), "image/png")},
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        images.append(
+            {"type": "input_image", "file_id": uploaded.json()["id"], "filename": "image.png"}
+        )
+    pending_inputs.reset_for_tests()
+    try:
+        for image in images:
+            pending_inputs.record(session_id, [image], created_by="sender@example.test")
+        pending_inputs.record(
+            session_id,
+            [{"type": "input_text", "text": "and now this"}],
+            created_by="sender@example.test",
+        )
+        app.state.feature_flags = FeatureFlags(frozenset())
+        for source_id, content, extra in (
+            (
+                "rec-image:0:message",
+                "[Image #1]",
+                {"native_image_count": 1, "native_images_only": True},
+            ),
+            ("rec-text:0:message", "and now this", {}),
+        ):
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": content}],
+                        },
+                        "response_id": "resp_claude_echo",
+                        "source_id": source_id,
+                        **extra,
+                    },
+                },
+            )
+            assert resp.status_code in (200, 201, 202), resp.text
+        listed = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        messages = [item for item in listed if item["type"] == "message"]
+        if recorded:
+            assert [item["type"] for item in listed if item["type"] in ("message", "error")] == [
+                "message",
+                "message",
+            ]
+            assert messages[0]["content"] == images
+            assert pending_inputs.snapshot_for(session_id) == []
+        else:
+            # The image-only echo stays unrecorded; only the text echo is stored.
+            assert [item["content"] for item in messages][-1] == [
+                {"type": "input_text", "text": "and now this"}
+            ]
+            assert not any(
+                item["content"] == [{"type": "input_text", "text": "[Image #1]"}]
+                for item in messages
+            )
+    finally:
+        pending_inputs.reset_for_tests()

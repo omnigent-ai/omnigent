@@ -474,16 +474,20 @@ def _claude_native_images_on(app: Any) -> bool:
     return flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
 
 
-def _unrecorded_image_echo(app: Any, body: SessionEventInput) -> bool:
+def _unrecorded_image_echo(app: Any, session_id: str, body: SessionEventInput) -> bool:
     """
     Whether *body* is a host's labels-only echo of an image alone while the flag is off.
 
-    Decided from the in-memory flag and the event itself, before any lookup, so such an
-    echo is acknowledged and nothing is recorded, on HTTP and the runner tunnel alike.
+    Decided from the in-memory flag, the event itself and the in-memory pending inputs,
+    before any lookup, so such an echo is acknowledged and nothing is recorded, on HTTP and
+    the runner tunnel alike. An echo that matches exactly one queued image-only message is
+    recorded instead, so that message settles even when the host couldn't tell it was a
+    chat delivery.
     """
     from omnigent.native.image_content import is_image_labels_only
 
     data = body.data
+    count = data.get("native_image_count")
     return (
         body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
         and data.get("native_images_only") is True
@@ -492,6 +496,11 @@ def _unrecorded_image_echo(app: Any, body: SessionEventInput) -> bool:
         and item_data.get("role") == "user"
         and is_image_labels_only(item_data.get("content"))
         and not _claude_native_images_on(app)
+        and not (
+            isinstance(count, int)
+            and not isinstance(count, bool)
+            and pending_inputs.has_one_images_only_input(session_id, count)
+        )
     )
 
 
@@ -1991,7 +2000,7 @@ def register_events_routes(
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
-        if _unrecorded_image_echo(request.app, body):
+        if _unrecorded_image_echo(request.app, session_id, body):
             # Flag off: acknowledge an images-only echo without recording it.
             return {"queued": False}
         from omnigent.server.session_journal import require_current_workflow_run
