@@ -1648,7 +1648,7 @@ function FileViewerBody({
       setCommentLinkFileView(true);
       commentsInitializedRef.current = true;
       setCommentsOpen(true);
-      // Don't replace an unsent comment's selection; tell the user why.
+      // A new selection would clear the unsent comment's text, so it stays.
       if (pendingBodyRef.current.trim()) toast.error(FINISH_COMMENT_FIRST);
       else setActiveSelection(withMatchingComment(selection, openComments));
     },
