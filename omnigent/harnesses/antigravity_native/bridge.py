@@ -1850,6 +1850,13 @@ _AGY_ACTIVITY_ROW_RE = re.compile(
 _AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
 # agy's status row while it thinks, e.g. ``Thinking... (Enter/Esc to cancel)``.
 _AGY_THINKING_ROW_PREFIX = "Thinking..."
+# agy's row after a cancelled turn, which it can draw above the prompt in the box.
+_AGY_INTERRUPTED_ROW_RE = re.compile(r"^Interrupted\.?$")
+# A message queued behind a turn, drawn above the prompt with or without the
+# "send immediately" hint, e.g. ``▸ fix lint`` in an idle box after a failed turn.
+_AGY_QUEUED_CHIP_PREFIX = "▸ "
+# The hint closing a queued chip, on its own row when agy wraps a long chip.
+_AGY_SEND_IMMEDIATELY_HINT = "(alt+m to send immediately)"
 # Rows above the composer's top rule that can hold agy's activity rows.
 _AGY_ACTIVITY_WINDOW_ROWS = 3
 # Bottom rows that can hold agy's footer when no prompt box is visible.
@@ -2587,9 +2594,11 @@ def _agy_composer_context_row(line: str) -> bool:
     return bool(
         _AGY_PASTE_PLACEHOLDER_RE.search(line)
         or _AGY_SCROLL_INDICATOR_RE.match(stripped)
-        or stripped.startswith(_AGY_THINKING_ROW_PREFIX)
+        or stripped.startswith((_AGY_THINKING_ROW_PREFIX, _AGY_QUEUED_CHIP_PREFIX))
         or _AGY_GENERATING_ROW_RE.match(stripped)
         or _AGY_ACTIVITY_ROW_RE.match(stripped)
+        or _AGY_INTERRUPTED_ROW_RE.match(stripped)
+        or stripped.endswith(_AGY_SEND_IMMEDIATELY_HINT)
     )
 
 
@@ -2684,7 +2693,10 @@ def _agy_composer_ready(pane: str, *, pasted: str = "") -> bool:
         return True
     for index in range(len(rows) - 1, len(rows) - 1 - len(footer), -1):
         if any(marker in rows[index] for marker in _AGY_RUNNING_FOOTER_MARKERS):
-            return index > 0 and _agy_prompt_row_at(rows, index - 1)
+            return index > 0 and (
+                _agy_prompt_row_at(rows, index - 1)
+                or _agy_unframed_draft_row_at(rows, index - 1, pasted)
+            )
     return False
 
 
@@ -2715,7 +2727,7 @@ def _agy_menu_on_screen(
     if box is not None:
         below = lines[box[1] + 1 :]
     else:
-        prompt_rows = _agy_unframed_prompt_rows(lines)
+        prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
         below = lines[prompt_rows[-1] + 1 :] if prompt_rows else []
     return any(
         _AGY_MENU_CURSOR_RE.match(row.strip()) or any(hint in row for hint in _AGY_MENU_KEY_HINTS)
@@ -2728,7 +2740,10 @@ def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
 
     *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
     """
-    return _agy_composer_ready(pane, pasted=pasted) and _agy_input_box_rows(pane) is not None
+    return (
+        _agy_composer_ready(pane, pasted=pasted)
+        and _agy_input_box_rows(pane, pasted=pasted) is not None
+    )
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -3262,12 +3277,58 @@ def _paste_and_submit(
     )
 
 
-def _agy_unframed_prompt_rows(lines: list[str]) -> list[int]:
-    """Return the indexes of agy's ``>`` prompt rows on a screen drawn without rules."""
-    return [index for index in range(len(lines)) if _agy_prompt_row_at(lines, index)]
+def _agy_unframed_draft_row_at(lines: list[str], index: int, pasted: str) -> bool:
+    """
+    Return whether ``lines[index]`` is agy's unframed prompt row showing a numbered *pasted* line.
+
+    Without rules, ``> 1. run the tests`` reads like a menu's cursor row. It counts as the
+    prompt row only when it shows the line Omnigent just pasted, is not shaped like an
+    approval's ``1. Yes`` or ``1. No`` choice, and agy's footer follows it with nothing
+    between but that line wrapped. Any other row, such as a menu's ``2. Always allow``,
+    or a menu key hint below it, keeps it a menu's cursor.
+
+    :param lines: Screen rows.
+    :param index: Row to check.
+    :param pasted: First line of the message Omnigent pasted, or ``""`` before a paste.
+    :returns: Whether the row is agy's prompt row holding the pasted line.
+    """
+    stripped = lines[index].strip()
+    if (
+        not _AGY_MENU_CURSOR_RE.match(stripped)
+        or _AGY_APPROVAL_CHOICE_RE.match(stripped)
+        or not _agy_shows_pasted_line(stripped, pasted)
+        or any(hint in row for row in lines[index:] for hint in _AGY_MENU_KEY_HINTS)
+    ):
+        return False
+    footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
+    shown = stripped[1:]
+    for line in lines[index + 1 :]:
+        row = line.strip()
+        if any(marker in row for marker in footer_markers):
+            return True
+        shown = f"{shown} {row}"
+        if row and not _collapse_ws(pasted).startswith(_collapse_ws(shown)):
+            return False
+    return False
 
 
-def _agy_input_box_rows(pane: str) -> str | None:
+def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int]:
+    """
+    Return the indexes of agy's ``>`` prompt rows on a screen drawn without rules.
+
+    :param lines: Screen rows.
+    :param pasted: First line of the message Omnigent pasted, see
+        :func:`_agy_unframed_draft_row_at`.
+    :returns: The prompt rows' indexes, top to bottom.
+    """
+    return [
+        index
+        for index in range(len(lines))
+        if _agy_prompt_row_at(lines, index) or _agy_unframed_draft_row_at(lines, index, pasted)
+    ]
+
+
+def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
     """
     Return the rows of agy's input box that can hold a draft: its prompt row and below.
 
@@ -3275,13 +3336,15 @@ def _agy_input_box_rows(pane: str) -> str | None:
     so status rows agy draws above the prompt, such as a queued message, are left out.
 
     :param pane: Pane text.
+    :param pasted: First line of the message Omnigent pasted, see
+        :func:`_agy_unframed_draft_row_at`.
     :returns: The box rows, or ``None`` when no prompt row is visible.
     """
     lines = pane.splitlines()
     box = _agy_prompt_box(lines)
     if box is not None:
         return "\n".join(lines[box[2] : box[1]])
-    prompt_rows = _agy_unframed_prompt_rows(lines)
+    prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
     if not prompt_rows:
         return None
     footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)

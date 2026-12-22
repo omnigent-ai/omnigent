@@ -2544,10 +2544,14 @@ def test_submit_key_is_never_typed_into_a_menu_shown_after_the_paste(
         inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
 
     assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == submit_keys
-    assert isinstance(raised.value, AgyMessageNotSentError) is not submit_keys
+    assert isinstance(raised.value, AgyMessageNotSentError) == (not submit_keys)
 
 
 _THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
+_WRAPPED_CHIP = (
+    "▸ a queued message long enough that agy wraps it\n"
+    "  onto a second row (alt+m to send immediately)"
+)
 
 
 @pytest.mark.parametrize(
@@ -2574,12 +2578,51 @@ _THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
             f"{_RULE}\n{_THINKING_ROW}\n> 1. also check lint\n{_RULE}\nesc to cancel",
             "M-m",
         ),
+        # agy's rows left above the prompt after a cancelled or failed turn.
+        (
+            "1. run the tests",
+            f"{_RULE}\nInterrupted\n>\n{_RULE}\n? for shortcuts",
+            f"{_RULE}\nInterrupted\n> 1. run the tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        (
+            "1. run the tests",
+            f"{_RULE}\n▸ queued message\n>\n{_RULE}\n? for shortcuts",
+            f"{_RULE}\n▸ queued message\n> 1. run the tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        (
+            "1. also check lint",
+            f"{_RULE}\n{_WRAPPED_CHIP}\n>\n{_RULE}\nesc to cancel",
+            f"{_RULE}\n{_WRAPPED_CHIP}\n> 1. also check lint\n{_RULE}\nesc to cancel",
+            "M-m",
+        ),
+        # agy's input box drawn without rules.
+        ("1. run the tests", ">\n? for shortcuts", "> 1. run the tests\n? for shortcuts", "Enter"),
+        (
+            "1. also check lint",
+            "> earlier prompt\n\n>\nesc to cancel",
+            "> earlier prompt\n\n> 1. also check lint\nesc to cancel",
+            "M-m",
+        ),
+        (
+            "1. run the tests and then report every failure",
+            ">\n? for shortcuts",
+            "> 1. run the tests and then\n  report every failure\n? for shortcuts",
+            "Enter",
+        ),
     ],
     ids=[
         "numbered-list",
         "numbered-reply",
         "numbered-yes-and-no",
         "numbered-steer-under-a-status-row",
+        "numbered-under-interrupted",
+        "numbered-under-chip-without-hint",
+        "numbered-steer-under-wrapped-chip",
+        "numbered-unframed",
+        "numbered-steer-unframed",
+        "numbered-unframed-wrapped",
     ],
 )
 def test_message_starting_with_a_number_is_delivered(
@@ -2600,6 +2643,37 @@ def test_message_starting_with_a_number_is_delivered(
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
     assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == [key]
+    assert all(
+        typed[3] in {"load-buffer", "paste-buffer", "send-keys"} for typed in agy_pane.typed
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "menu"),
+    [
+        ("1. Yes", "Run `echo ok`?\n> 1. Yes\n  2. No\n? for shortcuts"),
+        ("1. Allow once", "> 1. Allow once\n  2. Always allow\nesc to cancel"),
+        ("1. Allow once", "> 1. Allow once\n  ↑/↓ Navigate · enter Confirm\n? for shortcuts"),
+    ],
+    ids=["approval-over-idle-footer", "other-choice-over-running-footer", "key-hints"],
+)
+def test_unframed_menu_whose_cursor_shows_the_pasted_line_gets_no_submit_key(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    content: str,
+    menu: str,
+) -> None:
+    """Without rules, a numbered row is agy's prompt only with the footer right under it."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = ">\n? for shortcuts"
+    agy_pane.reactions = {"paste-buffer": menu}
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
 
 
 def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(
