@@ -371,8 +371,8 @@ function extensionUiValue(response) {
 
 // Extract ``name``/``value`` from an input control tag.
 function _askInputAttr(tag, attr) {
-  const match = new RegExp(attr + "\\s*=\\s*\"([^\"]*)\"", "i").exec(tag)
-    || new RegExp(attr + "\\s*=\\s*'([^']*)'", "i").exec(tag);
+  const match = tag.match(new RegExp(attr + "\\s*=\\s*\"([^\"]*)\"", "i"))
+    || tag.match(new RegExp(attr + "\\s*=\\s*'([^']*)'", "i"));
   return match ? match[1] : "";
 }
 
@@ -394,19 +394,17 @@ function parseOmnigentAskForm(html) {
   if (typeof html !== "string" || !html) return null;
   const questions = [];
   const fieldsetRe = /<fieldset[^>]*>([\s\S]*?)<\/fieldset>/gi;
-  let match;
   let index = 0;
-  while ((match = fieldsetRe.exec(html)) !== null) {
+  for (const match of html.matchAll(fieldsetRe)) {
     const body = match[1];
-    const legendMatch = /<legend[^>]*>([\s\S]*?)<\/legend>/i.exec(body);
+    const legendMatch = body.match(/<legend[^>]*>([\s\S]*?)<\/legend>/i);
     const question = legendMatch ? _askDecodeEntities(legendMatch[1]).trim() : "";
     const options = [];
     const inputRe = /<input\b[^>]*>/gi;
-    let inputMatch;
     let multi = false;
-    while ((inputMatch = inputRe.exec(body)) !== null) {
+    for (const inputMatch of body.matchAll(inputRe)) {
       const tag = inputMatch[0];
-      const typeMatch = /type\s*=\s*["']?(\w+)["']?/i.exec(tag);
+      const typeMatch = tag.match(/type\s*=\s*["']?(\w+)["']?/i);
       const type = typeMatch ? typeMatch[1].toLowerCase() : "text";
       if (type === "checkbox") multi = true;
       if (type !== "radio" && type !== "checkbox") continue;
@@ -427,9 +425,9 @@ function parseOmnigentAskForm(html) {
   // Named inputs outside any fieldset: free-text questions.
   const withoutFieldsets = html.replace(fieldsetRe, "");
   const looseRe = /<input\b[^>]*>/gi;
-  while ((match = looseRe.exec(withoutFieldsets)) !== null) {
+  for (const match of withoutFieldsets.matchAll(looseRe)) {
     const tag = match[0];
-    const typeMatch = /type\s*=\s*["']?(\w+)["']?/i.exec(tag);
+    const typeMatch = tag.match(/type\s*=\s*["']?(\w+)["']?/i);
     const type = typeMatch ? typeMatch[1].toLowerCase() : "text";
     if (type === "radio" || type === "checkbox" || type === "submit" || type === "hidden") continue;
     const name = _askInputAttr(tag, "name");

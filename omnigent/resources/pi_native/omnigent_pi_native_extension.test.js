@@ -671,8 +671,8 @@ async function testAskToolShadowsBuiltinAndParksQuestions() {
   const result = await tool.execute("call_1", {
     html: "<form><fieldset><legend>Which color do you prefer?</legend>" +
       "<label><input type=\"radio\" name=\"color\" value=\"Red\"> Red</label>" +
-      "<label><input type=\"radio\" name=\"color\" value=\"Green\"> Green</label>" +
-      "<label><input type=\"radio\" name=\"color\" value=\"Blue\"> Blue</label>" +
+      "<label><input type='radio' name='color' value='Green'> Green</label>" +
+      "<label><input type='radio' name='color' value='Blue'> Blue</label>" +
       "</fieldset></form>",
   });
   assert("ask returns the chat answer to the model", result.isError === false &&
