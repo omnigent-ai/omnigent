@@ -1547,6 +1547,8 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
         "earlier answer\n>\n  second row of an earlier draft\n? for shortcuts",
         # A tall draft scrolled its prompt row out of the box.
         f"{'─' * 60}\n  ↑ 3 more lines\n  fourth row of a tall draft\n{'─' * 60}\n? for shortcuts",
+        # Typed text that only starts like agy's mode hint.
+        f"{'─' * 60}\n> Auto mode: explain what it does\n{'─' * 60}\n? for shortcuts",
     ],
     ids=[
         "single-line",
@@ -1555,6 +1557,7 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
         "unframed-prompt-row",
         "unframed-row-below-the-prompt",
         "prompt-row-scrolled-away",
+        "starts-like-the-mode-hint",
     ],
 )
 def test_draft_left_in_agy_input_box_is_never_pasted_onto(
@@ -1569,6 +1572,23 @@ def test_draft_left_in_agy_input_box_is_never_pasted_onto(
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert agy_pane.typed == []
+
+
+def test_agy_mode_hint_in_an_empty_input_box_is_not_a_draft(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """agy 1.6.2 shows a mode hint in its empty input box; the message is still delivered."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = (
+        f"{'─' * 80}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+        f"{'─' * 80}\n? for shortcuts{' ' * 20}auto · Gemini Neon · high"
+    )
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
 
 
 @pytest.mark.parametrize(

@@ -1833,6 +1833,9 @@ _AGY_STEER_KEY = "M-m"
 # so both the render gate and the submit verification key off the placeholder
 # appearing and then leaving the composer.
 _AGY_PASTE_PLACEHOLDER_RE = re.compile(r"\[Pasted text #\d+[^\]]*\]")
+# The mode hint agy (seen in 1.6.2) shows in its empty input box, e.g. ``Auto mode: edits &
+# safe commands auto-approved (shift+tab to cycle)``. It disappears once text is typed.
+_AGY_MODE_HINT_RE = re.compile(r"^[A-Z][\w -]* mode: .*\(shift\+tab to cycle\)$")
 _AGY_SCROLL_INDICATOR_RE = re.compile(r"^[> ]*[↑↓]\s*\d+\s+more\s+lines", re.IGNORECASE)
 # agy's notice when a turn is submitted before its startup account-eligibility
 # check settles. The composer footer mounts ~3s after launch but eligibility is
@@ -2674,7 +2677,8 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     contains a word like ``Generating`` or a footer phrase — otherwise a
     legitimate message would be filtered out and misread as "never rendered".
     Status/footer rows (idle/active/"Generating …") carry no ``>`` prompt, so the
-    chrome filters apply only to those non-draft lines.
+    chrome filters apply only to those non-draft lines. The one exception is agy's
+    mode hint, which it draws after the prompt glyph while the box is empty.
     """
     candidates: list[str] = []
     for raw_line in region.splitlines():
@@ -2683,7 +2687,7 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if line.startswith(">"):
             draft = line[1:].strip()
-            if draft:
+            if draft and not _AGY_MODE_HINT_RE.match(draft):
                 candidates.append(draft)
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
