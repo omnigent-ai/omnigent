@@ -268,6 +268,8 @@ export interface DiffReviewSourceLayer<A> {
   ) => void;
   /** Only the current version's line numbers take selections, so the old version's don't look clickable. */
   currentVersionLineSelection?: boolean;
+  /** Whether a file's line numbers take selections; every file's do without it. */
+  lineSelectable?: (path: string) => boolean;
   /** Loads a file's full text when the reader expands unchanged lines its diff leaves out. */
   expandContext?: { load: FileDiffContentsLoader; lineCount: number };
   /** Shown in a file's header before its line counts, such as a conversation count. */
@@ -413,6 +415,13 @@ const SHADOW_CSS = `
   ${DIFF_FIND_HIGHLIGHT_CSS}
   ${CONTEXT_LOAD_CSS}
   ${FILE_HEADER_FLASH_CSS}
+`;
+
+const LINE_SELECTION_OFF_ATTRIBUTE = "data-line-selection-off";
+
+/** Line numbers of a file the source takes no selection in. */
+const LINE_SELECTION_OFF_CSS = `
+  :host([${LINE_SELECTION_OFF_ATTRIBUTE}]) [data-column-number] { cursor: auto; touch-action: auto; }
 `;
 
 /** Line numbers of the old version: deleted lines, and the split layout's left column. */
@@ -1851,6 +1860,18 @@ export function DiffReview<A = undefined>({
   const hasGutterUtility = !!source?.renderGutterUtility;
   const hasLineSelection = !!onLineSelection;
   const currentVersionLineSelection = !!source?.currentVersionLineSelection;
+  const lineSelectable = source?.lineSelectable;
+  const latestLineSelectable = useRef(lineSelectable);
+  latestLineSelectable.current = lineSelectable;
+  // Files are rendered and recycled by the library, so each render marks them again.
+  const markRenderedLineSelection = useCallback(() => {
+    const selectable = latestLineSelectable.current;
+    for (const { id, element } of viewer.current?.getInstance()?.getRenderedItems() ?? []) {
+      const off = !!selectable && !selectable(pathFromReviewItemId(id));
+      element.toggleAttribute(LINE_SELECTION_OFF_ATTRIBUTE, off);
+    }
+  }, []);
+  useEffect(() => markRenderedLineSelection(), [lineSelectable, markRenderedLineSelection]);
   const selectionCallbacks = useMemo(() => {
     if (!onLineSelection) return {};
     const report =
@@ -1905,10 +1926,12 @@ export function DiffReview<A = undefined>({
       unsafeCSS:
         SHADOW_CSS +
         textLayer.highlightCss +
+        LINE_SELECTION_OFF_CSS +
         (currentVersionLineSelection ? CURRENT_VERSION_LINE_SELECTION_CSS : ""),
       onPostRender: (...render: Parameters<typeof onTextLayerPostRender>) => {
         onTextLayerPostRender(...render);
         markRenderedContextLoads();
+        markRenderedLineSelection();
         notifyRendered();
         scheduleFindRepaint();
       },
@@ -1930,6 +1953,7 @@ export function DiffReview<A = undefined>({
       textLayer.highlightCss,
       onTextLayerPostRender,
       markRenderedContextLoads,
+      markRenderedLineSelection,
       notifyRendered,
       scheduleFindRepaint,
       hasGutterUtility,

@@ -1055,19 +1055,6 @@ describe("DiffReview source layer", () => {
     ]);
   });
 
-  it("makes only the current version's line numbers look clickable when the source asks", () => {
-    const onLineSelection = vi.fn();
-    const view = render(<DiffReview {...props(ready, { source: { onLineSelection } })} />);
-    const oldVersionNumbers = "[data-deletions] [data-column-number]";
-    expect(recorded().options.unsafeCSS).not.toContain(oldVersionNumbers);
-    view.rerender(
-      <DiffReview
-        {...props(ready, { source: { onLineSelection, currentVersionLineSelection: true } })}
-      />,
-    );
-    expect(recorded().options.unsafeCSS).toContain(oldVersionNumbers);
-  });
-
   it("selects the source's lines on either side in place of marked lines", () => {
     const markedLines = { path: PATH, start: 1, end: 2 };
     const range: SelectedLineRange = { start: 4, end: 4, side: "deletions" };

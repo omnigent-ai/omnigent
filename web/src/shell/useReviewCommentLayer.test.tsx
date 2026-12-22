@@ -46,6 +46,7 @@ function comment(id: string, path: string, start: number, end: number): Comment 
 const lines: ReadonlyMap<string, readonly string[]> = new Map([
   ["a.ts", ["const a = 1;\n", "const b = 2;\n"]],
   ["b.ts", ["export const name = 'x';\n"]],
+  ["notes.md", ["first\n", "\n", "third\n"]],
 ]);
 const otherComment = comment("other", "b.ts", 13, 17);
 
@@ -235,31 +236,40 @@ describe("useReviewCommentLayer", () => {
     expect(addComposerAttachment).not.toHaveBeenCalled();
   });
 
-  it("offers both actions on the current lines dragged across in the line numbers", () => {
-    useChatStore.setState({ sessionHarness: "claude-native" });
-    const addComposerAttachment = vi
-      .spyOn(useChatStore.getState(), "addComposerAttachment")
-      .mockClear();
-    const { result, onSetActiveSelection } = setup();
+  it("offers both actions on the whole current lines dragged across in the line numbers", () => {
+    useChatStore.setState({ sessionHarness: "claude-native", pendingComposerAttachments: [] });
+    const { result, send, onSetActiveSelection } = setup();
+    const position = { left: 10, top: 20 };
+    // Dragged upward from a blank line, which the attachment keeps.
     const range: SelectedLineRange = { start: 2, end: 1, side: "additions" };
-    act(() => result.current.onLineSelection!("a.ts", range, "preview"));
-    expect(result.current.selectedLines).toEqual({ path: "a.ts", range });
+    act(() => result.current.onLineSelection!("notes.md", range, "preview"));
+    expect(result.current.selectedLines).toEqual({ path: "notes.md", range });
     expect(result.current.actions).toBeNull();
-    act(() => result.current.onLineSelection!("a.ts", range, "commit", { left: 10, top: 20 }));
-    expect(result.current.selectedLines).toEqual({ path: "a.ts", range });
+    act(() => result.current.cancelLineSelection());
+    expect(result.current.selectedLines).toBeUndefined();
+    act(() => result.current.onLineSelection!("notes.md", range, "commit", position));
+    // A later canceled gesture, such as a touch scroll, keeps what the pointer let go of.
+    act(() => result.current.cancelLineSelection());
+    expect(result.current.selectedLines).toEqual({ path: "notes.md", range });
     const attach = render(result.current.actions as React.ReactElement);
     act(() => {
       attach
         .getByRole("button", { name: "Attach to agent" })
         .dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
-    expect(addComposerAttachment).toHaveBeenCalledWith({
-      path: "a.ts",
-      isDir: false,
-      lineRange: { start: 1, end: 2 },
-    });
+    expect(useChatStore.getState().pendingComposerAttachments).toEqual([
+      { path: "notes.md", isDir: false, lineRange: { start: 1, end: 2 } },
+    ]);
     attach.unmount();
-    act(() => result.current.onLineSelection!("a.ts", range, "commit", { left: 10, top: 20 }));
+    send({ kind: "click", path: "notes.md", offset: 0 });
+    expect(result.current.selectedLines).toBeUndefined();
+    expect(result.current.actions).toBeNull();
+    act(() =>
+      result.current.onLineSelection!("a.ts", { start: 2, end: 1, side: "additions" }, "commit", {
+        left: 10,
+        top: 20,
+      }),
+    );
     const { getByRole } = render(result.current.actions as React.ReactElement);
     act(() => {
       getByRole("button", { name: "Add comment" }).dispatchEvent(
@@ -274,49 +284,31 @@ describe("useReviewCommentLayer", () => {
     expect(result.current.selectedLines).toBeUndefined();
   });
 
-  it("takes no line-number selection of the old version's lines", () => {
-    const { result } = setup();
+  it("takes no line-number selection it couldn't offer an action on", () => {
+    const { result } = setup({ canCommentOn: (path) => path !== "b.ts" });
     const position = { left: 10, top: 20 };
-    act(() =>
-      result.current.onLineSelection!(
-        "a.ts",
-        { start: 1, end: 1, side: "deletions" },
-        "commit",
-        position,
-      ),
-    );
-    expect(result.current.selectedLines).toBeUndefined();
-    expect(result.current.actions).toBeNull();
-    act(() =>
-      result.current.onLineSelection!(
-        "a.ts",
-        { start: 1, side: "additions", end: 2, endSide: "deletions" },
-        "commit",
-        position,
-      ),
-    );
-    expect(result.current.selectedLines).toBeUndefined();
-    expect(result.current.actions).toBeNull();
-  });
-
-  it("clears a line-number selection on a click in the code", () => {
-    const { result, send } = setup();
-    act(() =>
-      result.current.onLineSelection!("a.ts", { start: 1, end: 1 }, "commit", {
-        left: 10,
-        top: 20,
-      }),
-    );
-    expect(result.current.actions).not.toBeNull();
-    send({ kind: "click", path: "a.ts", offset: 3 });
-    expect(result.current.selectedLines).toBeUndefined();
-    expect(result.current.actions).toBeNull();
-  });
-
-  it("leaves line numbers unselectable without edit permission", () => {
-    permission.canEdit = false;
-    const { result } = setup();
-    expect(result.current.onLineSelection).toBeUndefined();
+    const unselected: [string, SelectedLineRange][] = [
+      // The old version's lines, and a range ending among them.
+      ["a.ts", { start: 1, end: 1, side: "deletions" }],
+      ["a.ts", { start: 1, side: "additions", end: 2, endSide: "deletions" }],
+      // A file the viewer can't comment on, and one whose current text isn't loaded.
+      ["b.ts", { start: 1, end: 1 }],
+      ["patched.ts", { start: 1, end: 1 }],
+      // Only blank lines.
+      ["notes.md", { start: 2, end: 2 }],
+    ];
+    for (const [path, range] of unselected) {
+      act(() => result.current.onLineSelection!(path, range, "preview"));
+      act(() => result.current.onLineSelection!(path, range, "commit", position));
+      expect(result.current.selectedLines).toBeUndefined();
+      expect(result.current.actions).toBeNull();
+    }
+    expect(["a.ts", "b.ts", "notes.md", "patched.ts"].map(result.current.lineSelectable)).toEqual([
+      true,
+      false,
+      true,
+      false,
+    ]);
   });
 
   it("brings a comment made active elsewhere into view", () => {

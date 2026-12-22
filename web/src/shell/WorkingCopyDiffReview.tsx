@@ -535,7 +535,7 @@ export function WorkingCopyDiffReviewBody({
     context: comments,
     currentLines,
   });
-  const { onLineSelection, selectedLines } = commentLayer;
+  const { onLineSelection, selectedLines, lineSelectable } = commentLayer;
   const source = useMemo(
     () => ({
       ...(expandContext && { expandContext }),
@@ -543,9 +543,10 @@ export function WorkingCopyDiffReviewBody({
         onLineSelection,
         selectedLines,
         currentVersionLineSelection: true,
+        lineSelectable,
       }),
     }),
-    [expandContext, onLineSelection, selectedLines],
+    [expandContext, onLineSelection, selectedLines, lineSelectable],
   );
 
   // The latest request wins: a citation, or a comment made active elsewhere.
@@ -651,46 +652,48 @@ export function WorkingCopyDiffReviewBody({
           {footer}
         </p>
       )}
-      <DiffReview
-        diagnosticsView="working_copy"
-        files={files}
-        base={base}
-        contents={contents}
-        onRetry={(path) => {
-          // The person asked again, so the file gets another automatic re-list.
-          if (listing) {
-            owner.allowRecovery(conversationId, path);
-          }
-          loader.retry(path);
-        }}
-        revealPath={revealPath}
-        layout={layout}
-        onLayoutChange={onLayoutChange}
-        wrapLines={wrapLines}
-        onWrapLinesChange={onWrapLinesChange}
-        ignoreWhitespace={hideWhitespace}
-        onIgnoreWhitespaceChange={onHideWhitespaceChange}
-        commandHeading="Changes"
-        commandsActive={active}
-        findOpen={findOpen}
-        findFocusRequest={findFocusRequest}
-        onFindClose={onFindClose}
-        emptyMessage="Files the agent creates, edits, or deletes in this session appear here."
-        highlights={commentLayer.highlights}
-        onTextEvent={commentLayer.onTextEvent}
-        revealTarget={revealTarget}
-        fileActions={fileActions}
-        folderActions={folderActions}
-        fileActionsInPalette={fileActionsInPalette}
-        onOpenFileInNewTab={onOpenFileInNewTab}
-        markedLines={markedLines}
-        initialScrollAnchor={initialScrollAnchor}
-        onScrollAnchorChange={saveScrollAnchor}
-        onRenderedFilesChange={loadRenderedFilesFirst}
-        reviewScope={reviewScope}
-        presentation={presentation}
-        source={source}
-      />
+      <div className="contents" onPointerCancel={commentLayer.cancelLineSelection}>
+        <DiffReview
+          diagnosticsView="working_copy"
+          files={files}
+          base={base}
+          contents={contents}
+          onRetry={(path) => {
+            // The person asked again, so the file gets another automatic re-list.
+            if (listing) {
+              owner.allowRecovery(conversationId, path);
+            }
+            loader.retry(path);
+          }}
+          revealPath={revealPath}
+          layout={layout}
+          onLayoutChange={onLayoutChange}
+          wrapLines={wrapLines}
+          onWrapLinesChange={onWrapLinesChange}
+          ignoreWhitespace={hideWhitespace}
+          onIgnoreWhitespaceChange={onHideWhitespaceChange}
+          commandHeading="Changes"
+          commandsActive={active}
+          findOpen={findOpen}
+          findFocusRequest={findFocusRequest}
+          onFindClose={onFindClose}
+          emptyMessage="Files the agent creates, edits, or deletes in this session appear here."
+          highlights={commentLayer.highlights}
+          onTextEvent={commentLayer.onTextEvent}
+          revealTarget={revealTarget}
+          fileActions={fileActions}
+          folderActions={folderActions}
+          fileActionsInPalette={fileActionsInPalette}
+          onOpenFileInNewTab={onOpenFileInNewTab}
+          markedLines={markedLines}
+          initialScrollAnchor={initialScrollAnchor}
+          onScrollAnchorChange={saveScrollAnchor}
+          onRenderedFilesChange={loadRenderedFilesFirst}
+          reviewScope={reviewScope}
+          presentation={presentation}
+          source={source}
+        />
+      </div>
       {commentLayer.actions}
     </>
   );

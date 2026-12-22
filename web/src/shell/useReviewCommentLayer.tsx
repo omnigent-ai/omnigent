@@ -73,6 +73,8 @@ interface PendingSelection {
   /** The file's text when it was selected; the offsets only mean something in it. */
   text: string;
   position: SelectionActionsPosition;
+  /** The whole lines picked in the line numbers, which attach as they are. */
+  lines?: { start: number; end: number };
 }
 
 interface LineSelection {
@@ -124,7 +126,13 @@ export function useReviewCommentLayer({
   const [pending, setPending] = useState<PendingSelection | null>(null);
   const [actionsShown, setActionsShown] = useState(false);
   // The current version's lines dragged across in the line numbers, which the diff shows selected.
+  // Once the pointer lets go it stays only with the pending selection it made.
   const [lineSelection, setLineSelection] = useState<LineSelection | null>(null);
+  // Line numbers take a selection only in a file whose current text the actions can use.
+  const lineSelectable = useCallback(
+    (path: string) => canEdit && !!context?.canCommentOn(path) && currentLines.has(path),
+    [canEdit, context, currentLines],
+  );
   const latest = useRef({ context, commentsByPath, currentPath, activeSelection, currentLines });
   latest.current = { context, commentsByPath, currentPath, activeSelection, currentLines };
   const clearPending = useCallback(() => {
@@ -195,22 +203,35 @@ export function useReviewCommentLayer({
       position?: SelectionActionsPosition,
     ) => {
       clearPending();
-      const lines = latest.current.currentLines.get(path);
+      const state = latest.current;
+      const lines = state.currentLines.get(path);
       // Deleted lines aren't in the current text, which comments and attachments refer to.
       const current = (side: SelectedLineRange["side"]) =>
         side === undefined || side === "additions";
-      if (!range || !lines || !current(range.side) || !current(range.endSide ?? range.side)) return;
-      setLineSelection({ path, range });
-      if (phase !== "commit" || !position) return;
+      if (!range || !lines || !state.context?.canCommentOn(path)) return;
+      if (!current(range.side) || !current(range.endSide ?? range.side)) return;
+      if (phase !== "commit") {
+        setLineSelection({ path, range });
+        return;
+      }
       const text = lines.join("");
-      const start = offsetAt(lines, { line: Math.min(range.start, range.end), column: 0 });
-      const end = offsetAt(lines, { line: Math.max(range.start, range.end), column: Infinity });
-      if (start === undefined || end === undefined || !commentable(path, text, start, end)) return;
-      setPending({ path, start, end, text, position });
+      const first = Math.min(range.start, range.end);
+      const last = Math.max(range.start, range.end);
+      const start = offsetAt(lines, { line: first, column: 0 });
+      const end = offsetAt(lines, { line: last, column: Infinity });
+      if (!position || start === undefined || end === undefined) return;
+      if (!commentable(path, text, start, end)) return;
+      setLineSelection({ path, range });
+      setPending({ path, start, end, text, position, lines: { start: first, end: last } });
       setActionsShown(true);
     },
     [clearPending, commentable],
   );
+
+  // A canceled pointer gesture drops the lines it was dragging across.
+  const cancelLineSelection = useCallback(() => {
+    if (!pending) setLineSelection(null);
+  }, [pending]);
 
   // A refresh that changes the selected file's text makes the selection's offsets stale.
   const pendingCurrent = useMemo(
@@ -251,7 +272,8 @@ export function useReviewCommentLayer({
     setActionsShown(false);
     if (!pending || !pendingAllowed) return;
     const lines = currentLines.get(pending.path);
-    const lineRange = lines && selectedLineRange(lines, pending.start, pending.end);
+    const lineRange =
+      pending.lines ?? (lines && selectedLineRange(lines, pending.start, pending.end));
     const sessionPath = latest.current.context?.sessionPath;
     if (lineRange) attachLinesToAgent(sessionPath?.(pending.path) ?? pending.path, lineRange);
   }, [pending, pendingAllowed, currentLines]);
@@ -296,6 +318,8 @@ export function useReviewCommentLayer({
     revealTarget,
     // Line numbers take a selection only where it can offer an action.
     onLineSelection: context && canEdit ? onLineSelection : undefined,
-    selectedLines: (context && canEdit && lineSelection) || undefined,
+    lineSelectable,
+    cancelLineSelection,
+    selectedLines: lineSelection && lineSelectable(lineSelection.path) ? lineSelection : undefined,
   };
 }
