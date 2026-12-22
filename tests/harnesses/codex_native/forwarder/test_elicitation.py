@@ -292,3 +292,124 @@ async def test_elicitation_post_returns_none_when_budget_exhausted(
     # 1 = the deadline check stopped the loop before a second attempt
     # (backoff 1.0s > 0.5s budget); more means the budget is ignored.
     assert len(client.posts) == 1
+
+
+class _RateLimitedElicitationClient:
+    """
+    Elicitation client stub: ``limited`` HTTP 429s (``Retry-After: 2``), then HTTP 200.
+
+    Each call records ``(url, json)``, so a test sees every re-POST.
+
+    :param limited: Calls to answer with HTTP 429 before succeeding, e.g. ``2``.
+    """
+
+    def __init__(self, limited: int) -> None:
+        self.posts: list[tuple[str, dict]] = []
+        self._limited = limited
+
+    async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+        """
+        Record the call and refuse it while the limit lasts.
+
+        :param url: Request URL, e.g.
+            ``"/v1/sessions/conv_x/hooks/codex-elicitation-request"``.
+        :param json: Codex JSON-RPC request envelope.
+        :param timeout: Per-attempt budget (ignored by the stub).
+        :returns: HTTP 429 during the limit, else 200 with an accept decision.
+        """
+        self.posts.append((url, deepcopy(json)))
+        if len(self.posts) <= self._limited:
+            return httpx.Response(
+                429, headers={"Retry-After": "2"}, request=httpx.Request("POST", url)
+            )
+        return httpx.Response(200, json={"decision": "accept"}, request=httpx.Request("POST", url))
+
+
+# Every Codex request the hook shows the user: command and file-change approvals, and
+# questions.
+_HOOK_METHODS = (
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+    "item/tool/requestUserInput",
+)
+
+
+def _hook_event(method: str) -> dict:
+    """
+    A Codex server-to-client request the hook carries to the user.
+
+    :param method: Codex JSON-RPC method, e.g. ``"item/fileChange/requestApproval"``.
+    :returns: The JSON-RPC request envelope.
+    """
+    return {"id": 9, "method": method, "params": {"threadId": "t1", "turnId": "u1"}}
+
+
+@pytest.fixture
+def rate_limit_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """
+    Make the shared rate-limit helper's waits instant, on a clock they advance.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: The waits the helper took, in order.
+    """
+    from omnigent.util import http_retry
+
+    now = [0.0]
+    waits: list[float] = []
+
+    async def _sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _instant_retry_sleep)
+    return waits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _HOOK_METHODS)
+async def test_a_rate_limited_hook_request_is_waited_out_and_shown(
+    rate_limit_waits: list[float], method: str
+) -> None:
+    """
+    A 429 means the request wasn't taken: it's sent again after the limit, unchanged.
+
+    Before, a 429 was final: a command approval came back to Codex as a decline
+    ("rejected by user"), and a file-change approval or question was left unanswered,
+    with no card shown.
+    """
+    client = _RateLimitedElicitationClient(limited=2)
+
+    result = await fwd._codex_elicitation_hook_result(
+        client,  # type: ignore[arg-type]
+        "conv_x",
+        event=_hook_event(method),
+    )
+
+    assert result == {"decision": "accept"}
+    assert len(client.posts) == 3
+    # The same envelope re-parks the same elicitation server-side.
+    assert client.posts[0] == client.posts[1] == client.posts[2]
+    assert len(rate_limit_waits) == 2
+    assert all(wait >= 2.0 for wait in rate_limit_waits), "Retry-After is the floor"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _HOOK_METHODS)
+async def test_a_rate_limit_that_outlasts_the_budget_is_not_answered_for_the_user(
+    monkeypatch: pytest.MonkeyPatch, rate_limit_waits: list[float], method: str
+) -> None:
+    """Still limited when the hook's budget runs out: left unanswered, never declined."""
+    monkeypatch.setattr(fwd, "_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS", 5.0)
+    client = _RateLimitedElicitationClient(limited=1000)
+
+    result = await fwd._codex_elicitation_hook_result(
+        client,  # type: ignore[arg-type]
+        "conv_x",
+        event=_hook_event(method),
+    )
+
+    assert result is None
+    assert 1 < len(client.posts) < 10
+    assert sum(rate_limit_waits) <= 5.0

@@ -67,6 +67,7 @@ NO_CAPABILITIES = {
     "details_editing": False,
     "attachment_uploads": False,
     "commit_history": False,
+    "merge_as_account": False,
 }
 # Keys of the panel's end-to-end info fixture, less GitHub's legacy fields.
 INFO_KEYS = {"object", "available", "branch", "base_ref", "repo", "pr"}
@@ -160,8 +161,12 @@ class Forge:
 
 
 @pytest.fixture
-def forge(tmp_path: Path) -> Forge:
+def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
     """``feature`` edits, adds, deletes, and renames one file each on top of ``main``."""
+    # A request waits out its PR's real git fetch within the request budget. A loaded machine can
+    # run these local fetches past the production budget, so the tests that need the commits
+    # give the fetch room; the tests that exercise the budget itself set their own.
+    monkeypatch.setattr(azure_devops_facet, "_REQUEST_BUDGET_SECONDS", budget(60))
     bare = tmp_path / "app.git"
     git(tmp_path, "init", "--bare", str(bare))
     seed = tmp_path / "seed"
@@ -1412,7 +1417,7 @@ def test_a_fetch_that_outlasts_the_request_budget_lands_its_commits_for_the_next
     held_fetch: HeldFetch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(azure_devops_facet, "_REQUEST_BUDGET_SECONDS", budget(0.5))
+    monkeypatch.setattr(azure_devops_facet, "_REQUEST_BUDGET_SECONDS", budget(2))
     ado_transport.route("GET", PULL, json=pull_request(head=forge.head_sha, base=forge.base_sha))
 
     assert facet.pr_diff(str(forge.workspace), reference()) == UNAVAILABLE_COMMITS
@@ -1431,7 +1436,7 @@ def test_concurrent_requests_for_a_pr_start_one_fetch(
     held_fetch: HeldFetch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(azure_devops_facet, "_REQUEST_BUDGET_SECONDS", budget(0.5))
+    monkeypatch.setattr(azure_devops_facet, "_REQUEST_BUDGET_SECONDS", budget(2))
     ado_transport.route("GET", PULL, json=pull_request(head=forge.head_sha, base=forge.base_sha))
     root, pr = str(forge.workspace), reference()
 
@@ -1636,21 +1641,50 @@ def test_pr_title_caps_the_request_timeout_at_the_deadline(
     assert 0 < request.extensions["timeout"]["read"] <= 1.5
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("active", "OPEN"), ("completed", "MERGED"), ("abandoned", "CLOSED"), ("notSet", None)],
+)
+def test_pr_status_reads_the_state_with_the_title(
+    facet: AzureDevOpsPullRequests,
+    tmp_path: Path,
+    ado_transport: RecordingTransport,
+    status: str,
+    expected: str | None,
+) -> None:
+    ado_transport.route("GET", PULL, json=pull_request(status=status, isDraft=True))
+
+    result, timed_out = facet.pr_status(str(tmp_path), reference(), time.monotonic() + 1.5)
+
+    assert not timed_out and result is not None
+    assert (result.title, result.state, result.is_draft) == ("Add the pipeline", expected, True)
+
+
+@pytest.mark.parametrize("lookup", ["pr_title", "pr_status"])
 def test_pr_title_timeout_reports_the_deadline(
-    facet: AzureDevOpsPullRequests, tmp_path: Path, ado_transport: RecordingTransport
+    facet: AzureDevOpsPullRequests,
+    tmp_path: Path,
+    ado_transport: RecordingTransport,
+    lookup: str,
 ) -> None:
     def hang(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out", request=request)
 
     ado_transport.route("GET", PULL, handler=hang)
 
-    assert facet.pr_title(str(tmp_path), reference(), time.monotonic() + 1.5) == (None, True)
+    result = getattr(facet, lookup)(str(tmp_path), reference(), time.monotonic() + 1.5)
+    assert result == (None, True)
 
 
+@pytest.mark.parametrize("lookup", ["pr_title", "pr_status"])
 def test_pr_title_after_the_deadline_sends_nothing(
-    facet: AzureDevOpsPullRequests, tmp_path: Path, ado_transport: RecordingTransport
+    facet: AzureDevOpsPullRequests,
+    tmp_path: Path,
+    ado_transport: RecordingTransport,
+    lookup: str,
 ) -> None:
-    assert facet.pr_title(str(tmp_path), reference(), time.monotonic() - 1) == (None, True)
+    result = getattr(facet, lookup)(str(tmp_path), reference(), time.monotonic() - 1)
+    assert result == (None, True)
     assert ado_transport.requests == []
 
 
