@@ -1541,6 +1541,25 @@ def _require_existing_sqlite_db(db_uri: str) -> None:
         )
 
 
+def _needs_dedicated_server_record(host: str) -> bool:
+    """Whether a dedicated server bound to *host* must record its port for the desktop.
+
+    The desktop's loopback browser views can reach any loopback bind, and a
+    single-user server answers requests without a login on any bind, so both
+    need a record for the desktop to refuse the port.
+
+    :param host: Bind host, e.g. ``"::1"`` or ``"0.0.0.0"``.
+    :returns: ``True`` when the server's port must be recorded.
+    """
+    # The CLI loads ``omnigent.server`` only when a command needs it, to keep startup light.
+    from omnigent.server.auth import (
+        bind_host_is_loopback,
+        env_var_is_truthy,
+    )
+
+    return bind_host_is_loopback(host) or env_var_is_truthy("OMNIGENT_LOCAL_SINGLE_USER")
+
+
 def _apply_bind_auth_defaults(host: str) -> None:
     """Set auth env defaults from the server's bind interface.
 
@@ -5504,6 +5523,10 @@ def server(
         # this foreground server instead of tearing it down on a spurious
         # sig mismatch.
         register_local_server(port)
+    elif _needs_dedicated_server_record(host):
+        from omnigent.host.local_server import register_dedicated_server
+
+        register_dedicated_server(port)
 
     from omnigent.server.graceful_shutdown import (
         SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
@@ -5559,6 +5582,10 @@ def server(
             from omnigent.host.local_server import clear_local_server_record
 
             clear_local_server_record()
+        elif _needs_dedicated_server_record(host):
+            from omnigent.host.local_server import clear_dedicated_server_record
+
+            clear_dedicated_server_record()
 
 
 def _stop_untracked_server_or_pair() -> int | None:

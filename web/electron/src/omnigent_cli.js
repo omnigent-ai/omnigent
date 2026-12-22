@@ -1071,6 +1071,43 @@ function parseDaemonRecord(raw) {
 }
 
 /**
+ * Read the records of running dedicated loopback servers
+ * (`~/.omnigent/dedicated_servers/<pid>.json`, written by
+ * `register_dedicated_server()` in omnigent/host/local_server.py): servers
+ * started with an explicit port, database or artifact location, which stay out
+ * of `local_server.pid`. Returns [] when there are none.
+ *
+ * @returns {{ pid: number, port: number }[]}
+ */
+function readDedicatedServerRecords() {
+  const dir = path.join(localDataDir(), "dedicated_servers");
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const records = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      if (
+        Number.isInteger(raw?.pid) &&
+        Number.isInteger(raw?.port) &&
+        raw.port > 0 &&
+        raw.port < 65536
+      ) {
+        records.push({ pid: raw.pid, port: raw.port });
+      }
+    } catch {
+      // Skip a half-written or garbage record.
+    }
+  }
+  return records;
+}
+
+/**
  * Read every daemon registry record from disk (`~/.omnigent/daemons/*.json`).
  * This is the fast substitute for `omnigent host status --json`: it gives the
  * daemon metadata and (with a pid-liveness check) process state without the
@@ -1412,6 +1449,7 @@ module.exports = {
   daemonRegistryDir,
   parseDaemonRecord,
   readDaemonRecords,
+  readDedicatedServerRecords,
   daemonServerUrl,
   bearerTokenFor,
   hostRoutingEnabled,
