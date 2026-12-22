@@ -1759,9 +1759,14 @@ async def _process_committed_step(
     key = _step_key(step)
     if key not in state.seen:
         was_turn_active = state.turn_active
-        if _is_user_turn_step(step) and not was_turn_active:
-            state.active_turn_cascade_id = cascade_id
-            state.active_turn_input_at = _user_input_step_created_at(step)
+        if _is_user_turn_step(step):
+            input_at = _user_input_step_created_at(step)
+            if not was_turn_active:
+                state.active_turn_cascade_id = cascade_id
+                state.active_turn_input_at = input_at
+            elif input_at is not None:
+                # A steer into the open turn: the turn now finishes its latest input.
+                state.active_turn_input_at = input_at
         if _is_settled(step):
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done

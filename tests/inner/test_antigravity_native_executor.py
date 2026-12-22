@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -1304,10 +1305,11 @@ def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
     steer_delivered: bool,
 ) -> None:
     """
-    While agy's status cannot be read, the turn completes on the reader's record of it.
+    Once agy's status is unreadable and its terminal exits, the reader's record completes.
 
-    A steer agy refused before any submit key cannot have been recorded, so the
-    original input still identifies the turn; a delivered steer's input does.
+    The real reader closes the turn: a delivered steer into it is the input it
+    records, while a steer agy refused before any submit key never reaches it and
+    the original input still identifies the turn.
     """
     _seed_state(tmp_path)
     clock = [_TYPED_AT]
@@ -1322,15 +1324,42 @@ def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
     steer_input_at = (_TYPED_AT + timedelta(seconds=1, milliseconds=1)).isoformat()
     agy_status.entries = [_summary("RUNNING"), httpx.ConnectError("connection refused")]
     steer_done = threading.Event()
+    recorded_inputs: list[str] = []
+
+    def _record(cascade_id: str, input_at: str) -> None:
+        recorded_inputs.append(input_at)
+        record_completed_agy_turn(tmp_path, cascade_id=cascade_id, last_user_input_time=input_at)
+
+    async def _reader_closes_the_turn() -> None:
+        async def _post(*_args: object) -> None:
+            return None
+
+        monkeypatch.setattr(reader_mod, "_post_event", _post)
+        state = reader_mod._ReaderState(
+            seen=set(), interacted=set(), turn_completion_recorder=_record
+        )
+        steps = [_recorded_step("user_input")]
+        steps[0]["metadata"]["createdAt"] = _FRESH_INPUT_AT
+        if steer_delivered:
+            steps.append(_recorded_step("user_input"))
+            steps[1]["metadata"]["createdAt"] = steer_input_at
+            steps[1]["metadata"]["executionId"] = "steer"
+        steps.append(_recorded_step("planner_response_text"))
+        for step in steps:
+            await reader_mod._process_committed_step(
+                step,
+                client=cast(httpx.AsyncClient, object()),
+                session_id="session",
+                cascade_id=_CONVERSATION_ID,
+                state=state,
+                on_pending_interaction=cast(Any, None),
+            )
 
     def _before_read(index: int) -> None:
         if index == 1:
             assert steer_done.wait(timeout=10)
-            record_completed_agy_turn(
-                tmp_path,
-                cascade_id=_CONVERSATION_ID,
-                last_user_input_time=steer_input_at if steer_delivered else _FRESH_INPUT_AT,
-            )
+            asyncio.run(_reader_closes_the_turn())
+            agy_status.alive = False
 
     def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
         if content == "also update the docs" and not steer_delivered:
@@ -1351,6 +1380,7 @@ def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
 
     events, steered = asyncio.run(_drive())
     assert steered is steer_delivered
+    assert recorded_inputs == [steer_input_at if steer_delivered else _FRESH_INPUT_AT]
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
 

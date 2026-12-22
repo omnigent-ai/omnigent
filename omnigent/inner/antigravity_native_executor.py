@@ -29,8 +29,10 @@ executor:
 * does NOT stream (``supports_streaming() -> False``) — the read driver posts the
   assistant message;
 * yields a single :class:`TurnComplete` with ``response=None`` once agy's own run
-  status shows the turn finished, or at the wait budget, not when the text is typed
-  (fabricating text here would double the read driver's mirrored message);
+  status shows the turn finished, not when the text is typed (fabricating text
+  here would double the read driver's mirrored message). A turn that ended in
+  ERROR, or is unconfirmed at the wait budget, yields a session-preserving
+  :class:`ExecutorError` instead;
 * supports a live message queue (``supports_live_message_queue() -> True``) — a
   mid-turn web message is delivered over the same RPC, which is how web steering
   works.
