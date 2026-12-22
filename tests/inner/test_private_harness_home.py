@@ -903,6 +903,7 @@ def test_a_v2_file_with_nothing_to_merge_is_not_rewritten(tmp_path: Path) -> Non
 
 def test_logins_sync_periodically_and_a_failed_sync_does_not_stop_it(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # a token another session rotates mid-turn must reach this session
     # before its CLI spends the old one.
@@ -916,13 +917,24 @@ def test_logins_sync_periodically_and_a_failed_sync_does_not_stop_it(
 
     async def turn() -> None:
         task = asyncio.create_task(sandbox.sync_logins_periodically(sync))
-        await asyncio.sleep(0.5)
+        # Poll, not a fixed wait: on a busy runner, logging the failure's traceback
+        # blocks the loop for seconds.
+        for _ in range(1000):
+            if len(calls) >= 3:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
-    asyncio.run(turn())
+    with caplog.at_level("WARNING", logger="omnigent.inner.sandbox"):
+        asyncio.run(turn())
     assert len(calls) >= 3
+    [failure] = [
+        record for record in caplog.records if record.getMessage() == "In-turn login sync failed"
+    ]
+    assert failure.exc_info is not None
+    assert isinstance(failure.exc_info[1], OSError)
 
 
 def test_a_token_rotated_by_another_session_mid_turn_reaches_the_private_home(
