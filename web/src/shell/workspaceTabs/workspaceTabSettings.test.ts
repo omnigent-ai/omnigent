@@ -165,6 +165,12 @@ describe("setPinnedForEverySession", () => {
     expect(readPinnedWorkspaceTabs()).toEqual(["files", "subagents", "tasks"]);
   });
 
+  it("adds only the chosen page to the stored list", () => {
+    writePinnedWorkspaceTabs(["changes"]);
+    setPinnedForEverySession("tasks", true);
+    expect(stored()).toBe(JSON.stringify(["changes", "tasks"]));
+  });
+
   it("unpins one page and keeps the others", () => {
     setPinnedForEverySession("changes", false);
     expect(readPinnedWorkspaceTabs()).toEqual(["files", "github", "subagents", "tasks"]);
