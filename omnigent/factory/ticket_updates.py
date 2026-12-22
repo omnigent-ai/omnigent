@@ -331,7 +331,9 @@ class SocketTickets:
                 return
         self._cancel_gap_timer()
         self._gap_deadline = due
-        self._gap_timer = self._loop.call_at(due, self._gap_elapsed)
+        self._gap_timer = self._loop.call_later(
+            max(0.0, due - time.monotonic()), self._gap_elapsed
+        )
 
     def _gap_elapsed(self) -> None:
         self._gap_timer = None
