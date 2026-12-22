@@ -1,5 +1,5 @@
 // Guards shared-tab watch acknowledgement and discovery through browser transport boundaries.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type OmnigentBackgroundTaskKind, setOmnigentHostConfig } from "./host";
 import type { SessionListWireItem } from "./sessionListCache";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
@@ -683,6 +683,23 @@ describe("SharedSessionUpdates", () => {
     const second = openTab(["b"]);
     await settle();
     const watchesBefore = first.transport.watches.length;
+    // The host task each frame reaches the joining tab in. The leader's fake socket runs
+    // in none, so any task the joining tab is in is one it started.
+    let currentTask: OmnigentBackgroundTaskKind | null = null;
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        const previousTask = currentTask;
+        currentTask = kind;
+        try {
+          task();
+        } finally {
+          currentTask = previousTask;
+        }
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const receivedIn: (OmnigentBackgroundTaskKind | null)[] = [];
+    second.updates.subscribe(() => receivedIn.push(currentTask));
     first.transport.push({ type: "snapshot", items: [row("a"), row("b")] });
     first.transport.push({ type: "changed", items: [row("a")] });
     first.transport.push({ type: "changed", items: [row("b")] });
@@ -696,6 +713,10 @@ describe("SharedSessionUpdates", () => {
       ["changed", "new"],
       ["hosts_changed"],
     ]);
+    first.transport.push({ type: "heartbeat" });
+    expect(second.frames.at(-1)).toEqual({ type: "heartbeat" });
+    // Each relayed frame starts a session_update task of its own in this tab; a heartbeat none.
+    expect(receivedIn).toEqual(["session_update", "session_update", null]);
 
     // It asked once. Asking again on each frame would make the leader restate every tab's rows.
     expect(hub.heldWatches).toHaveLength(1);
