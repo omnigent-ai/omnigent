@@ -89,7 +89,7 @@ function renderHeader(props: {
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
-  showProjectName?: boolean;
+  projectLinkTo?: string;
   titleLinkTo?: string;
   boundAgent?: Agent;
   wrapperLabel?: string | null;
@@ -130,7 +130,7 @@ function renderHeader(props: {
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
-            showProjectName={props.showProjectName}
+            projectLinkTo={props.projectLinkTo}
             titleLinkTo={props.titleLinkTo}
             boundAgent={props.boundAgent}
             wrapperLabel={props.wrapperLabel ?? null}
@@ -464,7 +464,7 @@ describe("ChatHeader — conversation breadcrumb", () => {
         conversationId: "lead-session",
         conversationTitle: "Lead",
         projectName: "Example Factory",
-        showProjectName: true,
+        projectLinkTo: "/projects/Example%20Factory?projectId=example",
       });
       if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
       else
