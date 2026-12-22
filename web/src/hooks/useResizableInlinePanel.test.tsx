@@ -414,3 +414,84 @@ describe("useResizableInlinePanel drag overlay", () => {
     expect(readSessionWorkspaceState(SESSION).widthPx).toBe(900);
   });
 });
+
+describe("useResizableInlinePanel drag writes", () => {
+  // A rail as the panels render it: the edge handle sits in the inner column, which
+  // is the rail's child and 1px narrower than it (the tabs rail's border).
+  function mountRail() {
+    const rail = document.createElement("aside");
+    rail.style.width = "500px";
+    const inner = document.createElement("div");
+    inner.setAttribute("data-workspace-panel-inner", "");
+    inner.style.width = "calc(500px - 1px)";
+    const handle = document.createElement("div");
+    inner.append(handle);
+    rail.append(inner);
+    const header = document.createElement("header");
+    document.body.append(rail, header);
+    rail.getBoundingClientRect = () => ({ width: 500 }) as DOMRect;
+    inner.getBoundingClientRect = () => ({ width: 499 }) as DOMRect;
+    return { rail, inner, handle, header, remove: () => (rail.remove(), header.remove()) };
+  }
+
+  const nextFrame = () =>
+    act(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => resolve());
+        }),
+    );
+
+  it("moves the rail and header without re-rendering, then commits once on mouseup", async () => {
+    const { rail, inner, handle, header, remove } = mountRail();
+    let renders = 0;
+    const { result, unmount } = renderHook(() => {
+      renders += 1;
+      return useResizableInlinePanel(SESSION);
+    });
+    result.current.headerOffsetRef.current = header;
+    const before = result.current.panelWidth;
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        preventDefault: () => {},
+        currentTarget: handle,
+      } as unknown as React.MouseEvent),
+    );
+    const rendersAtStart = renders;
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
+    await nextFrame();
+    expect(rail.style.width).toBe("800px");
+    expect(rail.style.getPropertyValue("--omnigent-reserved-width")).toBe("800px");
+    expect(inner.style.width).toBe("799px");
+    expect(header.style.getPropertyValue("--workspace-panel-offset")).toBe("800px");
+    expect(result.current.panelWidth).toBe(before);
+    expect(renders).toBe(rendersAtStart);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBeUndefined();
+
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(result.current.panelWidth).toBe(800);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(800);
+    unmount();
+    remove();
+  });
+
+  it("sets state every frame for a caller whose layout follows the width live", async () => {
+    const { rail, handle, remove } = mountRail();
+    const { result, unmount } = renderHook(() =>
+      useResizableInlinePanel(SESSION, undefined, 0, true, undefined, true),
+    );
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        preventDefault: () => {},
+        currentTarget: handle,
+      } as unknown as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
+    await waitFor(() => expect(result.current.panelWidth).toBe(800));
+    expect(rail.style.width).toBe("500px");
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(800);
+    unmount();
+    remove();
+  });
+});

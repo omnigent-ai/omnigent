@@ -1396,12 +1396,15 @@ function AppShellImpl() {
     preferredContentWidth: preferredConversationWidth,
     handleProps: inlinePanelHandleProps,
     isDragging: inlinePanelResizing,
+    headerOffsetRef: inlinePanelHeaderOffsetRef,
   } = useResizableInlinePanel(
     railWidthSessionId,
     inlinePanelMinWidth,
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
     rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
+    // Canvas sizes its column from the panel width, so it follows a drag live.
+    canvasMode,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
@@ -3849,6 +3852,7 @@ function AppShellImpl() {
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
                     workspacePanelOffset={headerRightOffset}
+                    workspacePanelOffsetRef={inlinePanelHeaderOffsetRef}
                     // The switch reads the routed session's view, so it waits for the route.
                     viewToggleHidden={columnPending}
                     workingDirectory={

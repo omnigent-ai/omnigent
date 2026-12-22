@@ -111,6 +111,40 @@ function persistStoredWidth() {
   persistWidth(storedWidth);
 }
 
+/** What a drag moves by direct write; see `applyDragWidth`. */
+interface DragTargets {
+  rail: HTMLElement;
+  inner: HTMLElement;
+  /** How much narrower the inner column is than the rail (the tabs rail's border). */
+  innerInset: number;
+  header: HTMLElement | null;
+}
+
+/** The rail whose edge handle started the drag, or null when the handle sits outside one. */
+function dragTargetsFor(handle: EventTarget | null, header: HTMLElement | null) {
+  const inner =
+    handle instanceof Element ? handle.closest<HTMLElement>("[data-workspace-panel-inner]") : null;
+  const rail = inner?.parentElement;
+  if (!inner || !rail) return null;
+  const innerInset = Math.round(
+    rail.getBoundingClientRect().width - inner.getBoundingClientRect().width,
+  );
+  return { rail, inner, innerInset, header } satisfies DragTargets;
+}
+
+/**
+ * Moves the rail and the header offset to `px` without a React render, so a drag
+ * restyles only these elements. They render the same values from their props, and
+ * the mouseup commit re-renders them to the final width.
+ */
+function applyDragWidth({ rail, inner, innerInset, header }: DragTargets, px: number): void {
+  const width = `${px}px`;
+  rail.style.width = width;
+  rail.style.setProperty("--omnigent-reserved-width", width);
+  inner.style.width = `${px - innerInset}px`;
+  header?.style.setProperty("--workspace-panel-offset", width);
+}
+
 function subscribe(cb: () => void): () => void {
   listeners.add(cb);
   return () => listeners.delete(cb);
@@ -166,6 +200,9 @@ function getServerSnapshot(): number | null {
  *
  * `persistEnabled` disables manual resizing while the storage key is tentative.
  * `chatMinWidthPx` lets a nested Canvas conversation use its own width floor.
+ * `rerenderWhileDragging` keeps the width in React state on every drag frame, for
+ * a caller whose layout follows it live (Canvas sizes its column from it). Otherwise
+ * a drag moves the rail and `headerOffsetRef` directly and commits on release.
  */
 export function useResizableInlinePanel(
   sessionId: string | null,
@@ -173,6 +210,7 @@ export function useResizableInlinePanel(
   reservedPx = 0,
   persistEnabled = true,
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
+  rerenderWhileDragging = false,
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   // On a session switch the module store still holds the previous session's
@@ -209,6 +247,10 @@ export function useResizableInlinePanel(
   chatMinRef.current = chatMinWidthPx;
   const persistEnabledRef = useRef(persistEnabled);
   persistEnabledRef.current = persistEnabled;
+  const resolvedWidthRef = useRef(resolvedWidth);
+  resolvedWidthRef.current = resolvedWidth;
+  const headerOffsetRef = useRef<HTMLElement | null>(null);
+  const dragTargetsRef = useRef<DragTargets | null>(null);
 
   // While dragging, a transparent full-window overlay sits above the panel so
   // the pointer stream keeps reaching the parent document. Without it, dragging
@@ -267,12 +309,15 @@ export function useResizableInlinePanel(
       if (!persistEnabled) return;
       e.preventDefault();
       loadSession(sessionId);
+      dragTargetsRef.current = rerenderWhileDragging
+        ? null
+        : dragTargetsFor(e.currentTarget, headerOffsetRef.current);
       setIsDragging(true);
       addDragOverlay();
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
     },
-    [addDragOverlay, persistEnabled, sessionId],
+    [addDragOverlay, persistEnabled, rerenderWhileDragging, sessionId],
   );
 
   const onKeyDown = useCallback(
@@ -312,18 +357,27 @@ export function useResizableInlinePanel(
 
   // Drag listeners live only while a drag is active — no idle window-level
   // mousemove handler during ordinary use. Moves are coalesced through a
-  // single rAF so a burst of mousemove events yields at most one width update
-  // per frame (setStoredWidth already dedupes equal values).
+  // single rAF. With drag targets the width goes straight to the DOM and React
+  // state is committed once, on release, so a drag doesn't re-render the app
+  // every frame; without them each frame sets state (setStoredWidth dedupes).
   useEffect(() => {
     if (!isDragging) return;
+    const targets = dragTargetsRef.current;
     let frame = 0;
     let pending: number | null = null;
+    let applied: number | null = null;
 
     function flush() {
       frame = 0;
       if (pending === null || !persistEnabledRef.current) return;
-      setStoredWidth(clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current));
+      const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
       pending = null;
+      if (!targets) {
+        setStoredWidth(next);
+        return;
+      }
+      applyDragWidth(targets, next);
+      applied = next;
     }
 
     function onMouseMove(e: MouseEvent) {
@@ -334,6 +388,8 @@ export function useResizableInlinePanel(
     function stop() {
       if (frame !== 0) cancelAnimationFrame(frame);
       flush();
+      if (applied !== null) setStoredWidth(applied);
+      applied = null;
       setIsDragging(false);
       removeDragOverlay();
       if (persistEnabledRef.current) persistStoredWidth();
@@ -349,6 +405,9 @@ export function useResizableInlinePanel(
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", stop);
       window.removeEventListener("blur", stop);
+      // Torn down mid-drag (session switch): put the DOM back to what React
+      // rendered, since an unchanged width prop would not rewrite it.
+      if (targets && applied !== null) applyDragWidth(targets, resolvedWidthRef.current);
       // Unmounted mid-drag (panel closed via tab switch): reset the cursor and
       // drop the overlay so it can't swallow later clicks.
       document.body.style.cursor = "";
@@ -386,5 +445,7 @@ export function useResizableInlinePanel(
     preferredContentWidth: preferredPanelWidth + chatMinWidthPx + GAP_PX,
     handleProps,
     isDragging,
+    /** Attach to the element whose `--workspace-panel-offset` follows the rail's width. */
+    headerOffsetRef,
   };
 }
