@@ -2311,6 +2311,31 @@ describe("WorkspacePanel maximize", () => {
     expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
   });
 
+  it("keeps the X in a full screen space only under the session tool strip", () => {
+    spaceRailTabs.state = {
+      tabs: [{ key: "space:g1", label: "Board" }],
+      selected: "space:g1",
+      loading: false,
+      render: () => <div data-testid="full-screen-space" />,
+    };
+    try {
+      const { rerender, onHide } = renderWorkspace({
+        rightRailTab: "space",
+        openFiles: [],
+        selectedFilePath: null,
+        maximized: true,
+      });
+      // Without the strip, the header's toggle beside Share closes the panel.
+      expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
+      // The strip hides that toggle, so the full screen space keeps its own X.
+      rerender({ toolStripHost: document.createElement("div") });
+      fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
+      expect(onHide).toHaveBeenCalledTimes(1);
+    } finally {
+      spaceRailTabs.state = null;
+    }
+  });
+
   it("swaps to the exit-full-screen affordance and covers the content region when maximized", () => {
     renderWorkspace({ maximized: true });
 

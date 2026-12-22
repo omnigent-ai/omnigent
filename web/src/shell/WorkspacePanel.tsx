@@ -3313,7 +3313,10 @@ function WorkspacePanelImpl({
                 </Button>
               </WorkspaceTabTooltip>
             )}
-            {onHide && !spaceFullScreen && <WorkspacePanelCloseButton onClose={onHide} />}
+            {/* A full screen space leaves closing to the header's toggle, which the tool strip hides. */}
+            {onHide && (!spaceFullScreen || toolStripRendered) && (
+              <WorkspacePanelCloseButton onClose={onHide} />
+            )}
           </div>
         </div>
         {/* Single content slot: an open shell or file tab, else the selected tab's view. */}

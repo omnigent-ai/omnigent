@@ -642,8 +642,8 @@ describe("WorkspaceTabsPanel session tools", () => {
       expect(bar.queryByRole("button", { name: "All tabs" })).toBeNull();
       const close = bar.getByRole("button", { name: "Close right panel" });
       expect(close.querySelector(".lucide-x")).toBeTruthy();
-      // A narrow strip hides the X; the tool strip still closes the panel.
-      expect(close.className).toContain("@max-[240px]/rail:hidden");
+      // The header has no toggle under the tool strip, so the X stays in a narrow rail.
+      expect(close.className).not.toContain("@max-[240px]/rail:hidden");
       expect(bar.getAllByRole("button").slice(-2)).toEqual([
         bar.getByRole("button", { name: "Full screen" }),
         close,
@@ -679,6 +679,8 @@ describe("the strip's Close right panel button", () => {
     const onHide = vi.fn();
     renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
     expect(close().querySelector(".lucide-x")).not.toBeNull();
+    // Without the tool strip, a narrow rail leaves the X's room to "+".
+    expect(close().className).toContain("@max-[240px]/rail:hidden");
     expect(
       screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
     ).not.toBeInTheDocument();
