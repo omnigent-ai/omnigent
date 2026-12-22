@@ -508,6 +508,77 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "project_owner", [True, False], ids=["project-owner", "session-owner-project-manager"]
+)
+async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
+    runtime_init: None, db_uri: str, tmp_path: Path, project_owner: bool
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    sessions = SqlAlchemyConversationStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    try:
+        async with _client(app) as client:
+            session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
+            headers = AS_ALICE if project_owner else AS_BOB
+            if not project_owner:
+                permissions = SqlAlchemyPermissionStore(db_uri)
+                assert permissions.revoke(ALICE, session_id)
+                permissions.grant(BOB, session_id, LEVEL_OWNER)
+            sessions.set_labels(session_id, {"omni_project": "Board"})
+            before = sessions.get_conversation(session_id)
+            assert before is not None and before.runner_id is None and not before.archived
+            shown = await client.get(f"/v1/sessions/{session_id}", headers=headers)
+            assert shown.status_code == 200 and shown.json()["permission_level"] == LEVEL_OWNER
+            ordinary_move = await client.patch(
+                f"/v1/sessions/{session_id}", json={"project_id": ""}, headers=headers
+            )
+            assert ordinary_move.status_code == 403, ordinary_move.text
+            assert "Sessions cannot move" in ordinary_move.text
+            assert sessions.get_conversation(session_id) == before
+
+            if project_owner:
+                members = await client.get("/v1/sessions?project=Board", headers=headers)
+                assert members.status_code == 200, members.text
+                assert [row["id"] for row in members.json()["data"]] == [session_id]
+            preview = await client.post(
+                f"/v1/projects/{project_id}/tickets:delete-all?dry_run=true", headers=headers
+            )
+            assert preview.status_code == 200 and preview.json()["remaining"] == 0
+            archived = await client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"archived": True, "project_id": "", "labels": {"omni_project": ""}},
+                headers=headers,
+            )
+            if not project_owner:
+                assert archived.status_code == 403, archived.text
+                assert "Sessions cannot move" in archived.text
+                assert sessions.get_conversation(session_id) == before
+                refused = await client.delete(f"/v1/projects/{project_id}", headers=headers)
+                assert refused.status_code == 404, refused.text
+                assert projects.get(project_id, user_id=ALICE) is not None
+                return
+            assert archived.status_code == 200, archived.text
+            assert archived.json()["archived"] and archived.json()["project_id"] is None
+            deleted = await client.delete(f"/v1/projects/{project_id}", headers=headers)
+            assert deleted.status_code == 200, deleted.text
+            assert deleted.json() == {
+                "id": project_id,
+                "object": "project.deleted",
+                "deleted": True,
+            }
+            assert projects.get(project_id, user_id=ALICE) is None
+            assert (
+                await client.get(f"/v1/projects/{project_id}", headers=headers)
+            ).status_code == 404
+            kept = sessions.get_conversation(session_id)
+            assert kept is not None and kept.archived and kept.project_id is None
+            assert "omni_project" not in kept.labels
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 async def test_factory_session_refuses_route_tool_and_automation_shares(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:

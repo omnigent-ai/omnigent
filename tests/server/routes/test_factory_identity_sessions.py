@@ -7721,16 +7721,16 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     }
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
-    # Archiving cannot bypass the live Factory project's move refusal.
+    # The project owner can archive and unfile a role for project deletion.
     writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
     )
     leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
     unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
     deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
-    assert deleting.status_code == 403, deleting.text
+    assert deleting.status_code == 200, deleting.text
     left = conversations.get_conversation(leaving_role)
-    assert left is not None and not left.archived and left.project_id == project_id
+    assert left is not None and left.archived and left.project_id is None
     # Archiving a representative unfiles its family, so a live role sibling still holds it.
     holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
     assert holding.status_code == 409, holding.text

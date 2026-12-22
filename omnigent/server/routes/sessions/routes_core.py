@@ -5695,19 +5695,41 @@ def register_core_routes(
                     for member in [pre_write_conv, *members]
                     if member is not None and member.project_id != (body.project_id or None)
                 ]
-                if moving and (
-                    target_factory
-                    or await asyncio.to_thread(
+                factory_source_ids = (
+                    await asyncio.to_thread(
                         factory_project_ids,
                         conversation_store.storage_location,
                         [member.project_id for member in moving if member.project_id],
                     )
-                ):
-                    raise OmnigentError(
-                        "Sessions cannot move into or out of a Factory project. "
-                        "Create a new session in the project instead.",
-                        code=ErrorCode.FORBIDDEN,
-                    )
+                    if moving and not target_factory
+                    else set()
+                )
+                if moving and (target_factory or factory_source_ids):
+                    # Project deletion leaves members for the owner's client to archive
+                    # and unfile. Its private-source check already ran above.
+                    archive_for_project_deletion = False
+                    if (
+                        body.archived is True
+                        and body.project_id == ""
+                        and project_store is not None
+                    ):
+                        deleting_user_id = _require_user(request, auth_provider)
+                        archive_for_project_deletion = True
+                        for source_project_id in factory_source_ids:
+                            if (
+                                await asyncio.to_thread(
+                                    project_store.get, source_project_id, user_id=deleting_user_id
+                                )
+                                is None
+                            ):
+                                archive_for_project_deletion = False
+                                break
+                    if not archive_for_project_deletion:
+                        raise OmnigentError(
+                            "Sessions cannot move into or out of a Factory project. "
+                            "Create a new session in the project instead.",
+                            code=ErrorCode.FORBIDDEN,
+                        )
         if set_nest:
             from omnigent.server.session_orchestration import require_owned_session
 
