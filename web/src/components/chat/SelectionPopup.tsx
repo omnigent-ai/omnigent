@@ -4,6 +4,7 @@ import { CornerUpLeftIcon, MessageSquarePlusIcon, MessagesSquareIcon } from "luc
 import { Button } from "@/components/ui/button";
 import { useTouchClient } from "@/hooks/useTouchClient";
 import { getEmbedRoot } from "@/lib/host";
+import { getIOSKeyboardViewportHeight, onNativeKeyboardViewportChanged } from "@/lib/nativeBridge";
 
 export function SelectionPopup({
   containerRef,
@@ -77,7 +78,9 @@ export function SelectionPopup({
     window.addEventListener("resize", updatePopup);
     viewport?.addEventListener("resize", updatePopup);
     viewport?.addEventListener("scroll", updatePopup);
+    const unsubscribeNative = onNativeKeyboardViewportChanged(updatePopup);
     return () => {
+      unsubscribeNative();
       document.removeEventListener("scroll", updatePopup, true);
       window.removeEventListener("resize", updatePopup);
       viewport?.removeEventListener("resize", updatePopup);
@@ -119,10 +122,13 @@ const VIEWPORT_MARGIN_PX = 8;
 // together, and the browser doesn't expose their bounds.
 const TOUCH_MENU_CLEARANCE_PX = 68;
 
+// The iOS shell sizes the app by the native keyboard viewport, which stays taller than
+// WebKit's with floating iPad keyboard controls.
 function visibleViewport() {
   const viewport = window.visualViewport;
   const start = viewport?.offsetTop ?? 0;
-  return { start, end: start + (viewport?.height ?? window.innerHeight) };
+  const height = getIOSKeyboardViewportHeight() ?? viewport?.height ?? window.innerHeight;
+  return { start, end: start + height };
 }
 
 function touchPopupTop(top: number, bottom: number, height: number) {

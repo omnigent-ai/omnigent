@@ -105,6 +105,29 @@ it("moves above the selection when the visible viewport shrinks", () => {
   expect(top + 44).toBeLessThan(rect.top - 59);
 });
 
+it("keeps actions visible within the iOS shell's taller viewport with floating keyboard controls", () => {
+  // WebKit reports 685 while the native shell keeps the app 834 tall.
+  const listeners = new Set<() => void>();
+  let nativeHeight = 834;
+  vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { offsetTop: 0, height: 685 }));
+  vi.stubGlobal("innerHeight", 834);
+  vi.stubGlobal("omnigentNative", {
+    kind: "ios",
+    getKeyboardViewport: () => ({ width: window.innerWidth, height: nativeHeight }),
+    onKeyboardViewportChanged: (callback: () => void) => {
+      listeners.add(callback);
+      return () => listeners.delete(callback);
+    },
+  });
+  renderTouchSelection(new DOMRect(10, 710, 280, 24));
+  const row = screen.getByRole("button", { name: "Reply" }).parentElement!;
+  expect(parseFloat(row.style.top) + 44).toBeLessThanOrEqual(834);
+
+  nativeHeight = 700;
+  act(() => listeners.forEach((listener) => listener()));
+  expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+});
+
 it("keeps actions visible for a screen-spanning selection until it scrolls out of view", () => {
   const rect = new DOMRect(10, 120, 280, 1000);
   renderTouchSelection(rect);
