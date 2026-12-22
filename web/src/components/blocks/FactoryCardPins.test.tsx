@@ -57,14 +57,17 @@ const teamText = (title = "Your team") =>
     ],
   })}`;
 
-/** Serves the project's settings, roster and waiting proposals; accepts and dismisses them. An
- * `acceptGate` holds accept responses until it resolves. */
+/** Serves the project's settings, roster and waiting proposals; accepts and dismisses them, and
+ * keeps an edited accept's text. An `acceptGate` holds accept responses until it resolves, and
+ * `refusals` accepts are refused before one saves. */
 function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = false } = {}) {
   const state = {
     pending: [...pending],
     outcomes: new Map<string, string>(),
     requests: [] as string[],
     acceptGate: undefined as Promise<void> | undefined,
+    refusals: 0,
+    mandate: undefined as string | undefined,
   };
   const proposals = `${PROJECT}/factory/mandate-proposals`;
   vi.stubGlobal(
@@ -132,10 +135,17 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = fal
           return json({ dismissed: true });
         }
         const edited = verb === "accept-edited";
-        state.pending = state.pending.filter((item) => item !== id);
-        state.outcomes.set(id!, edited ? "edited" : "accepted");
+        const refused = state.refusals > 0;
+        if (refused) state.refusals -= 1;
+        else {
+          state.pending = state.pending.filter((item) => item !== id);
+          state.outcomes.set(id!, edited ? "edited" : "accepted");
+          if (edited) state.mandate = JSON.parse(String(init?.body)).text;
+        }
         if (state.acceptGate) await state.acceptGate;
-        return json({ accepted: true, edited });
+        return refused
+          ? json({ error: { code: "conflict", message: "The mandate changed" } }, 409)
+          : json({ accepted: true, edited });
       }
       throw new Error(`Unexpected request: ${method} ${url.pathname}`);
     }),
@@ -380,8 +390,12 @@ describe("the pinned Factory cards", () => {
     expect(within(again).queryByRole("textbox")).toBeNull();
   });
 
-  it("keep a save in flight when a newer message moves the proposal back into its reply", async () => {
+  it.each([
+    ["it saves", 0],
+    ["it fails, then a retry saves", 1],
+  ])("keep a save in flight when the proposal moves inline, and %s", async (_case, refusals) => {
     const server = serve();
+    server.refusals = refusals;
     let release = () => {};
     server.acceptGate = new Promise<void>((resolve) => {
       release = resolve;
@@ -406,9 +420,18 @@ describe("the pinned Factory cards", () => {
     );
     expect(within(inline).getByRole("button", { name: /Save as mandate/ })).toBeDisabled();
     await act(async () => release());
+    if (refusals > 0) {
+      // It shows the refusal of the save the pinned card sent, and sends the draft again.
+      expect(await within(inline).findByRole("alert")).toHaveTextContent("Not saved");
+      const draft = within(inline).getByRole("textbox", { name: "Edited mandate" });
+      expect(draft).toHaveValue("## Goals\nShip at noon.");
+      expect(draft).not.toHaveAttribute("readonly");
+      fireEvent.click(within(inline).getByRole("button", { name: "Save as mandate" }));
+    }
     expect(await within(inline).findByText("· Accepted with edits")).toBeInTheDocument();
     expect(within(inline).queryByText(/Your edits weren’t saved/)).toBeNull();
-    expect(saves()).toHaveLength(1);
+    expect(server.mandate).toBe("## Goals\nShip at noon.");
+    expect(saves()).toHaveLength(refusals + 1);
   });
 
   it("don't pin for a viewer who can't manage the project", async () => {
