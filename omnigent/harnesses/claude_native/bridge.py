@@ -5770,15 +5770,10 @@ def inject_user_message(
         )
     # A skill's long or multi-line arguments would collapse the whole draft into
     # plain text, so its ``/name `` is pasted first. The needle includes the start
-    # of the arguments, so the command alone in the box doesn't match it. Images
-    # go in first, so the text doesn't open the box, and clearing a split paste
-    # that didn't show would also remove them; such a draft is pasted whole.
+    # of the arguments, so the command alone in the box doesn't match it.
     command_lead = ""
     submit_needle = needle
-    if (
-        not message.image_paths
-        and (parts := _skill_command_paste_parts(injected_text)) is not None
-    ):
+    if (parts := _skill_command_paste_parts(injected_text)) is not None:
         command_lead, command_args = parts
         injected_text = command_lead + command_args
         submit_needle = command_lead + _submit_needle(command_args)
@@ -5886,14 +5881,17 @@ def _paste_and_submit(
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
 
+    def paste_images() -> str:
+        try:
+            _check_injection_cancelled()
+            terminal_paste.paste_image_paths(socket_path, tmux_target, image_paths)
+        except ValueError as exc:
+            raise ClaudeMessageNotAccepted(str(exc)) from exc
+        return _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
+
     def paste_and_wait() -> tuple[bool, str, int, int, float]:
         if image_paths:
-            try:
-                _check_injection_cancelled()
-                terminal_paste.paste_image_paths(socket_path, tmux_target, image_paths)
-            except ValueError as exc:
-                raise ClaudeMessageNotAccepted(str(exc)) from exc
-            image_pane = _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
+            image_pane = paste_images()
             if not payload:
                 return True, image_pane, 1, 0, time.monotonic()
         return _paste_draft(
@@ -5904,6 +5902,8 @@ def _paste_and_submit(
             command_lead=command_lead,
             needle=needle,
             tail_needle=tail_needle,
+            # A split that didn't show is cleared with its images, which go back first.
+            after_clear=paste_images if image_paths else None,
         )
 
     draft_seen, pane, polls, empty_captures, paste_wait_started = paste_and_wait()
@@ -6027,6 +6027,7 @@ def _paste_draft(
     command_lead: str,
     needle: str,
     tail_needle: str,
+    after_clear: Callable[[], object] | None = None,
 ) -> tuple[bool, str, int, int, float]:
     """
     Paste the draft, sending a skill command's ``/name `` and its arguments separately.
@@ -6047,6 +6048,8 @@ def _paste_draft(
     :param needle: Marker for the whole draft, e.g. ``"/setup-project Triage"``.
     :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
         arguments' wait skips it when the command alone contains it.
+    :param after_clear: Run after clearing a split that didn't show, before the whole
+        draft is pasted, e.g. to paste the message's images again.
     :returns: The last paste's :func:`_paste_and_await_draft` result.
     :raises ClaudeComposerNotCleared: If a split draft that didn't show could
         not be cleared; nothing more was pasted.
@@ -6079,6 +6082,8 @@ def _paste_draft(
             if arguments[0]:
                 return arguments
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+        if after_clear is not None:
+            after_clear()
     return _paste_and_await_draft(
         bridge_dir,
         socket_path,

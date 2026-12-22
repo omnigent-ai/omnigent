@@ -6478,37 +6478,57 @@ def test_image_input_uses_shared_paste_after_clear_before_text_and_enter(
     )
 
 
-@pytest.mark.parametrize("image_paths", [(), ("/cache/one.png",)], ids=["text", "images"])
-def test_a_skill_command_with_images_is_pasted_whole_after_them(
-    image_paths: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("lead_shows", [True, False], ids=["split", "fallback"])
+def test_a_skill_command_with_images_splits_after_them_and_repastes_them_on_fallback(
+    lead_shows: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Text alone splits a skill command's paste. With images it goes in whole after them:
-    the text no longer opens the box, and clearing a split that didn't show would also
-    remove the images, leaving a message submitted without them.
+    A skill command keeps its split paste after the images, so long arguments can't
+    collapse it. A split that didn't show is cleared with the images, which go back
+    in before the whole draft, so the message is never submitted without them.
     """
     from omnigent.harnesses.claude_native import bridge
+    from omnigent.inner import terminal_paste
     from omnigent.native.image_content import NativeUserInput
 
-    content = "/setup-project Triage support escalations."
-    deliveries: list[dict[str, object]] = []
+    content = "/setup-project Triage\nfile\nassign\nreport"
+    paths = ("/cache/one.png",)
+    calls: list[object] = []
+    pane = {"text": _composer_pane()}
     monkeypatch.setattr(
         bridge, "_wait_for_tmux_info", lambda *a, **k: {"socket_path": "s", "tmux_target": "t"}
     )
     monkeypatch.setattr(bridge, "_restore_occupied_input", lambda *a, **k: None)
     monkeypatch.setattr(bridge, "_wait_for_claude_prompt_ready", lambda *a, **k: None)
-    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: "")
     monkeypatch.setattr(bridge, "_unknown_command_rejection_appeared", lambda *a, **k: False)
-    monkeypatch.setattr(bridge, "_paste_and_submit", lambda *a, **k: deliveries.append(k))
+    monkeypatch.setattr(bridge, "has_pending_user_prompt", lambda _: False)
+    monkeypatch.setattr(bridge, "_clear_composer", lambda *a, **k: calls.append("clear"))
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: pane["text"])
+    monkeypatch.setattr(bridge, "_verify_submit_accepted", lambda *a, **k: True)
+    monkeypatch.setattr(bridge, "_run_tmux", lambda *a, **k: calls.append(a[-1]))
+    monkeypatch.setattr(bridge.time, "sleep", lambda _: None)
 
-    bridge.inject_user_message(
-        tmp_path, content=NativeUserInput(text=content, image_paths=image_paths)
+    def paste_images(socket_path: str, target: str, images: tuple[str, ...]) -> None:
+        calls.append(tuple(images))
+        pane["text"] = _composer_pane("[Image #1]")
+
+    def paste_text(*args: object, **kwargs: object) -> tuple[bool, str, int, int, float]:
+        payload = kwargs["payload"]
+        calls.append(payload)
+        seen = lead_shows or payload != b"/setup-project "
+        return seen, _composer_pane("[Image #1] /setup-project"), 1, 0, 0.0
+
+    monkeypatch.setattr(terminal_paste, "paste_image_paths", paste_images)
+    monkeypatch.setattr(bridge, "_paste_and_await_draft", paste_text)
+
+    bridge.inject_user_message(tmp_path, content=NativeUserInput(text=content, image_paths=paths))
+
+    whole = b"/setup-project Triage\rfile\rassign\rreport"
+    assert calls == (
+        ["clear", paths, b"/setup-project ", b"Triage\rfile\rassign\rreport", "Enter"]
+        if lead_shows
+        else ["clear", paths, b"/setup-project ", "clear", paths, whole, "Enter"]
     )
-
-    assert len(deliveries) == 1
-    assert deliveries[0]["image_paths"] == image_paths
-    assert deliveries[0]["text"] == content
-    assert deliveries[0]["command_lead"] == ("" if image_paths else "/setup-project ")
 
 
 @pytest.mark.parametrize("draft", ["[Image #1] [Image\n  #2]", "[Image #1] [Ima\n  ge #2]"])
