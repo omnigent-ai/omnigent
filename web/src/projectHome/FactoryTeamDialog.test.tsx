@@ -3662,60 +3662,53 @@ describe("the Team's layout", () => {
     expect(fold).toHaveTextContent("Custom");
   });
 
-  it("calls a role Custom for a Manager when its owner set the agent", async () => {
-    serve({
-      owned: false,
-      level: MANAGER,
-      identities: [LEAD, { ...DESIGNER, owner_set: ["agent_id"] }],
-    });
-    renderHome();
-    const dialog = await openTeam({ unfold: false });
-    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
-      "Project defaults",
-    );
-    fireEvent.click(
-      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Designer" }),
-    );
-    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
-      "Custom",
-    );
-  });
-
-  it("reads a project-copied agent as the default for a Manager too", async () => {
-    serve({
-      owned: false,
-      level: MANAGER,
-      identities: [
-        LEAD,
-        {
-          ...DESIGNER,
-          agent_id: "ag_role",
-          agent_is_role_copy: true,
-          owner_set: ["agent_id"],
-          saved_permission_mode: null,
-          effective_harness: "claude-native",
-          effective_permission_mode: "plan",
-          available_permission_modes: ["default", "plan", "auto"],
-        },
-      ],
-    });
-    renderHome();
-    const dialog = await openTeam({ unfold: false });
-    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
-      "Project defaults",
-    );
-    fireEvent.click(
-      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Designer" }),
-    );
-    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
-      "Project defaults",
-    );
-    unfoldSettings(dialog);
-    expect(dialog).toHaveTextContent("Project default (Claude Code, Plan)");
-    expect(dialog).not.toHaveTextContent("Set for this role");
-    expect(dialog).not.toHaveTextContent("Set by owner: Agent");
-    expect(dialog).toHaveTextContent("Available modes: Manual, Plan, Auto");
-  });
+  it.each([false, true])(
+    "calls a role Custom for a Manager when its owner set the agent, except for a project copy (%s)",
+    async (roleCopy) => {
+      serve({
+        owned: false,
+        level: MANAGER,
+        identities: [
+          LEAD,
+          {
+            ...DESIGNER,
+            agent_id: roleCopy ? "ag_role" : null,
+            agent_is_role_copy: roleCopy,
+            owner_set: ["agent_id"],
+            saved_permission_mode: null,
+            effective_harness: "claude-native",
+            effective_permission_mode: "plan",
+            available_permission_modes: ["default", "plan", "auto"],
+          },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam({ unfold: false });
+      expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+        "Project defaults",
+      );
+      fireEvent.click(
+        within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Designer" }),
+      );
+      expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+        roleCopy ? "Project defaults" : "Custom",
+      );
+      unfoldSettings(dialog);
+      expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      if (roleCopy) {
+        expect(dialog).toHaveTextContent("Project default (Claude Code, Plan)");
+        expect(dialog).not.toHaveTextContent("Set for this role");
+        expect(dialog).not.toHaveTextContent("Set by owner: Agent");
+      } else {
+        expect(dialog).toHaveTextContent("Set for this role (Claude Code, Plan)");
+        expect(dialog).toHaveTextContent("Set by owner: Agent");
+      }
+      expect(dialog).toHaveTextContent("Available modes: Manual, Plan, Auto");
+    },
+  );
 
   it("counts instructions in the server's bytes once trimmed, and won't save past the limit", async () => {
     serve({ owned: true });
