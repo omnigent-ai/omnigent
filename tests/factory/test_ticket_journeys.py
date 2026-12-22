@@ -2949,3 +2949,103 @@ async def test_pinned_result_read_grid(
             board.project, actor_user_id=ALICE, changes={"enabled": False}
         )
         await call("GET", ticket + "/final-result", status=404)
+
+
+async def test_kpi_values_follow_every_board_change_between_cached_reads(board: Any) -> None:
+    """Guards the KPI history cache key: a move or delete after a read shows in the next one."""
+    from omnigent.factory.beta import kpi_values
+
+    kpis = [
+        {"name": name, "metric": metric, "direction": "at_least", "target": 1, "why": "Pace"}
+        for name, metric in [("Shipped", "tickets_shipped"), ("Rework", "rework_tickets")]
+    ]
+    response = await board.client.put(
+        f"/v1/projects/{board.project}/kpis", headers=AS_ALICE, json={"kpis": kpis}
+    )
+    assert response.status_code == 200, response.text
+    ids = [(await board.request("POST", title=f"Ticket {n}"))["id"] for n in range(3)]
+
+    async def move(ticket: str, *stages: str) -> None:
+        for stage in stages:
+            await board.request("PATCH", f"/{ticket}", stage_id=stage)
+
+    def read() -> dict[str, Any]:
+        # Today's moves count once the window ends today, as it will tomorrow.
+        body = kpi_values.values(board.factory, board.project, days=7, now=time.time() + 86_400)
+        assert body["partial"] is False, body
+        return {row["metric"]: row["value"] for row in body["kpis"]}
+
+    await move(ids[0], "in_progress", "review", "done")
+    assert read() == read() == {"tickets_shipped": 1, "rework_tickets": 0}
+    await move(ids[1], "review", "in_progress")
+    assert read() == {"tickets_shipped": 1, "rework_tickets": 1}
+    await move(ids[1], "review", "done")
+    assert read() == {"tickets_shipped": 2, "rework_tickets": 1}
+    # Deleting a ticket removes its history; there is no single-ticket route for it.
+    assert board.factory.tickets.delete_ticket(board.project, ids[0])
+    assert read() == {"tickets_shipped": 1, "rework_tickets": 1}
+
+
+async def test_kpi_values_read_after_a_save_returns_the_saved_definitions(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A KPI read that starts after a save never joins a read still holding the old revision."""
+    import asyncio
+    import threading
+
+    from omnigent.factory.beta import kpi_values
+
+    async def save(target: int, **body: Any) -> int:
+        kpis = [
+            {
+                "name": "Shipped",
+                "metric": "tickets_shipped",
+                "direction": "at_least",
+                "target": target,
+                "why": "Pace",
+            }
+        ]
+        response = await board.client.put(
+            f"/v1/projects/{board.project}/kpis", headers=AS_ALICE, json={"kpis": kpis, **body}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["revision"]
+
+    first = await save(1)
+    await board.request("POST", title="Ticket")
+    # Hold the first read inside its history scan, after it loaded the definitions.
+    scanning, release, joined = threading.Event(), threading.Event(), threading.Event()
+    scan, shared = board.factory.tickets.list_project_events, kpi_values._shared
+    reads: list[tuple[Any, ...]] = []
+
+    def held_scan(*args: Any, **kwargs: Any) -> Any:
+        if not scanning.is_set():
+            scanning.set()
+            release.wait(30)
+        return scan(*args, **kwargs)
+
+    def watched(key: tuple[Any, ...], compute: Any) -> Any:
+        if key[0] == "values":
+            reads.append(key)
+            if len(reads) == 2:
+                joined.set()
+        return shared(key, compute)
+
+    monkeypatch.setattr(board.factory.tickets, "list_project_events", held_scan)
+    monkeypatch.setattr(kpi_values, "_shared", watched)
+
+    def read() -> dict[str, Any]:
+        return kpi_values.values(board.factory, board.project, days=7)
+
+    held = asyncio.ensure_future(asyncio.to_thread(read))
+    try:
+        assert await asyncio.to_thread(scanning.wait, 30)
+        second = await save(5, base_revision=first)
+        # The editor refetches once the save succeeds, while the first read still runs.
+        fresh = asyncio.ensure_future(asyncio.to_thread(read))
+        assert await asyncio.to_thread(joined.wait, 30)
+    finally:
+        release.set()
+    old, new = await held, await fresh
+    assert (old["revision"], old["kpis"][0]["target"]) == (first, 1)
+    assert (new["revision"], new["kpis"][0]["target"]) == (second, 5)

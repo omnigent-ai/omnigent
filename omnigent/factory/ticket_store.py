@@ -162,6 +162,8 @@ TICKET_NUMBER_MAX = 999_999_999_999_999
 TICKET_NUMBER_BACKFILL_MAX = 100
 TICKET_NUMBER_BACKFILL_MAX_SECONDS = 1.0
 EVENT_PAGE_MAX = 100
+#: Largest page of a project-wide event scan (payloads are at most 16 KB stored).
+PROJECT_EVENT_PAGE_MAX = 1000
 SESSION_PAGE_MAX = 100
 OUTBOX_PAGE_MAX = 32
 #: Most activity events one ticket keeps; appends past it are refused.
@@ -2159,6 +2161,50 @@ class SqlAlchemyProjectTicketStore:
             rows = select_envelope_rows(session, stmt, SqlProjectTicketEvent)
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
+        return Page([_event(row, self._session_ids) for row in page], next_cursor)
+
+    def list_project_events(
+        self, project_id: str, *, after: str | None = None, limit: int = PROJECT_EVENT_PAGE_MAX
+    ) -> Page[TicketEvent]:
+        """Page every ticket's events in the project, by ticket and then position.
+
+        One range scan of ``ix_project_ticket_events_position`` per page, so a
+        project-wide read costs a few statements instead of one per ticket.
+        """
+        project = parse_id(project_id)
+        if project is None:
+            return Page([])
+        limit = _page_limit(limit, PROJECT_EVENT_PAGE_MAX)
+        table = SqlProjectTicketEvent
+        order = (table.ticket_id, table.position, table.id)
+        stmt = (
+            select(table)
+            .where(table.workspace_id == current_workspace_id(), table.project_id == project)
+            .with_hint(table, "FORCE INDEX (ix_project_ticket_events_position)", "mysql")
+            .order_by(*order)
+            .limit(limit + 1)
+        )
+        if after is not None:
+            ticket, position, last_id = _split_cursor(after, 3)
+            stmt = stmt.where(
+                keyset_after(
+                    self._dialect,
+                    order,
+                    (
+                        _require_id(ticket, "cursor"),
+                        _cursor_int(position, bits=32),
+                        _require_id(last_id, "cursor"),
+                    ),
+                )
+            )
+        with self._session("list_project_ticket_events") as session:
+            rows = select_envelope_rows(session, stmt, table)
+        page = rows[:limit]
+        next_cursor = (
+            f"{page[-1].ticket_id}:{page[-1].position}:{page[-1].id}"
+            if len(rows) > limit and page
+            else None
+        )
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
     def list_events_of_kind(
