@@ -137,6 +137,7 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
+from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
 from omnigent.runner.transports.ws_tunnel.registry import (
     TunnelRegistry,
     tenant_scope_workspace_id,
@@ -8977,6 +8978,7 @@ async def _forward_native_terminal_message(
     name_sender: bool = False,
     sender: str | None = None,
     user_authored: bool = False,
+    native_stream_recovery_supported: bool = False,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -9006,6 +9008,7 @@ async def _forward_native_terminal_message(
     :param name_sender: Add the sender beside the typed text, for Claude Code only.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :param user_authored: Trusted dispatch provenance, independent of the stored sender.
+    :param native_stream_recovery_supported: Native streams with context receipts can recover.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -9027,7 +9030,11 @@ async def _forward_native_terminal_message(
         # Claude Code types the content as sent; the sender rides beside it for one turn.
         event["content"] = claude_native_content_with_sender(event["content"], sender)
     backlog_note_pending = False
-    if factory is not None and isinstance(event.get("content"), list):
+    if (
+        native_stream_recovery_supported
+        and factory is not None
+        and isinstance(event.get("content"), list)
+    ):
         original_content = event["content"]
         event["content"] = await factory.backlog.content(
             conv, original_content, waiting_inputs, harness
@@ -11142,6 +11149,14 @@ async def _dispatch_session_event_to_runner_impl(
                 sender=created_by,
                 user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
+                native_stream_recovery_supported=bool(
+                    factory_live
+                    and runner_router is not None
+                    and conv.runner_id is not None
+                    and runner_router.runner_has_capability(
+                        conv.runner_id, CAP_NATIVE_STREAM_RECOVERY
+                    )
+                ),
                 factory_capped_input=(
                     startup_input is not None
                     and await startup_input.factory_cap_enabled(

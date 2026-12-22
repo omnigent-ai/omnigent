@@ -2588,6 +2588,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
                         conversation,
                         body,
                         factory=SimpleNamespace(backlog=backlog),
+                        native_stream_recovery_supported=True,
                     )
                 await _forward_native_terminal_message(
                     client,
@@ -2595,6 +2596,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
                     conversation,
                     body,
                     factory=SimpleNamespace(backlog=backlog),
+                    native_stream_recovery_supported=True,
                 )
             assert framework_notices(received[0])
             assert not framework_notices(received[1])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import time
 from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -18,9 +19,11 @@ from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
 from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
+from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
 from omnigent.inner.claude_native_executor import _content_to_text
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
+from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.prompt import (
     sender_notice,
@@ -34,9 +37,11 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_input_only_failure,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import register_test_runner
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
@@ -73,6 +78,86 @@ async def sender_session(
     finally:
         pending_inputs.reset_for_tests()
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("capable", [False, True], ids=["older-runner", "recovery-capable-runner"])
+async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
+    sender_session: Any, capable: bool
+) -> None:
+    app, store, conv, _, _ = sender_session
+    runner_id = "runner_example"
+    register_test_runner(
+        app,
+        runner_id,
+        capabilities=[
+            CAP_MCP_REGISTRY,
+            CAP_TCP_EGRESS,
+            *([CAP_NATIVE_STREAM_RECOVERY] if capable else []),
+        ],
+    )
+    store.set_runner_id(conv.id, runner_id)
+    store.update_conversation(conv.id, harness_override="codex-native")
+    store.set_labels(conv.id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"})
+    conv = store.get_conversation(conv.id)
+    assert conv is not None
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    typed = [{"type": "input_text", "text": "continue the work"}]
+    runtime_alive = True
+    delivered = []
+    forwards = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal runtime_alive
+        if request.url.path.endswith("/resources/terminals"):
+            assert json.loads(request.content)["ensure_native_terminal"] is True
+            # The runtime disappears after readiness, before the next request arrives.
+            runtime_alive = False
+            return httpx.Response(200, json={"metadata": {"running": True}})
+        assert request.url.path.endswith("/events")
+        assert not runtime_alive
+        forwards.append(request)
+        streaming = request.url.params.get("stream") == "true"
+        if streaming and not capable:
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.failed","error":'
+                '{"message":"Native runtime unavailable","undelivered":true}}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        runtime_alive = True
+        delivered.append(json.loads(request.content)["content"])
+        if streaming:
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.completed","framework_context_injected":true}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(202, json={"status": "accepted"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(answer), base_url="http://runner.example.test"
+    ) as runner:
+        result = await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(type="message", data={"role": "user", "content": typed}),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            runner_router=app.state.runner_router,
+            factory=app.state.factory,
+            factory_live=True,
+        )
+    assert result.accepted is True and result.pending_id is not None
+    assert runtime_alive
+    assert (forwards[0].url.params.get("stream") == "true") is capable
+    assert bool(framework_notices(delivered[0])) is capable
+    assert [block for block in delivered[0] if block["type"] == "input_text"] == typed
+    assert bool(backlog.notes) is capable
+    assert bool(next(iter(backlog.stalls.values())).noted_at) is capable
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-native", "codex-native"])

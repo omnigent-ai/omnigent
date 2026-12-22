@@ -1891,6 +1891,7 @@ async def test_role_backlog_note_and_router_grace(
     from omnigent.factory.board_scan import BoardScan, reminder_id
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.inner.native_attachments import framework_context_ids, framework_notices
+    from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
     from omnigent.server.routes._sessions.common import _runner_relay_tasks
     from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
     from omnigent.server.schemas import SessionEventInput
@@ -1965,7 +1966,11 @@ async def test_role_backlog_note_and_router_grace(
     # The delayed receipt row drives acceptance explicitly, with no live runner.
     if scenario != "delayed-receipt":
         register_test_runner(
-            app, "backlog-runner", owner=ALICE, harnesses=["openai-agents", "claude-sdk"]
+            app,
+            "backlog-runner",
+            owner=ALICE,
+            harnesses=["openai-agents", "claude-sdk"],
+            capabilities=[CAP_NATIVE_STREAM_RECOVERY],
         )
     received = []
     conversation = store.get_conversation(session)
@@ -2120,6 +2125,7 @@ async def test_role_backlog_note_and_router_grace(
                             ),
                             factory=factory,
                             waiting_inputs=waiting,
+                            native_stream_recovery_supported=True,
                         )
                 else:
                     await _forward_native_terminal_message(
@@ -2131,6 +2137,7 @@ async def test_role_backlog_note_and_router_grace(
                         ),
                         factory=factory,
                         waiting_inputs=waiting,
+                        native_stream_recovery_supported=True,
                     )
                 assert bool(framework_notices(received[0]["content"])) is (
                     scenario != "native-live"
@@ -2146,6 +2153,7 @@ async def test_role_backlog_note_and_router_grace(
                         ),
                         factory=factory,
                         waiting_inputs=waiting,
+                        native_stream_recovery_supported=True,
                     )
                     assert not framework_notices(received[1]["content"])
                 note = factory.backlog.notes[(current_workspace_id(), session)]
