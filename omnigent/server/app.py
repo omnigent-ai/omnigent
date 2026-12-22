@@ -17,7 +17,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
@@ -701,6 +701,11 @@ _WEB_UI_DIST = Path(
 # markup with no interpolation. Shipped via package-data in pyproject.toml.
 _API_ONLY_LANDING_HTML = Path(__file__).parent / "static" / "api_only_landing.html"
 _WEB_UI_HTML_CACHE_CONTROL = "no-cache"
+# Who may frame the web UI shell. Extra sources come from OMNIGENT_FRAME_ANCESTORS;
+# ``*`` or ``off`` drops the header (CSP ``*`` skips file:// and sandboxed embedders).
+_WEB_UI_DEFAULT_FRAME_ANCESTORS = ("'self'", "vscode-webview:", "vscode-file:")
+_WEB_UI_FRAME_ANCESTORS_ENV = "OMNIGENT_FRAME_ANCESTORS"
+_WEB_UI_FRAME_ANCESTORS_OFF = frozenset({"*", "off"})
 _WEB_UI_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _WEB_UI_STATIC_CACHE_CONTROL = "public, max-age=3600"
 # First-segment namespaces that must keep resolving at the origin root: the JSON
@@ -3277,6 +3282,9 @@ def create_app(
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+
+        # Warn about dropped framing sources and log the effective policy once at startup.
+        _web_ui_frame_ancestors_policy(os.environ.get(_WEB_UI_FRAME_ANCESTORS_ENV, ""))
 
         if plane != "all":
             logging.getLogger(__name__).info("Starting server plane: %s", plane)
@@ -7959,6 +7967,42 @@ class _RangeAwareGZipMiddleware(GZipMiddleware):
         await super().__call__(scope, receive, send)
 
 
+@cache
+def _web_ui_frame_ancestors_policy(raw: str) -> str | None:
+    """
+    Build the ``Content-Security-Policy`` value that limits who may frame the web UI.
+
+    Cached per raw setting, so each dropped entry is warned about once.
+
+    :param raw: Value of ``OMNIGENT_FRAME_ANCESTORS``, e.g. ``"https://embed.example.com"``.
+    :returns: A ``frame-ancestors`` directive, or ``None`` when the setting
+        contains ``*`` or ``off`` and no header should be sent.
+    """
+    tokens = raw.replace(",", " ").split()
+    if any(token.lower() in _WEB_UI_FRAME_ANCESTORS_OFF for token in tokens):
+        _logger.info("Web UI framing restriction is off (%s=%r)", _WEB_UI_FRAME_ANCESTORS_ENV, raw)
+        return None
+    sources = list(_WEB_UI_DEFAULT_FRAME_ANCESTORS)
+    for token in tokens:
+        quoted = token.startswith("'") and token.endswith("'") and len(token) > 1
+        if (
+            ";" in token
+            or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token)
+            or ("'" in token and not quoted)
+        ):
+            _logger.warning(
+                "Ignoring %s entry %r: it is not a plain frame-ancestors source",
+                _WEB_UI_FRAME_ANCESTORS_ENV,
+                token,
+            )
+            continue
+        if token not in sources:
+            sources.append(token)
+    policy = "frame-ancestors " + " ".join(sources)
+    _logger.info("Web UI frame-ancestors policy: %s", policy)
+    return policy
+
+
 def _apply_web_ui_cache_headers(response: Response, path: str) -> Response:
     """
     Apply browser cache policy for the bundled web UI static mount.
@@ -7967,16 +8011,27 @@ def _apply_web_ui_cache_headers(response: Response, path: str) -> Response:
     at new chunk names, while Vite emits content-hashed files under
     ``assets/`` that are safe to cache immutably. Other static files
     get a modest cache lifetime because they may not be fingerprinted.
+    HTML responses also get a ``frame-ancestors`` policy.
 
     :param response: Response produced by Starlette's static-file
         handler.
     :param path: Static mount-relative path that was served, e.g.
         ``"assets/index-AbCd1234.js"`` or ``"index.html"`` for an
         SPA history fallback.
-    :returns: The same response with ``Cache-Control`` set.
+    :returns: The same response with ``Cache-Control`` set, and on HTML
+        responses a ``Content-Security-Policy`` framing policy.
     """
     content_type = response.headers.get("content-type")
     media_type = content_type.partition(";")[0].lower() if content_type is not None else None
+    # A 304 revalidation has no Content-Type, so the path must also mark HTML.
+    if (
+        media_type == "text/html"
+        or path.lower().endswith(".html")
+        or path in {"", ".", "index.html"}
+    ):
+        policy = _web_ui_frame_ancestors_policy(os.environ.get(_WEB_UI_FRAME_ANCESTORS_ENV, ""))
+        if policy is not None:
+            response.headers["Content-Security-Policy"] = policy
     if path.startswith("assets/"):
         response.headers["Cache-Control"] = _WEB_UI_ASSET_CACHE_CONTROL
     elif path == "sw.js":
