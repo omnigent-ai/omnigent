@@ -1639,8 +1639,7 @@ function FileViewerBody({
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
   const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
-  // Not through handleSetActiveSelection, which would stop the handoff's cited lines from
-  // showing; the comments load first, so an exact match opens that comment's thread.
+  // Bypasses handleSetActiveSelection, which would stop the handoff's cited lines from showing.
   useCommentSelectionRequest(
     commentSelection,
     path,
@@ -1649,7 +1648,7 @@ function FileViewerBody({
       setCommentLinkFileView(true);
       commentsInitializedRef.current = true;
       setCommentsOpen(true);
-      // A comment being written keeps its selection; it shows, with why the new one didn't.
+      // Don't replace an unsent comment's selection; tell the user why.
       if (pendingBodyRef.current.trim()) toast.error(FINISH_COMMENT_FIRST);
       else setActiveSelection(withMatchingComment(selection, openComments));
     },

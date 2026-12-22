@@ -69,6 +69,17 @@ export const TRUNCATED_READ_ONLY_REASON =
   "Only part of this large file is loaded, so it can't be edited here.";
 export const NO_EDIT_ACCESS_REASON = "You can view this session, but not edit its files.";
 
+/** Why the buffer can't be edited, first reason first; none when it can. */
+function readOnlyReasonOf(
+  truncated: boolean,
+  hasEditAccess: boolean,
+  lockedReason: string | undefined,
+): string | undefined {
+  if (truncated) return TRUNCATED_READ_ONLY_REASON;
+  if (!hasEditAccess) return NO_EDIT_ACCESS_REASON;
+  return lockedReason;
+}
+
 /** One editing session over one copy of the file; remounted when the file is switched. */
 function CodeMirrorFileEditorSession({
   content,
@@ -86,11 +97,7 @@ function CodeMirrorFileEditorSession({
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
   const canEdit = hasEditAccess && !truncated && !lockedReason;
-  const readOnlyReason = truncated
-    ? TRUNCATED_READ_ONLY_REASON
-    : hasEditAccess
-      ? lockedReason
-      : NO_EDIT_ACCESS_REASON;
+  const readOnlyReason = readOnlyReasonOf(truncated, hasEditAccess, lockedReason);
   const editorRef = useRef<CodeMirrorEditorHandle | null>(null);
   // Saves keep the file's usual line break, so an unedited CRLF file writes back unchanged.
   const lineBreak = useMemo(() => preferredLineBreak(content), [content]);

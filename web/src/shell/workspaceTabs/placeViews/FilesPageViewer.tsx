@@ -395,13 +395,16 @@ function TextFile({
     toast.error(FINISH_COMMENT_FIRST);
     return true;
   }, [onCommentsOpenChange]);
+  // The text the selection's offsets were taken in, which saved edits are measured against.
+  const selectionText = useRef(content);
   const startComment = useCallback(
     (next: ActiveSelection) => {
       if (keepsDraft()) return;
+      selectionText.current = content;
       setSelection(next);
       onCommentsOpenChange(true);
     },
-    [keepsDraft, onCommentsOpenChange],
+    [keepsDraft, onCommentsOpenChange, content],
   );
   // Another view's selection waits for unsaved edits to save, so it's checked against them.
   useCommentSelectionRequest(
@@ -412,7 +415,6 @@ function TextFile({
   );
   // Saved edits can move the words a new comment is on: it follows them, or is dropped. Once
   // its comment is being typed it stays, since the box resets on a move; its words anchor it.
-  const selectionText = useRef(content);
   useEffect(() => {
     const previous = selectionText.current;
     if (!selection) selectionText.current = content;
