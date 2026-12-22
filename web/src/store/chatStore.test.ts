@@ -40,6 +40,7 @@ import type {
 import {
   setOmnigentHostConfig,
   type OmnigentAnalyticsEvent,
+  type OmnigentBackgroundTaskKind,
   type OmnigentInteractionKind,
 } from "@/lib/host";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
@@ -7230,6 +7231,21 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       });
     };
     seedSession(id, []);
+    // The host task each status reconcile runs in, to tell a timer tick from the shown-tab catch-up.
+    let currentTask: OmnigentBackgroundTaskKind | null = null;
+    const statusTasks: (OmnigentBackgroundTaskKind | null)[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        const previousTask = currentTask;
+        currentTask = kind;
+        try {
+          task();
+        } finally {
+          currentTask = previousTask;
+        }
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
     const sinks = routeStreamOpens();
     const route = fetchMock.getMockImplementation()!;
     let resolveInfo!: (response: Response) => void;
@@ -7238,6 +7254,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     });
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (new URL(url, "http://test").pathname === `/v1/sessions/${id}`)
+        statusTasks.push(currentTask);
       if (url === "/v1/info")
         return deferred
           ? infoResponse
@@ -7306,6 +7324,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       expect(fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/info")).toHaveLength(1);
     }
     const before = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
     });
@@ -7316,11 +7335,15 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(counts().map((count, index) => count - before[index])).toEqual(
       reducedPolling ? [1, 1, 1] : [7, 1, 6],
     );
+    // A paused tab's catch-up on being shown is a focus refresh; a tick that keeps running is a poll.
+    expect(statusTasks).toEqual([reducedPolling ? "focus_refresh" : "poll"]);
     const caughtUp = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
     });
     expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+    expect(statusTasks).toEqual(["poll"]);
   };
   it.each([true, false])(
     "uses the hidden-tab polling policy with reduced_ui_polling=%s",

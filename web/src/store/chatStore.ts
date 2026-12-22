@@ -8589,9 +8589,11 @@ export async function startStreamPump(
       statusReconcileInFlight = false;
     });
   };
+  // The catch-up when a paused tab is shown again is a focus refresh, not a tick.
   const stopStatusReconcile = startVisibleInterval(
     withHostBackgroundTask("poll", runGuardedStatusReconcile),
     ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    withHostBackgroundTask("focus_refresh", runGuardedStatusReconcile),
   );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring
