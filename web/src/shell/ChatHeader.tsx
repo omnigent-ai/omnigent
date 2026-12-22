@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
   ArrowLeftIcon,
@@ -216,6 +216,8 @@ interface ChatHeaderProps {
   pageTitle?: ReactNode;
   /** Right-slot actions for a page with no conversation. */
   pageActions?: ReactNode;
+  /** The room the header leaves on its right for the inline workspace panel or tools column. */
+  workspacePanelOffset?: string;
   /** The bound agent (mcp_servers + policies) for the info popover. */
   boundAgent: Agent | undefined;
   /**
@@ -257,8 +259,6 @@ interface ChatHeaderProps {
   rightPanelOpen: boolean;
   /** Toggle the right workspace panel. */
   onToggleRightPanel: () => void;
-  /** The open Workspace sidebar has its own Collapse button, so the header's toggle only opens it. */
-  rightPanelCollapsesItself?: boolean;
   /** Show dependency-free disabled chrome while the server session is pending. */
   pending?: boolean;
   /** Gating + handlers for the mobile session-menu FAB. */
@@ -397,6 +397,7 @@ export function ChatHeader({
   titleLinkTo,
   pageTitle,
   pageActions,
+  workspacePanelOffset,
   boundAgent,
   wrapperLabel,
   canShare,
@@ -413,7 +414,6 @@ export function ChatHeader({
   hasRailContent,
   rightPanelOpen,
   onToggleRightPanel,
-  rightPanelCollapsesItself = false,
   pending = false,
   viewToggleHidden = false,
   mobileMenu,
@@ -664,6 +664,11 @@ export function ChatHeader({
     );
   return (
     <header
+      style={
+        workspacePanelOffset === undefined
+          ? undefined
+          : ({ "--workspace-panel-offset": workspacePanelOffset } as CSSProperties)
+      }
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
@@ -967,7 +972,8 @@ export function ChatHeader({
         ) : null}
         {/* Beside the right-panel toggle: both show or hide a panel on the right. */}
         {!pending && conversationId && sessionOverviewControl}
-        {conversationId && hasRailContent && !(rightPanelOpen && rightPanelCollapsesItself) && (
+        {/* Shown open or closed, after Share and the overview control; the panel's X also closes it. */}
+        {conversationId && hasRailContent && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button

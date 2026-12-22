@@ -59,7 +59,13 @@ export type SessionUpdatesFrame =
   | { type: "heartbeat" }
   // Local control: a different socket now owns this tab's subscriptions.
   | { type: "ticket_subscriptions_reset" }
-  | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
+  | {
+      type: "ticket_activity";
+      project_id: string;
+      ticket_id: string;
+      position: number;
+      approval_membership?: string | null;
+    }
   | { type: "ticket_removed"; project_id: string; ticket_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
