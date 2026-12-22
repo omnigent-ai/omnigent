@@ -23,6 +23,16 @@ from omnigent.native.image_content import (
     record_native_images_delivered,
 )
 from omnigent.runner import journal_tools
+from omnigent.runner.transports.ws_tunnel.event_delivery import (
+    RunnerEventDispatcher,
+    TunnelEventClient,
+)
+from omnigent.runner.transports.ws_tunnel.frames import (
+    EventAckFrame,
+    EventBatchFrame,
+    decode_frame,
+    encode_frame,
+)
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from tests.harnesses.claude_native.forwarder._support import (
@@ -385,6 +395,97 @@ async def test_an_unstamped_reply_stops_image_only_echoes_until_a_stamp_returns(
         await post(client, session_id="parent", item=image_alone, bridge_dir=tmp_path)
 
     assert requests == [("GET", "/v1/info")]
+
+
+def _image_message(source_id: str, *, text: str | None = "describe") -> ClaudeTranscriptItem:
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    return ClaudeTranscriptItem(
+        source_id=source_id,
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": f"[Image #1] {text}"}, image]
+            if text is not None
+            else [image],
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_tunnel_ack_stamped_off_stops_the_mirror_at_the_next_image(
+    tmp_path: Path,
+) -> None:
+    """On the runner tunnel, the ack carries the flag the HTTP reply would, so off lands."""
+    dispatcher = RunnerEventDispatcher()
+    flag = {"on": True}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        ack = EventAckFrame(frame.id, len(frame.events), claude_native_images=flag["on"])
+        dispatcher.acknowledge(decode_frame(encode_frame(ack)))
+
+    dispatcher.ready(send)
+    http: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        http.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+
+    async with TunnelEventClient(
+        event_dispatcher=dispatcher,
+        transport=httpx.MockTransport(handle),
+        base_url="http://example.test",
+    ) as client:
+        post = forwarder._post_external_conversation_item
+        await post(client, session_id="parent", item=_image_message("on"), bridge_dir=tmp_path)
+        assert http[0] == ("GET", "/v1/info")
+        assert http[1][1].startswith("/v1/sessions/parent/resources/files/")
+        flag["on"] = False
+        text = ClaudeTranscriptItem(
+            source_id="reply",
+            item_type="message",
+            response_id="turn",
+            data={"role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+        )
+        await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
+        http.clear()
+        await post(client, session_id="parent", item=_image_message("off"), bridge_dir=tmp_path)
+
+    assert http == []
+
+
+@pytest.mark.asyncio
+async def test_an_on_era_paste_does_not_turn_an_off_stamp_back_on(tmp_path: Path) -> None:
+    """Each image message moves the paste baseline on, so a paste counts once at most."""
+    requests: list[tuple[str, str]] = []
+    stamp = {"value": "1"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        return httpx.Response(202, headers={CLAUDE_NATIVE_IMAGES_HEADER: stamp["value"]})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        post = forwarder._post_external_conversation_item
+        await post(client, session_id="parent", item=_image_message("first"), bridge_dir=tmp_path)
+        # A chat image delivered natively while on, then its echo; the reply stamps off.
+        record_native_images_delivered(tmp_path)
+        stamp["value"] = "0"
+        await post(client, session_id="parent", item=_image_message("second"), bridge_dir=tmp_path)
+        requests.clear()
+        await post(client, session_id="parent", item=_image_message("third"), bridge_dir=tmp_path)
+
+    # No new paste since the second message, so the off stamp stands: no file request.
+    assert requests == [("POST", "/v1/sessions/parent/events")]
 
 
 def _two_image_item() -> ClaudeTranscriptItem:

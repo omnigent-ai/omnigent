@@ -6830,28 +6830,25 @@ def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response)
     record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: stamped == "1"})
 
 
-# Per client, the bridge's native-paste token when it first mirrored a message with images,
-# then that of each paste it took as on; only a different token means a paste since, so an
-# earlier run's marker in a reused bridge directory never does.
+# Per client, the bridge's native-paste token at its last message with images; only a
+# different token means a paste since, so an earlier run's marker never does, and a paste
+# counts for one message at most.
 _native_delivery_heard: WeakKeyDictionary[httpx.AsyncClient, str] = WeakKeyDictionary()
 
 
-def _heard_native_image_delivery(client: httpx.AsyncClient, bridge_dir: Path | None) -> bool:
+def _native_paste_since_last_image(client: httpx.AsyncClient, bridge_dir: Path | None) -> bool:
     """
-    Whether the bridge pasted recorded native images since this client last checked.
+    Whether the bridge pasted recorded native images since this client's last image message.
 
-    The server records native delivery only while its flag is on, so a delivery the
-    client hasn't yet heard of means on, even before a stamped reply says so.
+    The server records native delivery only while its flag is on, so such a paste means on,
+    even before a stamped reply says so. Every message with images moves the baseline on.
     """
-    baseline = _native_delivery_heard.get(client)
-    token = native_images_delivery_token(bridge_dir) if bridge_dir is not None else ""
-    if baseline is None or not token or token == baseline:
+    if bridge_dir is None:
         return False
+    token = native_images_delivery_token(bridge_dir)
+    previous = _native_delivery_heard.get(client)
     _native_delivery_heard[client] = token
-    from omnigent.runner.journal_tools import record_server_features
-
-    record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: True})
-    return True
+    return previous is not None and bool(token) and token != previous
 
 
 def _image_labels(count: int) -> str:
@@ -6924,17 +6921,20 @@ async def _reference_user_images(
     ``native_images_only``, which a stamping server records only while its flag is on;
     without *bridge_dir* (a sub-agent's) or for a server that doesn't stamp, it is not
     mirrored at all (``None``), as before those messages were read. A native-image
-    delivery the bridge recorded since this client last checked counts as on.
+    paste the bridge recorded since this client's last image message counts as on.
     """
     content = _user_image_content(item)
     if content is None:
         return item
-    if bridge_dir is not None and client not in _native_delivery_heard:
-        _native_delivery_heard[client] = native_images_delivery_token(bridge_dir)
+    pasted = _native_paste_since_last_image(client, bridge_dir)
     labelled = _labelled_content(item, content)
-    if not await _server_attaches_claude_images(client) and not _heard_native_image_delivery(
-        client, bridge_dir
-    ):
+    images_on = await _server_attaches_claude_images(client)
+    if not images_on and pasted:
+        from omnigent.runner.journal_tools import record_server_features
+
+        record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: True})
+        images_on = True
+    if not images_on:
         if all(_is_inline_image(block) for block in content):
             if bridge_dir is None or not _stamping_servers.get(client, False):
                 # A sub-agent's, or one for a server too old to skip it unrecorded.

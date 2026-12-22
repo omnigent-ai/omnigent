@@ -16,6 +16,7 @@ import httpx
 from websockets.exceptions import ConnectionClosed
 
 from omnigent.errors import ErrorCode
+from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
 from omnigent.runner.transports.ws_tunnel.frames import (
     EventAckFrame,
     EventBatchFrame,
@@ -205,9 +206,22 @@ class RunnerEventDispatcher:
                     continue
                 batch.applied += ack.applied
                 if batch.applied == len(batch.events):
-                    result.set_result(EventAckFrame(ack.id, batch.applied))
+                    result.set_result(
+                        EventAckFrame(
+                            ack.id,
+                            batch.applied,
+                            claude_native_images=ack.claude_native_images,
+                        )
+                    )
                 elif not ack.retryable:
-                    result.set_result(EventAckFrame(ack.id, batch.applied, ack.error))
+                    result.set_result(
+                        EventAckFrame(
+                            ack.id,
+                            batch.applied,
+                            ack.error,
+                            claude_native_images=ack.claude_native_images,
+                        )
+                    )
                 elif all(event["type"] == "external_output_text_delta" for event in batch.events):
                     raise ConnectionError("preview backpressure")
                 else:
@@ -330,7 +344,16 @@ class TunnelEventClient(httpx.AsyncClient):
             _logger.debug("Native event preview could not reach the server")
             return await self._synthetic_response(503, request=request)
         if ack.applied == len(events):
-            return await self._synthetic_response(202, request=request, json={"queued": False})
+            # The flag the server stamps on an HTTP reply to transcript items; an older
+            # server leaves it out, and the forwarder then reads the reply as unstamped.
+            stamp = (
+                {CLAUDE_NATIVE_IMAGES_HEADER: "1" if ack.claude_native_images else "0"}
+                if ack.claude_native_images is not None
+                else None
+            )
+            return await self._synthetic_response(
+                202, request=request, json={"queued": False}, headers=stamp
+            )
         if ack.retryable:
             status = 503
         elif ack.error == ErrorCode.FORBIDDEN:
@@ -345,10 +368,15 @@ class TunnelEventClient(httpx.AsyncClient):
         )
 
     async def _synthetic_response(
-        self, status: int, *, request: httpx.Request, json: object | None = None
+        self,
+        status: int,
+        *,
+        request: httpx.Request,
+        json: object | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         """Run HTTP-compatible response hooks for successful tunnel progress."""
-        response = httpx.Response(status, request=request, json=json)
+        response = httpx.Response(status, request=request, json=json, headers=headers)
         for hook in self.event_hooks.get("response", []):
             await hook(response)
         return response

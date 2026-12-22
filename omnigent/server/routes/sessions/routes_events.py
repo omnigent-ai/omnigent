@@ -466,6 +466,33 @@ def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
     return _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
 
 
+def _claude_native_images_on(app: Any) -> bool:
+    """The server's in-memory ``claude_native_images`` flag; no flag set counts as off."""
+    flags = getattr(app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
+
+
+def _unrecorded_image_echo(app: Any, body: SessionEventInput) -> bool:
+    """
+    Whether *body* is a host's labels-only echo of an image alone while the flag is off.
+
+    Decided from the in-memory flag and the event itself, before any lookup, so such an
+    echo is acknowledged and nothing is recorded, on HTTP and the runner tunnel alike.
+    """
+    from omnigent.native.image_content import is_image_labels_only
+
+    data = body.data
+    return (
+        body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
+        and data.get("native_images_only") is True
+        and data.get("item_type") == "message"
+        and isinstance(item_data := data.get("item_data"), dict)
+        and item_data.get("role") == "user"
+        and is_image_labels_only(item_data.get("content"))
+        and not _claude_native_images_on(app)
+    )
+
+
 def _is_batchable_external_item(event: SessionEventInput) -> bool:
     """
     Whether a batch entry can skip :func:`_post_event_impl` and be appended
@@ -1577,25 +1604,10 @@ def register_events_routes(
             for event in (body if isinstance(body, list) else [body])
         ):
             # A transcript forwarder reads the flag once per connection; this keeps it live.
-            from omnigent.native.image_content import (
-                CLAUDE_NATIVE_IMAGES_HEADER,
-                is_image_labels_only,
-            )
+            from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
 
-            flags = getattr(request.app.state, "feature_flags", None)
-            images_on = flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
+            images_on = _claude_native_images_on(request.app)
             response.headers[CLAUDE_NATIVE_IMAGES_HEADER] = "1" if images_on else "0"
-            if (
-                not images_on
-                and not isinstance(body, list)
-                and body.data.get("native_images_only") is True
-                and body.data.get("item_type") == "message"
-                and isinstance(item_data := body.data.get("item_data"), dict)
-                and item_data.get("role") == "user"
-                and is_image_labels_only(item_data.get("content"))
-            ):
-                # Off, a message of images alone is not recorded, as before hosts read them.
-                return {"queued": False}
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 # A sub-agent transcript arrives as one array of up to 100 items with a
@@ -1650,6 +1662,22 @@ def register_events_routes(
     router.include_router(event_router)
 
     async def ingest_runner_batch(
+        *,
+        app: Any,
+        headers: Headers,
+        owner: str | None,
+        runner_id: str,
+        batch: EventBatchFrame,
+    ) -> EventAckFrame:
+        """Apply runner events, stamping the image flag on an ack for transcript items."""
+        ack = await _ingest_runner_batch(
+            app=app, headers=headers, owner=owner, runner_id=runner_id, batch=batch
+        )
+        if any(event.get("type") == _EXTERNAL_CONVERSATION_ITEM_TYPE for event in batch.events):
+            ack.claude_native_images = _claude_native_images_on(app)
+        return ack
+
+    async def _ingest_runner_batch(
         *,
         app: Any,
         headers: Headers,
@@ -1955,6 +1983,9 @@ def register_events_routes(
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
+        if _unrecorded_image_echo(request.app, body):
+            # Off, a message of images alone is not recorded, as before hosts read them.
+            return {"queued": False}
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)

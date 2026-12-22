@@ -226,7 +226,7 @@ async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknow
                 forwarder.post(f"/v1/sessions/{session_id}/events", json=_ITEM)
             )
             ack = await _read_ack(comm)
-            assert ack == EventAckFrame(ack.id, 1)
+            assert ack == EventAckFrame(ack.id, 1, claude_native_images=False)
             dispatcher.acknowledge(ack)
             response = await asyncio.wait_for(posting, timeout=budget(3.0))
             assert response.status_code == 202

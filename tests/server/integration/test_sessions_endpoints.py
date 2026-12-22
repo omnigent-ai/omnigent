@@ -47,6 +47,7 @@ from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame, EventBatc
 from omnigent.runtime import inflight_text
 from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
 from omnigent.server.background_session_titles import BackgroundTitleRequest
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_session_recovery import HostSessionRecoverer
 from omnigent.server.routes._sessions.helpers import (
     _NativeTerminalEnsureOutcome,
@@ -2157,6 +2158,43 @@ async def test_session_event_batch_is_ordered_and_idempotent(
     ]
 
 
+@pytest.mark.parametrize("flag", [True, False], ids=["on", "off"])
+async def test_runner_ingest_stamps_the_image_flag_and_skips_an_off_image_alone_echo(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, flag: bool
+) -> None:
+    """The tunnel acks transcript items with the live image flag and shares the off skip."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session["id"], "runner-a")
+    app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.CLAUDE_NATIVE_IMAGES}) if flag else frozenset()
+    )
+    event = {
+        "type": "external_conversation_item",
+        "data": {
+            "source_id": "native:image-alone",
+            "item_type": "message",
+            "response_id": "r1",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "[Image #1]"}],
+            },
+            "native_image_count": 1,
+            "native_images_only": True,
+        },
+    }
+    ack = await app.state.runner_event_ingest(
+        app=app,
+        headers=Headers({}),
+        owner=None,
+        runner_id="runner-a",
+        batch=EventBatchFrame(id="b1", session_id=session["id"], events=[event]),
+    )
+    assert ack == EventAckFrame("b1", 1, claude_native_images=flag)
+    items = (await client.get(f"/v1/sessions/{session['id']}/items")).json()["data"]
+    assert len(items) == (1 if flag else 0)
+
+
 async def test_runner_ingest_requires_bound_runner_and_replays_source_key(
     client: httpx.AsyncClient,
     app: FastAPI,
@@ -2185,7 +2223,7 @@ async def test_runner_ingest_requires_bound_runner_and_replays_source_key(
     superseded = await ingest(
         app=app, headers=Headers({}), owner=None, runner_id="another-runner", batch=batch
     )
-    assert superseded == EventAckFrame("b1", 1)
+    assert superseded == EventAckFrame("b1", 1, claude_native_images=False)
     assert (await client.get(f"/v1/sessions/{session['id']}/items")).json()["data"] == []
     first = await ingest(
         app=app, headers=Headers({}), owner=None, runner_id="runner-owning-session", batch=batch
