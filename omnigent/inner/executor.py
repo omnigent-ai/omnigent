@@ -231,6 +231,7 @@ class TurnComplete(ExecutorEvent):
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
     framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
     runtime_connection: ExecutorRuntimeConnection | None = None
 
 

@@ -1467,6 +1467,7 @@ class ExecutorAdapter(HarnessApp):
             _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
             ctx.framework_context_injected = event.framework_context_injected
+            ctx.framework_context_ids = event.framework_context_ids
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

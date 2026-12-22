@@ -92,6 +92,7 @@ class _HarnessCompletedEvent(CompletedEvent):
 
     native_acceptance: NativeTurnAcceptance | None = None
     framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
 
 
 # Cadence for ``response.heartbeat`` SSE events while a turn is
@@ -514,6 +515,7 @@ class TurnContext:
         self.runtime_connection: ExecutorRuntimeConnection | None = None
         self.native_acceptance: NativeTurnAcceptance | None = None
         self.framework_context_injected: bool | None = None
+        self.framework_context_ids: list[str] | None = None
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress
         # event so a long-but-active turn isn't killed mid-turn.
@@ -2138,6 +2140,7 @@ class HarnessApp:
                 sequence_number=sequence,
                 native_acceptance=ctx.native_acceptance,
                 framework_context_injected=ctx.framework_context_injected,
+                framework_context_ids=ctx.framework_context_ids,
             )
         elif status_value == "failed":
             terminal = FailedEvent(

@@ -2461,11 +2461,16 @@ def test_image_block_is_sent_as_local_image_not_inline_base64(
     )
 
 
-@pytest.mark.parametrize("context_supported", [True, False], ids=["supported", "unsupported"])
+@pytest.mark.parametrize(
+    ("context_supported", "submission_fails"),
+    [(True, False), (False, False), (True, True)],
+    ids=["supported", "unsupported", "submission-fails"],
+)
 def test_resize_notice_and_framework_context_preserve_native_input(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     context_supported: bool,
+    submission_fails: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Codex receives resize metadata without adding user-visible text."""
@@ -2473,8 +2478,16 @@ def test_resize_notice_and_framework_context_preserve_native_input(
     from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
     from omnigent.inner.native_attachments import framework_text_notice_block
 
+    rpc_order = []
+    settings_rejected = False
+
     class ContextClient(_FakeCodexNativeClient):
         async def request(self, method, params=None):
+            nonlocal settings_rejected
+            rpc_order.append(method)
+            if method == "thread/settings/update" and submission_fails and not settings_rejected:
+                settings_rejected = True
+                raise CodexAppServerResponseError({"code": -32602, "message": "Settings rejected"})
             if method == "thread/inject_items" and not context_supported:
                 raise CodexAppServerResponseError({"code": -32601, "message": "Method not found"})
             return await super().request(method, params)
@@ -2487,6 +2500,108 @@ def test_resize_notice_and_framework_context_preserve_native_input(
     )
     _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
+
+    if submission_fails:
+        import time
+
+        import httpx
+        from fastapi import HTTPException
+
+        from omnigent.entities import Conversation
+        from omnigent.factory.backlog import RoleBacklog
+        from omnigent.inner.native_attachments import framework_notices
+        from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+        backlog = RoleBacklog()
+        backlog.enabled = lambda: True
+        conversation = Conversation(
+            id="conv_123",
+            root_conversation_id="conv_123",
+            created_at=time.time(),
+            updated_at=time.time(),
+            project_id="project_example",
+            harness_override="codex-native",
+            labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+        )
+        backlog.observe(
+            conversation.project_id,
+            "stalled_work",
+            conversation.id,
+            "generation",
+            True,
+            time.time(),
+        )
+        received = []
+
+        async def answer(request):
+            content = json.loads(request.content)["content"]
+            received.append(content)
+            events = [
+                event
+                async for event in executor.run_turn(
+                    [{"role": "user", "content": content}],
+                    [],
+                    "",
+                    config=ExecutorConfig(model="example-model"),
+                )
+            ]
+            failure = next((event for event in events if isinstance(event, ExecutorError)), None)
+            if failure is not None:
+                payload = {"type": "response.failed", "error": {"message": failure.message}}
+            else:
+                payload = {
+                    "type": "response.completed",
+                    "framework_context_injected": next(
+                        event for event in events if isinstance(event, TurnComplete)
+                    ).framework_context_injected,
+                }
+            return httpx.Response(
+                200,
+                text="data: " + json.dumps(payload) + "\n\n",
+                headers={"content-type": "text/event-stream"},
+            )
+
+        async def retry():
+            body = SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "inspect this"}]},
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(answer), base_url="http://runner"
+            ) as client:
+                with pytest.raises(HTTPException, match="Settings rejected"):
+                    await _forward_native_terminal_message(
+                        client,
+                        conversation.id,
+                        conversation,
+                        body,
+                        factory=SimpleNamespace(backlog=backlog),
+                    )
+                await _forward_native_terminal_message(
+                    client,
+                    conversation.id,
+                    conversation,
+                    body,
+                    factory=SimpleNamespace(backlog=backlog),
+                )
+            assert framework_notices(received[0])
+            assert not framework_notices(received[1])
+            assert rpc_order.count("thread/inject_items") == 1
+            assert (
+                rpc_order.index("thread/inject_items")
+                < rpc_order.index("thread/settings/update")
+                < rpc_order.index("turn/start")
+            )
+            assert next(
+                params
+                for method, params in _FakeCodexNativeClient.requests
+                if method == "turn/start"
+            )["input"] == [{"type": "text", "text": "inspect this"}]
+
+        asyncio.run(retry())
+        return
 
     async def run(include_context=True):
         return [
@@ -2546,6 +2661,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
         )
         return
 
+    assert rpc_order.index("thread/inject_items") < rpc_order.index("turn/start")
     context = next(
         params
         for method, params in _FakeCodexNativeClient.requests

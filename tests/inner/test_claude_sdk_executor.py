@@ -10067,14 +10067,22 @@ async def test_backlog_notice_is_transient_turn_context(db_uri, tmp_path, monkey
                 [
                     {
                         "role": "user",
-                        "content": [framework_text_notice_block(RECOVERY_GUIDANCE), *original],
+                        "content": [
+                            {
+                                **framework_text_notice_block(RECOVERY_GUIDANCE),
+                                "context_id": "context_example",
+                            },
+                            *original,
+                        ],
                     }
                 ],
                 [],
                 "",
             )
         ]
-        assert any(isinstance(event, TurnComplete) for event in events), events
+        complete = next(event for event in events if isinstance(event, TurnComplete))
+        assert complete.framework_context_injected is True
+        assert complete.framework_context_ids == ["context_example"]
         assert RECOVERY_GUIDANCE in "\n".join(model_context)
         assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
         assert store.list_items(conversation.id).data[0].data.content == original

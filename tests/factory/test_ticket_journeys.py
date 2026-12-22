@@ -1799,6 +1799,8 @@ async def test_list_card_stall_clock_follows_the_scanner(
     "scenario",
     [
         "behind-session",
+        "sdk-blocked",
+        "native-turn-failed",
         "healthy-session",
         "factory-off",
         "native-injected",
@@ -1815,13 +1817,15 @@ async def test_role_backlog_note_and_router_grace(
     """Guard delivery-only notes, cooldown and scanner grace across the real event route."""
     import asyncio
 
+    import httpx
+    from fastapi import HTTPException
     from starlette.datastructures import Headers
 
     from omnigent.db.db_models import current_workspace_id
     from omnigent.factory.assignees import identity_assignee
     from omnigent.factory.board_scan import BoardScan
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.inner.native_attachments import framework_context_ids, framework_notices
     from omnigent.server.routes._sessions.common import _runner_relay_tasks
     from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
     from omnigent.server.schemas import SessionEventInput
@@ -1829,10 +1833,8 @@ async def test_role_backlog_note_and_router_grace(
     from tests._helpers.polling import poll_until_async
     from tests.server.helpers import (
         create_test_agent,
-        install_recording_runner,
         register_test_runner,
     )
-    from tests.server.routes.test_sessions_runner_relay import _HeartbeatStreamResponse
 
     clock = [int(time.time())]
     monkeypatch.setattr(time, "time", lambda: clock[0])
@@ -1848,7 +1850,10 @@ async def test_role_backlog_note_and_router_grace(
         )
         assert created.status_code == 201, created.text
         session = created.json()["id"]
-        store.update_conversation(session, harness_override="openai-agents")
+        store.update_conversation(
+            session,
+            harness_override="claude-sdk" if scenario == "sdk-blocked" else "openai-agents",
+        )
         store.set_conversation_project(session, board.project)
         store.set_labels(session, {PROJECT_IDENTITY_LABEL_KEY: identity})
         factory.identities.set_active_session(board.project, identity, session)
@@ -1892,7 +1897,9 @@ async def test_role_backlog_note_and_router_grace(
         assert scan_sql == []
     clock[0] += 1200  # The note lands well after the scanner's first role reminder.
     store.set_runner_id(session, "backlog-runner")
-    register_test_runner(app, "backlog-runner", owner=ALICE)
+    register_test_runner(
+        app, "backlog-runner", owner=ALICE, harnesses=["openai-agents", "claude-sdk"]
+    )
     received = []
     conversation = store.get_conversation(session)
     waiting = store.list_pending_inputs(session)
@@ -1907,8 +1914,35 @@ async def test_role_backlog_note_and_router_grace(
         assert all(not stall.noted_at for stall in factory.backlog.stalls.values())
     collision = ticket["id"][:-1]
 
+    release, report_turn, turn_reported = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class RunnerStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            await report_turn.wait()
+            blocked = scenario == "sdk-blocked"
+            event = {
+                "type": "response.failed" if blocked else "response.completed",
+                "response": {"id": "resp_backlog", "status": "failed" if blocked else "completed"},
+            }
+            if blocked:
+                event["error"] = {
+                    "code": "setup_failed",
+                    "message": "Turn blocked before model delivery",
+                }
+            else:
+                event.update(
+                    framework_context_injected=True,
+                    framework_context_ids=list(framework_context_ids(received[0]["content"])),
+                )
+            yield ("data: " + json.dumps(event) + "\n\n").encode()
+            turn_reported.set()
+            await release.wait()
+            yield b"data: [DONE]\n\n"
+
     async def answer(request: Any) -> Any:
-        import httpx
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, stream=RunnerStream())
 
         if request.url.path.endswith("/events"):
             event = json.loads(request.content)
@@ -1934,6 +1968,15 @@ async def test_role_backlog_note_and_router_grace(
                     + "\n\n",
                     headers={"content-type": "text/event-stream"},
                 )
+            if scenario == "native-turn-failed" and len(received) == 1:
+                return httpx.Response(
+                    200,
+                    text=(
+                        'data: {"type":"response.failed",'
+                        '"error":{"message":"Turn settings rejected"}}\n\n'
+                    ),
+                    headers={"content-type": "text/event-stream"},
+                )
             if scenario == "native-buffered":
                 if len(received) == 1:
                     assert request.url.params.get("stream") == "true"
@@ -1945,33 +1988,56 @@ async def test_role_backlog_note_and_router_grace(
 
         return httpx.Response(202, json={"queued": True})
 
-    runner = install_recording_runner(monkeypatch, answer)
-    release = asyncio.Event()
-    monkeypatch.setattr(
-        runner.client, "stream", lambda *args, **kwargs: _HeartbeatStreamResponse(release)
-    )
-    async with runner.client:
+    transport = httpx.MockTransport(answer)
+    original_send = httpx.AsyncClient.send
+
+    async def send(client, request, **kwargs):
+        if request.url.host != "runner":
+            return await original_send(client, request, **kwargs)
+        response = await transport.handle_async_request(request)
+        response.request = request
+        if not kwargs.get("stream"):
+            await response.aread()
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with httpx.AsyncClient(base_url="http://runner") as runner_client:
         try:
             if scenario.startswith("native-"):
                 conversation.harness_override = (
                     "claude-native" if scenario == "native-live" else "codex-native"
                 )
                 conversation.live_status = "running" if scenario == "native-live" else "idle"
-                await _forward_native_terminal_message(
-                    runner.client,
-                    session,
-                    conversation,
-                    SessionEventInput(type="message", data={"role": "user", "content": original}),
-                    factory=factory,
-                    waiting_inputs=waiting,
-                )
+                if scenario == "native-turn-failed":
+                    with pytest.raises(HTTPException, match="Turn settings rejected"):
+                        await _forward_native_terminal_message(
+                            runner_client,
+                            session,
+                            conversation,
+                            SessionEventInput(
+                                type="message", data={"role": "user", "content": original}
+                            ),
+                            factory=factory,
+                            waiting_inputs=waiting,
+                        )
+                else:
+                    await _forward_native_terminal_message(
+                        runner_client,
+                        session,
+                        conversation,
+                        SessionEventInput(
+                            type="message", data={"role": "user", "content": original}
+                        ),
+                        factory=factory,
+                        waiting_inputs=waiting,
+                    )
                 assert bool(framework_notices(received[0]["content"])) is (
                     scenario != "native-live"
                 )
                 if scenario != "native-live":
                     clock[0] += 60
                     await _forward_native_terminal_message(
-                        runner.client,
+                        runner_client,
                         session,
                         conversation,
                         SessionEventInput(
@@ -1982,7 +2048,7 @@ async def test_role_backlog_note_and_router_grace(
                     )
                     assert not framework_notices(received[1]["content"])
                 note = factory.backlog.notes[(current_workspace_id(), session)]
-                assert bool(note[0]) is (scenario != "native-live")
+                assert bool(note.accepted_at) is (scenario != "native-live")
                 assert bool(
                     factory.backlog.stalls[
                         (current_workspace_id(), board.project, ticket["id"])
@@ -1997,13 +2063,22 @@ async def test_role_backlog_note_and_router_grace(
             await poll_until_async(
                 lambda: len(received) == (5 if scenario != "healthy-session" else 1), timeout_s=15
             )
+            if scenario in ("behind-session", "sdk-blocked"):
+                report_turn.set()
+                await asyncio.wait_for(turn_reported.wait(), timeout=15)
+                note = factory.backlog.notes[(current_workspace_id(), session)]
+                assert note.accepted_at > 0
+                if scenario == "sdk-blocked":
+                    assert not factory.backlog.stalls[
+                        (current_workspace_id(), board.project, ticket["id"])
+                    ].noted_at
             notes = [
                 note
                 for event in received
                 for note in framework_notices(event.get("content"))
                 if note.startswith("Factory catch-up:")
             ]
-            assert len(notes) == (1 if scenario == "behind-session" else 0)
+            assert len(notes) == (1 if scenario in ("behind-session", "sdk-blocked") else 0)
             if notes:
                 assert "5 waiting messages" in notes[0] and ticket["id"] in notes[0]
                 assert all(
@@ -2013,7 +2088,7 @@ async def test_role_backlog_note_and_router_grace(
                 assert not factory.backlog.stalls[
                     (current_workspace_id(), board.project, collision)
                 ].noted_at
-                for elapsed, expected in ((601, 1), (1200, 2)):
+                for elapsed, expected in ((601, 2 if scenario == "sdk-blocked" else 1), (1200, 2)):
                     clock[0] += elapsed
                     await scanner.maybe_scan(leased=False)
                     events = factory.tickets.list_events(board.project, ticket["id"]).items

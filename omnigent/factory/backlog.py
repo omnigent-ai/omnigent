@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -13,7 +14,7 @@ from cachetools import LRUCache
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.harness_plugins import harness_capabilities
-from omnigent.inner.native_attachments import framework_text_notice_block
+from omnigent.inner.native_attachments import framework_context_ids, framework_text_notice_block
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 WAITING_COUNT = 5
@@ -36,11 +37,23 @@ class _Stall:
     noted_at: float = 0
 
 
+@dataclass
+class _Note:
+    id: str
+    key: tuple[int, str]
+    project_id: str | None
+    text: str
+    ticket_ids: tuple[str, ...]
+    accepted_at: float = 0
+    injected_at: float = 0
+
+
 class RoleBacklog:
     def __init__(self) -> None:
         self.enabled: Callable[[], bool] = lambda: False
         self.stalls: LRUCache[tuple[int, str, str], _Stall] = LRUCache(1024)
-        self.notes: LRUCache[tuple[int, str], tuple[float, str, tuple[str, ...]]] = LRUCache(1024)
+        self.notes: LRUCache[tuple[int, str], _Note] = LRUCache(1024)
+        self.attempts: LRUCache[str, _Note] = LRUCache(1024)
 
     def observe(
         self,
@@ -86,7 +99,7 @@ class RoleBacklog:
             return content
         now = time.time()
         key = (current_workspace_id(), conversation.id)
-        if key in self.notes and 0 < self.notes[key][0] > now - NOTE_COOLDOWN_SECONDS:
+        if key in self.notes and 0 < self.notes[key].accepted_at > now - NOTE_COOLDOWN_SECONDS:
             return content
         stalled = []
         for ticket_key, stall in list(self.stalls.items()):
@@ -104,39 +117,55 @@ class RoleBacklog:
             return content
         if not await asyncio.to_thread(self.enabled):
             return content
-        if key in self.notes and 0 < self.notes[key][0] > time.time() - NOTE_COOLDOWN_SECONDS:
+        if (
+            key in self.notes
+            and 0 < self.notes[key].accepted_at > time.time() - NOTE_COOLDOWN_SECONDS
+        ):
             return content
         note = (
             f"Factory catch-up: {len(queued)} waiting messages; oldest {int(age // 60)} min. "
             f"Stalled assigned tickets: {', '.join(stalled) or 'none'}.\n{RECOVERY_GUIDANCE}"
         )
-        self.notes[key] = (0, note, tuple(stalled))
-        return [framework_text_notice_block(note), *content]
+        attempt = _Note(uuid.uuid4().hex, key, conversation.project_id, note, tuple(stalled))
+        self.notes[key] = self.attempts[attempt.id] = attempt
+        return [{**framework_text_notice_block(note), "context_id": attempt.id}, *content]
 
     def delivered(
         self,
         conversation: Conversation,
         content: list[dict[str, Any]],
         *,
-        context_injected: bool = True,
+        context_injected: bool,
     ) -> None:
-        """Start cooldown on successful forwarding, and grace on confirmed injection."""
+        """Record runner acceptance separately from confirmed context injection."""
         key = (current_workspace_id(), conversation.id)
-        note = self.notes.get(key)
-        if (
-            note is not None
-            and not note[0]
-            and any(block.get("context") == note[1] for block in content)
-        ):
-            delivered_at = time.time()
-            self.notes[key] = (delivered_at, note[1], note[2])
-            if not context_injected:
-                return
-            for ticket_key, stall in self.stalls.items():
-                if (
-                    ticket_key[:2] == (key[0], conversation.project_id)
-                    and stall.session_id == key[1]
-                    and not stall.noted_at
-                    and ticket_key[2] in note[2]
-                ):
-                    stall.noted_at = delivered_at
+        for attempt_id in framework_context_ids(content):
+            note = self.attempts.get(attempt_id)
+            if note is None or note.key != key:
+                continue
+            self._accepted(note)
+            if context_injected:
+                self.confirmed(conversation.id, attempt_id)
+
+    def _accepted(self, note: _Note) -> None:
+        if not note.accepted_at:
+            note.accepted_at = time.time()
+        current = self.notes.get(note.key)
+        if current is None or current.accepted_at < note.accepted_at:
+            self.notes[note.key] = note
+
+    def confirmed(self, session_id: str, attempt_id: str) -> None:
+        """Apply a harness receipt to its original attempt, including an early receipt."""
+        note = self.attempts.get(attempt_id)
+        if note is None or note.key != (current_workspace_id(), session_id) or note.injected_at:
+            return
+        self._accepted(note)
+        note.injected_at = time.time()
+        for ticket_key, stall in self.stalls.items():
+            if (
+                ticket_key[:2] == (note.key[0], note.project_id)
+                and stall.session_id == session_id
+                and not stall.noted_at
+                and ticket_key[2] in note.ticket_ids
+            ):
+                stall.noted_at = note.injected_at

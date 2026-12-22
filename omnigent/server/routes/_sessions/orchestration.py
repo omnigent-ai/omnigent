@@ -9129,19 +9129,7 @@ async def _forward_native_terminal_message(
             detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
         )
     failure = _extract_claude_native_runner_failure(resp)
-    if failure is not None:
-        _logger.warning(
-            "%s terminal message forward failed in runner SSE for session=%s: %s",
-            display_name,
-            session_id,
-            failure,
-            extra={"session_id": session_id},
-        )
-        raise HTTPException(
-            status_code=502,
-            detail=f"{display_name} terminal message delivery failed: {failure}",
-        )
-    if backlog_note_pending and factory is not None:
+    if backlog_note_pending and factory is not None and 200 <= resp.status_code < 300:
         context_injected = False
         for line in resp.text.splitlines():
             if not line.startswith("data:"):
@@ -9153,12 +9141,25 @@ async def _forward_native_terminal_message(
             if (
                 isinstance(receipt, dict)
                 and receipt.get("type") == "response.completed"
+                and failure is None
                 and receipt.get("framework_context_injected") is True
             ):
                 context_injected = True
                 break
         factory.backlog.delivered(
             conv, event.get("content", []), context_injected=context_injected
+        )
+    if failure is not None:
+        _logger.warning(
+            "%s terminal message forward failed in runner SSE for session=%s: %s",
+            display_name,
+            session_id,
+            failure,
+            extra={"session_id": session_id},
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"{display_name} terminal message delivery failed: {failure}",
         )
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
@@ -10320,7 +10321,7 @@ async def _forward_event_to_runner(
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         if factory_live and factory is not None:
-            factory.backlog.delivered(conv, runner_body.get("content", []))
+            factory.backlog.delivered(conv, runner_body.get("content", []), context_injected=False)
         _publish_input_consumed(session_id, persisted_items[0])
         _logger.info(
             "turn dispatched to runner for session=%s",
