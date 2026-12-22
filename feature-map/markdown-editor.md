@@ -74,7 +74,10 @@ and the recording protocol for comparing revisions.
   touch client), file links, tool rows and `?file=` links open
   the file in its Files tab, at the cited line. A `?comment=` link opens the file
   at that comment's thread, a `?diff=1` link opens its diff in the Changes tab,
-  and `?fullscreen=1` fills the window with the sidebar. The strip's All tabs list
+  and `?fullscreen=1` fills the window with the sidebar. Text selected in the Changes
+  tab's review offers **Attach to agent** and **Add comment**, which opens the file in its
+  tab with a comment started on that text, asking first about unsaved edits there. If the
+  text has changed since, it says to select it again. The strip's All tabs list
   groups file tabs under **Files**, whose **Close all** (⌘K: **Close all file tabs**)
   keeps pinned tabs and asks once about unsaved edits; cancelling closes none. A file tab's
   breadcrumb lists each folder's files; picking one opens it in the same tab.

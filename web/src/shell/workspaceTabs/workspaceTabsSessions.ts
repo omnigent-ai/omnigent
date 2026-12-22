@@ -291,17 +291,32 @@ export async function openWorkspaceFileComment(
   sessionId: string,
   request: CommentSelectionRequest,
 ): Promise<OpenResult> {
+  const session = workspaceTabsSession(sessionId);
+  const { store } = session;
+  const placeBefore = new Map(
+    store.tabs().flatMap((tab) => (isUnknownTab(tab) ? [] : [[tab.id, tab.place] as const])),
+  );
   const result = await openWorkspaceFile(
     sessionId,
     request.path,
     commentSelectionLines(request),
     "user",
   );
-  if (result.ok) {
-    const session = workspaceTabsSession(sessionId);
-    const cited = session.fileRequest(result.tabId);
-    session.setFileRequest(result.tabId, { ...cited, commentSelection: request });
+  if (!result.ok) return result;
+  // The comment replaces the tab's viewer. Moving the tab asked about unsaved edits already;
+  // a tab that stays on its place asks here.
+  const before = placeBefore.get(result.tabId);
+  const shown = store.findTab(result.tabId);
+  const stayed = before && shown && !isUnknownTab(shown) && samePlace(before, shown.place);
+  if (stayed && session.dirtyTabIds().has(result.tabId)) {
+    const planned = store.revision();
+    if ((await session.requestLeave([result.tabId], "navigate")) === "cancel") {
+      return { ok: false, cancelled: true };
+    }
+    if (store.revision() !== planned) return { ok: false, stale: true };
   }
+  const cited = session.fileRequest(result.tabId);
+  session.setFileRequest(result.tabId, { ...cited, commentSelection: request });
   return result;
 }
 

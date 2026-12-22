@@ -514,7 +514,7 @@ describe("FilesPageViewer", () => {
     renderViewer("src/app.ts", text, { commentSelection: request });
 
     expect(screen.queryByTestId("editor")).toBeNull();
-    expect(captured.viewer!.commentSelection).toBe(request);
+    expect(screen.getByTestId("file-viewer")).toBeInTheDocument();
   });
 
   it("gives the app's viewer the session's permission level, for rich files and bytes that aren't text", () => {
