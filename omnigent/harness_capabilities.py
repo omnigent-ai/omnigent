@@ -205,7 +205,7 @@ class HarnessCapabilities:
             "shell_tool_prompt": self.shell_tool_prompt,
             "instruction_delivery": self.instruction_delivery.value,
             "workspace_file_mentions": self.workspace_file_mentions,
-            "parent_answerable_questions": self.parent_answerable_questions,
+            **({"parent_answerable_questions": True} if self.parent_answerable_questions else {}),
             **({"automatic_task_changes": True} if self.automatic_task_changes else {}),
             **({"workspace_trust_preanswered": True} if self.workspace_trust_preanswered else {}),
             "factory_role_mode": self.factory_role_mode,
