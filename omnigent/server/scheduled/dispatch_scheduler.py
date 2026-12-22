@@ -347,6 +347,46 @@ class StartupLease:
             ),
         )
 
+    async def defer_timer_firing(
+        self, retry_at: int, *, deadline: int, error: str, error_code: str
+    ) -> bool:
+        """Return this timer firing unsent, due again at *retry_at* on the same host.
+
+        The run records ``skipped`` with *error_code*, or ``timer_cancelled`` when the timer
+        was cancelled first, which leaves nothing to claim.
+
+        :param retry_at: When the timer is due again, as a Unix time.
+        :param deadline: The latest it may be due again, as a Unix time.
+        :param error: Why the firing went unsent.
+        :param error_code: Its code, e.g. ``"owner_identity_unavailable"``.
+        :returns: ``False`` if the write would make the timer due after *deadline*; nothing
+            is written, and the run is still starting for the caller to finish.
+        :raises StartupLeaseLost: If the run's lease no longer matches.
+        """
+        finished_at = self._now()
+
+        def log_deferred(_previous: ScheduledTaskRun) -> None:
+            if self.run.status != "starting":
+                self._log_startup_ended(
+                    "skipped",
+                    error_code=self.run.error_code,
+                    failure_stage=None,
+                    finished_at=finished_at,
+                )
+
+        await self._write(
+            lambda: self._store.defer_timer_firing(
+                self.run,
+                now=self._now,
+                retry_at=retry_at,
+                deadline=deadline,
+                error=error,
+                error_code=error_code,
+            ),
+            committed=log_deferred,
+        )
+        return self.run.status != "starting"
+
     def _log_startup_ended(
         self, status: str, *, error_code: str | None, failure_stage: str | None, finished_at: float
     ) -> None:
@@ -609,6 +649,7 @@ class PersistentTaskScheduler:
         on_fire: ClaimedFire,
         on_expired: ReconcileStartup,
         *,
+        on_purge: Callable[[ScheduledTask], None] | None = None,
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
@@ -644,6 +685,7 @@ class PersistentTaskScheduler:
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
+        self._on_purge = on_purge
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
@@ -1326,7 +1368,10 @@ class PersistentTaskScheduler:
             )
         try:
             self._cleanup_cursor = await asyncio.to_thread(
-                self._store.purge_deleted_tasks, after=self._cleanup_cursor, limit=self._batch_size
+                self._store.purge_deleted_tasks,
+                after=self._cleanup_cursor,
+                limit=self._batch_size,
+                **({"on_purged": self._on_purge} if self._on_purge is not None else {}),
             )
         except Exception:
             _logger.exception(

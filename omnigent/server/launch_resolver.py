@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_plugins import (
     ANTIGRAVITY_NATIVE_CODING_AGENT,
     CLAUDE_NATIVE_CODING_AGENT,
@@ -28,6 +30,98 @@ _KIMI_NATIVE_HARNESS = KIMI_NATIVE_CODING_AGENT.harness
 _ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 _MAX_TERMINAL_LAUNCH_ARGS = 256
 _MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
+
+#: The ``harness_override`` sentinel meaning "the router picks the harness".
+AUTO_HARNESS_SENTINEL = "auto"
+
+
+def canonical_harness_override(value: str) -> str:
+    """Validate a concrete override and preserve the selected ACP agent."""
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
+
+    canonical = canonicalize_harness(value) or value
+    if canonical not in OMNIGENT_HARNESSES:
+        raise OmnigentError(
+            f"invalid harness_override: must be one of "
+            f"{sorted(OMNIGENT_HARNESSES)}, got {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # The runner owns ACP configuration; the server only validates its syntax.
+    namespaced_acp = value.startswith("acp:")
+    if namespaced_acp and not re.fullmatch(r"acp:[a-z0-9]+(?:-[a-z0-9]+)*", value):
+        raise OmnigentError(
+            f"invalid harness_override: invalid ACP agent identifier {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return value if namespaced_acp else canonical
+
+
+def require_harness_override_executor(
+    agent: Agent, spec: AgentSpec, *, auto: bool = False
+) -> None:
+    """Only the omnigent executor honors a harness override."""
+    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
+
+    executor_type = spec.executor.type
+    if executor_type != OMNIGENT_EXECUTOR_TYPE:
+        field = "harness_override 'auto'" if auto else "harness_override"
+        raise OmnigentError(
+            f"{field} only applies to executor.type "
+            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
+            f"declares executor.type {executor_type!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+#: ``executor.config`` key by which a spec hands its brain harness to Smart
+#: Routing. ``auto`` is the only accepted value.
+SMART_ROUTING_HARNESS_CONFIG_KEY = "smart_routing_harness"
+
+
+def _validated_spec_smart_routing_harness(spec: AgentSpec) -> str | None:
+    """Read the spec's Smart Routing opt-in. Only an Omnigent executor may set it to ``auto``."""
+    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
+
+    value = spec.executor.config.get(SMART_ROUTING_HARNESS_CONFIG_KEY)
+    if value is None:
+        return None
+    key = f"executor.config.{SMART_ROUTING_HARNESS_CONFIG_KEY}"
+    if value != AUTO_HARNESS_SENTINEL:
+        raise OmnigentError(
+            f"invalid {key}: must be {AUTO_HARNESS_SENTINEL!r}, got {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if spec.executor.type != OMNIGENT_EXECUTOR_TYPE:
+        raise OmnigentError(
+            f"{key} only applies to executor.type {OMNIGENT_EXECUTOR_TYPE!r} "
+            f"agents; this spec declares executor.type {spec.executor.type!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return AUTO_HARNESS_SENTINEL
+
+
+def _spec_routes_its_own_harness(
+    spec: AgentSpec | None,
+    *,
+    cost_control_mode_override: str | None,
+    harness_override: str | None,
+    model_override: str | None,
+    parent_session_id: str | None = None,
+    sub_agent_name: str | None = None,
+) -> bool:
+    """Whether Smart Routing should choose the harness for a top-level session.
+
+    Explicit harness and model choices take precedence over the spec's opt-in.
+    Child and named sub-agent sessions use the parent’s routing state at spawn or turn time.
+    """
+    if cost_control_mode_override != "on":
+        return False
+    if harness_override is not None or model_override is not None:
+        return False
+    if parent_session_id is not None or sub_agent_name is not None:
+        return False
+    return spec is not None and _validated_spec_smart_routing_harness(spec) is not None
 
 
 def resolve_launch_harness(

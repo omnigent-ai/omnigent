@@ -1,5 +1,6 @@
 """Guard route ownership across optional routers and auth modes a single app cannot expose."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from omnigent.connections.databricks import DatabricksConnectionStore
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.planes.routes import (
+    PROJECT_ROUTE_HANDLERS,
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
     iter_effective_routes,
@@ -55,7 +57,7 @@ PROJECT_PATHS = frozenset(
 SESSION_PATHS = frozenset({"/v1/sessions", "/v1/hosts", "/v1/sessions/projects"})
 
 
-def _build_route_app(db_uri: str, root: Path, source: str):
+def _build_route_app(db_uri: str, root: Path, source: str, *, plane="all"):
     artifacts = LocalArtifactStore(str(root / "artifacts"))
     accounts = SqlAlchemyAccountStore(db_uri)
     if source == "accounts":
@@ -94,6 +96,7 @@ def _build_route_app(db_uri: str, root: Path, source: str):
     # The real cipher is lazy; enumerating routes never calls its external KMS service.
     cipher = KmsSecretCipher("route-inventory")
     return create_app(
+        plane=plane,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -164,9 +167,19 @@ def test_project_routes_across_optional_routers(
             for entry in recorded
         )
         assert {entry.path for entry in recorded if entry.target == "project"} >= PROJECT_PATHS
-        factory_mcp = next(entry for entry in recorded if entry.path == "/v1/factory/mcp")
-        assert factory_mcp.target == "project"
-        assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
+        for factory_mcp_path in ("/v1/factory/mcp", "/v1/factory/mcp/pi-ask"):
+            factory_mcp = next(entry for entry in recorded if entry.path == factory_mcp_path)
+            assert factory_mcp.target == "project"
+            assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
+        served = {
+            (method, entry.path): route_identity(entry.route)
+            for entry in recorded
+            if route_identity(entry.route) in PROJECT_SERVED_NOW
+            for method in entry.methods
+        }
+        assert served == PROJECT_ROUTE_HANDLERS
+        web_routes = Path(__file__).resolve().parents[2] / "web/src/lib/projectRoutes.json"
+        assert sorted(json.loads(web_routes.read_text())) == sorted(map(list, served))
         assert {entry.path for entry in recorded if entry.target == "session"} >= SESSION_PATHS
         assert {
             route_identity(entry.route) for entry in recorded if entry.target == "project"

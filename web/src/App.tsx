@@ -10,6 +10,7 @@ import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useFallbackDocumentTitle } from "@/lib/documentTitle";
 import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
@@ -73,6 +74,12 @@ const FloatingComposerPage = withPageView(
     import("@/shell/floatingComposer/FloatingComposerPage").then((m) => ({
       default: m.FloatingComposerPage,
     })),
+  ),
+);
+const MainSessionPage = withPageView(
+  "main_session",
+  withPaneLoading(
+    lazy(() => import("@/pages/MainSessionPage").then((m) => ({ default: m.MainSessionPage }))),
   ),
 );
 const InboxPage = withPageView(
@@ -311,6 +318,14 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
+          <Route
+            path={`${prefix}/main`}
+            element={
+              <FeatureGatedPage feature="main_session">
+                <MainSessionPage />
+              </FeatureGatedPage>
+            }
+          />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
           <Route
             path={`${prefix}/projects/:projectId/:ticketRef`}
@@ -458,6 +473,7 @@ function AppRoutes({ basename }: AppProps) {
 
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
+  useFallbackDocumentTitle();
   return (
     <ChunkLoadErrorBoundary>
       <RenderErrorBoundary name="this page" resetKey={pathname}>

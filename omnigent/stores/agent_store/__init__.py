@@ -86,12 +86,15 @@ class AgentStore(ABC):
         """Read an agent's project scope, only after the caller passes the Factory gate."""
         return self.get(agent_id)
 
-    def get_many(self, agent_ids: builtins.list[str]) -> dict[str, Agent]:
+    def get_many(
+        self, agent_ids: builtins.list[str], *, include_project: bool = False
+    ) -> dict[str, Agent]:
         """Batch-fetch agent metadata, omitting missing ids.
 
-        Does not require ``session_id`` resolution; use ``get`` for session authorization.
+        Use ``include_project`` only after the Factory gate. Use ``get`` for session authorization.
         """
-        return {agent_id: agent for agent_id in set(agent_ids) if (agent := self.get(agent_id))}
+        lookup = self.get_for_factory if include_project else self.get
+        return {agent_id: agent for agent_id in set(agent_ids) if (agent := lookup(agent_id))}
 
     @abstractmethod
     def get_by_name(self, name: str) -> Agent | None:

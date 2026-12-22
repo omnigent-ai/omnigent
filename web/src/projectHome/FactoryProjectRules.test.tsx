@@ -1,4 +1,4 @@
-// Rules deep links must survive navigation and provide usable clipboard feedback.
+// Guards Rules navigation, settings writes, clipboard feedback, Markdown and saved plain readers.
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -80,10 +80,6 @@ function renderRules(
   owner = false,
 ) {
   const client = new QueryClient();
-  client.setQueryData([...factoryKeys.identities(projectId), "rules"], {
-    pages: [{ data: [], next_cursor: null }],
-    pageParams: [null],
-  });
   client.setQueryData(factoryKeys.identities(projectId), {
     data: identities,
     next_cursor: null,
@@ -172,6 +168,26 @@ function serveSettings(refuseNextWrite: boolean, patchPaths?: string[]) {
 }
 
 const fullBoardReaders = Array.from({ length: 20 }, (_, index) => String(index));
+
+it("renders the read-only mandate as headings, lists and safe links", async () => {
+  renderRules("rules_section=mandate", LEVEL_READ, {
+    mandate: "## Goals\n\n- Ship safely\n- Read the `guide`\n\n[Guide](https://example.com/guide)",
+  });
+  const mandate = screen.getByRole("region", { name: "Mandate" });
+  expect(await within(mandate).findByRole("heading", { level: 2, name: "Goals" })).toBeVisible();
+  expect(
+    within(mandate)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Ship safely", "Read the guide"]);
+  expect(mandate).not.toHaveTextContent("## Goals");
+  expect(within(mandate).getByText("guide", { selector: "code" })).toBeVisible();
+  const link = within(mandate).getByRole("link", { name: "Guide" });
+  expect(link).toHaveAttribute("href", "https://example.com/guide");
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+});
+
 it.each([
   [["unknown", "first"], "add", "next", ["unknown", "first", "next"]],
   [["first"], "add", "first", ["first"]],
@@ -182,23 +198,50 @@ it.each([
   expect(editBoardReaders([...readers], projectId, action, id)).toEqual(expected);
 });
 
-it("lets the owner pick a board reader by name and saves the full list", async () => {
-  const writes = serveSettings(false);
-  const { client } = renderRules(
-    "rules_section=people",
-    LEVEL_MANAGE,
-    {
-      board_readers: ["unknown", "old"],
-    },
-    true,
-  );
-  client.setQueryData(["projects"], [{ id: "new", name: "Design" }]);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
-  await pick("Add a project", "Design");
-  fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
-  await waitFor(() => expect(writes).toEqual([{ board_readers: ["unknown", "new"] }]));
-});
+it.each([false, true])(
+  "offers Factory readers and saves the full list (keep plain %s)",
+  async (keepPlain) => {
+    const writes = serveSettings(false);
+    const { client } = renderRules(
+      "rules_section=people",
+      LEVEL_MANAGE,
+      {
+        board_readers: ["unknown", "old"],
+      },
+      true,
+    );
+    client.setQueryData(
+      ["projects"],
+      [
+        { id: "new", name: "Design", factory_enabled: true },
+        { id: "plain", name: "Notes", factory_enabled: false },
+        { id: "old", name: "Old board", factory_enabled: false },
+        { id: projectId, name: "Current board", factory_enabled: true },
+        { id: "unconfirmed", name: "Unconfirmed board" },
+      ],
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
+    expect(screen.getAllByText(/not a Factory project, has no Lead/i)).toHaveLength(1);
+    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Add a project" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    expect(await screen.findByRole("option", { name: "Design" })).toBeVisible();
+    // A project whose Factory status the server didn't report stays offered.
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Design",
+      "Unconfirmed board",
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: "Design" }));
+    if (!keepPlain) fireEvent.click(screen.getByRole("button", { name: "Remove Old board" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
+    await waitFor(() =>
+      expect(writes).toEqual([
+        { board_readers: keepPlain ? ["unknown", "old", "new"] : ["unknown", "new"] },
+      ]),
+    );
+  },
+);
 
 it("drops the board reader draft when switching projects and saves only the new list", async () => {
   const paths: string[] = [];
@@ -262,7 +305,7 @@ it("saves a Manager's helper limit alone and keeps the draft when a write is ref
   expect(save).toBeDisabled();
 
   fireEvent.change(input, { target: { value: "0" } });
-  expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number from 1 to 20.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number from 1 to 1000.");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(save).toBeDisabled();
   expect(writes).toEqual([]);
@@ -789,10 +832,17 @@ it("opens Agent teams at a direct member URL and restores selections with histor
   expect(await screen.findByRole("heading", { name: "Routing" })).toBeVisible();
 });
 
-it("focuses Routing when a read-only user opens Agent teams from the overview", async () => {
+it("lets a read-only user open Routing from the Agent teams summary", async () => {
   renderRules("rules_section=approvals", LEVEL_READ);
-  fireEvent.click(await screen.findByRole("button", { name: "Open Team" }));
-  expect(await screen.findByRole("heading", { name: "Routing" })).toHaveFocus();
+  expect(screen.queryByText(/^Router:/)).toBeNull();
+  fireEvent.click(await screen.findByRole("link", { name: "Agent teams" }));
+  expect(await screen.findByText(/^Router:/)).toBeVisible();
+  fireEvent.click(
+    within(await screen.findByRole("navigation", { name: "Team" })).getByRole("button", {
+      name: "Routing",
+    }),
+  );
+  expect(await screen.findByRole("heading", { name: "Routing" })).toBeVisible();
   expect(screen.getByTestId("location")).toHaveTextContent(
     "tab=rules&rules_section=team&team_member=routing",
   );
