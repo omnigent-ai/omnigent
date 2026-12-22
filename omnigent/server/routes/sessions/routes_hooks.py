@@ -428,7 +428,8 @@ def _pi_ask_ack(phase: Phase, engine: PolicyEngine) -> dict[str, str]:
 
 
 _PI_REWRITTEN_CALL_REASON = (
-    "Pi can't run this call in ask mode: a policy changed its arguments, and Pi would run its own."
+    "Pi can't run this call in ask mode: a policy changed its arguments, "
+    "but Pi would run the original ones."
 )
 
 

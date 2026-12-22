@@ -67,6 +67,7 @@ def test_native_default_is_explicit_or_refused(harness: str) -> None:
         ("codex-native", "read-only"),
         ("cursor-native", "ask"),
         ("devin-native", "smart"),
+        ("pi-native", "ask"),
     ],
 )
 def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:

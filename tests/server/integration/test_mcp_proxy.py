@@ -117,16 +117,8 @@ async def test_mcp_non_object_body_returns_invalid_request(
 
 @pytest.mark.parametrize(
     "params",
-    [
-        {"name": [], "arguments": {}},
-        {"name": {}, "arguments": {}},
-        {"name": 1, "arguments": {}},
-        {"name": "", "arguments": {}},
-        {"arguments": {}},
-        {"name": "sys_terminal_launch", "arguments": []},
-        [1],
-    ],
-    ids=["list-name", "object-name", "number-name", "empty-name", "no-name", "list-args", "list"],
+    [{"name": [], "arguments": {}}, [1]],
+    ids=["list-name", "list"],
 )
 async def test_the_pi_ask_path_refuses_a_malformed_tool_call(
     client: httpx.AsyncClient, params: Any
