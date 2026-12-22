@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from omnigent.stores.conversation_store import DeliveryClaim
 
-PLANE_API_VERSION = "1.2"
+PLANE_API_VERSION = "1.3"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 ROLE_SESSION_PATH = "/internal/v1/role-sessions"
@@ -49,6 +49,24 @@ class TurnDeliveryReply(BaseModel):
     result: Literal["delivering", "saved"]
 
 
+class SessionInterruptRequest(BaseModel):
+    """Request the ordinary Stop for a session in this project."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    session_id: str
+
+
+class SessionInterruptReply(BaseModel):
+    """Whether Stop reached the runner or the plane predates this operation."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    result: Literal["stopped", "unsupported"]
+
+
 class WithdrawForwardsRequest(BaseModel):
     """Drop a session's queued forwards that came through one removed Slack link."""
 
@@ -75,6 +93,13 @@ class TurnDelivery(Protocol):
         """Return True for saved, False to drop, or None to retry.
 
         Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
+        """
+        ...
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        """Return stopped when Stop reached the runner, or unsupported for an older plane.
+
+        Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
 

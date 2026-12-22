@@ -16,6 +16,7 @@ from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     RoleSessionRequest,
+    SessionInterruptRequest,
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import HttpTurnDelivery
@@ -410,6 +411,7 @@ async def test_delivery_acceptance_grid(
     "path",
     [
         "/internal/v1/sessions/missing/turns",
+        "/internal/v1/sessions/missing/interrupt",
         "/internal/v1/turns/withdraw-forwards",
         "/internal/v1/role-sessions",
         "/internal/v1/role-sessions/delegated",
@@ -1102,6 +1104,39 @@ async def test_an_older_session_plane_skips_withdrawing_forwards(
         else:
             assert await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32) == 0
     assert ("can't withdraw queued forwards" in caplog.text) is reply.endswith("missing")
+
+
+@pytest.mark.asyncio
+async def test_an_older_session_plane_does_not_support_interrupt() -> None:
+    async with HttpTurnDelivery(
+        token=TOKEN, transport=httpx.MockTransport(lambda request: httpx.Response(404))
+    ) as client:
+        body = SessionInterruptRequest(
+            workspace_id=WORKSPACE, project_id=PROJECT, session_id="d" * 32
+        )
+        assert (await client.interrupt(body)).result == "unsupported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project", "workspace"])
+async def test_interrupt_receiver_refuses_other_scope(
+    runtime_init: None, db_uri: str, tmp_path: Path, scope: str
+) -> None:
+    with workspace_scope(WORKSPACE):
+        app = _app(db_uri, tmp_path, "factory")
+        inputs = app.state.session_inputs
+        target = inputs.conversations.create_conversation(project_id=PROJECT)
+        try:
+            body = SessionInterruptRequest(
+                workspace_id=WORKSPACE + 1 if scope == "workspace" else WORKSPACE,
+                project_id="b" * 32 if scope == "project" else PROJECT,
+                session_id=target.id,
+            )
+            with pytest.raises(OmnigentError) as error:
+                await app.state.turn_delivery.interrupt(body)
+            assert error.value.code == ErrorCode.FORBIDDEN
+        finally:
+            await inputs.shutdown()
 
 
 @pytest.mark.asyncio

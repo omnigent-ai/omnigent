@@ -31,6 +31,8 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    SessionInterruptReply,
+    SessionInterruptRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -232,6 +234,27 @@ class HttpTicketWrites(_HttpPlaneClient):
 
 class HttpTurnDelivery(_HttpPlaneClient):
     """Accept a turn through the private API, keeping ambiguous outcomes pending."""
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        if self._clock() < self._auth_retry_at:
+            raise RuntimeError("Plane requests are paused after authentication failed")
+        async with asyncio.timeout(5):
+            response = await self._client.post(
+                f"/internal/v1/sessions/{request.session_id}/interrupt", json=request.model_dump()
+            )
+        if response.status_code in (401, 403):
+            self._auth_retry_at = self._clock() + 60.0
+            raise RuntimeError("Plane authentication failed")
+        if response.status_code == 200:
+            return SessionInterruptReply.model_validate(response.json())
+        if response.status_code in (404, 405):
+            try:
+                code = PlaneError.model_validate(response.json()).code
+            except (ValueError, ValidationError):
+                code = None
+            if code != "gone":
+                return SessionInterruptReply(result="unsupported")
+        raise RuntimeError(f"Interrupt was refused ({response.status_code})")
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._clock() < self._auth_retry_at:

@@ -7,12 +7,33 @@ from typing import Any
 
 from fastapi import Request
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.planes.api import SessionInterruptRequest
+from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY, ConversationStore
 from omnigent.util.uuid import normalize_uuid
+
+
+def session_in_project(sessions: ConversationStore, session_id: str, project_id: str) -> bool:
+    """Check a session's project through its bounded parent and side-chat ancestry."""
+    current_id: str | None = session_id
+    seen: set[str] = set()
+    effective_project: str | None = None
+    while current_id and current_id not in seen and len(seen) < 32:
+        seen.add(current_id)
+        target = sessions.get_conversation(current_id, label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY,))
+        if target is None:
+            return False
+        effective_project = effective_project or target.project_id
+        current_id = (
+            target.parent_conversation_id
+            or target.side_chat_parent_id
+            or target.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        )
+    return not current_id and effective_project == project_id
 
 
 async def interrupt_session(
@@ -25,7 +46,7 @@ async def interrupt_session(
 ) -> dict[str, Any]:
     """Check the project's router before using the ordinary interrupt handler."""
 
-    def authorize() -> str:
+    def authorize() -> tuple[str, str]:
         refusal = OmnigentError(
             "Only the project's router can interrupt its sessions", code=ErrorCode.FORBIDDEN
         )
@@ -36,27 +57,11 @@ async def interrupt_session(
         if sessions is None:
             raise refusal
         target_id = normalize_uuid(session_id)
-        current_id = target_id
-        seen: set[str] = set()
-        effective_project = None
-        while current_id and current_id not in seen and len(seen) < 32:
-            seen.add(current_id)
-            target = sessions.get_conversation(
-                current_id, label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY,)
-            )
-            if target is None:
-                raise refusal
-            effective_project = effective_project or target.project_id
-            current_id = (
-                target.parent_conversation_id
-                or target.side_chat_parent_id
-                or target.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-            )
-        if current_id or effective_project != project.id or target_id is None:
+        if target_id is None or not session_in_project(sessions, target_id, project.id):
             raise refusal
-        return target_id
+        return target_id, project.id
 
-    target_id = await asyncio.to_thread(authorize)
+    target_id, project_id = await asyncio.to_thread(authorize)
     handler = getattr(request.app.state, "session_interrupt", None)
     if handler is None:
         raise OmnigentError(
@@ -64,12 +69,33 @@ async def interrupt_session(
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
     try:
-        result = await handler(request, target_id, route_only=route_only)
+        result: dict[str, Any] = await handler(request, target_id, route_only=route_only)
     except WrongReplicaError as exc:
-        raise OmnigentError(
+        from omnigent.planes.inprocess import InProcessTurnDelivery
+
+        refusal = OmnigentError(
             "This session is running on another server; ask its owner to press Stop",
             code=ErrorCode.RUNNER_UNAVAILABLE,
-        ) from exc
+        )
+        delivery = getattr(request.app.state, "turn_delivery", None)
+        interrupt = getattr(delivery, "interrupt", None)
+        if interrupt is None or isinstance(delivery, InProcessTurnDelivery):
+            raise refusal from exc
+        if route_only:
+            return {}
+        try:
+            reply = await interrupt(
+                SessionInterruptRequest(
+                    workspace_id=current_workspace_id(),
+                    project_id=project_id,
+                    session_id=target_id,
+                )
+            )
+        except Exception as remote_error:
+            raise refusal from remote_error
+        if reply.result != "stopped":
+            raise refusal from exc
+        result = {"queued": False}
     except OmnigentError as exc:
         if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
             raise

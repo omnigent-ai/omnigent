@@ -5,6 +5,7 @@ import contextlib
 import json
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -142,7 +143,9 @@ async def _answer_interrupt(
         "configured-router",
         "inherited",
         "remote",
-        "remote-inherited",
+        "remote-default",
+        "remote-decline",
+        "remote-unreachable",
         "ask-accept",
         "ask-decline",
         "ask-moved",
@@ -163,10 +166,19 @@ async def test_lead_interrupt_matches_a_persons_stop(
     )
     app = client._transport.app
     remote = state.startswith("remote")
+    no_stop = state in ("ask-decline", "ask-moved", "remote-decline", "remote-unreachable")
     target_client = client_for("factory") if remote else client
     target_app = target_client._transport.app
     if remote:
         _with_tools(target_client, db_uri)
+    plane_calls = []
+
+    async def remote_interrupt(request):
+        plane_calls.append(request)
+        return await target_app.state.turn_delivery.interrupt(request)
+
+    if remote and state != "remote-default":
+        app.state.turn_delivery = SimpleNamespace(interrupt=remote_interrupt)
     store = app.state.factory.conversation_store
     host_id = "1234567890abcdef1234567890abcdef"
     if remote or state == "ask-moved":
@@ -189,7 +201,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
         response = await destination._transport.handle_async_request(request)
         if destination is client and request.method == "POST":
             body = json.loads(request.content)
-            if body.get("params", {}).get("name") == "session_interrupt":
+            if (
+                body.get("params", {}).get("name") == "session_interrupt"
+                and state == "remote-default"
+            ):
                 # A cross-server refusal must leave the turn and both queues untouched.
                 assert store.get_item(target, saved.id) is not None, (
                     "saved input cancelled before routing"
@@ -206,9 +221,15 @@ async def test_lead_interrupt_matches_a_persons_stop(
     sender = httpx.AsyncClient(transport=transport, base_url="http://test", headers=lead)
     proxy = ProxyMcpManager(lead[ORCHESTRATION_SOURCE_HEADER], sender)
     name = f"{FACTORY_MCP_SERVICE}__session_interrupt"
+
+    async def runner_ingress(request: httpx.Request) -> httpx.Response:
+        if state == "remote-unreachable" and request.url.path == f"/v1/sessions/{target}/events":
+            raise httpx.ConnectError("runner unreachable", request=request)
+        return await httpx.ASGITransport(app=receiver).handle_async_request(request)
+
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=receiver), base_url="http://runner"
+            transport=httpx.MockTransport(runner_ingress), base_url="http://runner"
         ) as runner:
             target_app.state.runner_router._clients[runner_id] = runner
             target_app.state.tunnel_registry.register(
@@ -223,7 +244,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                 ),
             )
             source_runner = store.get_conversation(source).runner_id
-            if state.startswith("ask-"):
+            if remote or state.startswith("ask-"):
                 app.state.runner_router._clients[source_runner] = runner
                 app.state.tunnel_registry.register(
                     source_runner,
@@ -236,11 +257,11 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         capabilities=[],
                     ),
                 )
-            for as_tool in (True,) if state in ("ask-decline", "ask-moved") else (False, True):
+            for as_tool in (True,) if no_stop else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
-                if state in ("inherited", "remote-inherited"):
+                if state in ("inherited", "remote-default"):
                     assert store.replace_runner_id(target, runner_id)
                     target = store.create_conversation(parent_conversation_id=target).id
                 set_session_host(target, None)
@@ -268,7 +289,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     if as_tool:
                         schemas = await proxy.schemas_for(spec)
                         assert name in schemas.tool_names
-                        if remote:
+                        if state == "remote-default":
                             # The added preflight must not introduce unbounded label reads.
                             request = Request(
                                 {
@@ -328,20 +349,20 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             assert store.get_item(target, saved.id) == saved
                             assert pending_inputs.has_pending(target)
                             continue
-                        if state.startswith("ask-"):
+                        if remote or state.startswith("ask-"):
 
-                            def move_target(target=target):
-                                # Moving during approval must preserve the turn and queues.
-                                store.set_host_id(target, host_id, workspace="/work/target")
-                                app.state.tunnel_registry.deregister(runner_id)
+                            def before_answer(target=target, turn=turn):
+                                assert plane_calls == [] and not turn.done()
+                                if state == "ask-moved":
+                                    store.set_host_id(target, host_id, workspace="/work/target")
+                                    app.state.tunnel_registry.deregister(runner_id)
 
-                            before_answer = move_target if state == "ask-moved" else None
-                            accept = state != "ask-decline"
+                            accept = not state.endswith("decline")
                             result = await _answer_interrupt(
                                 client, proxy, spec, source, target, accept, before_answer
                             )
-                            if state in ("ask-decline", "ask-moved"):
-                                if state == "ask-moved":
+                            if no_stop:
+                                if state in ("ask-moved", "remote-unreachable"):
                                     assert "running on another server" in result.get("error", "")
                                 else:
                                     assert result.get("error") in (
@@ -349,14 +370,20 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                         "Elicitation not found or already resolved",
                                     )
                                 assert not turn.done()
-                                assert store.get_item(target, saved.id) == saved
+                                assert store.get_item(target, saved.id) == (
+                                    None if state == "remote-unreachable" else saved
+                                )
                                 assert pending_inputs.has_pending(target)
+                                assert len(plane_calls) == (
+                                    1 if state == "remote-unreachable" else 0
+                                )
                                 continue
                         else:
                             result = json.loads(
                                 await proxy.call_tool(spec, name, {"session_id": target})
                             )
                         assert "requested" in result.pop("note").lower()
+                        assert len(plane_calls) == (1 if remote else 0)
                     else:
                         response = await target_client.post(
                             f"/v1/sessions/{target}/events",
@@ -384,7 +411,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     _interrupt_fenced_sessions.discard(target)
                     set_session_host(target, None)
     finally:
-        if state.startswith("ask-"):
+        if remote or state.startswith("ask-"):
             app.state.tunnel_registry.deregister(source_runner)
             app.state.runner_router._clients.pop(source_runner, None)
         await sender.aclose()
@@ -392,9 +419,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
         pending_inputs.reset_for_tests()
         target_app.state.tunnel_registry.deregister(runner_id)
         target_app.state.runner_router._clients.pop(runner_id, None)
-    if state in ("ask-decline", "ask-moved"):
+    if no_stop:
         assert outcomes == []
-    elif remote:
+    elif state == "remote-default":
         assert outcomes == [({"queued": False}, None, False, True)]
     else:
         assert outcomes[0] == outcomes[1] == ({"queued": False}, None, False, True)

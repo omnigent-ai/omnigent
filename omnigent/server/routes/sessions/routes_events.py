@@ -2936,9 +2936,9 @@ def register_events_routes(
                 # running edge, so anything set now belongs to a later Stop.
                 if not superseded:
                     _interrupt_fenced_sessions.discard(session_id)
-                if interrupt_refused:
-                    # The runner answered that the turn was not stopped, so it
-                    # keeps running: report that instead of an "Interrupted".
+                if interrupt_refused or require_confirmed_stop:
+                    # Refused delivery, or a caller requiring confirmation, must
+                    # report failure instead of publishing an "Interrupted".
                     raise OmnigentError(
                         "Couldn't stop this turn. Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -5156,7 +5156,11 @@ def register_events_routes(
     if register_session_interrupt is not None:
 
         async def interrupt_session(
-            request: Request, session_id: str, *, route_only: bool = False
+            request: Request | StartupInputContext,
+            session_id: str,
+            *,
+            route_only: bool = False,
+            require_confirmed_stop: bool = False,
         ) -> Any:
             if runner_router is None:
                 raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
@@ -5176,6 +5180,13 @@ def register_events_routes(
             )
             if route_only:
                 return {}
+            if require_confirmed_stop or isinstance(request, StartupInputContext):
+                return await _post_event_impl(
+                    request,
+                    session_id,
+                    SessionEventInput(type=_INTERRUPT_TYPE, data={}),
+                    require_confirmed_stop=True,
+                )
             return await post_event(
                 request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )

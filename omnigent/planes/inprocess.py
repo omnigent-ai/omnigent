@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from pydantic import Field, ValidationError
+from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -22,6 +23,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_control import session_in_project
 from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
@@ -30,6 +32,8 @@ from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
     SessionEventsRequest,
+    SessionInterruptReply,
+    SessionInterruptRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -43,9 +47,15 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.server.mcp_identity import session_turn_user
+from omnigent.server.permissions import session_owner_id
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
-from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn, factory_input_saved
+from omnigent.server.startup_inputs import (
+    ManagedStartupInputs,
+    StartupInputContext,
+    deliver_turn,
+    factory_input_saved,
+)
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
@@ -412,6 +422,35 @@ class InProcessTurnDelivery:
     def __init__(self, app: Any, inputs: ManagedStartupInputs | None) -> None:
         self._app = app
         self._inputs = inputs
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        from omnigent.server.feature_flags import factory_may_be_enabled
+
+        if not factory_may_be_enabled(self._app.state.feature_flags) or self._inputs is None:
+            raise OmnigentError("Interrupt is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+        if request.workspace_id != current_workspace_id() or not await asyncio.to_thread(
+            session_in_project,
+            self._inputs.conversations,
+            request.session_id,
+            request.project_id,
+        ):
+            raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
+        conversation = await asyncio.to_thread(
+            self._inputs.conversations.get_conversation, request.session_id, label_keys=()
+        )
+        if conversation is None:
+            raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
+        owner = await asyncio.to_thread(
+            session_owner_id,
+            self._inputs.conversations,
+            self._app.state.permission_store,
+            conversation,
+        )
+        context = StartupInputContext(self._app, Headers(), owner, "")
+        await self._app.state.session_interrupt(
+            context, request.session_id, require_confirmed_stop=True
+        )
+        return SessionInterruptReply(result="stopped")
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
