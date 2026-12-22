@@ -130,6 +130,7 @@ export function ProjectSettingsDialog({
   );
   const queryClient = useQueryClient();
   const updateConfig = useUpdateProjectConfig();
+  const inputsDisabled = isLoading || updateConfig.isPending;
   const hosts = useHosts();
   // Pin the stored default agent into discovery so an already-configured
   // session-scoped agent (archived / paginated out of the scan) still
@@ -558,7 +559,7 @@ export function ProjectSettingsDialog({
                 selectHost(nextHostId);
               }}
               onOpenChange={onDropdownOpenChange}
-              disabled={isLoading}
+              disabled={inputsDisabled}
             >
               <SelectTrigger
                 className="w-full"
@@ -639,7 +640,7 @@ export function ProjectSettingsDialog({
                     type="button"
                     onClick={() => setWorkspaceOpen(true)}
                     aria-expanded={workspaceOpen}
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className={workspace ? "truncate" : "truncate text-muted-foreground"}>
@@ -679,7 +680,7 @@ export function ProjectSettingsDialog({
                     setPlacementChanged(true);
                     setRuntimeIssue(null);
                   }}
-                  disabled={isLoading}
+                  disabled={inputsDisabled}
                 />
               )}
               {runtimeIssue?.field === "workspace" && (
@@ -692,11 +693,11 @@ export function ProjectSettingsDialog({
 
           {repositoryVisible && (
             <Field label="Repository" hint="Cloned into new sandbox sessions">
-              <fieldset disabled={isLoading} className="contents">
+              <fieldset disabled={inputsDisabled} className="contents">
                 {catalogMode ? (
                   <Select
                     value={catalogRepository?.url ?? (repositoryDraft.url || NONE)}
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     onValueChange={(value) => {
                       setRepositories(
                         value === NONE
@@ -782,7 +783,7 @@ export function ProjectSettingsDialog({
                     variant="link"
                     size="xs"
                     className="h-auto p-0"
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     onClick={() => {
                       setRepositories([{ url: repositoryDraft.url, branch: "" }]);
                       setRepositoryChanged(true);
@@ -805,7 +806,7 @@ export function ProjectSettingsDialog({
                 data-testid="project-settings-worktree"
                 checked={useWorktree}
                 onCheckedChange={setUseWorktree}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               />
             </div>
           </Field>
@@ -823,7 +824,7 @@ export function ProjectSettingsDialog({
                 placeholder="e.g. main"
                 value={baseBranch}
                 onChange={(e) => setBaseBranch(e.target.value)}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               />
             </Field>
           )}
@@ -831,6 +832,7 @@ export function ProjectSettingsDialog({
           <Field label="Agent" hint="Default agent / harness for new sessions">
             <div className="flex flex-col items-end gap-1" data-testid="project-settings-agent">
               <AgentHarnessPicker
+                disabled={inputsDisabled}
                 agentEntries={agentEntries}
                 harnessEntries={harnessEntries}
                 effectiveAgentId={agentId}
@@ -887,6 +889,7 @@ export function ProjectSettingsDialog({
                   variant="ghost"
                   size="sm"
                   className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
+                  disabled={inputsDisabled}
                   onClick={() => {
                     setAgentId(null);
                     setModel(NONE);
@@ -909,7 +912,7 @@ export function ProjectSettingsDialog({
                 value={modeUnavailable ? "" : permissionMode}
                 onValueChange={setPermissionMode}
                 onOpenChange={onDropdownOpenChange}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               >
                 <SelectTrigger
                   className="w-full"
@@ -934,7 +937,12 @@ export function ProjectSettingsDialog({
             roleModes !== undefined &&
             permissionModes.length === 0 &&
             permissionMode !== NONE && (
-              <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={inputsDisabled}
+                onClick={() => setPermissionMode(NONE)}
+              >
                 Clear saved permission mode
               </Button>
             )}
@@ -952,7 +960,7 @@ export function ProjectSettingsDialog({
                 value={model}
                 onValueChange={selectModel}
                 onOpenChange={onDropdownOpenChange}
-                disabled={isLoading || modelPickerEmpty}
+                disabled={inputsDisabled || modelPickerEmpty}
               >
                 <SelectTrigger className="w-full" data-testid="project-settings-model">
                   <SelectValue placeholder="No default" />
@@ -985,7 +993,7 @@ export function ProjectSettingsDialog({
                 value={effortValue}
                 onValueChange={setEffort}
                 onOpenChange={onDropdownOpenChange}
-                disabled={isLoading || effortPickerEmpty}
+                disabled={inputsDisabled || effortPickerEmpty}
               >
                 <SelectTrigger className="w-full" data-testid="project-settings-effort">
                   <SelectValue placeholder="No default" />

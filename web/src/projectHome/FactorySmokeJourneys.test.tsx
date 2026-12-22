@@ -169,6 +169,7 @@ function serve({
     enabled,
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
+    projectSaveGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
@@ -293,7 +294,10 @@ function serve({
     if (path === PROJECT) {
       if (method === "GET" && state.refuseProjectConfig)
         return json({ detail: "Project settings unavailable" }, 503);
-      if (method === "PATCH") projectConfig = body.config;
+      if (method === "PATCH") {
+        if (state.projectSaveGate) await state.projectSaveGate;
+        projectConfig = body.config;
+      }
       return json({
         id: PROJECT_ID,
         name: "Payments",
@@ -716,6 +720,58 @@ it("saves the draft host and working directory before enabling Factory in Projec
     }),
     expect.objectContaining({ method: "PUT", path: `${PROJECT}/factory`, body: { enabled: true } }),
   ]);
+});
+
+it("locks Project settings inputs while enabling Factory saves the draft", async () => {
+  const server = serve({
+    enabled: false,
+    config: {
+      host_id: "intake-host",
+      workspace: "/work/repo",
+      use_worktree: true,
+      base_branch: "main",
+    },
+  });
+  let finishSave!: () => void;
+  server.projectSaveGate = new Promise<void>((resolve) => {
+    finishSave = resolve;
+  });
+  const user = userEvent.setup();
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  const branch = screen.getByTestId("project-settings-base-branch");
+  fireEvent.change(branch, { target: { value: "save-this" } });
+
+  fireEvent.click(toggle);
+  await waitFor(() => expect(server.requests).toContain(`PATCH ${PROJECT}`));
+
+  expect(branch).toBeDisabled();
+  expect(screen.getByTestId("project-settings-host")).toBeDisabled();
+  await user.type(branch, "-during-save");
+  expect(branch).toHaveValue("save-this");
+  expect(server.enabled).toBe(false);
+
+  await act(async () => finishSave());
+
+  await waitFor(() => expect(toggle).toBeChecked());
+  await waitFor(() => expect(branch).toBeEnabled());
+  expect(branch).toHaveValue("save-this");
+  expect(server.calls.find((call) => call.method === "PATCH")?.body).toEqual({
+    config: expect.objectContaining({ base_branch: "save-this" }),
+  });
+  await user.type(branch, "-after-save");
+  expect(branch).toHaveValue("save-this-after-save");
 });
 
 it("enables Factory without rewriting unchanged Project settings", async () => {
