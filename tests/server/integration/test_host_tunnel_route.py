@@ -656,14 +656,24 @@ def _raise_runtime_error() -> float:
     ("hook", "expected"),
     [
         (None, 30.0),
-        (lambda: "7", 7.0),
+        (lambda: "120", 120.0),
+        # The hook can only slow pings.
+        (lambda: 7, 30.0),
         (lambda: 0, 30.0),
         (lambda: math.nan, 30.0),
         # Finite, but its three-interval silence window would overflow.
         (lambda: 1e308, 30.0),
         (_raise_runtime_error, 30.0),
     ],
-    ids=["unset", "numeric-string", "zero", "nan", "too-large-to-sum", "raises"],
+    ids=[
+        "unset",
+        "numeric-string",
+        "below-the-default",
+        "zero",
+        "nan",
+        "too-large-to-sum",
+        "raises",
+    ],
 )
 def test_host_ping_interval_hook_falls_back_on_invalid_values(
     hook: Callable[[], Any] | None, expected: float
@@ -823,13 +833,10 @@ def _replay_setting(
         (120.0, 360.0, 60, 60.0),
         # A timed write shortly before a ping: the cap holds the ping's write.
         (50.0, None, 108, 45.0),
-        # Hooked pings under 30 s: the cap keeps one write per 30 s.
-        (10.0, None, 120, 30.0),
-        (5.0, None, 120, 30.0),
         # A window under twice the interval can't be kept within half of it.
         (30.0, 10.0, 120, 30.0),
     ],
-    ids=["30-90", "60-180", "120-90", "120-360", "50-90", "10-90", "5-90", "30-10"],
+    ids=["30-90", "60-180", "120-90", "120-360", "50-90", "30-10"],
 )
 def test_heartbeat_writer_replays_each_setting_under_the_write_cap(
     monkeypatch: pytest.MonkeyPatch,
@@ -1123,7 +1130,8 @@ async def test_host_tunnel_ping_hook_drives_cadence_and_timeout(
     from omnigent.runner.transports.ws_tunnel import diagnostics
     from omnigent.server import host_registry
 
-    # The module default stays at 30 s; only the hook can make the test this fast.
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
     caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
     app, registry, _store = host_app
@@ -1176,6 +1184,8 @@ async def test_host_tunnel_ping_timeout_phases_in_a_shorter_cadence(
     from omnigent.runner.transports.ws_tunnel import diagnostics
     from omnigent.server import host_registry
 
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
     caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
     app, registry, _store = host_app
@@ -1244,6 +1254,8 @@ async def test_host_tunnel_publishes_its_ping_gap_each_tick(
     from omnigent.server import host_registry
 
     app, registry, _store = host_app
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
     # A frozen clock: the host never reads as silent, so the ticks go on.
     monotonic_now = time.monotonic()
     frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)

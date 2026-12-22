@@ -4664,7 +4664,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         # The default cadence keeps the flat 30 s.
         (30.0, [30.0], 29.0, False),
         (30.0, [30.0], 30.01, True),
-        # Faster pings don't shorten it: the wait never drops below 30 s.
+        # A hook below 30 s still pings every 30 s, so the wait stays 30 s.
         (10.0, [10.0], 29.0, False),
     ],
     ids=[
@@ -4675,7 +4675,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         "cut-to-30s-one-interval-plus-epsilon-after-a-30s-ping",
         "default-just-under-30s",
         "default-one-30s-interval-plus-epsilon",
-        "10s-pings-keep-the-30s-floor",
+        "10s-hook-keeps-the-30s-wait",
     ],
 )
 async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
@@ -4688,7 +4688,7 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
 ) -> None:
     """A healthy managed host stays registered while quiet between its pongs."""
     from omnigent.server.routes import sessions as sessions_module
-    from omnigent.server.routes.host_tunnel import _PingSilenceWindow
+    from omnigent.server.routes.host_tunnel import _PingSilenceWindow, host_ping_interval_s
 
     host_id = "7c1e5a93b2d84f06a9e3c5b1d7f2a648"
     host_store = HostStore(db_uri)
@@ -4737,10 +4737,14 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
         owner=None,
         workspace_id=0,
     )
-    # The gap the ping loop publishes after these ticks.
-    window = _PingSilenceWindow(connect_s)
+
+    def interval_s(hook_s: float) -> float:
+        return host_ping_interval_s(SimpleNamespace(host_ping_interval_s=lambda: hook_s))
+
+    # The gap the ping loop publishes after these ticks, reading each through the hook.
+    window = _PingSilenceWindow(interval_s(connect_s))
     for tick_s in ticks_s:
-        window.next_tick(tick_s)
+        window.next_tick(interval_s(tick_s))
     conn.ping_gap_s = window.gap_s
     conn.last_frame_at = time.time() - silent_s
     app_state = SimpleNamespace(
