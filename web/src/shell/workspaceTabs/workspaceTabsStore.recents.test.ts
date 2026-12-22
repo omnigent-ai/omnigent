@@ -12,12 +12,6 @@ const fileTab = (id: string, path: string): WorkspaceTab => ({
   place: { kind: "files", path },
   openedBy: "user",
 });
-const shell: WorkspaceTab = {
-  id: "S",
-  place: { kind: "terminal", key: "t1" },
-  binding: { kind: "terminal", key: "t1" },
-  openedBy: "user",
-};
 const browser: WorkspaceTab = {
   id: "W",
   place: { kind: "web" },
@@ -53,13 +47,15 @@ describe("recentPlaces", () => {
     const store = makeStore(
       [page, fileTab("A", "a.ts"), fileTab("B", "b.ts")],
       [
+        closedEntry(browser),
         closedEntry(fileTab("w", "older.ts")),
         closedEntry(fileTab("x", "old.ts")),
         closedEntry(fileTab("y", "b.ts")),
         closedEntry(fileTab("z", "older.ts")),
       ],
     );
-    // b.ts is closed but open again in B, and the open a.ts was never closed.
+    // b.ts is closed but open again in B, the open a.ts was never closed, and the
+    // closed browser page has no identity.
     expect(identities(store)).toEqual(["files:older.ts", "files:old.ts"]);
   });
 
@@ -74,14 +70,6 @@ describe("recentPlaces", () => {
       { opener: "user", disposition: "new" },
     );
     expect(identities(store)).toEqual(["files:b.ts"]);
-  });
-
-  it("leaves out places without an identity, whether open or closed", () => {
-    const store = makeStore(
-      [page, shell, { ...page, id: "N2" }],
-      [closedEntry(browser), closedEntry(fileTab("A", "a.ts"))],
-    );
-    expect(identities(store)).toEqual(["files:a.ts"]);
   });
 
   it("is empty for a fresh session", () => {

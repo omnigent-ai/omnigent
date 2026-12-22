@@ -1058,7 +1058,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
    * without an identity, such as browser pages and draft chats.
    */
   function recentPlaces(pageTabId: TabId): RecentPlace[] {
-    // Open places match as openRecent finds the tab to go to, so a listed row never does.
+    // Same open-tab set openRecent searches, so a listed row is never already open.
     const seen = new Set(recentTabsOrder(pageTabId).map((tab) => placeIdentity(tab.place)));
     const recents: RecentPlace[] = [];
     for (let index = closed.length - 1; index >= 0; index -= 1) {
