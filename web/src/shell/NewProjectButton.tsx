@@ -111,7 +111,11 @@ function isSinglePathComponent(name: string): boolean {
   );
 }
 
-export function friendlyDirectoryError(error: unknown): string {
+/** *otherFolder* says how to pick another folder where this one can't be made. */
+export function friendlyDirectoryError(
+  error: unknown,
+  otherFolder = "Uncheck the box to choose another location.",
+): string {
   const message = error instanceof Error ? error.message.toLowerCase() : "";
   if (message.includes("already exists")) {
     return "That folder already exists. Choose a different folder.";
@@ -135,12 +139,16 @@ export function friendlyDirectoryError(error: unknown): string {
     message.includes("parent is a file") ||
     message.includes("path must")
   ) {
-    return "That folder can’t be created. Uncheck the box to choose another location.";
+    return `That folder can’t be created. ${otherFolder}`;
   }
   return "The folder couldn’t be created. Check the host and try again.";
 }
 
-export function friendlyProjectError(error: unknown): string {
+/** *fallback* is the copy for a failure with no specific advice. */
+export function friendlyProjectError(
+  error: unknown,
+  fallback = "The project couldn’t be created. Try again.",
+): string {
   const originalMessage = error instanceof Error ? error.message : "";
   const message = originalMessage.toLowerCase();
   if (message.includes("already exists")) {
@@ -161,7 +169,7 @@ export function friendlyProjectError(error: unknown): string {
   }
   const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
   if (runtimeGuidance) return runtimeGuidance;
-  return "The project couldn’t be created. Try again.";
+  return fallback;
 }
 
 function friendlyCloneError(error: unknown): string {
