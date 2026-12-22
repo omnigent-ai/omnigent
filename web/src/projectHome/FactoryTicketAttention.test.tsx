@@ -49,11 +49,13 @@ function Attention({
   post,
   askText = null,
   onShowAsk,
+  onReply,
 }: {
   ask: Ticket["ask"];
   post: (text: string) => Promise<unknown>;
   askText?: string | null;
   onShowAsk?: (position: number) => void;
+  onReply?: () => void;
 }) {
   const answer = useMutation({ mutationFn: post });
   const linkedPullRequests = useLoadedTicketPullRequests("project", "ticket");
@@ -72,6 +74,7 @@ function Attention({
           answer={answer}
           askText={askText}
           onShowAsk={onShowAsk}
+          onReply={onReply}
         />
       )}
     </>
@@ -99,7 +102,7 @@ it.each([
   render(
     <MemoryRouter>
       <QueryClientProvider client={new QueryClient()}>
-        <Attention ask={ask} post={post} />
+        <Attention ask={ask} post={post} onReply={vi.fn()} />
       </QueryClientProvider>
     </MemoryRouter>,
   );
@@ -108,6 +111,9 @@ it.each([
   expect(card).toHaveTextContent(title);
   expect(within(card).getByRole("img", { name: title })).toBeInTheDocument();
   expect(detail).toHaveTextContent("Which layout?");
+  expect(detail).toHaveClass("border-brand-accent/50", "bg-brand-accent/[0.06]");
+  if (ask.raised_by_user_id) expect(detail).toHaveTextContent("From Pat");
+  if (!needsViewer) expect(within(detail).queryByRole("button", { name: /reply/i })).toBeNull();
   expect(card.classList.contains("border-brand-accent/60!")).toBe(needsViewer);
   const mayReply = needsViewer && ask.reason === "question";
   expect(within(detail).queryAllByRole("button").length > 0).toBe(mayReply);
@@ -115,6 +121,27 @@ it.each([
   expect(within(detail).queryByRole("button", { name: "Show more" })).toBeNull();
   if (ask.reason !== "question") expect(detail).toHaveTextContent("Required sign-off: risk-ok");
   expect(screen.queryByRole("button", { name: /approve|decline/i })).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["an open response", "Which layout?", "Reply", true],
+  ["existing options", question.question, "Or reply in your own words", false],
+])("makes Reply primary for %s and keeps the existing callback", (_case, text, label, primary) => {
+  const reply = vi.fn();
+  const post = vi.fn(async () => ({}));
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention ask={{ ...question, question: text }} post={post} onReply={reply} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const button = screen.getByRole("button", { name: label });
+  expect(button.classList.contains("bg-primary-cta")).toBe(primary);
+  expect(button.classList.contains("px-0")).toBe(!primary);
+  fireEvent.click(button);
+  expect(reply).toHaveBeenCalledOnce();
   expect(post).not.toHaveBeenCalled();
 });
 

@@ -17,8 +17,9 @@ import omnigent.factory.ticket_updates as ticket_updates
 from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
+from omnigent.factory.work_rules import work_rules_fingerprint
 from omnigent.planes.routes import iter_effective_routes
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -118,7 +119,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
-    assert app.state.factory._activity_listeners == []
+    assert app.state.factory._activity_by_project == {}
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -627,6 +628,20 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
     # access once per user and reads positions once.
     app, _client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
+    app.state.factory.settings.update(
+        project,
+        actor_user_id=ALICE,
+        changes={
+            "work_rules": {
+                "format": 2,
+                "kinds": [],
+                "approvals": [
+                    {"name": "Review", "when": [{}], "approvers": {"roles": ["editor"]}}
+                ],
+            }
+        },
+        expected_config=f'"{work_rules_fingerprint({})}"',
+    )
     checks: list[str | None] = []
     may_read = ticket_updates.may_read_project
 
@@ -644,12 +659,21 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
         with recorded_statements(db_uri) as statements:
             await sweep.sweep()
         sent = [await _sent(watcher) for watcher in watchers]
+        assert sorted(checks, key=str) == sorted([ALICE, BOB], key=str)
+        _shares(db_uri, project, LEVEL_EDIT)
+        await sweep.sweep()
+        changed = [await _sent(watcher) for watcher in watchers]
+        for initial, updated in zip(sent, changed, strict=True):
+            assert updated[0]["position"] == initial[0]["position"]
+            assert updated[0]["approval_membership"] != initial[0]["approval_membership"]
+        _shares(db_uri, project, LEVEL_READ)
+        direct = [frame async for frame in watchers[0].frames()]
+        assert direct[0]["approval_membership"] != changed[0][0]["approval_membership"]
     finally:
         for watcher in watchers:
             sweep.leave(watcher)
             watcher.close()
     assert [[frame["type"] for frame in frames] for frames in sent] == [["ticket_activity"]] * 2
-    assert sorted(checks, key=str) == sorted([ALICE, BOB], key=str)
     assert sum("FROM projects" in sql for sql in statements) == 1, statements
     assert sum("FROM project_identities" in sql for sql in statements) == 1, statements
 
