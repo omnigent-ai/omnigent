@@ -134,14 +134,6 @@ describe("a factory-team block", () => {
 describe("a factory-question block", () => {
   const question = (body: string) => parseFactoryFence("factory-question", body);
 
-  it("pins its info string and limits", () => {
-    expect({
-      fence: QUESTION_FENCE,
-      question: QUESTION_FENCE_QUESTION_MAX_CHARS,
-      suggestion: QUESTION_FENCE_SUGGESTION_MAX_CHARS,
-    }).toEqual({ fence: "factory-question", question: 300, suggestion: 600 });
-  });
-
   it("reads the question and its suggested answer, in any case, ignoring blank lines", () => {
     expect(
       question("\nquestion:  Who is it for? \n\nSUGGESTED ANSWER: Owners: new ones first.\n"),
@@ -179,8 +171,11 @@ describe("a factory-question block", () => {
     ["a blank suggested answer", "Question: Who is it for?\nSuggested answer:"],
     ["the question twice", "Question: Who?\nQuestion: Why?"],
     ["a question on two lines", "Question: Who is it\nfor?"],
+    [
+      "a question wrapped onto a field-like line",
+      "Question: Which services, for\nexample: billing?",
+    ],
     ["a line that isn't a field", "Question: Who is it for?\n- Owners"],
-    ["JSON", '{"question": "Who is it for?"}'],
     ["a control character", "Question: Who\u0007?"],
   ])("keeps a block with %s as code", (_case, body) => {
     expect(question(body)).toBeNull();

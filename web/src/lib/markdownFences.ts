@@ -2,6 +2,8 @@
 
 // Up to three spaces of indent; a tab counts as four columns, so it never does.
 const FENCE_LINE = /^( {0,3})(`{3,}|~{3,})(.*)/;
+// Only spaces or tabs may follow a closing fence; `\r` keeps CRLF text working.
+const CLOSING_FENCE_TAIL = /^[ \t]*\r?$/;
 
 /** A fenced code block with its closing fence. */
 export interface CodeFence {
@@ -26,11 +28,17 @@ export function scanCodeFences(text: string): { fences: CodeFence[]; open: boole
     const [, indent = "", fence, rest = ""] = FENCE_LINE.exec(line) ?? [];
     if (fence === undefined) continue;
     if (open === null) {
+      // A backtick fence's info string has no backticks; "```js```" is inline code.
+      if (fence[0] === "`" && rest.includes("`")) continue;
       const language = rest.trim().split(/\s/, 1)[0]?.toLowerCase() ?? "";
       open = { fence, indent: indent.length, language, start: index };
       continue;
     }
-    if (fence[0] !== open.fence[0] || fence.length < open.fence.length || rest.trim() !== "")
+    if (
+      fence[0] !== open.fence[0] ||
+      fence.length < open.fence.length ||
+      !CLOSING_FENCE_TAIL.test(rest)
+    )
       continue;
     const { indent: openIndent, language, start } = open;
     const body = lines.slice(start + 1, index).map((content) => dedent(content, openIndent));

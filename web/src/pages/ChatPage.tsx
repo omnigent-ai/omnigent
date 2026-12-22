@@ -2950,10 +2950,10 @@ function ComposerImpl(
   useReleaseHostHeldSends(composerSessionId);
   const { session: composerSession } = useSession(composerSessionId);
   // The question the Lead's newest reply ends on, as a string so streaming text doesn't
-  // re-render the composer.
+  // re-render the composer. None under the sub-agent tray: one tray at a time.
   const leadSession = useIsFactoryLeadSession(composerSession);
   const openQuestion = useChatStore((s) =>
-    leadSession
+    leadSession && !subAgentLabel
       ? (openFactoryQuestion(s.blocks, s.pendingUserMessages.length)?.question ?? null)
       : null,
   );
@@ -5424,12 +5424,9 @@ function ComposerImpl(
         {/* Sub-agent context tray — peeks above the workspace bar; reserves
             its own layout slot so the bar sits below it (see
             SubagentComposerTray). Truthy (not just non-null) so an empty
-            label never peeks a nameless tray. One tray at a time. */}
-        {subAgentLabel ? (
-          <SubagentComposerTray label={subAgentLabel} />
-        ) : (
-          openQuestion !== null && <FactoryQuestionTray question={openQuestion} />
-        )}
+            label never peeks a nameless tray. */}
+        {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+        {openQuestion !== null && <FactoryQuestionTray question={openQuestion} />}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
           {(composerGit) =>

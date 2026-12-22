@@ -523,11 +523,11 @@ export function SideChatPane({
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
-  // The question the Lead's newest reply ends on, until the owner answers it.
+  // From the blocks the pane shows, so a fork's copied or inherited history never opens one.
   const leadSession = useIsFactoryLeadSession(session);
   const openQuestion = useMemo(
-    () => (leadSession ? openFactoryQuestion(blocks, pendingUserMessages.length) : null),
-    [leadSession, blocks, pendingUserMessages.length],
+    () => (leadSession ? openFactoryQuestion(visibleBlocks, pendingUserMessages.length) : null),
+    [leadSession, visibleBlocks, pendingUserMessages.length],
   );
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());

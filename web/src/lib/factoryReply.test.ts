@@ -1,3 +1,4 @@
+// Guards when a Lead's newest reply leaves a question open for the owner.
 import { describe, expect, it } from "vitest";
 import type { AnyBlock, BlockContext } from "./blocks";
 import { newestReplyFactoryFences, openFactoryQuestion } from "./factoryReply";

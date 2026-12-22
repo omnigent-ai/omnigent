@@ -1,7 +1,6 @@
 // Fenced blocks a Factory role writes in its chat replies, which the chat draws as cards.
-// The server writes them too (`mandate_proposal_fence` in omnigent/factory/beta/mandates.py),
-// and both sides' tests pin the format. The setup-project skill writes the team and
-// question blocks.
+// The server writes them too (`mandate_proposal_fence` in omnigent/factory/beta/mandates.py);
+// the setup-project skill writes the team and question blocks. Both sides' tests pin the format.
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 
 /** The info string of a block that shows one mandate proposal as its card. */
@@ -121,7 +120,8 @@ const FIELD_LINE = /^([A-Za-z][A-Za-z _-]*):(.*)$/;
 /**
  * `Question: <one line>` and an optional `Suggested answer: <one line>`, one field a line,
  * so a client that doesn't know the block still shows it readably. Blank lines and unknown
- * keys are ignored; any other line, or a known key twice, keeps the block as code.
+ * keys that start with a capital are ignored; any other line, or a known key twice, keeps
+ * the block as code, so a question wrapped onto `example: billing?` isn't cut short.
  */
 function questionFence(body: string): QuestionFence | null {
   const fields = new Map<string, string>();
@@ -130,7 +130,10 @@ function questionFence(body: string): QuestionFence | null {
     const [, key, value] = FIELD_LINE.exec(text.trim()) ?? [];
     if (key === undefined || value === undefined) return null;
     const name = key.trim().toLowerCase();
-    if (name !== "question" && name !== "suggested answer") continue;
+    if (name !== "question" && name !== "suggested answer") {
+      if (!/^[A-Z]/.test(key)) return null;
+      continue;
+    }
     if (fields.has(name)) return null;
     fields.set(name, value);
   }

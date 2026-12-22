@@ -10526,7 +10526,11 @@ describe("Composer Factory question tray", () => {
     useChatStore.setState({ blocks: [], pendingUserMessages: [] });
   });
 
-  function renderLead({ factory = true, roleId = "orchestrator" } = {}) {
+  function renderLead({
+    factory = true,
+    roleId = "orchestrator",
+    subAgentLabel = null as string | null,
+  } = {}) {
     composerSessionSnapshot.labels = roleId ? { "omnigent.project_identity_id": roleId } : {};
     setComposerState({
       conversationId: "conv_test",
@@ -10536,7 +10540,7 @@ describe("Composer Factory question tray", () => {
     });
     renderWithTooltips(
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
-        <Composer {...composerProps()} />
+        <Composer {...composerProps({ subAgentLabel })} />
       </CapabilitiesProvider>,
     );
   }
@@ -10571,6 +10575,13 @@ describe("Composer Factory question tray", () => {
       }),
     );
     expect(tray()).toBeNull();
+  });
+
+  it("shows only the sub-agent tray, without the outline, in a sub-agent's chat", () => {
+    renderLead({ subAgentLabel: "check-account-eligibility" });
+    expect(screen.getByTestId("composer-subagent-tray")).toBeInTheDocument();
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
   });
 
   it.each([

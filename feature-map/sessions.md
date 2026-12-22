@@ -556,7 +556,9 @@ the header menu), and each place is a separate entry point.
   elsewhere. A Pi Lead starts in Omnigent's `ask` mode: the server asks before
   Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
   and `sys_session_create`, and before `project_ticket_file` files on another
-  board. Other Factory tools follow Omnigent policy only.
+  board. Other Factory tools follow Omnigent policy only. The skill asks one
+  question per turn (goal, scope, review, then the plan), skipping what the brief
+  answers, and ends each on a question block.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -1018,6 +1020,11 @@ browser.
   included. A retired role or one without a session says so on its name's line. An invalid block, a role not on the session's project's team, an
   unreadable team or a project without beta stays a code block
   (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
+  A Lead's `factory-question` block (`Question:` and an optional `Suggested answer:`
+  line) shows as a question card (`web/src/components/blocks/FactoryQuestionCard.test.tsx`).
+  While the newest reply ends on one, the main and side-chat composers get an accent
+  outline and a "The Lead asked a question" tray, which clears on send or when a newer
+  reply ends without one (`web/src/lib/factoryReply.test.ts`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;

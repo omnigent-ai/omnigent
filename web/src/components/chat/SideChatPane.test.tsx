@@ -4223,6 +4223,25 @@ describe("side-chat Factory question tray", () => {
     expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
   });
 
+  it("shows no tray for a question only in the history a fork copied", () => {
+    mockSession.labels = { "omnigent.project_identity_id": "orchestrator" };
+    mockSession.snapshot = { sideChatParentId: "conv_main" };
+    const copied = { ...FIRST, id: `${childId.slice(0, 12)}r1` };
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "openai-agents",
+      sessionStatus: "idle",
+      loadingConversation: false,
+      blocks: itemsToBlocks([copied] as Parameters<typeof itemsToBlocks>[0]),
+    });
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
   it.each([
     ["Factory is off", { factory: false }],
     ["the session isn't a Factory role", { identity: "" }],
