@@ -3,7 +3,6 @@ import { looksLikeWorkspaceFilePath } from "@/hooks/useWorkspaceChangedFiles";
 
 /** A path under the pointer in plain output; links and inline code carry their own paths. */
 export function outputFilePathAtOffset(text: string, offset: number): string | null {
-  // Ignore invalid caret offsets before slicing around the pointer.
   if (offset < 0 || offset > text.length) return null;
 
   // Limit quoted-value matching to the pointer's line, keeping offsets relative to the full text.
@@ -41,7 +40,6 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   // A pointer on the removed diagnostic message should keep the native context menu.
   if (offset > start + candidate.length) return null;
 
-  // Offer file actions only when the remaining token has a recognized path or citation shape.
   return isOutputFilePath(candidate) ? candidate : null;
 }
 
@@ -55,7 +53,8 @@ export function isOutputFilePath(text: string): boolean {
   const { path, hasPosition } = splitWorkspaceFileCitation(text);
   const segments = path.split("/");
   const name = segments[segments.length - 1] ?? "";
-  const dotfile = /^\.[A-Za-z][\w.-]*$/.test(name);
+  // Dotfiles are lowercase (`.gitignore`, `.env`), which keeps prose like `.NET 8` out.
+  const dotfile = /^\.[a-z][\w.-]*$/.test(name);
   const fileName = dotfile || /^[^.].*\.[A-Za-z][\w-]*$/.test(name);
   if (path.startsWith("/") || path.startsWith("~/")) {
     return segments.filter(Boolean).length >= 2 || fileName;

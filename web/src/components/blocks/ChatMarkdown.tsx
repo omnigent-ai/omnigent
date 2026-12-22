@@ -341,13 +341,8 @@ function WorkspacePathInlineCode({
       {codeChildren}
     </code>
   );
-  const citedPath = splitWorkspaceFileCitation(text).path;
-  const pathShaped =
-    openWorkspaceFile ||
-    (isOutputFilePath(text) &&
-      (looksLikeWorkspaceFilePath(citedPath) ||
-        citedPath.startsWith("/") ||
-        citedPath.startsWith("~/")));
+  // The output classifier also covers root-level names a lookup skips, such as `README.md:3`.
+  const pathShaped = openWorkspaceFile || isOutputFilePath(text);
   return pathShaped ? <FilePathContextMenu copyPath={copyPath}>{code}</FilePathContextMenu> : code;
 }
 

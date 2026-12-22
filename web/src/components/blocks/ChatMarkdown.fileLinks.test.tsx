@@ -1456,6 +1456,31 @@ describe("file path menus across chat output", () => {
     },
   );
 
+  it.each(["src/first.ts", "src/second.ts"])(
+    "targets only %s when a <br> alone separates the paths",
+    async (path) => {
+      copyTextMock.mockClear();
+      // A reply's raw <br> renders with no newline text beside it.
+      renderMarkdown("Files src/first.ts<br>src/second.ts");
+      const line = screen.getByText((_, element) => element?.tagName === "P");
+      const textNode = Array.from(line.childNodes).find((child) =>
+        child.textContent?.includes(path),
+      )!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(path) + 4 }),
+      });
+      try {
+        fireEvent.contextMenu(line, { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+        expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/${path}`);
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
   it("resolves a path across rendered text nodes with the range-based caret API", async () => {
     renderMarkdown("Created docs/**notes.md** successfully");
     const output = screen.getByText("notes.md");
@@ -1591,6 +1616,16 @@ describe("file path menus across chat output", () => {
     fireEvent.contextMenu(screen.getByText("docs/missing.md"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
     await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
+  });
+
+  it.each([
+    ["README.md:3", `${WORKSPACE}/README.md`],
+    [".gitignore", `${WORKSPACE}/.gitignore`],
+  ])("copies the root-level inline path %s that no lookup confirms", async (text, copied) => {
+    renderMarkdown(`See \`${text}\``);
+    fireEvent.contextMenu(screen.getByText(text));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(copied));
   });
 
   it("keeps the native menu for inline code containing a URL", () => {

@@ -1,3 +1,4 @@
+// Guards which plain-output text reads as a file path for Copy path, and which keeps the native menu.
 import { describe, expect, it } from "vitest";
 import { isOutputFilePath, outputFilePathAtOffset } from "./outputFilePath";
 
@@ -33,6 +34,7 @@ describe("outputFilePathAtOffset", () => {
     "example.com",
     "e.g.",
     "README.md",
+    ".NET",
   ])("leaves %s alone", (text) => {
     expect(outputFilePathAtOffset(text, Math.floor(text.length / 2))).toBeNull();
   });

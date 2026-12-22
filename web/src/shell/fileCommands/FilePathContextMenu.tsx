@@ -1,4 +1,10 @@
-import { useState, useSyncExternalStore, type MouseEvent, type ReactElement } from "react";
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent,
+  type ReactElement,
+} from "react";
 import { CopyIcon } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -60,12 +66,31 @@ function useTextSelectedAtPress(): boolean {
   );
 }
 
+/** The container's text up to `end`, or all of it, reading each `<br>` as a line break. */
+function textWithLineBreaks(container: Node, end?: { node: Node; offset: number }): string {
+  const walker = container.ownerDocument!.createTreeWalker(
+    container,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+  );
+  let text = "";
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const value = node.textContent ?? "";
+      if (node === end?.node) return text + value.slice(0, end.offset);
+      text += value;
+    } else if (node.nodeName === "BR") {
+      text += "\n";
+    }
+  }
+  return text;
+}
+
 /** A path menu for plain chat text and tool output, resolved only on right-click. */
 export function useOutputFilePathMenu() {
   const { root, home } = useWorkspacePaths();
   const [selected, setSelected] = useState<{ path: string; x: number; y: number } | null>(null);
-  // Subscribed so the press is recorded; the handler reads it as the menu opens.
-  useTextSelectedAtPress();
+  // Records each press without re-rendering this container; the handler reads it as the menu opens.
+  useEffect(() => subscribeToPress(() => {}), []);
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
     // A selection keeps the native menu, so Copy copies what was selected.
@@ -109,10 +134,11 @@ export function useOutputFilePathMenu() {
     const container =
       event.target.closest("[data-code-highlighted] pre > code > span, pre, p, li, td, dd") ??
       event.target;
-    const range = document.createRange();
-    range.selectNodeContents(container);
-    range.setEnd(node, offset);
-    const path = outputFilePathAtOffset(container.textContent ?? "", range.toString().length);
+    // User messages separate an HTML block's lines with `<br>` alone, so read it as a break.
+    const path = outputFilePathAtOffset(
+      textWithLineBreaks(container),
+      textWithLineBreaks(container, { node, offset }).length,
+    );
     if (!path) return;
     event.preventDefault();
     event.stopPropagation();
