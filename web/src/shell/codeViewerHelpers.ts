@@ -1,9 +1,13 @@
 // Pure helpers for CodeViewer: file-type detection and DOM→offset mapping.
 // No React imports — these are plain functions, easy to unit-test in isolation.
 
+import type { Element as HastElement, ElementContent, Root } from "hast";
 import type { BundledLanguage } from "shiki";
 import type { ResolvedThemeMode } from "@/components/theme/themeMode";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { isVideoFile } from "@/lib/video";
+
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 
 // ---------------------------------------------------------------------------
 // Shared selection type
@@ -52,18 +56,30 @@ export const MONACO_SPLIT_BREAKPOINT = 900;
  */
 export const SPLIT_DIFF_MIN_WIDTH = 920;
 
-export const MAX_RICH_MARKDOWN_BYTES = 256 * 1024;
+/** Maximum UTF-8 byte size for opening Markdown in the rich editor. */
+export const MAX_RICH_MARKDOWN_BYTES = 1024 * 1024;
 
+/** Maximum UTF-8 byte size for opening Markdown in the rendered preview. */
 export const MAX_PREVIEW_MARKDOWN_BYTES = 1024 * 1024;
 
-/** Large Markdown skips the rich editor, whose load and resize cost grow with the document. */
+/** Above this UTF-8 byte size, Preview uses chunks without comment anchors and shows the edit hint. */
+export const MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES = 256 * 1024;
+
+export function isMarkdownTooLargeForCommentablePreview(lang: string, content: string): boolean {
+  return (
+    lang === "markdown" &&
+    new TextEncoder().encode(content).byteLength > MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES
+  );
+}
+
+/** Above the rich-editor ceiling, Markdown opens in Preview when available, otherwise in Source. */
 export function isMarkdownTooLargeForRichView(lang: string, content: string): boolean {
   return (
     lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_RICH_MARKDOWN_BYTES
   );
 }
 
-/** Very large Markdown opens straight in source; the rendered preview still parses it all. */
+/** Markdown above the preview ceiling has no Preview option and opens in Source. */
 export function isMarkdownTooLargeForPreview(lang: string, content: string): boolean {
   return (
     lang === "markdown" && new TextEncoder().encode(content).byteLength > MAX_PREVIEW_MARKDOWN_BYTES
@@ -80,17 +96,84 @@ export function hasRawHtmlNode(node: HastNode): boolean {
   return node.type === "raw" || (node.children?.some(hasRawHtmlNode) ?? false);
 }
 
+/** Top-level elements per `content-visibility` chunk of a deferred Markdown preview. */
+export const MARKDOWN_CHUNK_BLOCKS = 32;
+const MARKDOWN_BLOCK_ESTIMATE_REM = 2.5;
+
+/**
+ * Rehype plugin: wrap every run of {@link MARKDOWN_CHUNK_BLOCKS} top-level elements in
+ * `<div data-md-chunk>` so one `content-visibility` box covers many blocks, not one each.
+ */
+export function rehypeChunkBlocks() {
+  return (tree: Root) => {
+    const chunks: HastElement[] = [];
+    let current: ElementContent[] = [];
+    let blocks = 0;
+    const flush = () => {
+      if (current.length === 0) return;
+      chunks.push({
+        type: "element",
+        tagName: "div",
+        properties: {
+          dataMdChunk: "",
+          style: `contain-intrinsic-size:auto ${blocks * MARKDOWN_BLOCK_ESTIMATE_REM}rem`,
+        },
+        children: current,
+      });
+      current = [];
+      blocks = 0;
+    };
+    // A Markdown tree has no doctype, so every root child can sit inside a div.
+    for (const node of tree.children as ElementContent[]) {
+      current.push(node);
+      if (node.type === "element") blocks += 1;
+      if (blocks === MARKDOWN_CHUNK_BLOCKS) flush();
+    }
+    flush();
+    tree.children = chunks;
+  };
+}
+
+/**
+ * LRU of built values bounded by entry count and by the total length of their keys (for a
+ * rendered preview the key holds its source, so this caps the source kept alive). A build
+ * that throws caches nothing; a key longer than `maxSize` is built but not kept.
+ */
+export function createLruCache<V>(maxEntries: number, maxSize: number) {
+  const entries = new Map<string, V>();
+  let size = 0;
+  return (key: string, build: () => V): V => {
+    if (entries.has(key)) {
+      const hit = entries.get(key) as V;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    }
+    const value = build();
+    if (key.length > maxSize) return value;
+    entries.set(key, value);
+    size += key.length;
+    for (const oldest of entries.keys()) {
+      if (entries.size <= maxEntries && size <= maxSize) break;
+      entries.delete(oldest);
+      size -= oldest.length;
+    }
+    return value;
+  };
+}
+
 export type PreviewableViewMode = "editor" | "preview" | "source";
 
 /**
- * Resolve the surface a file opens on. Large Markdown opens in Preview and edits
- * in source; HTML and notebooks have no rich editor, so "editor" means Preview.
+ * Resolve the surface a file opens on. Markdown opens in the rich editor on every
+ * visit, and a mode picked during the visit applies only to it. Markdown above the rich
+ * ceiling opens in Preview where Preview is available and otherwise in source; HTML and notebooks have no rich editor, so "editor" means Preview.
  */
 export function resolveFileViewMode({
   isPreviewable,
   lang,
   largeMarkdown,
-  largeMarkdownVisitMode,
+  markdownVisitMode,
   deepLinkedComment,
   previewHidesComments = false,
   preference,
@@ -99,20 +182,23 @@ export function resolveFileViewMode({
   lang: string;
   largeMarkdown: boolean;
   /** Preview/Source picked during this visit to a large Markdown file. */
-  largeMarkdownVisitMode?: "preview" | "source";
+  markdownVisitMode?: PreviewableViewMode;
   /** A ?comment= link targets this file and needs a surface that shows anchors. */
   deepLinkedComment: boolean;
-  /** The preview can't show comment anchors (a data table), so such a link opens source. */
+  /** The preview can't show comment anchors (a data table or chart), so such a link opens source. */
   previewHidesComments?: boolean;
   preference: PreviewableViewMode;
 }): PreviewableViewMode {
   if (!isPreviewable) return "source";
   if (deepLinkedComment && previewHidesComments) return "source";
-  if (lang === "markdown" && largeMarkdown) {
-    if (largeMarkdownVisitMode) return largeMarkdownVisitMode;
-    return deepLinkedComment || preference === "source" ? "source" : "preview";
+  // Markdown ignores the shared preference: a Source pick on one file (or on an
+  // HTML file) must not make every later Markdown file open in Source.
+  if (lang === "markdown" && markdownVisitMode) {
+    // An Edit picked before the size resolved means editable source for large files.
+    return largeMarkdown && markdownVisitMode === "editor" ? "source" : markdownVisitMode;
   }
-  if (lang === "markdown") return deepLinkedComment ? "editor" : preference;
+  if (lang === "markdown" && largeMarkdown) return deepLinkedComment ? "source" : "preview";
+  if (lang === "markdown") return "editor";
   return preference === "editor" ? "preview" : preference;
 }
 
@@ -213,22 +299,26 @@ export function isPdfFile(path: string, contentType?: string | null): boolean {
 }
 
 // 3D model formats we render in an interactive WebGL preview (three.js). Scoped
-// deliberately to the three loaders we ship — STL, 3MF, OBJ — and nothing else.
-export type ModelFormat = "stl" | "3mf" | "obj";
+// deliberately to the four loaders we ship — STL, 3MF, OBJ, glTF/GLB — and
+// nothing else.
+export type ModelFormat = "stl" | "3mf" | "obj" | "gltf";
 
-// Model file extensions → the loader format they select.
+// Model file extensions → the loader format they select. The GLTF loader sniffs
+// the container (JSON vs binary), so .gltf and .glb share one format.
 const MODEL_EXTENSION_FORMATS: Record<string, ModelFormat> = {
   stl: "stl",
   "3mf": "3mf",
   obj: "obj",
+  gltf: "gltf",
+  glb: "gltf",
 };
 
 // MIME types servers commonly report for these formats → the loader format.
 // Extension-driven `guess_type` and some toolchains disagree on the canonical
 // value (STL in particular has several historical types), so match a small
-// explicit set rather than a `model/` prefix — `model/gltf+json` etc. are NOT
-// in scope. Generic types (`application/octet-stream`, `text/plain`) are
-// deliberately absent so they fall through to the extension.
+// explicit set rather than a `model/` prefix. Generic types
+// (`application/octet-stream`, `text/plain`) are deliberately absent so they
+// fall through to the extension.
 const MODEL_CONTENT_TYPE_FORMATS: Record<string, ModelFormat> = {
   "model/stl": "stl",
   "application/sla": "stl",
@@ -236,6 +326,8 @@ const MODEL_CONTENT_TYPE_FORMATS: Record<string, ModelFormat> = {
   "model/3mf": "3mf",
   "application/vnd.ms-package.3dmanufacturing-3dmodel+xml": "3mf",
   "model/obj": "obj",
+  "model/gltf+json": "gltf",
+  "model/gltf-binary": "gltf",
 };
 
 /**
@@ -272,12 +364,48 @@ export function isModelFile(path: string, contentType?: string | null): boolean 
   return getModelFormat(path, contentType) !== null;
 }
 
+/** Options for the preview predicates; Vega-Lite charts preview only while `vega_lite_charts` is on. */
+export interface RichPreviewOptions {
+  chartsEnabled: boolean;
+}
+
+/** HTML, notebooks, delimited tables and Vega-Lite charts: a preview with a Preview/Source toggle. */
+export function hasPreviewSourceToggle(
+  path: string,
+  { chartsEnabled }: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "html" ||
+    isNotebookPath(path) ||
+    isDataTablePath(path) ||
+    (chartsEnabled && isVegaLitePath(path))
+  );
+}
+
+/** Whether the app's file viewer shows `path` as something other than plain source text. */
+export function hasRichPreview(
+  path: string,
+  contentType: string | null | undefined,
+  options: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "markdown" ||
+    hasPreviewSourceToggle(path, options) ||
+    isImageFile(path, contentType) ||
+    isPdfFile(path, contentType) ||
+    isVideoFile(path, contentType) ||
+    isModelFile(path, contentType) ||
+    isSpreadsheetPath(path) ||
+    isBinaryPath(path)
+  );
+}
+
 /**
  * Theme-derived appearance for the 3D model preview, keyed by the app's
  * resolved light/dark mode.
  *
  * Mirrors `resolvedThemeToMonaco`: one pure map from the concrete theme mode to
- * the values the viewer needs, so STL/3MF/OBJ all share a single source of
+ * the values the viewer needs, so every model format shares a single source of
  * theme truth instead of hardcoding a neutral scene. WebGL wants numeric colors
  * (`0xRRGGBB`), and the values track the app's `--background`/`--foreground`
  * tokens so the canvas sits flush with the surrounding panel in both modes.
@@ -389,6 +517,8 @@ export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, BundledLanguage>> = 
   cfg: "ini",
   md: "markdown",
   markdown: "markdown",
+  // MDX opens in the Markdown views, which show its JSX as inert text.
+  mdx: "markdown",
   tex: "latex",
   sh: "bash",
   bash: "bash",

@@ -8,6 +8,7 @@ import {
   type TerminalDivider,
 } from "@/lib/paneSplitLayout";
 
+import type { PointerDragEnd } from "./paneDividerDragEnd";
 import { usePaneDividerPointer } from "./usePaneDividerPointer";
 
 // Defaults for a divider used without a layout's drag session.
@@ -27,19 +28,13 @@ export function PaneSplitDivider({
   onStart = ignoreStart,
   onAbort = ignoreAbort,
   dragging = false,
-  inGap = false,
 }: {
   divider: TerminalDivider;
-  /**
-   * Sits in the gap between two cards: the gap is the divider, so it draws no line, as the
-   * sidebars' edges don't; only the keyboard's focus shows one.
-   */
-  inGap?: boolean;
   containerRef: RefObject<HTMLElement | null>;
   onResize: (path: number[], ratio: number, final: boolean) => void;
   onCommit: () => void;
   onStart?: (divider: TerminalDivider) => void;
-  onAbort?: () => void;
+  onAbort?: (reason: PointerDragEnd) => void;
   /** Whether the layout still has this divider's drag. */
   dragging?: boolean;
 }) {
@@ -108,8 +103,7 @@ export function PaneSplitDivider({
     >
       <div
         className={cn(
-          inGap ? "bg-transparent" : "bg-border group-hover:bg-ring",
-          "group-focus-visible:bg-ring",
+          "bg-border group-hover:bg-ring group-focus-visible:bg-ring",
           columns ? "h-full w-px" : "h-px w-full",
         )}
       />

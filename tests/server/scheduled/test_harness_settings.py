@@ -20,6 +20,7 @@ from omnigent.server.scheduled.harness_settings import (
     creator_session_launch_options,
     forget_unrecorded_legacy_run_session,
     note_unrecorded_legacy_run_session,
+    scheduled_task_review,
     session_permission_mode,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
@@ -64,6 +65,17 @@ async def test_sdk_agent_whose_spec_bypasses_approval_cannot_be_saved() -> None:
             agent=_AGENT,
             agent_cache=_AgentCache("claude-sdk", "bypassPermissions"),
         )
+
+
+@pytest.mark.asyncio
+async def test_a_continued_task_without_a_mode_wakes_the_session_in_its_own() -> None:
+    """Continuing a session inherits nothing from the spec: the session keeps its mode."""
+    await validate_scheduled_permission_support(
+        permission_mode=None,
+        agent=_AGENT,
+        agent_cache=_AgentCache("claude-sdk", "bypassPermissions"),
+        continues_session=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -565,6 +577,24 @@ def test_other_harnesses_report_their_launch_mode_without_passing_it_on(
         session, harness=harness, creator_harness=harness, on_creator_host=True
     )
     assert options is None
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        pytest.param(PERMISSION_LAUNCH_ARGS["pi-native"]["ask"], "ask", id="ask-mode"),
+        pytest.param(["--model", "m", "--omnigent-approval=ask"], "ask", id="ask-mode-with-args"),
+        pytest.param(None, "check", id="no-mode"),
+    ],
+)
+def test_pi_keeps_the_scheduled_task_review_only_in_its_ask_mode(
+    launch_args: list[str] | None, expected: str
+) -> None:
+    """Pi asks a person only in Omnigent's ``ask`` mode, so only there does it keep the review."""
+    session = SimpleNamespace(
+        parent_conversation_id=None, labels={}, terminal_launch_args=launch_args
+    )
+    assert scheduled_task_review(session, "pi-native") == expected
 
 
 _CUSTOM_HANDLER_CONFIG = yaml.dump(

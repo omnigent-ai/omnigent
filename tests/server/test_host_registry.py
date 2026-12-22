@@ -41,14 +41,15 @@ class FakeWebSocket:
         return ""  # pragma: no cover
 
 
-def _make_hello(name: str = "test-host") -> HostHelloFrame:
+def _make_hello(name: str = "test-host", version: str = "0.1.0") -> HostHelloFrame:
     """Build a minimal HostHelloFrame for tests.
 
     :param name: Human-readable host name.
+    :param version: Host software version, e.g. ``"0.24.0"``.
     :returns: A :class:`HostHelloFrame` with default values.
     """
     return HostHelloFrame(
-        version="0.1.0",
+        version=version,
         frame_protocol_version=1,
         name=name,
     )
@@ -163,10 +164,9 @@ def test_deregister_fails_pending_import_streams() -> None:
 
     assert registry.deregister("host_imp") is True
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
-    assert "disconnected mid-import" in str(data["error"])
+    # A terminal marker, not a failed "done": the import reports the disconnect.
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
     assert conn.pending_import_local == {}
 
 
@@ -180,9 +180,8 @@ def test_register_replacement_fails_stale_pending_import_streams() -> None:
 
     registry.register("host_imp2", FakeWebSocket(), _make_hello(), owner="bob")
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
 
 
 async def test_deregister_fails_inventory_waiters_and_ignores_settled_futures() -> None:
@@ -413,6 +412,51 @@ def test_register_replaces_stale_connection() -> None:
     # The None sentinel tells the sender loop to exit.
     poison = old_conn.outbound_queue.get_nowait()
     assert poison is None
+
+
+@pytest.mark.parametrize(
+    ("registered_version", "connecting_version", "connecting_owner", "silent_s", "refused"),
+    [
+        ("0.24.0", "0.3.0", "dave", 0.0, True),
+        ("0.24.0", "0.24.0.dev20261123", "dave", 0.0, True),
+        ("0.24.0", "0.24.0", "dave", 0.0, False),
+        ("0.3.0", "0.24.0", "dave", 0.0, False),
+        ("0.24.0", "0.3.0", "dave", 91.0, False),
+        ("0.24.0", "0.3.0", "erin", 0.0, False),
+        ("0.24.0", "not-a-version", "dave", 0.0, False),
+    ],
+    ids=[
+        "older-refused",
+        "dev-build-of-same-release-refused",
+        "same-version-replaces",
+        "newer-replaces",
+        "silent-incumbent-replaced",
+        "other-owner-not-matched",
+        "unparsable-version-replaces",
+    ],
+)
+def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
+    registered_version: str,
+    connecting_version: str,
+    connecting_owner: str,
+    silent_s: float,
+    refused: bool,
+) -> None:
+    """Only a live, strictly newer connection of the same owner blocks a reconnect."""
+    registry = HostRegistry()
+    registered = registry.register(
+        "host_ddd", FakeWebSocket(), _make_hello(version=registered_version), owner="dave"
+    )
+    registered.last_frame_monotonic -= silent_s
+
+    newer = registry.live_newer_duplicate(
+        "host_ddd",
+        _make_hello(version=connecting_version),
+        connecting_owner,
+        max_silence_s=90.0,
+    )
+
+    assert newer is (registered if refused else None)
 
 
 def test_send_text_enqueues_frame() -> None:
@@ -690,3 +734,22 @@ def test_mcp_launch_activation_defaults_closed_and_reads_gate_per_launch():
     assert registry.mcp_disabled_servers_active_harnesses() is None
     # Exhausting the callable also fails closed.
     assert registry.mcp_disabled_servers_active_harnesses() is None
+
+
+async def test_registration_signal_is_set_when_the_host_registers() -> None:
+    """A subscriber sees the registration and is released when it leaves."""
+    registry = HostRegistry()
+    with registry.registration_signal("host_wait") as registered:
+        registry.register("host_wait", FakeWebSocket(), _make_hello(), owner="alice")
+        await asyncio.wait_for(registered.wait(), timeout=1.0)
+    assert registry._registration_waiters == {}
+
+
+async def test_registration_signal_ignores_other_hosts() -> None:
+    """Another host's registration does not set the signal."""
+    registry = HostRegistry()
+    with registry.registration_signal("host_wait") as registered:
+        registry.register("host_other", FakeWebSocket(), _make_hello(), owner="alice")
+        await asyncio.sleep(0)
+        assert not registered.is_set()
+    assert registry._registration_waiters == {}

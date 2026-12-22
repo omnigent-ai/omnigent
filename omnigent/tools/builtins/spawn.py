@@ -19,6 +19,7 @@ from omnigent.entities import (
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import (
@@ -26,6 +27,7 @@ from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_VALUE,
     CLOSED_TITLE_INFIX,
     is_session_closed,
+    title_without_closed_marker,
 )
 
 # Maximum number of recent conversation items to include in
@@ -542,8 +544,9 @@ class SysSessionListTool(Tool):
             "parent/siblings) — use their conversation_id to read "
             "history, get info, or close. 'sessions': a global list of "
             "the sessions you own (visibility 'mine', the default), each "
-            "with status, runner connectivity and "
-            "created_by_session_id (creation origin for independent workers). "
+            "with status, runner connectivity, created_at and last_activity_at "
+            "(Unix seconds), and created_by_session_id (creation origin for "
+            "independent workers). "
             "Match that field to your session ID to find workers you created, or "
             "pass created_by_this_session true to list only those. "
             "Pass visibility 'shared' for sessions other users shared with you, "
@@ -681,7 +684,7 @@ class SysSessionListTool(Tool):
             # never re-surface to the LLM.
             if child.title is None or ":" not in child.title:
                 continue
-            if is_session_closed(child.labels, child.title):
+            if is_session_closed(child.labels, child.title, conversation_id=child.id):
                 continue
             sa_agent, _, sa_title = child.title.partition(":")
             result.append(
@@ -704,14 +707,15 @@ class SysSessionGetInfoTool(Tool):
     A **global read**: resolves against any session the caller is
     permitted to access (bounded by the server's per-user permission
     model), not just the caller's spawn subtree. Reports lifecycle
-    status, title, agent binding (id + name), runner binding and live
+    status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
     effective model, current permission mode, parent
     linkage, workspace / git branch, project, persisted last-activity time, and
     the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
-    is advancing from one whose persisted output has stalled. For the
-    conversation transcript, use
+    is advancing from one whose persisted output has stalled. With
+    ``include_usage`` it also reports cost and token usage so far, the same
+    totals the session's cost badge shows. For the conversation transcript, use
     ``sys_session_get_history`` instead.
 
     ``session_id`` is optional — when omitted, the caller's own
@@ -733,7 +737,8 @@ class SysSessionGetInfoTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Return a session's metadata: lifecycle status, title, "
+            "Return a session's metadata: lifecycle status, whether it is "
+            "archived, title, "
             "agent binding (id/name), runner binding + connectivity, "
             "host + configured harness readiness, reasoning effort, model, "
             "permission_mode (the mode it is in now, named as "
@@ -742,7 +747,18 @@ class SysSessionGetInfoTool(Tool):
             "harness has no permission modes or the mode is unknown), "
             "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. Global read — any "
+            "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
+            f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
+            "*_ids_truncated flags. "
+            "Match a send's pending_id to check whether it is "
+            "awaiting a receipt or failed. Absence alone does not prove consumption or "
+            "work started; use ticket-specific history or acknowledgement. "
+            "Pass include_usage: true to add a usage object with "
+            "cost so far (total_cost_usd) and token totals, overall and per "
+            "model. Usage counts the session and the sub-agents it started; "
+            "total_cost_usd is null when the session is unpriced or the "
+            "server hides cost, and for some harnesses it is an estimate. "
+            "Global read — any "
             "session you can access. Pass session_id to target another "
             "session; omit it to describe your own. Metadata only — "
             "use sys_session_get_history for the conversation transcript."
@@ -753,7 +769,8 @@ class SysSessionGetInfoTool(Tool):
         Return the OpenAI-format tool schema.
 
         :returns: Dict with ``"type": "function"`` and a
-            ``"function"`` sub-dict; ``session_id`` is optional.
+            ``"function"`` sub-dict; ``session_id`` and ``include_usage``
+            are optional.
         """
         return {
             "type": "function",
@@ -771,6 +788,14 @@ class SysSessionGetInfoTool(Tool):
                                 "from sys_session_list or a prior "
                                 "sys_session_send handle. Omit to "
                                 "describe the calling session itself."
+                            ),
+                        },
+                        "include_usage": {
+                            "type": "boolean",
+                            "description": (
+                                "Also return the session's cost and token "
+                                "usage so far. Off by default because it sums "
+                                "usage over the session's sub-agents."
                             ),
                         },
                     },
@@ -1156,10 +1181,13 @@ class SysSessionCreateTool(Tool):
                                 "harness's vocabulary, e.g. Claude Code 'auto' or Codex "
                                 "'approve-for-me' (agent_id only). Modes that skip "
                                 "approval, such as 'bypassPermissions' or 'full-access', "
-                                "are refused. Omit to start it in your current mode when both "
-                                "run Claude Code or Codex and its agent sets none (a mode that "
-                                "skips approval only on your own host), else in the agent's "
-                                "default."
+                                "are refused. Omit it and a child of a Claude Code "
+                                "session starts in the closest match to that session's "
+                                "current mode, if the agent sets none; another session "
+                                "starts in your current mode when both run Claude Code or "
+                                "Codex and its agent sets none (a mode that skips approval "
+                                "only on your own host), else in "
+                                "the agent's default."
                             ),
                         },
                         "workflow_id": {
@@ -1313,7 +1341,11 @@ def _find_open_child_by_title(
         limit=1,
     )
     return next(
-        (c for c in children.data if not is_session_closed(c.labels, c.title)),
+        (
+            c
+            for c in children.data
+            if not is_session_closed(c.labels, c.title, conversation_id=c.id)
+        ),
         None,
     )
 
@@ -1403,8 +1435,8 @@ def _agent_title_from_conversation(child: Conversation) -> _AgentTitle:
             f"sub-agent conversation {child.id!r} has malformed title "
             f"{child.title!r} — expected '<agent>:<title>' format"
         )
-    sa_agent, _, remainder = child.title.partition(":")
-    sa_title, _, _closed_marker = remainder.partition(_CLOSED_TITLE_INFIX)
+    visible = title_without_closed_marker(child.title, conversation_id=child.id) or ""
+    sa_agent, _, sa_title = visible.partition(":")
     return _AgentTitle(agent=sa_agent, title=sa_title)
 
 
