@@ -63,6 +63,9 @@ CODEX_NATIVE_WRITE_TOOLS: frozenset[str] = frozenset({"apply_patch"})
 # carrying a ``path`` argument.
 ACP_FS_WRITE_TOOLS: frozenset[str] = frozenset({"write_text_file"})
 
+# The file read goose and qwen delegate to Omnigent over ACP (``fs/read_text_file``).
+ACP_FS_READ_TOOLS: frozenset[str] = frozenset({"read_text_file"})
+
 # Claude Code and Codex native tool names surfaced via the PreToolUse /
 # PostToolUse hook contract (see ``omnigent.native.native_policy_hook``).
 # These bypass Omnigent' ``sys_os_*`` MCP tools and execute directly
@@ -246,6 +249,10 @@ OS_TOOLS: frozenset[str] = (
     | ACP_FS_WRITE_TOOLS
 )
 
+# What ``ask_on_os_tools`` asks about: ``OS_TOOLS`` plus the ACP delegated reads,
+# which stay out of the tool allowlist's groups.
+_ASK_ON_OS_TOOLS: frozenset[str] = OS_TOOLS | ACP_FS_READ_TOOLS
+
 
 # ── Rate limiting ────────────────────────────────────────────────────────────
 
@@ -420,8 +427,9 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
       ``grep``, ``glob``) — opencode's permission actions, surfaced
       via the SSE forwarder's ``permission.asked`` → policy-evaluate
       path. opencode collapses write/edit/patch into ``edit``.
-    - **ACP file writes** (``write_text_file``) — the file writes goose
-      and qwen delegate to Omnigent. Their delegated reads are not asked.
+    - **ACP file reads and writes** (``read_text_file``,
+      ``write_text_file``) — the file I/O goose and qwen delegate to
+      Omnigent.
 
     Returns ASK so the user sees an approval prompt before the tool
     executes.
@@ -436,7 +444,7 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     if not isinstance(data, dict):
         return _ALLOW
     tool = data.get("name", "")
-    if tool in OS_TOOLS:
+    if tool in _ASK_ON_OS_TOOLS:
         args = data.get("arguments", {})
         # Build a short preview of what the tool is doing.
         if tool in (
