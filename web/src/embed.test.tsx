@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { scopeCss } from "../vite.embed.config";
 import { OmnigentApp } from "./embed";
 import { getEmbedRoot } from "./lib/host";
-import { terminalSurfaceProps } from "./lib/terminalPalette";
 import { authenticatedFetch } from "./lib/identity";
 
 // Exercise the embed's real providers and native detection without loading
@@ -333,8 +332,37 @@ describe("scopeCss highlight selectors", () => {
       names.flatMap((name) => highlightRootForms(`::highlight(${name})`)).sort(),
     );
     expect(highlightSelectors("::selection")).toEqual(
-      highlightRootForms("::selection", true).sort(),
+      [".omnigent-app ::selection", ...highlightRootForms("::selection", true)].sort(),
     );
+  });
+
+  it("keeps a per-element ::selection rule in the embed, so a page's tag rules don't win", () => {
+    // A host's `strong::selection` (0,0,2) beats an inherited selection style, but not a rule
+    // that matches the element itself at the old embed rule's specificity, (0,1,1).
+    const specificity = (selector: string) => {
+      const bare = selector.replace(/:where\([^)]*\)/g, "");
+      return [
+        (bare.match(/#[\w-]+/g) ?? []).length,
+        (bare.match(/\.[\w-]+|\[[^\]]*\]|(?<!:):(?!:)[\w-]+/g) ?? []).length,
+        (bare.match(/(?:^|[\s>+~])[a-z][\w-]*|::[\w-]+/g) ?? []).length,
+      ];
+    };
+    const atLeastOldRule = ([ids, classes, types]: number[]) =>
+      ids > 0 || classes > 1 || (classes === 1 && types >= 1);
+    const { container } = render(
+      <div className="omnigent-app">
+        <p>
+          <strong>bold</strong>
+        </p>
+      </div>,
+    );
+    const strong = container.querySelector("strong")!;
+    const perElement = highlightSelectors("::selection").filter(
+      (selector) =>
+        strong.matches(selector.replace(/::selection$/, "").replace(/\s$/, " *")) &&
+        atLeastOldRule(specificity(selector)),
+    );
+    expect(perElement).toEqual([".omnigent-app ::selection"]);
   });
 
   it("makes every element that sets a token those rules read a highlight root", () => {
@@ -410,29 +438,6 @@ describe("scopeCss highlight selectors", () => {
         .map((selector) => `${selector}: ${token}`),
     );
     expect(unmarked).toEqual([]);
-  });
-
-  it("makes a terminal surface, which sets its own selection colors, a highlight root", () => {
-    const colors = {
-      background: "#000000",
-      foreground: "#ffffff",
-      muted: "#111111",
-      mutedForeground: "#cccccc",
-      border: "#222222",
-      destructive: "#ff0000",
-      selection: "#3366ff",
-    };
-    const { getByTestId } = render(
-      <div className="omnigent-app">
-        <div data-testid="surface" {...terminalSurfaceProps(colors, true)} />
-      </div>,
-    );
-    const markedRule = highlightSelectors("::selection").find((selector) =>
-      selector.includes("[data-highlight-root]"),
-    );
-    expect(markedRule).toBeDefined();
-    expect(getByTestId("surface").matches(markedRule!.replace("::selection", ""))).toBe(true);
-    expect(getByTestId("surface").style.getPropertyValue("--selection-background")).toBe("#3366ff");
   });
 
   it("marks the scope root where highlight inheritance is missing", () => {

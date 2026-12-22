@@ -1927,9 +1927,10 @@ html[data-electron-mac] .breadcrumb-folder {
   .xterm {
     font-family: var(--font-mono);
   }
-  /* Highlights inherit from the parent's, so only elements that set the tokens (theme roots,
-   * [data-highlight-root] blocks) need these rules; lib/highlightInheritance.ts turns the
-   * per-element rule on where inheritance can't be relied on. */
+  /* Standalone relies on highlight inheritance: only elements that set the tokens need the rule.
+   * The embed keeps it per element, where a host page's own tag rules (`strong::selection`)
+   * would otherwise beat inherited values. The gated form serves engines without inheritance. */
+  .omnigent-app ::selection,
   :root::selection,
   .dark::selection,
   [data-highlight-root]::selection,
