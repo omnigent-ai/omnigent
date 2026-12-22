@@ -28,9 +28,9 @@ import {
   canonicalNativeHarness,
   nativePermissionOptions,
 } from "@/lib/nativeHarnessModes";
-import { useFactoryRoleModes } from "@/lib/agentLabels";
+import { BRAIN_HARNESS_LABELS, useFactoryRoleModes } from "@/lib/agentLabels";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { SMART_ROUTING_ARMS } from "@/lib/smartRoutingAvailability";
+import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
 import {
   nativeCodingAgentForHarness,
   nativeCodingAgentForAvailableAgent,
@@ -157,16 +157,16 @@ type IdentityPermissionView = Pick<
 function effectiveHint(
   harness: string | null | undefined,
   mode: string | null | undefined,
-  inherited = true,
+  inherited: boolean,
 ) {
-  const harnessName = nativeCodingAgentForHarness(harness)?.displayName;
+  const harnessName =
+    nativeCodingAgentForHarness(harness)?.displayName ?? BRAIN_HARNESS_LABELS[harness ?? ""];
   const modeName = nativePermissionOptions(canonicalNativeHarness(harness ?? "")).find(
     (option) => option.value === mode,
   )?.label;
   const details = [harnessName, modeName].filter(Boolean).join(", ");
-  return details
-    ? `${inherited ? "Project default" : "Effective"} (${details})`
-    : "Project default";
+  const source = inherited ? "Project default" : "Set for this role";
+  return details ? `${source} (${details})` : source;
 }
 
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
@@ -226,27 +226,42 @@ export function IdentitySessionSettings({
       />
     </>
   );
-  const routingFields = (harness: string | null | undefined) =>
-    info !== "loading" &&
-    info.smart_routing_enabled &&
-    SMART_ROUTING_ARMS.some((supported) => supported === canonicalNativeHarness(harness ?? "")) ? (
+  const routingFields = (harness: string | null | undefined) => {
+    const canonical = canonicalNativeHarness(harness ?? "");
+    const routingEnabled = info !== "loading" && info.smart_routing_enabled;
+    // Role sessions start at the top level; native spawn hooks need a routed launch.
+    const subagentEligible =
+      Boolean(canonical) &&
+      isSubagentRoutingSession({
+        agentName: agentId ?? "role",
+        parentSessionId: null,
+        harness: canonical,
+        labels: {},
+        costControlModeOverride: text("cost_control") === "on" ? "on" : null,
+      });
+    return (
       <>
-        <SwitchSetting
-          label="Cost control"
-          description="Picks a cheaper model per turn."
-          value={text("cost_control")}
-          disabled={!canEdit}
-          onChange={(value) => set("cost_control", value)}
-        />
-        <SwitchSetting
-          label="Subagent routing"
-          description="Sends the agent’s sub-agent spawns to cheaper models."
-          value={text("subagent_routing")}
-          disabled={!canEdit}
-          onChange={(value) => set("subagent_routing", value)}
-        />
+        {(text("cost_control") || (routingEnabled && canonical && canonical !== "genie")) && (
+          <SwitchSetting
+            label="Cost control"
+            description="Picks a cheaper model per turn."
+            value={text("cost_control")}
+            disabled={!canEdit}
+            onChange={(value) => set("cost_control", value)}
+          />
+        )}
+        {(text("subagent_routing") || (routingEnabled && subagentEligible)) && (
+          <SwitchSetting
+            label="Subagent routing"
+            description="Sends the agent’s sub-agent spawns to cheaper models."
+            value={text("subagent_routing")}
+            disabled={!canEdit}
+            onChange={(value) => set("subagent_routing", value)}
+          />
+        )}
       </>
-    ) : null;
+    );
+  };
   return (
     <fieldset
       className={cn(
@@ -270,9 +285,14 @@ export function IdentitySessionSettings({
           {permission && permissionShown && (
             <PermissionReadOnly
               saved={permission.saved_permission_mode ?? null}
+              availableModes={permission.available_permission_modes}
               hint={effectiveHint(
                 permission.effective_harness,
                 permission.effective_permission_mode,
+                permission.saved_permission_mode == null &&
+                  !configuredByOwner.some((key) =>
+                    ["agent_id", "harness", "permission_mode"].includes(key),
+                  ),
               )}
             />
           )}
@@ -408,12 +428,21 @@ function SwitchSetting({
 }
 
 /** A non-owner's read-only view of a role's saved permission mode. */
-function PermissionReadOnly({ saved, hint }: { saved: string | null; hint: string }) {
+function PermissionReadOnly({
+  saved,
+  hint,
+  availableModes,
+}: {
+  saved: string | null;
+  hint: string;
+  availableModes?: string[];
+}) {
   return (
     <div className="flex flex-col gap-1 text-muted-foreground">
       <p className="font-medium text-foreground">Permission mode</p>
       <p>{hint}</p>
       <p>Saved: {saved ?? "inherited"}</p>
+      <p>Available modes: {availableModes?.join(", ") || "None"}</p>
       <p>Only the project owner can change this.</p>
     </div>
   );
@@ -546,7 +575,7 @@ function OwnerSettings({
           disabled={!canEdit || !resolved || !agentSelectionSupported}
           onChange={chooseAgent}
           options={agentOptions}
-          hint={effectiveHint(harness, permission?.effective_permission_mode, !ownAgent)}
+          hint={effectiveHint(harness, undefined, !ownAgent && !overrides.harness)}
         />
         {modelFields}
         <SettingSelect
@@ -558,7 +587,7 @@ function OwnerSettings({
           hint={effectiveHint(
             harness,
             permission?.effective_permission_mode ?? projectConfig?.permission_mode,
-            !mode,
+            !ownAgent && !overrides.harness && !mode,
           )}
         />
         {routingFields(harness)}

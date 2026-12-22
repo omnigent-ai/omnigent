@@ -1028,6 +1028,7 @@ function IdentityPane({
   const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const canEdit = access.canManage;
   const formId = useId();
+  const [connectOpen, setConnectOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsOpened, setSettingsOpened] = useState(false);
   const [placementUnsaved, setPlacementUnsaved] = useState(false);
@@ -1179,6 +1180,7 @@ function IdentityPane({
           owner={access.owner}
           manager={access.canManage}
           leadSessionControls={leadSessionControls}
+          onConnectRequested={() => setConnectOpen(true)}
           hasUnsavedChanges={Object.keys(edit).length > 0 || busy || placementUnsaved}
         />
         <InstructionsField
@@ -1242,6 +1244,14 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
+      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Connect a host</DialogTitle>
+          </DialogHeader>
+          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
+        </DialogContent>
+      </Dialog>
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
@@ -1257,6 +1267,7 @@ function IdentitySessionAction({
   manager,
   leadSessionControls,
   hasUnsavedChanges,
+  onConnectRequested,
 }: {
   projectId: string;
   identity: ProjectIdentity;
@@ -1264,9 +1275,9 @@ function IdentitySessionAction({
   manager: boolean;
   leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
+  onConnectRequested: () => void;
 }) {
   const navigate = useNavigate();
-  const [connectOpen, setConnectOpen] = useState(false);
   const { refresh } = useTeamCache(projectId);
   const start = useMutation({
     mutationFn: () => startIdentitySession(projectId, identity.id),
@@ -1350,25 +1361,12 @@ function IdentitySessionAction({
         </p>
       )}
       {needsHost && (
-        <Button
-          type="button"
-          variant="link"
-          className="h-auto p-0"
-          onClick={() => setConnectOpen(true)}
-        >
+        <Button type="button" variant="link" className="h-auto p-0" onClick={onConnectRequested}>
           {`Connect a host to start the ${identity.name}`}
         </Button>
       )}
       <InlineError error={needsHost ? null : start.error} />
       <InlineError error={stop.error} />
-      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Connect a host</DialogTitle>
-          </DialogHeader>
-          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
