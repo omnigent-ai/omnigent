@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { ApiError } from "@/lib/apiError";
 
 export interface MemoryEntry {
   entry_id?: string | null;
@@ -99,6 +100,8 @@ const CONTROL_NAMES: Record<MemoryControl, string> = {
   confirmDelete: "Delete memories",
 };
 
+class MemoryPathExistsError extends Error {}
+
 /** Browsing and mutations share state, while each scope owns its transport and copy. */
 export function MemoryManager({
   scopeKey,
@@ -170,8 +173,11 @@ export function MemoryManager({
   const detailPath = editing?.existing ? editing.path : viewed;
   const detail = useQuery({
     queryKey: [...baseKey, "entry", detailPath],
-    enabled: detailPath !== null,
+    enabled: detailPath !== null && !editing?.existing,
     queryFn: ({ signal }) => operations.read(detailPath!, signal),
+  });
+  const edit = useMutation({
+    mutationFn: (path: string) => operations.read(path, new AbortController().signal),
   });
   useEffect(() => {
     if (focusViewed && viewed && !editing) detailHeading.current?.focus();
@@ -199,11 +205,31 @@ export function MemoryManager({
     setDraft(null);
     save.reset();
     setEditing({ path, existing: true });
+    edit.mutate(path);
   }
 
   const save = useMutation({
-    mutationFn: ({ path, content }: { path: string; content: string }) =>
-      operations.save!(path, content),
+    mutationFn: async ({
+      path,
+      content,
+      existing,
+    }: {
+      path: string;
+      content: string;
+      existing: boolean;
+    }) => {
+      if (!existing) {
+        const entry = await operations.read(path, new AbortController().signal).catch((error) => {
+          if (error instanceof ApiError && error.status === 404) return null;
+          throw error;
+        });
+        if (entry !== null)
+          throw new MemoryPathExistsError(
+            "A memory already exists at this path. Open it and choose Edit to change it.",
+          );
+      }
+      return operations.save!(path, content);
+    },
     onSuccess: async (_, { path }) => {
       await Promise.all([
         client.invalidateQueries({ queryKey: [...baseKey, "page"] }),
@@ -548,10 +574,14 @@ export function MemoryManager({
                 !editing ||
                 !editing.path.trim() ||
                 save.isPending ||
-                (editing.existing && !detail.isSuccess)
+                (editing.existing && !edit.isSuccess)
               )
                 return;
-              save.mutate({ path: editing.path, content: draft ?? detail.data?.content ?? "" });
+              save.mutate({
+                path: editing.path,
+                content: draft ?? edit.data?.content ?? "",
+                existing: editing.existing,
+              });
             }}
           >
             <label className="flex flex-col gap-1 text-sm">
@@ -567,11 +597,11 @@ export function MemoryManager({
                 }}
               />
             </label>
-            {editing?.existing && detail.isPending && <p>Loading memory...</p>}
-            {editing?.existing && detail.isError && (
+            {editing?.existing && edit.isPending && <p>Loading memory...</p>}
+            {editing?.existing && edit.isError && (
               <p role="alert">
                 Could not load memory.{" "}
-                <Button variant="ghost" size="sm" onClick={() => void detail.refetch()}>
+                <Button variant="ghost" size="sm" onClick={() => edit.mutate(editing.path)}>
                   Retry
                 </Button>
               </p>
@@ -580,14 +610,16 @@ export function MemoryManager({
               Text
               <Textarea
                 className="min-h-48"
-                value={draft ?? (editing?.existing ? (detail.data?.content ?? "") : "")}
-                disabled={save.isPending || (editing?.existing && !detail.isSuccess)}
+                value={draft ?? (editing?.existing ? (edit.data?.content ?? "") : "")}
+                disabled={save.isPending || (editing?.existing && !edit.isSuccess)}
                 onChange={(event) => setDraft(event.target.value)}
               />
             </label>
             {save.isError && (
               <p role="alert" className="text-sm">
-                Could not save memory. Your changes are still here; try again.
+                {save.error instanceof MemoryPathExistsError
+                  ? save.error.message
+                  : "Could not save memory. Your changes are still here; try again."}
               </p>
             )}
             <DialogFooter>
@@ -597,7 +629,7 @@ export function MemoryManager({
               <Button
                 type="submit"
                 loading={save.isPending}
-                disabled={!editing?.path.trim() || (editing.existing && !detail.isSuccess)}
+                disabled={!editing?.path.trim() || (editing.existing && !edit.isSuccess)}
               >
                 Save memory
               </Button>

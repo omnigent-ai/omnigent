@@ -58,6 +58,8 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     [sharedPath, "Shared note"],
     [rolePath, "Role note"],
   ]);
+  let releaseEditRead!: (response: Response) => void;
+  let holdEditRead = false;
   let releaseDelete!: (response: Response) => void;
   let failDelete = true;
   let failSave = true;
@@ -83,6 +85,12 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
         memories.delete(path);
         return Response.json({ deleted: true });
       }
+      if (holdEditRead) {
+        return new Promise<Response>((resolve) => {
+          releaseEditRead = resolve;
+        });
+      }
+      if (!memories.has(path)) return Response.json({}, { status: 404 });
       return Response.json({ path, text: memories.get(path) });
     }
     if (url.pathname === `${base}/search`) {
@@ -112,6 +120,47 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
   );
   expect(await screen.findByText("Shared note", { selector: "pre" })).toBeVisible();
   expect(requests).toContainEqual({ url: entryUrl(sharedPath), method: "GET" });
+  const readsBeforeEdit = requests.filter(
+    ({ method, url }) => method === "GET" && url === entryUrl(sharedPath),
+  ).length;
+  memories.set(sharedPath, "Updated shared note");
+  holdEditRead = true;
+  fireEvent.click(screen.getByRole("button", { name: `Edit ${sharedPath}` }));
+  const editor = within(screen.getByRole("dialog", { name: "Edit memory" }));
+  expect(await editor.findByLabelText("Path")).toHaveAttribute("readonly");
+  await waitFor(() =>
+    expect(
+      requests.filter(({ method, url }) => method === "GET" && url === entryUrl(sharedPath)),
+    ).toHaveLength(readsBeforeEdit + 1),
+  );
+  expect(editor.getByText("Loading memory...")).toBeVisible();
+  expect(editor.getByLabelText("Text")).toBeDisabled();
+  expect(editor.getByRole("button", { name: "Save memory" })).toBeDisabled();
+  await act(async () => releaseEditRead(Response.json({}, { status: 503 })));
+  expect(await editor.findByRole("alert")).toHaveTextContent("Could not load memory");
+  expect(editor.getByLabelText("Text")).toBeDisabled();
+  expect(editor.getByRole("button", { name: "Save memory" })).toBeDisabled();
+  expect(requests.filter(({ method }) => method === "PUT")).toHaveLength(0);
+  holdEditRead = false;
+  fireEvent.click(editor.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(editor.getByLabelText("Text")).toHaveValue("Updated shared note"));
+  expect(editor.getByLabelText("Text")).toBeEnabled();
+  fireEvent.click(editor.getByRole("button", { name: "Save memory" }));
+  expect(await editor.findByRole("alert")).toHaveTextContent("Could not save memory");
+  failSave = false;
+  fireEvent.click(editor.getByRole("button", { name: "Save memory" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests.filter(({ method }) => method === "PUT")).toEqual(
+    Array(2).fill({
+      url: `${base}/entry`,
+      method: "PUT",
+      body: { path: sharedPath, text: "Updated shared note" },
+    }),
+  );
+  expect(await screen.findByText("Updated shared note", { selector: "pre" })).toBeVisible();
+  expect(
+    requests.filter(({ method, url }) => method === "GET" && url === entryUrl(sharedPath)).length,
+  ).toBeGreaterThan(1);
   const search = screen.getByRole("textbox", { name: "Search memories" });
   fireEvent.change(search, { target: { value: "/identities/reviewer" } });
   await waitFor(() =>
@@ -138,27 +187,6 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
       body: { query: "SHARED", path_prefix: "/", limit: 50, page_token: "search-next" },
     },
   ]);
-  fireEvent.click(screen.getByRole("button", { name: `Edit ${sharedPath}` }));
-  const editor = within(screen.getByRole("dialog", { name: "Edit memory" }));
-  expect(await editor.findByLabelText("Path")).toHaveAttribute("readonly");
-  await waitFor(() => expect(editor.getByLabelText("Text")).toHaveValue("Shared note"));
-  fireEvent.change(editor.getByLabelText("Text"), { target: { value: "Updated shared note" } });
-  fireEvent.click(editor.getByRole("button", { name: "Save memory" }));
-  expect(await editor.findByRole("alert")).toHaveTextContent("Could not save memory");
-  failSave = false;
-  fireEvent.click(editor.getByRole("button", { name: "Save memory" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(requests.filter(({ method }) => method === "PUT")).toEqual(
-    Array(2).fill({
-      url: `${base}/entry`,
-      method: "PUT",
-      body: { path: sharedPath, text: "Updated shared note" },
-    }),
-  );
-  expect(await screen.findByText("Updated shared note", { selector: "pre" })).toBeVisible();
-  expect(
-    requests.filter(({ method, url }) => method === "GET" && url === entryUrl(sharedPath)).length,
-  ).toBeGreaterThan(1);
   fireEvent.change(search, { target: { value: "" } });
   await screen.findByText(rolePath);
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
@@ -199,7 +227,55 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     body: { path: "/project/new-note", text: "New note" },
   });
   expect(await screen.findByText("New note", { selector: "pre" })).toBeVisible();
+  const createIndex = requests.findIndex(
+    ({ method, body }) =>
+      method === "PUT" && (body as { path: string }).path === "/project/new-note",
+  );
+  expect(requests[createIndex - 1]).toEqual({ url: entryUrl("/project/new-note"), method: "GET" });
 });
+
+it.each([200, 403, 503, "network"] as const)(
+  "does not create when the path check returns %s",
+  async (result) => {
+    let releaseCheck!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input) === entryUrl(sharedPath)) {
+        if (result === "network") throw new TypeError("Network unavailable");
+        return new Promise<Response>((resolve) => {
+          releaseCheck = resolve;
+        });
+      }
+      if (init?.method === "PUT") return Response.json({});
+      expect(String(input)).toBe(`${base}/entries?path_prefix=%2F&page_size=50`);
+      return Response.json({ entries: [], next_page_token: null });
+    });
+    mount(true);
+    fireEvent.click(screen.getByRole("button", { name: "New memory" }));
+    const creator = within(screen.getByRole("dialog", { name: "New memory" }));
+    fireEvent.change(creator.getByLabelText("Path"), { target: { value: sharedPath } });
+    fireEvent.change(creator.getByLabelText("Text"), { target: { value: "Replacement" } });
+    const saveButton = creator.getByRole("button", { name: "Save memory" });
+    fireEvent.click(saveButton);
+    if (result !== "network") {
+      await waitFor(() => expect(releaseCheck).toBeDefined());
+      expect(saveButton).toBeDisabled();
+      await act(async () => {
+        releaseCheck(
+          Response.json({ path: sharedPath, text: "Existing note" }, { status: result }),
+        );
+      });
+    }
+    expect(await creator.findByRole("alert")).toHaveTextContent(
+      result === 200
+        ? "A memory already exists at this path. Open it and choose Edit to change it."
+        : "Could not save memory",
+    );
+    expect(creator.getByLabelText("Text")).toHaveValue("Replacement");
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "PUT"),
+    ).toBe(false);
+  },
+);
 
 it.each([false, true])("keeps personal controls out and respects canEdit=%s", async (canEdit) => {
   vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
@@ -218,6 +294,7 @@ it.each([false, true])("keeps personal controls out and respects canEdit=%s", as
   expect(screen.queryAllByRole("checkbox")).toHaveLength(canEdit ? 2 : 0);
   expect(screen.queryByRole("button", { name: `Edit ${sharedPath}` }) !== null).toBe(canEdit);
   expect(screen.queryByRole("button", { name: "Delete selected memories" }) !== null).toBe(canEdit);
+  expect(screen.queryByRole("button", { name: "New memory" }) !== null).toBe(canEdit);
   expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.queryByText(/import-memory/)).toBeNull();
 });
