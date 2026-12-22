@@ -13217,7 +13217,7 @@ def _child_session_summary_from_conversation(
         repeated.
     :returns: A populated :class:`ChildSessionSummary`.
     """
-    display_title = title_without_closed_marker(conv.title)
+    display_title = title_without_closed_marker(conv.title, conversation_id=conv.id)
     # Child sessions aren't pinnable (the pin affordance lives on top-level
     # sidebar rows only), but strip any per-user ``omnigent.pinned.<user>`` keys
     # defensively so a shared child's summary can never expose another viewer's
@@ -13230,7 +13230,7 @@ def _child_session_summary_from_conversation(
             (f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}.", SERVER_OWNED_LABEL_PREFIX)
         )
     }
-    labels = labels_with_closed_status(raw_labels, conv.title)
+    labels = labels_with_closed_status(raw_labels, conv.title, conversation_id=conv.id)
     tool: str | None
     session_name: str | None
     if _is_codex_native_subagent(conv):

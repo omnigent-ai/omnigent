@@ -3674,7 +3674,9 @@ def register_core_routes(
             raise _session_not_found()
         # Collapse per-user pin keys for this caller (never leak another
         # user's pin key to a native harness bridge).
-        labels = labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)
+        labels = labels_with_closed_status(
+            _labels_for_viewer(conv.labels, user_id), conv.title, conversation_id=conv.id
+        )
         if keys is not None:
             labels = {name: value for name, value in labels.items() if name in keys}
         return SessionLabelsResponse(id=conv.id, labels=labels)
