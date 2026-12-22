@@ -25,7 +25,12 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseQueryResult,
+  useQuery,
+} from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
@@ -114,13 +119,15 @@ vi.mock("./CommentsPanel", () => ({
     comments?: any[];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     addressedComments?: any[];
-    activeSelection?: { comment_id?: string } | null;
+    activeSelection?: { comment_id?: string; start_index?: number; anchor_content?: string } | null;
     addressCount?: number;
     addressFileCount?: number;
   }) => (
     <div
       data-testid="comments-panel"
       data-active-comment-id={activeSelection?.comment_id ?? ""}
+      data-active-start={activeSelection?.start_index}
+      data-active-anchor={activeSelection?.anchor_content}
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
@@ -331,6 +338,7 @@ interface RenderProps {
   onShare?: () => void;
   shareDisabledReason?: string;
   linkedCommentId?: string;
+  commentSelection?: ComponentProps<typeof FileViewer>["commentSelection"];
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
@@ -368,6 +376,7 @@ function viewerTree({
   shareDisabledReason,
   registerLeaveGuard,
   linkedCommentId,
+  commentSelection,
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -399,6 +408,7 @@ function viewerTree({
           shareDisabledReason={shareDisabledReason}
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
+          commentSelection={commentSelection}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
         />
@@ -1410,6 +1420,129 @@ describe("FileViewer URL sync — comment param", () => {
     // Panel must stay closed — no comment was matched.
     // Failure: the guard was removed, causing the panel to open even when the
     // comment could not be found.
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+});
+
+describe("FileViewer — a selection to comment on, made in the Changes review", () => {
+  // Each request is applied once, so every test makes its own.
+  const newRequest = () => ({
+    id: "r1",
+    path: "file1.py",
+    start_index: 4,
+    end_index: 9,
+    anchor_content: "hello",
+    text: "old\nhello\n",
+  });
+  const setContent = (content: string) =>
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content, path: "file1.py" },
+      isFetching: false,
+      dataUpdatedAt: 0,
+    } as ReturnType<typeof useFileContent>);
+  // The real query, over a fresh copy cached before the selection (as a prefetch leaves it) and
+  // then these reads, where null is a read that fails.
+  const serveFile = (cached: string, reads: (string | null)[]) => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryKey = ["file-content", "conv_1", "file1.py"];
+    const file = (content: string) => ({ content, path: "file1.py" });
+    queryClient.setQueryData(queryKey, file(cached), { updatedAt: Date.now() - 1_000 });
+    const read = vi.fn();
+    for (const next of reads) {
+      read.mockImplementationOnce(async () => {
+        if (next === null) throw new Error("offline");
+        return file(next);
+      });
+    }
+    vi.mocked(useFileContent).mockImplementation(
+      () =>
+        useQuery({ queryKey, queryFn: read, staleTime: 5_000 }) as unknown as ReturnType<
+          typeof useFileContent
+        >,
+    );
+    return { queryClient, queryKey, read };
+  };
+  beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
+  afterEach(() => setContent(""));
+
+  it("opens a new comment on the selected text, in the file's source rather than its diff", async () => {
+    setContent("old\nhello\n");
+    writeFileViewPreferences({ ...DEFAULT_FILE_VIEW_PREFERENCES, diffActive: true });
+
+    const position = { line: 2 };
+    renderViewer({ open: true, commentSelection: newRequest(), position });
+    await act(async () => {});
+
+    const panel = screen.getByTestId("comments-panel");
+    expect(panel).toHaveAttribute("data-active-comment-id", "");
+    expect(panel).toHaveAttribute("data-active-start", "4");
+    expect(panel).toHaveAttribute("data-active-anchor", "hello");
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
+    expect(screen.queryByTestId("diff-viewer")).toBeNull();
+    // Starting the comment leaves the cited lines to scroll into view.
+    expect(isFilePositionPending(position)).toBe(true);
+  });
+
+  it("rereads a cached copy that differs, and finds the selected text again in the new read", async () => {
+    const { queryClient, read } = serveFile("old\nhello\n...", ["newer\nhello\n"]);
+
+    renderViewer({ open: true, commentSelection: newRequest(), queryClient });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "6"),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("says the text changed only once a reread no longer has it", async () => {
+    const { queryClient, read } = serveFile("old\ngoodbye\n", ["old\ngoodbye\n"]);
+
+    renderViewer({ open: true, commentSelection: newRequest(), queryClient });
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "The selected text has changed. Select it again to comment.",
+      ),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
+  it("keeps the selection through a failed reread of a copy that differs", async () => {
+    const { queryClient, queryKey, read } = serveFile("old\ngoodbye\n", [null, "old\nhello\n"]);
+    renderViewer({ open: true, commentSelection: newRequest(), queryClient });
+    await waitFor(() => expect(queryClient.getQueryState(queryKey)?.status).toBe("error"));
+    // The query tells its observers on a timer, so let the failed read render.
+    await act(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        }),
+    );
+
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    // A later poll reads the file.
+    await act(() => queryClient.refetchQueries({ queryKey }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "4"),
+    );
+  });
+
+  it("starts the comment only once, so the file shown again doesn't start it over", async () => {
+    setContent("old\nhello\n");
+    const request = newRequest();
+    const first = renderViewer({ open: true, commentSelection: request });
+    await act(async () => {});
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "4");
+
+    first.unmount();
+    renderViewer({ open: true, commentSelection: request });
+    await act(async () => {});
+
     expect(screen.queryByTestId("comments-panel")).toBeNull();
   });
 });

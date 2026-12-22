@@ -18,6 +18,16 @@ export interface CommentSelectionRequest {
   text: string;
 }
 
+// Requests outlive viewer mounts, so a viewer shown again never restarts a comment.
+const taken = new WeakSet<CommentSelectionRequest>();
+
+/** True the first time a viewer takes `request` to apply it, false ever after. */
+export function takeCommentSelection(request: CommentSelectionRequest): boolean {
+  if (taken.has(request)) return false;
+  taken.add(request);
+  return true;
+}
+
 export type CommentSelectionOutcome =
   | { kind: "apply"; selection: ActiveSelection }
   /** The selected text isn't in the file as it is now. */

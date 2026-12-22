@@ -497,6 +497,26 @@ describe("FilesPageViewer", () => {
     expect(captured.viewer!.linkedCommentId).toBe("c2");
   });
 
+  it("shows a text file in the app's viewer to start a comment on a selection made for it", () => {
+    const text = { data: file("src/app.ts", "const a = 1;\n") };
+    const request = {
+      id: "r1",
+      path: "src/app.ts",
+      start_index: 6,
+      end_index: 7,
+      anchor_content: "a",
+      text: "const a = 1;\n",
+    };
+    renderViewer("src/app.ts", text, { commentSelection: { ...request, path: "src/b.ts" } });
+    expect(screen.getByTestId("editor")).toBeInTheDocument();
+    cleanup();
+
+    renderViewer("src/app.ts", text, { commentSelection: request });
+
+    expect(screen.queryByTestId("editor")).toBeNull();
+    expect(screen.getByTestId("file-viewer")).toBeInTheDocument();
+  });
+
   it("gives the app's viewer the session's permission level, for rich files and bytes that aren't text", () => {
     renderViewer(
       "docs/guide.md",

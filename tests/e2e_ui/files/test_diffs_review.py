@@ -12,6 +12,7 @@ import os
 import re
 from pathlib import Path
 
+import httpx
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
@@ -406,6 +407,60 @@ def test_the_review_follows_the_file_a_person_is_looking_at(
     files.get_by_role("button", name="Show changes").click()
     expect(file_header(review, "src/mod2.py")).to_be_in_viewport(timeout=30_000)
     expect(file_header(review, "src/mod0.py")).not_to_be_in_viewport()
+
+
+def test_add_comment_on_a_changed_line_saves_a_comment_on_its_file(
+    request: pytest.FixtureRequest,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Text selected in the review offers Add comment and Attach to agent, as the classic Changes
+    panel does. Add comment opens its file with the comment started there, and it saves on the
+    selected text."""
+    base_url, session_id = git_session
+    after = "def handler():\n    return 'old'\n\n\ndef farewell():\n    return 'goodbye'\n"
+    commit_then_edit(
+        _repository(tmp_path),
+        {"server/handler.py": ("def handler():\n    return 'old'\n", after)},
+    )
+    # Create the page after setup so a recording starts at the user's journey.
+    page: Page = request.getfixturevalue("page")
+    sidebar, review = open_diffs(page, base_url, session_id)
+    line = review.locator("[data-line]").filter(has_text="return 'goodbye'").first
+    expect(line).to_be_in_viewport(timeout=30_000)
+    _wait_until_still(line)
+    start, row = line.get_by_text("return", exact=True).bounding_box(), line.bounding_box()
+    assert start is not None and row is not None
+    middle = row["y"] + row["height"] / 2
+    page.mouse.move(start["x"], middle)
+    page.mouse.down()
+    page.mouse.move(start["x"] + 160, middle, steps=10)
+    page.mouse.up()
+    expect(page.get_by_role("button", name="Attach to agent", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Add comment", exact=True).click()
+
+    expect(workspace_tab(sidebar, "handler.py")).to_have_attribute(
+        "aria-selected", "true", timeout=20_000
+    )
+    files_place = sidebar.get_by_test_id("workspace-files-place")
+    composer = files_place.locator("textarea[placeholder='Add a comment…']")
+    expect(composer).to_be_visible(timeout=20_000)
+    body = "Say goodbye more warmly."
+    composer.fill(body)
+    files_place.get_by_role("button", name="Add Comment").click()
+    expect(files_place.get_by_test_id("comments-panel")).to_contain_text(body)
+
+    comments = httpx.get(
+        f"{base_url}/v1/sessions/{session_id}/comments",
+        params={"path": "server/handler.py"},
+        timeout=10.0,
+        trust_env=False,
+    )
+    comments.raise_for_status()
+    [comment] = comments.json()
+    assert comment["body"] == body
+    assert "return 'goodbye'" in comment["anchor_content"]
+    assert after[comment["start_index"] : comment["end_index"]] == comment["anchor_content"]
 
 
 def test_the_tree_selects_the_file_the_reader_scrolls_to(

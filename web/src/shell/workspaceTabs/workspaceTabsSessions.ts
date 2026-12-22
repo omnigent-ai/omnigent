@@ -8,6 +8,10 @@ import { randomUUID } from "@/lib/randomUUID";
 import { recordRecentWorkspaceFile } from "@/lib/recentWorkspaceFiles";
 import { toast } from "sonner";
 
+import {
+  type CommentSelectionRequest,
+  commentSelectionLines,
+} from "@/shell/commentSelectionHandoff";
 import type { FilePosition } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
 import { reviewMembership, settledShownReview } from "@/lib/reviewFileLinks";
@@ -45,6 +49,8 @@ export type LeaveGuard = () => Promise<"leave" | "cancel">;
  */
 export interface FileNavigationRequest {
   position?: FilePosition;
+  /** A selection made elsewhere, such as in the Changes review, to start a comment on. */
+  commentSelection?: CommentSelectionRequest;
 }
 
 export interface WorkspaceTabsSession {
@@ -227,11 +233,21 @@ function lineRange(options?: WorkspaceFileOpenOptions): LineRange | undefined {
  * Open a file: the tab already showing it, else a new file tab. The Files tab never turns
  * into the file here. A request for its diff opens the Changes review at the file instead.
  */
-export async function openWorkspaceFile(
+export function openWorkspaceFile(
   sessionId: string,
   path: string,
   fileOptions: WorkspaceFileOpenOptions | undefined,
   opener: OpenOptions["opener"],
+): Promise<OpenResult> {
+  return openFile(sessionId, path, fileOptions, opener);
+}
+
+async function openFile(
+  sessionId: string,
+  path: string,
+  fileOptions: WorkspaceFileOpenOptions | undefined,
+  opener: OpenOptions["opener"],
+  commentSelection?: CommentSelectionRequest,
 ): Promise<OpenResult> {
   const session = workspaceTabsSession(sessionId);
   const { store } = session;
@@ -268,16 +284,43 @@ export async function openWorkspaceFile(
     !("unknown" in selected) &&
     selected.place.kind === "files" &&
     selected.place.path === undefined;
-  const result = await store.open(
-    { place },
-    {
-      opener,
-      disposition:
-        showing || opener === "agent" ? undefined : selectedIsEmptyFiles ? "current" : "new",
-    },
-  );
-  if (result.ok) session.setFileRequest(result.tabId, { position: citedFilePosition(fileOptions) });
+  const link = { place };
+  const openOptions: OpenOptions = {
+    opener,
+    disposition:
+      showing || opener === "agent" ? undefined : selectedIsEmptyFiles ? "current" : "new",
+  };
+  if (commentSelection) {
+    // A comment remounts the tab's viewer, so a dirty tab the open leaves in place asks first.
+    const planned = store.planOpen(link, openOptions);
+    const stays =
+      planned.ok && planned.plan.action === "navigate" && planned.plan.guard.length === 0
+        ? planned.plan.tabId
+        : undefined;
+    if (stays !== undefined && session.dirtyTabIds().has(stays)) {
+      const stamp = store.revision();
+      if ((await session.requestLeave([stays], "navigate")) === "cancel") {
+        return { ok: false, cancelled: true };
+      }
+      if (store.revision() !== stamp) return { ok: false, stale: true };
+    }
+  }
+  const result = await store.open(link, openOptions);
+  if (result.ok) {
+    session.setFileRequest(result.tabId, {
+      position: citedFilePosition(fileOptions),
+      ...(commentSelection ? { commentSelection } : {}),
+    });
+  }
   return result;
+}
+
+/** Open a file to start a comment on a selection made in a view that can't host comments. */
+export function openWorkspaceFileComment(
+  sessionId: string,
+  request: CommentSelectionRequest,
+): Promise<OpenResult> {
+  return openFile(sessionId, request.path, commentSelectionLines(request), "user", request);
 }
 
 /**

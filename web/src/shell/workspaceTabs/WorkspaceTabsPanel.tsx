@@ -187,6 +187,7 @@ import { isOnlyEmptyNewTab, LAST_NEW_TAB_REASON, type RecentPlace } from "./work
 import {
   type LeaveGuard,
   openWorkspaceFile,
+  openWorkspaceFileComment,
   openWorkspaceLink,
   openWorkspaceNewTab,
   openWorkspacePage,
@@ -1551,6 +1552,10 @@ function WorkspaceTabsPanelImpl({
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
                 onReveal?.();
               }}
+              onCommentOnFile={(request) => {
+                void openWorkspaceFileComment(conversationId, request).then(reportRefusal);
+                onReveal?.();
+              }}
               files={{
                 sort: filesPanelSort,
                 onSortChange,
@@ -1559,6 +1564,7 @@ function WorkspaceTabsPanelImpl({
                 permissionLevel,
               }}
               position={session.fileRequest(tab.id)?.position}
+              commentSelection={session.fileRequest(tab.id)?.commentSelection}
               landing={store.landing(tab.id)}
               registerLeaveGuard={leaveGuardRegistrar(tab.id)}
             />

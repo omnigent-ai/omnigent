@@ -12,6 +12,7 @@ import { saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import {
   existingWorkspaceTabsSession,
   openWorkspaceFile,
+  openWorkspaceFileComment,
   openWorkspaceFileLink,
   openWorkspaceLink,
   resetWorkspaceTabsSessionsForTests,
@@ -127,6 +128,95 @@ describe("openWorkspaceFile", () => {
       path: "a.md",
       comment: "c1",
     });
+  });
+});
+
+describe("openWorkspaceFileComment", () => {
+  it("opens the file on the selected lines and hands its tab the selection", async () => {
+    const session = workspaceTabsSession("s1");
+    const request = {
+      id: "r1",
+      path: "b.md",
+      start_index: 6,
+      end_index: 18,
+      anchor_content: "second\nthird",
+      text: "first\nsecond\nthird\n",
+    };
+
+    const result = await openWorkspaceFileComment("s1", request);
+
+    expect(result).toMatchObject({ ok: true, created: true });
+    const tabId = result.ok ? result.tabId : "";
+    expect(session.store.findTab(tabId)?.place).toEqual({
+      kind: "files",
+      path: "b.md",
+      line: { start: 2, end: 3 },
+    });
+    expect(session.fileRequest(tabId)).toEqual({
+      position: { line: 2, endLine: 3 },
+      commentSelection: request,
+    });
+  });
+
+  // A selection of "second" on a.md's line 2.
+  const lineTwoRequest = () => ({
+    id: "r2",
+    path: "a.md",
+    start_index: 6,
+    end_index: 12,
+    anchor_content: "second",
+    text: "first\nsecond\n",
+  });
+
+  it("asks a dirty tab already on the selected lines first; Keep editing leaves its request be", async () => {
+    const session = workspaceTabsSession("s1");
+    const tab = fileTab("a.md");
+    await openWorkspaceFileComment("s1", lineTwoRequest());
+    const earlier = session.fileRequest(tab.id);
+    const guard = vi.fn().mockResolvedValue("cancel");
+    session.registerLeaveGuard(tab.id, guard);
+
+    const result = await openWorkspaceFileComment("s1", { ...lineTwoRequest(), id: "r3" });
+
+    expect(result).toEqual({ ok: false, cancelled: true });
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(earlier?.commentSelection?.id).toBe("r2");
+    expect(session.fileRequest(tab.id)).toBe(earlier);
+  });
+
+  it("hands a dirty tab on the selected lines the selection once its edits are discarded", async () => {
+    const session = workspaceTabsSession("s1");
+    const tab = fileTab("a.md");
+    await openWorkspaceFile("s1", "a.md", { line: 2 }, "user");
+    const guard = vi.fn().mockResolvedValue("leave");
+    session.registerLeaveGuard(tab.id, guard);
+    const request = lineTwoRequest();
+
+    const result = await openWorkspaceFileComment("s1", request);
+
+    expect(result).toMatchObject({ ok: true, tabId: tab.id });
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(session.fileRequest(tab.id)?.commentSelection).toBe(request);
+  });
+
+  it("asks a dirty tab moving to the selected lines only once", async () => {
+    const session = workspaceTabsSession("s1");
+    const tab = fileTab("a.md");
+    // Its editor keeps the edits until it unmounts, after the move.
+    const guard = vi.fn().mockResolvedValue("leave");
+    session.registerLeaveGuard(tab.id, guard);
+    const request = lineTwoRequest();
+
+    const result = await openWorkspaceFileComment("s1", request);
+
+    expect(result).toMatchObject({ ok: true, tabId: tab.id });
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(session.store.findTab(tab.id)?.place).toEqual({
+      kind: "files",
+      path: "a.md",
+      line: { start: 2 },
+    });
+    expect(session.fileRequest(tab.id)?.commentSelection).toBe(request);
   });
 });
 

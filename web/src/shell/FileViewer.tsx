@@ -16,6 +16,11 @@ import {
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
+import {
+  type CommentSelectionRequest,
+  resolveCommentSelection,
+  takeCommentSelection,
+} from "./commentSelectionHandoff";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
 // Layout:
@@ -37,6 +42,7 @@ import {
   useSessionHostId,
 } from "./RevealInFileManager";
 import { copyLinkWithToast } from "./copyLinkWithToast";
+import { useCanAttachToAgent } from "./CommentSelectionActions";
 import { useOpenInActions } from "./OpenInMenu";
 import {
   dismissFilePosition,
@@ -140,7 +146,6 @@ import {
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useChatStore } from "@/store/chatStore";
-import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
@@ -423,6 +428,8 @@ interface FileViewerProps {
   syncUrl?: boolean;
   /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
   linkedCommentId?: string;
+  /** A selection made where comments can't start, such as the Changes review, to comment on here. */
+  commentSelection?: CommentSelectionRequest;
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -540,6 +547,7 @@ function FileViewerBody({
   projectFallback,
   syncUrl = true,
   linkedCommentId,
+  commentSelection,
   position,
   open,
   mediaActive = true,
@@ -572,16 +580,8 @@ function FileViewerBody({
   const permissionCanEdit = project
     ? project.level >= 2
     : permissionLevel == null || permissionLevel >= 2;
-  // Same gate as the composer's "@"-mention menu, so "Attach to agent" only
-  // shows when the session's agent will open the attached path.
-  const sessionHarness = useChatStore((s) => s.sessionHarness);
   const sessionHostId = useSessionHostId(conversationId);
-  const attachToAgent = useSessionFileMentions(
-    conversationId,
-    sessionHarness,
-    sessionHostId,
-    !project,
-  );
+  const attachToAgent = useCanAttachToAgent(conversationId, path);
   const [searchParams, setSearchParams] = useSearchParams();
   const rebasePath = useRebasePath();
   const isMobile = useIsMobileViewport();
@@ -1444,6 +1444,33 @@ function FileViewerBody({
     projectPaging?.pageCount,
   ]);
 
+  // A handed-off selection starts its comment once, in the file's current text. A cached copy
+  // that differs is reread first; only a read that succeeds after that shows the text moved.
+  // It bypasses handleSetActiveSelection, which would stop the cited lines scrolling into view.
+  const { isFetching: fileFetching, dataUpdatedAt: fileReadAt, refetch: refetchFile } = fileQuery;
+  const selectionReread = useRef<{ request: CommentSelectionRequest; readAt: number } | null>(null);
+  useEffect(() => {
+    if (!commentSelection || commentSelection.path !== path || fileQuery.data === undefined) return;
+    if (fileContent !== commentSelection.text) {
+      const reread = selectionReread.current;
+      if (reread?.request !== commentSelection) {
+        selectionReread.current = { request: commentSelection, readAt: fileReadAt };
+        void refetchFile();
+        return;
+      }
+      if (fileFetching || fileReadAt === reread.readAt) return;
+    }
+    if (!takeCommentSelection(commentSelection)) return;
+    const outcome = resolveCommentSelection(commentSelection, fileContent);
+    if (outcome.kind === "moved") {
+      toast.error("The selected text has changed. Select it again to comment.");
+      return;
+    }
+    commentsInitializedRef.current = true;
+    setCommentsOpen(true);
+    setActiveSelection(outcome.selection);
+  }, [commentSelection, path, fileQuery.data, fileContent, fileFetching, fileReadAt, refetchFile]);
+
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
   // Bumped on every Cmd+F so the Monaco surfaces re-run find (refocusing its
@@ -1631,7 +1658,9 @@ function FileViewerBody({
     () => initialDiffRef.current || persistedPrefsRef.current.diffActive,
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
-  const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  const [commentLinkFileView, setCommentLinkFileView] = useState(
+    linkedCommentId !== undefined || commentSelection !== undefined,
+  );
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;

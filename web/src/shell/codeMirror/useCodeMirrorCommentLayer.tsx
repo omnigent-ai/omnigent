@@ -32,7 +32,8 @@ export interface CodeMirrorCommentOptions {
   canComment: boolean;
   /** An in-progress comment body; clicking away doesn't clear a draft. */
   pendingBodyRef?: RefObject<string>;
-  /** Workspace-relative path, for attaching a selection to the session's coding agent. */
+  /** The session and workspace-relative path, for attaching a selection to its agent. */
+  conversationId: string;
   path: string;
   /** Whether the viewer is on screen; a hidden one offers no ⌘K selection actions. */
   onScreen?: boolean;
@@ -82,8 +83,8 @@ export function useCodeMirrorCommentLayer(
   view: EditorView | null,
   options: CodeMirrorCommentOptions,
 ): CodeMirrorCommentLayer {
-  const { comments, activeSelection, canComment, path, onScreen = true } = options;
-  const canAttachToAgent = useCanAttachToAgent(path);
+  const { comments, activeSelection, canComment, conversationId, path, onScreen = true } = options;
+  const canAttachToAgent = useCanAttachToAgent(conversationId, path);
   const [buttonPosition, setButtonPosition] = useState<SelectionActionsPosition | null>(null);
   // Whether the selection has text to comment on, focused or not, for ⌘K.
   const [hasSelectionText, setHasSelectionText] = useState(false);
