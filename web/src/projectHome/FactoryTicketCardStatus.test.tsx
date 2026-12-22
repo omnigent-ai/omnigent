@@ -166,6 +166,74 @@ describe("ticket card metadata", () => {
     },
   );
 
+  it.each([true, false])("summarizes row hover details with status enabled=%s", (enabled) => {
+    const ticket = cardWith(null);
+    const running = {
+      session_id: "worker",
+      name: "Builder",
+      state: "running",
+      last_update: null,
+      raised_ask: false,
+      can_respond: false,
+    };
+    renderCard(
+      {
+        ...ticket,
+        owner_id: "lee.park@example.test",
+        card_status: {
+          ...ticket.card_status!,
+          agents: [
+            running,
+            { ...running, session_id: "reviewer", name: "Reviewer", state: "idle" },
+            { ...running, session_id: "untitled", name: null, state: "idle", redacted: false },
+            { ...running, session_id: "private", name: null, state: "idle", redacted: true },
+          ],
+          agents_total: 4,
+        },
+      },
+      { enabled },
+    );
+    const link = screen.getByRole("link", { name: "Inbox filter by project" });
+    expect(link).toHaveAttribute(
+      "title",
+      enabled
+        ? "Owner: Lee Park\nBuilder · working\nAgents: Builder, Reviewer, Untitled session"
+        : "Owner: Lee Park",
+    );
+    expect(link.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
+  });
+
+  it("ages the native activity title with the existing status clock", () => {
+    vi.useFakeTimers();
+    try {
+      const ticket = cardWith(null);
+      renderCard({
+        ...ticket,
+        card_status: {
+          ...ticket.card_status!,
+          receivedAt: Date.now(),
+          agents: [
+            {
+              session_id: "worker",
+              name: "Builder",
+              state: "running",
+              last_update: null,
+              raised_ask: false,
+              can_respond: false,
+            },
+          ],
+          agents_total: 1,
+        },
+      });
+      const link = screen.getByRole("link", { name: "Inbox filter by project" });
+      expect(link).toHaveAttribute("title", "Builder · working\nAgents: Builder");
+      act(() => vi.advanceTimersByTime(61_000));
+      expect(link).toHaveAttribute("title", "Session activity unknown\nAgents: Builder");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("puts the owner beside the ticket number above the title and omits the last comment", () => {
     renderCard({
       ...cardWith(null),
@@ -346,7 +414,9 @@ describe("ticket card metadata", () => {
       const card = link.parentElement!;
       const target =
         area === "owner"
-          ? card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!
+          ? within(card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!).getByTestId(
+              "factory-avatar",
+            )
           : screen.getByTestId(area === "ask" ? "factory-card-waiting" : `factory-card-${area}`);
       expect(card).toHaveClass("pointer-events-none");
       expect(card.className).not.toContain("[data-slot=tooltip-trigger]");
@@ -355,8 +425,14 @@ describe("ticket card metadata", () => {
         element !== card;
         element = element!.parentElement
       ) {
-        expect(element).not.toHaveClass("pointer-events-auto");
-        expect(element).not.toHaveClass("z-10");
+        expect(
+          Array.from(element!.classList).some((value) => /(?:^|:)pointer-events-auto$/.test(value)),
+        ).toBe(false);
+        expect(
+          Array.from(element!.classList).some((value) => /(?:^|:)z-(?!auto$)/.test(value)),
+        ).toBe(false);
+        expect(element!.style.pointerEvents).not.toBe("auto");
+        expect(getComputedStyle(element!).zIndex).toMatch(/^(?:auto)?$/);
       }
       expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
       if (area === "owner") expect(link).toHaveAccessibleDescription(/Owner: Lee Park/);
@@ -378,6 +454,8 @@ describe("ticket card metadata", () => {
     const trigger = screen.getByRole("button", { name: "+1 label" });
     fireEvent.mouseEnter(trigger);
     const list = screen.getByRole("dialog", { name: "Ticket labels" });
+    expect(trigger).toHaveAttribute("aria-controls", list.id);
+    expect(document.getElementById(trigger.getAttribute("aria-controls")!)).toBe(list);
     expect(within(list).getByText("context", { exact: true })).toBeVisible();
     expect(within(list).queryByText("context:")).toBeNull();
     fireEvent.mouseLeave(trigger, { relatedTarget: list });
@@ -390,6 +468,7 @@ describe("ticket card metadata", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.mouseEnter(trigger);
     const reopened = screen.getByRole("dialog", { name: "Ticket labels" });
+    expect(trigger).toHaveAttribute("aria-controls", reopened.id);
     fireEvent.mouseLeave(trigger, { relatedTarget: reopened });
     fireEvent.mouseLeave(reopened, { relatedTarget: document.body });
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -407,12 +486,17 @@ describe("ticket card stall note", () => {
     const comments = stubNetwork();
     renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
     expect(screen.getByText("Stalled · no one on this for 2h")).toBeInTheDocument();
+    const card = screen.getByRole("link", { name: "Inbox filter by project" });
+    expect(card).toHaveAccessibleDescription(/Stalled · no one on this for 2h/);
+    expect(card).not.toHaveAccessibleDescription(/Wake|Retry/);
     // Wake waits for the router's name, so the comment mentions the role that exists.
     const wake = await screen.findByRole("button", { name: "Wake the Lead" });
     await waitFor(() => expect(wake).toBeEnabled());
     fireEvent.click(wake);
     fireEvent.click(wake);
     expect(await screen.findByText("Wake sent to the Lead")).toBeInTheDocument();
+    expect(card).toHaveAccessibleDescription(/Stalled · no one on this for 2h/);
+    expect(card).not.toHaveAccessibleDescription(/Wake sent/);
     await waitFor(() => expect(comments).toHaveLength(1));
     expect(comments[0]).toEqual({
       url: expect.stringContaining("/tickets/ticket-stuck/comments"),

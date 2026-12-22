@@ -26,6 +26,7 @@ import {
   TicketCardStall,
   TicketCardStatusLine,
   useCardStatus,
+  useCardHoverTitle,
 } from "./FactoryTicketCardStatus";
 import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -242,6 +243,7 @@ export function TicketCard({
   const statusContext = useCardStatus();
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
+  const hoverTitle = useCardHoverTitle(ticket.owner_id, ticket.card_status, !needsYou);
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -275,6 +277,7 @@ export function TicketCard({
         {...linkProps}
         ref={linkRef}
         to={projectTicketPanelSearch(ticket.id, searchParams)}
+        title={hoverTitle}
         aria-label={ticket.title}
         aria-describedby={describedBy}
         aria-current={selected ? "true" : undefined}
@@ -329,9 +332,11 @@ export function TicketCard({
         />
       </span>
       <TicketCardChips ticket={ticket} askShown={Boolean(chipAsk)} descriptionId={descriptionId} />
-      <span id={metadataId("stall")} className="contents">
-        <TicketCardStall ticketId={ticket.id} status={ticket.card_status} />
-      </span>
+      <TicketCardStall
+        ticketId={ticket.id}
+        status={ticket.card_status}
+        descriptionId={metadataId("stall")}
+      />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span id={metadataId("updated")} className="shrink-0 whitespace-nowrap">
@@ -340,11 +345,7 @@ export function TicketCard({
         </span>
         <span className="flex shrink-0 items-center gap-2">
           <span id={metadataId("agents")} className="contents">
-            <TicketCardAgents
-              ticketId={ticket.id}
-              status={ticket.card_status}
-              activityMark={!needsYou}
-            />
+            <TicketCardAgents status={ticket.card_status} activityMark={!needsYou} />
           </span>
           {(ticket.comment_count > 0 || unread) && (
             <span
@@ -452,6 +453,7 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
       <PopoverTrigger asChild>
         <button
           ref={triggerRef}
+          aria-controls={contentId}
           type="button"
           {...CARD_TOOLTIP_GUARDS}
           onMouseEnter={() => setOpen(true)}

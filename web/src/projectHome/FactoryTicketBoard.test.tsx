@@ -41,7 +41,6 @@ import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import {
-  agentTooltipNames,
   cardActivity,
   CardStatusProvider,
   TicketCardStatusLine,
@@ -12152,7 +12151,7 @@ it("shows card status waits and session activity only with beta enabled", async 
   expect(card("Other person").queryByTestId("factory-card-needs-you")).toBeNull();
   expect(card("Unrouted").getByRole("img", { name: "Response needed" })).toBeInTheDocument();
   expect(card("Unrouted").queryByTestId("factory-card-needs-you")).toBeNull();
-  // Session activity is the corner mark, which says in its name what its tooltip says.
+  // Session activity is the corner mark, named in its accessible label and native card title.
   expect(activity("Running")).toHaveAttribute("data-activity", "running");
   expect(activity("Running")).toHaveAccessibleName(/^Builder · working, Last update /);
   expect(activity("Old update")).toHaveAttribute("data-activity", "stalled");
@@ -12340,38 +12339,11 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
     raised_ask: false,
     can_respond: false,
   });
-  const link = (session_id: string, name: string | null, redacted: boolean) => ({
-    session_id,
-    involvement: null,
-    name,
-    identity_id: null,
-    redacted,
-  });
-  const allNames: Reply = [
-    200,
-    {
-      data: [
-        link("role", "Builder", false),
-        link("named", "Claude Code", false),
-        link("untitled", null, false),
-        link("later", "Reviewer", false),
-        link("private", null, true),
-      ],
-      next_cursor: null,
-    },
-  ];
-  let releaseNames: (() => void) | undefined;
-  serve({
+  const recorded = serve({
     owned: true,
     level: LEVEL_READ,
     betaAvailable: true,
     override: (method, path, _body, url) => {
-      if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions`) {
-        if (url.searchParams.get("names") !== "true") return;
-        return new Promise((resolve) => {
-          releaseNames = () => resolve(allNames);
-        });
-      }
       if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
       const card_status = {
         observed_at: Math.floor(Date.now() / 1000),
@@ -12414,72 +12386,19 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
   expect(card).toHaveAccessibleDescription(/Claude Code: idle/);
   expect(card).toHaveAccessibleDescription(/Untitled session: idle/);
   expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
-  fireEvent.pointerMove(card, { pointerType: "mouse" });
-  expect(releaseNames).toBeUndefined();
+  expect(card).toHaveAttribute(
+    "title",
+    "Owner: Lee Park\nAgents: Builder, Claude Code, Pat Lee, Untitled session",
+  );
+  await userEvent.setup().hover(card);
+  expect(recorded.some(({ path }) => path.includes("names=true"))).toBe(false);
+  expect(card.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
   expect(screen.queryByRole("tooltip")).toBeNull();
   const people = within(card.parentElement!)
     .getAllByTestId("factory-avatar")
     .filter((avatar) => !chips.contains(avatar));
   expect(people.map((avatar) => avatar.textContent)).toEqual(["LP"]);
 });
-
-// The card's names and a count stand until a current server names the rest; a loading or
-// failed read has no rows, and an older server's rows have no names. A current read decides
-// each session it lists, and the count covers only sessions neither one shows.
-it.each([
-  ["before the read lands or when it fails", undefined, ["Builder", "Tester"], 0, 2],
-  [
-    "from a current server",
-    [named("role", "Builder"), named("later", "Reviewer"), named("private", null)],
-    ["Builder", "Tester", "Reviewer"],
-    1,
-    0,
-  ],
-  [
-    "with a readable session that has no name",
-    [named("role", "Builder", false), named("untitled", null, false), named("private", null, true)],
-    ["Builder", "Tester", "Untitled session"],
-    1,
-    0,
-  ],
-  [
-    "from an older server",
-    [
-      { session_id: "role", involvement: null },
-      { session_id: "later", involvement: null },
-    ],
-    ["Builder", "Tester"],
-    0,
-    2,
-  ],
-  [
-    "that renamed or hid a card's session",
-    [named("role", "Lead builder"), named("test", null), named("later", "Reviewer")],
-    ["Lead builder", "Reviewer"],
-    1,
-    1,
-  ],
-  [
-    "whose page misses the card's sessions",
-    [named("later", "Reviewer")],
-    ["Builder", "Tester", "Reviewer"],
-    0,
-    1,
-  ],
-] as const)("lists agent tooltip names %s", (_case, rows, names, closed, unread) => {
-  const known = [
-    { session_id: "role", name: "Builder" },
-    { session_id: "test", name: "Tester" },
-  ];
-  const result = agentTooltipNames(known, rows, 4);
-  expect(result.names.map((agent) => agent.name)).toEqual(names);
-  expect(result).toMatchObject({ closed, unread });
-});
-
-// Rows without *redacted* are a server from before the flag, whose null names stay hidden.
-function named(session_id: string, name: string | null, redacted?: boolean) {
-  return { session_id, involvement: null, name, identity_id: null, redacted };
-}
 
 // The corner mark lists each working session; quiet runs and stale facts say so instead.
 it.each([
