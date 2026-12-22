@@ -158,6 +158,7 @@ export function FactoryTicketDecision({
   canAnswer,
   answer,
   onReply,
+  children,
   askText = null,
   onShowAsk,
   linkedPullRequests = NO_PULL_REQUESTS,
@@ -171,6 +172,8 @@ export function FactoryTicketDecision({
   answer: UseMutationResult<unknown, Error, string>;
   /** Takes the viewer to the comment box, where a reply in their own words answers it too. */
   onReply?: () => void;
+  /** Pending formal sign-off rows, composed into the ask card by the ticket heading. */
+  children?: ReactNode;
   /** The whole text of the comment that raised the ask, once the timeline has loaded it. */
   askText?: string | null;
   /** Scrolls the timeline to the ask's comment and highlights it. */
@@ -191,35 +194,7 @@ export function FactoryTicketDecision({
   const seeFullAsk = position !== null && onShowAsk && (
     <SeeFullAsk position={position} onShowAsk={onShowAsk} />
   );
-  if (audience.kind !== "you") {
-    return (
-      <section
-        aria-label={title}
-        data-testid="factory-ticket-waiting"
-        className="flex flex-col gap-3 rounded-lg border border-brand-accent/25 bg-brand-accent/[0.03] p-3 dark:bg-brand-accent/5"
-      >
-        <p className="flex items-start gap-2 text-sm font-semibold">
-          <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-          {title}
-        </p>
-        {question && (
-          <FoldedQuestion
-            key={askKey}
-            stored={question}
-            whole={askText}
-            cut={cut}
-            render={(text, incompleteAt) => (
-              <TicketMarkdown linkedPullRequests={linkedPullRequests} incompleteAt={incompleteAt}>
-                {text}
-              </TicketMarkdown>
-            )}
-          />
-        )}
-        {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
-        {seeFullAsk}
-      </section>
-    );
-  }
+  const needsViewer = audience.kind === "you";
   const asker = askerName(ask, identities, viewerId);
   // The people the question waits on, never its asker; the title says it when that's only you.
   const responders = (ask.responders ?? []).filter((id) => id !== ask.raised_by_user_id);
@@ -229,8 +204,8 @@ export function FactoryTicketDecision({
       : NAME_LIST.format(responders.map((id) => personLabel(id, viewerId)));
   // A sign-off ask is answered by adding its label, so its choices aren't buttons here;
   // someone who can't answer keeps the choices in the question.
-  const options = isQuestion && canAnswer ? decisionOptions(question) : [];
-  const recommendation = askRecommendation(question, options);
+  const options = needsViewer && isQuestion && canAnswer ? decisionOptions(question) : [];
+  const recommendation = needsViewer ? askRecommendation(question, options) : null;
   const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
   // The whole ask hides only the exact lines the buttons were built from, so a choice that
   // continues past the stored cut, or a later line repeating a choice, stays readable.
@@ -244,7 +219,10 @@ export function FactoryTicketDecision({
           options.length > 0 ? choiceLines(question) : [],
         );
   return (
-    <TicketAttentionCard title={title} testId="factory-ticket-decision">
+    <TicketAttentionCard
+      title={title}
+      testId={needsViewer ? "factory-ticket-decision" : "factory-ticket-waiting"}
+    >
       <p className="text-xs text-muted-foreground">
         {asker && `From ${asker}`}
         {forWhom && `${asker ? ", for" : "For"} ${forWhom}`}
@@ -272,7 +250,9 @@ export function FactoryTicketDecision({
               {text}
             </TicketMarkdown>
           ) : (
-            <p className="text-sm font-medium">This ticket needs your response.</p>
+            <p className="text-sm font-medium">
+              {needsViewer ? "This ticket needs your response." : "This ticket needs a response."}
+            </p>
           )
         }
       />
@@ -284,7 +264,7 @@ export function FactoryTicketDecision({
       {!isQuestion && (
         <p className="text-sm text-muted-foreground">Required sign-off: {ask.reason}</p>
       )}
-      {!canAnswer && (
+      {needsViewer && !canAnswer && (
         <p className="text-sm text-muted-foreground">
           Answering needs Editor access to this project.
         </p>
@@ -329,17 +309,24 @@ export function FactoryTicketDecision({
           })}
         </div>
       )}
-      {canAnswer && isQuestion && onReply && !answered && (
-        <Button
-          type="button"
-          variant="link"
-          size="sm"
-          className="h-auto self-start px-0 text-muted-foreground hover:text-foreground"
-          onClick={onReply}
-        >
-          {options.length > 0 ? "Or reply in your own words" : "Reply"}
-        </Button>
+      {needsViewer && canAnswer && isQuestion && onReply && !answered && (
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant={options.length > 0 ? "link" : "default"}
+            size="sm"
+            className={
+              options.length > 0
+                ? "h-auto px-0 text-muted-foreground hover:text-foreground"
+                : undefined
+            }
+            onClick={onReply}
+          >
+            {options.length > 0 ? "Or reply in your own words" : "Reply"}
+          </Button>
+        </div>
       )}
+      {children}
       {seeFullAsk}
       {answered && (
         <p role="status" className="text-sm text-muted-foreground">

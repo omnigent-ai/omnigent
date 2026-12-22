@@ -13,6 +13,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
+  type ReactNode,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import {
@@ -565,6 +566,37 @@ function FactoryTicketPanelBody({
       </div>
     </>
   );
+  const renderAsk = (pendingSignOffs?: ReactNode) =>
+    ticket.ask ? (
+      <FactoryTicketDecision
+        ask={ticket.ask}
+        linkedPullRequests={linkedPullRequests}
+        viewerId={viewerId}
+        identities={identities.data}
+        canAnswer={canEdit}
+        answer={answer}
+        onReply={() => {
+          commentBox.current?.focus({ preventScroll: true });
+        }}
+        askText={fullAskText}
+        onShowAsk={(position) => {
+          // The timeline seeks to, scrolls to and highlights the linked entry, and
+          // scrolls again on each request, even when that entry was already linked.
+          if (search.get("event") !== String(position))
+            setSearch((current) => {
+              const next = new URLSearchParams(current);
+              next.set("event", String(position));
+              return next;
+            });
+          setScrollRequest((current) => ({
+            position,
+            count: (current?.count ?? 0) + 1,
+          }));
+        }}
+      >
+        {pendingSignOffs}
+      </FactoryTicketDecision>
+    ) : null;
   return (
     <FactoryTicketLayout
       title={ticket.title}
@@ -601,34 +633,7 @@ function FactoryTicketPanelBody({
             onCancel={() => editor.cancel("title")}
           />
           <div className="flex w-full flex-col gap-2 empty:hidden">
-            {ticket.ask && (
-              <FactoryTicketDecision
-                ask={ticket.ask}
-                linkedPullRequests={linkedPullRequests}
-                viewerId={viewerId}
-                identities={identities.data}
-                canAnswer={canEdit}
-                answer={answer}
-                onReply={() => {
-                  commentBox.current?.focus({ preventScroll: true });
-                }}
-                askText={fullAskText}
-                onShowAsk={(position) => {
-                  // The timeline seeks to, scrolls to and highlights the linked entry, and
-                  // scrolls again on each request, even when that entry was already linked.
-                  if (search.get("event") !== String(position))
-                    setSearch((current) => {
-                      const next = new URLSearchParams(current);
-                      next.set("event", String(position));
-                      return next;
-                    });
-                  setScrollRequest((current) => ({
-                    position,
-                    count: (current?.count ?? 0) + 1,
-                  }));
-                }}
-              />
-            )}
+            {ticket.ask?.reason === "question" && renderAsk()}
             <FactoryTicketSignOffs
               key={`${projectId}:${ticketId}:${viewerId}`}
               projectId={projectId}
@@ -637,6 +642,7 @@ function FactoryTicketPanelBody({
               active={!activityPaused}
               updating={ticketQuery.isFetching}
               approve={signOff}
+              renderAsk={ticket.ask && ticket.ask.reason !== "question" ? renderAsk : undefined}
             />
           </div>
         </div>

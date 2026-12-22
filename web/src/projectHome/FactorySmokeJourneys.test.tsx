@@ -28,6 +28,7 @@ import {
   type TicketEdit,
   type TicketEvent,
   type TicketPullRequestRead,
+  type TicketSignOffs,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
@@ -179,6 +180,7 @@ function serve({
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
+    signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
     eventPageSize: 50,
@@ -370,13 +372,31 @@ function serve({
       }
       return json(state.ticket);
     }
-    if (path === `${TICKET}/sign-offs` && method === "GET")
-      return json({
-        snapshot: "a".repeat(64),
+    if (path === `${TICKET}/sign-offs` && method === "POST" && state.signOffs) {
+      state.ticket.ask = null;
+      state.ticket.last_position += 1;
+      state.signOffs = {
+        ...state.signOffs,
+        snapshot: "b".repeat(64),
         last_position: state.ticket.last_position,
         pending: [],
-        stored_commits: [],
-      });
+        approvals: state.signOffs.approvals?.map((row) => ({
+          ...row,
+          recorded: true,
+          action: null,
+        })),
+      };
+      return json(state.signOffs);
+    }
+    if (path === `${TICKET}/sign-offs` && method === "GET")
+      return json(
+        state.signOffs ?? {
+          snapshot: "a".repeat(64),
+          last_position: state.ticket.last_position,
+          pending: [],
+          stored_commits: [],
+        },
+      );
     if (path === `${TICKET}/events`) {
       const params = requestUrl.searchParams;
       state.eventQueries.push(new URLSearchParams(params));
@@ -2227,6 +2247,13 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   const card = await screen.findByRole("region", { name: "Question for you" });
   await screen.findByText("Noted");
   expect(card).not.toHaveTextContent("Reply by Friday.");
+  const composer = screen.getByRole("textbox", { name: "Comment" });
+  fireEvent.change(composer, { target: { value: "Keep this draft" } });
+  const reply = within(card).getByRole("button", { name: "Reply" });
+  expect(reply).toHaveClass("bg-primary-cta");
+  fireEvent.click(reply);
+  expect(composer).toHaveFocus();
+  expect(composer).toHaveValue("Keep this draft");
   const fold = within(card).getByRole("button", { name: "Show more" });
   expect(fold).toHaveAttribute("aria-expanded", "false");
   expect(document.getElementById(fold.getAttribute("aria-controls")!)).toHaveTextContent(
@@ -2260,6 +2287,50 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
   expect(fold).toHaveAttribute("aria-expanded", "false");
   expect(card).not.toHaveTextContent("Reply by Friday.");
+});
+
+it("combines a sign-off ask and pending approval into one card and submits the approval", async () => {
+  const server = serve();
+  server.ticket.ask = {
+    reason: "risk-ok",
+    question: "Please review the release risk.",
+    responders: [OWNER],
+    raised_by_session_id: "conv_lead",
+  };
+  const approval = {
+    key: "risk-ok",
+    name: "Risk approval",
+    scope: "ticket" as const,
+    required: true,
+    applies: true,
+    recorded: false,
+    eligible: true,
+    action: "approve" as const,
+    unavailable_reason: null,
+  };
+  server.signOffs = {
+    snapshot: "a".repeat(64),
+    last_position: server.ticket.last_position,
+    pending: [approval],
+    approvals: [approval],
+    stored_commits: [],
+  };
+  await resolveIdentity();
+  mount(<TicketView />);
+  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
+  expect(screen.getAllByRole("region", { name: /sign-off.*needed/ })).toHaveLength(1);
+  expect(within(card).getAllByText("Your sign-off is needed")).toHaveLength(1);
+  expect(card).toHaveTextContent("Please review the release risk.");
+  expect(within(card).queryByRole("button", { name: "Reply" })).toBeNull();
+  fireEvent.click(approve);
+  expect(await screen.findByRole("region", { name: "Approvals" })).toHaveTextContent("Approved");
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull(),
+  );
+  expect(
+    server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
+  ).toEqual([expect.objectContaining({ body: { key: "risk-ok", snapshot: "a".repeat(64) } })]);
 });
 
 it("keeps a recorded wait visible beside the ticket's open question", async () => {
