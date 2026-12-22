@@ -361,7 +361,7 @@ export function FactoryApprovalConditions({
             <PopoverTrigger asChild>
               <Button
                 size="sm"
-                variant="ghost"
+                variant={editing ? "outline" : "ghost"}
                 type="button"
                 className="ml-auto"
                 aria-label={
@@ -410,11 +410,12 @@ export function FactoryApprovalConditions({
           {editing && (
             <Button
               size="sm"
-              variant="ghost"
-              aria-label={`Remove condition ${index + 1}`}
+              variant="outline"
+              className="text-destructive"
+              aria-label={`Delete condition ${index + 1}`}
               onClick={remove}
             >
-              Remove
+              Delete
             </Button>
           )}
         </div>

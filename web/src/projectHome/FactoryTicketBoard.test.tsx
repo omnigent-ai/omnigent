@@ -12983,7 +12983,7 @@ describe("Config contents", () => {
       fireEvent.click(within(await screen.findByRole("dialog")).getByText("No kind"));
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       expect(section.getByText("OR")).toBeVisible();
-      fireEvent.click(section.getByRole("button", { name: "Remove condition 2" }));
+      fireEvent.click(section.getByRole("button", { name: "Delete condition 2" }));
       expect(section.queryByText("OR")).toBeNull();
       expect(section.queryByText("Add approval")).toBeNull();
       expect(writes()).toHaveLength(1);
