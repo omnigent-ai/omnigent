@@ -425,7 +425,7 @@ interface FileViewerProps {
   linkedCommentId?: string;
   /** A new comment selection to activate once the file loads. */
   initialSelection?: ActiveSelection;
-  /** The initial selection's comment was posted or dismissed, or the Comments pane closed. */
+  /** The initial selection's comment was posted, dismissed or hidden, with no unsaved edits. */
   onInitialSelectionEnd?: () => void;
   agentId?: string | null;
   position?: FilePosition;
@@ -1978,7 +1978,8 @@ function FileViewerBody({
     if (activeSelection && commentsOpen) initialSelectionShownRef.current = true;
     else if (initialSelectionShownRef.current) {
       initialSelectionShownRef.current = false;
-      onInitialSelectionEnd?.();
+      // Unsaved edits keep the viewer, whose leave guard asks before anything replaces it.
+      if (!isEditorDirtyRef.current) onInitialSelectionEnd?.();
     }
   }, [activeSelection, commentsOpen, onInitialSelectionEnd]);
 

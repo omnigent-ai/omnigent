@@ -478,6 +478,41 @@ describe("FilesPageViewer", () => {
     },
   );
 
+  it("shows a comment the tab goes back to over a selection it accepted", () => {
+    const text = "const a = 1;\n";
+    const request = {
+      id: "review",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+      text,
+    };
+    const { rerender, onClose } = renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", text) },
+      { commentSelection: request },
+    );
+    expect(captured.viewer?.initialSelection?.anchor_content).toBe("const");
+    const at = (commentId?: string) => (
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active
+        onClose={onClose}
+        commentId={commentId}
+      />
+    );
+    // Back to an earlier visit at comment B opens B's thread, not the selection's composer.
+    rerender(at("B"));
+    expect(captured.viewer?.linkedCommentId).toBe("B");
+    expect(captured.viewer?.initialSelection).toBeUndefined();
+    // Forward to the visit the selection was made on shows its composer again.
+    rerender(at());
+    expect(captured.viewer?.linkedCommentId).toBeUndefined();
+    expect(captured.viewer?.initialSelection?.anchor_content).toBe("const");
+  });
+
   it("keeps the editor and reports a selection that has moved away", () => {
     vi.mocked(toast.error).mockClear();
     const request = {

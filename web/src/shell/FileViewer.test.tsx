@@ -770,6 +770,28 @@ describe("FileViewer comments panel open/close semantics", () => {
     }
   });
 
+  it("keeps the viewer when its initial selection's comment ends over unsaved edits", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      const onInitialSelectionEnd = vi.fn();
+      renderViewer({
+        open: true,
+        initialSelection: { start_index: 0, end_index: 5, anchor_content: "hello" },
+        onInitialSelectionEnd,
+      });
+      fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+      fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      expect(onInitialSelectionEnd).not.toHaveBeenCalled();
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
   it("waits for the comments to open an initial selection on an open comment's thread", () => {
     const pending = { ...makeCommentsQuery(undefined), isPending: true };
     useCommentsMock.mockReturnValue(pending as ReturnType<typeof useComments>);

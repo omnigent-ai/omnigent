@@ -161,7 +161,8 @@ export function FilesPageViewer({
     });
   }, [request, path, content, file.data, file.isFetching]);
   const resolving = request?.path === path && processedId !== request.id;
-  const applied = accepted && !accepted.ended ? accepted : undefined;
+  // A comment the tab's place names, as Back to a thread does, shows instead.
+  const applied = accepted && !accepted.ended && commentId === undefined ? accepted : undefined;
   // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
   const rich =
     file.data != null &&
