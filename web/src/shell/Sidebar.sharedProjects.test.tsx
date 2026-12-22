@@ -286,6 +286,7 @@ function renderSharedProjects(
   const view = render(sidebar());
   const updateDefault = (enabled: boolean) =>
     view.rerender(sidebar({ sidebar_owner_filter_all_default: enabled }));
+  const updateFeatures = (overrides: Record<string, boolean>) => view.rerender(sidebar(overrides));
   const remount = (cold = false) => {
     view.unmount();
     if (cold) {
@@ -294,8 +295,61 @@ function renderSharedProjects(
     }
     render(sidebar());
   };
-  return { own, other, mine, theirs, namesake, sharing, remount, updateDefault };
+  return { own, other, mine, theirs, namesake, sharing, remount, updateDefault, updateFeatures };
 }
+
+it.each(["shared", "owned"] as const)(
+  "shows %s project activity for a Lead-only roster and hidden working roles without new reads",
+  async (scope) => {
+    const { other, namesake, mine, sharing, updateFeatures } = renderSharedProjects("all", true);
+    await screen.findByText(mine.title);
+    const sharedLink = await screen.findByTitle(`Shared project: ${other.name}`);
+    const projectId = scope === "shared" ? other.id : namesake.id;
+    const header =
+      scope === "shared" ? sharedLink : screen.getByRole("button", { name: namesake.name });
+    const rosterKey = factoryKeys.identities(projectId);
+    const lead = {
+      id: "orchestrator",
+      name: "Lead",
+      is_lead: true,
+      active_session_id: "lead",
+      active_session: {
+        id: "lead",
+        title: "Lead",
+        state: "running",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+      },
+    };
+    const activityReads = () =>
+      sharing.requests.filter((path) => /\/(identities|factory|sessions)(\?|$)/.test(path));
+    const before = activityReads();
+    act(() => {
+      client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+      client.setQueryData(rosterKey, { data: [lead], next_cursor: null });
+    });
+    await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
+    expect(within(header).getByTestId("running-dot")).toHaveClass("animate-spin");
+    const idleLead = { ...lead, active_session: { ...lead.active_session, state: "idle" } };
+    act(() => client.setQueryData(rosterKey, { data: [idleLead], next_cursor: null }));
+    await waitFor(() => expect(within(header).queryByTestId("running-dot")).toBeNull());
+    expect(within(header).queryByText("Idle")).toBeNull();
+    const worker = {
+      ...lead,
+      id: "builder",
+      name: "Builder",
+      is_lead: false,
+      active_session_id: "builder-session",
+      active_session: { ...lead.active_session, id: "builder-session", title: "Builder" },
+    };
+    act(() => client.setQueryData(rosterKey, { data: [idleLead, worker], next_cursor: null }));
+    await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
+    updateFeatures({ factory: false });
+    expect(within(header).queryByTestId("running-dot")).toBeNull();
+    expect(activityReads()).toEqual(before);
+  },
+);
 
 it.each(["shared", "owned"] as const)(
   "updates off-window %s role summaries, including failed ones, through the existing session watch",

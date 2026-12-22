@@ -211,7 +211,7 @@ function statusText(
   if (session.archived) return "Archived";
   switch (kind) {
     case "running":
-      return "Running";
+      return "";
     case "error":
       return "Error";
     case "disconnected":
@@ -220,6 +220,7 @@ function statusText(
       return "Waiting for approval";
   }
   const status = session.status ?? "";
+  if (status === "idle") return "";
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 

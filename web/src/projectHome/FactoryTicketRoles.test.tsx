@@ -313,9 +313,9 @@ async function cardSocketJourney(
   await act(async () => {
     await vi.advanceTimersByTimeAsync(310);
   });
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent(
-    initialReadFails ? "Unavailable" : "Idle",
-  );
+  if (initialReadFails)
+    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Unavailable");
+  else expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   const socket = CardSocket.instances.at(-1)!;
   if (insertAfterUnmount) {
     // A watches the sidebar; B adds the card; C removes its last observer.
@@ -472,7 +472,9 @@ async function cardSocketJourney(
     expect(reads()).toBe(onReads);
     expect(CardSocket.instances).toHaveLength(socketCount);
     expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
-    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Running");
+    expect(screen.getByLabelText("Session running")).toBeVisible();
+    expect(screen.getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(screen.queryByText("Running", { exact: true })).toBeNull();
     view.unmount();
     client.clear();
     return;
@@ -515,7 +517,7 @@ async function cardSocketJourney(
     await vi.advanceTimersByTimeAsync(1_010);
   });
   expect(reads()).toBe(beforeDisconnect + 1);
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
+  expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   view.rerender(<App cards={false} />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);

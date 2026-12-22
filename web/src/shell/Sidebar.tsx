@@ -46,6 +46,7 @@ import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
   useSidebarTeamSessions,
+  useSidebarProjectRunning,
   useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
   isFactorySessionSummary,
@@ -2449,6 +2450,7 @@ function ProjectFolder({
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
   const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const factoryRunning = useSidebarProjectRunning(projectId, mergedRows);
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
@@ -2725,7 +2727,9 @@ function ProjectFolder({
             ) : undefined)
           }
           icon={
-            icon ? (
+            factoryRunning ? (
+              <SessionStateBadge state={{ kind: "running" }} inSidebar />
+            ) : icon ? (
               <span className="text-[14px] leading-none">{icon}</span>
             ) : expanded ? (
               <FolderOpenIcon
@@ -2748,7 +2752,7 @@ function ProjectFolder({
             )
           }
           active={headerActive}
-          marker={marker}
+          marker={factoryRunning && marker?.kind === "running" ? null : marker}
           muted={menuActions.mute?.muted}
           conversations={folderRows}
           familyConversations={conversations}
@@ -2852,6 +2856,7 @@ function SharedProjectFolder({
     () => toggleExpanded(`shared-project:${project.id}`),
     [toggleExpanded, project.id],
   );
+  const factoryRunning = useSidebarProjectRunning(project.id, props.windowConversations);
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
     const projectLink = (
@@ -2877,6 +2882,7 @@ function SharedProjectFolder({
         }}
       >
         <span className="truncate">{project.name}</span>
+        {factoryRunning && <SessionStateBadge state={{ kind: "running" }} inSidebar />}
         {project.owner_id && (
           <span className="truncate text-ui-xs text-muted-foreground">
             {personName(project.owner_id)}
@@ -2951,6 +2957,7 @@ function SharedProjectFolder({
     project.id,
     project.name,
     project.owner_id,
+    factoryRunning,
     temporary,
     expanded,
     homeActive,

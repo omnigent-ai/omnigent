@@ -263,6 +263,47 @@ function sidebarTeamProjects(rows: Conversation[]) {
   return { projects: [...new Set([...labelled, ...missingHeads])], labelled, missingHeads, loaded };
 }
 
+/** Project activity includes roles hidden from the sidebar, without fetching more rows. */
+export function useSidebarProjectRunning(projectId: string | null, rows: Conversation[]) {
+  const info = useServerInfo();
+  const available = useFactoryFeature();
+  const enabled = available && isFeatureEnabled(info, "factory") && !!projectId;
+  const projects = useMemo(() => (enabled && projectId ? [projectId] : []), [enabled, projectId]);
+  const refused = useRefusedTeams(projects);
+  const settings = useQuery({ ...roleSettings(projectId ?? ""), enabled: false });
+  const roster = useQuery({ ...roleIdentities(projectId ?? ""), enabled: false });
+  const sessions = useMemo(() => {
+    if (!enabled || !projectId || refused.has(projectId) || settings.data?.enabled === false)
+      return [];
+    const loaded = new Map(rows.map((row) => [row.id, row]));
+    const byId = new Map<string, Conversation>();
+    for (const row of rows) {
+      if (row.project_id === projectId && !row.archived && isFactoryRoleSession(row))
+        byId.set(row.id, row);
+    }
+    for (const role of roster.data?.data ?? []) {
+      const sessionId = role.active_session_id;
+      if (!sessionId) continue;
+      // A retired role's loaded session must not keep the project busy.
+      byId.delete(sessionId);
+      if (role.retired) continue;
+      const row = loaded.get(sessionId);
+      const session: Conversation | null =
+        row ??
+        (role.active_session?.id === sessionId
+          ? identitySessionRow(role.active_session, projectId, null)
+          : null);
+      if (session && session.project_id === projectId && !session.archived)
+        byId.set(sessionId, session);
+    }
+    return [...byId.values()];
+  }, [enabled, projectId, rows, refused, settings.data, roster.data]);
+  return sessions.some((session) => {
+    const state = rowSessionState(session);
+    return state?.kind === "running" && !state.background;
+  });
+}
+
 /** A missing parent can be a role outside the loaded pages. Look up its
  * roster only when a role label or cached settings already establish Factory. */
 export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
