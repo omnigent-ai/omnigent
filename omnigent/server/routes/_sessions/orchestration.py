@@ -420,6 +420,7 @@ from omnigent.server.routes._sessions.helpers import (
     _query_host_runner_status,
     _read_state_entry,
     _record_daily_cost,
+    _refuse_foreign_harness_elicitation,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -681,6 +682,8 @@ async def _publish_and_wait_for_harness_elicitation(
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
     )
+    # Before any registry write, so a refused call cannot touch another session's entries.
+    _refuse_foreign_harness_elicitation(elicitation_id, session_id)
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
     _harness_parked_elicitations[elicitation_id] = parked
