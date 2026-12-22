@@ -346,6 +346,12 @@ it.each(["shared", "owned"] as const)(
     await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
     expect(within(header).getByTestId("running-dot")).toHaveClass("animate-spin");
     expect(within(header).getByTestId("running-dot").closest(".w-6")).not.toBeNull();
+    if (scope === "shared") {
+      expect(within(header).getByTestId("running-dot").closest(".w-6")).toHaveClass(
+        "absolute",
+        "right-1",
+      );
+    }
     const before = activityReads();
     const idleLead = { ...lead, active_session: { ...lead.active_session, state: "idle" } };
     act(() => client.setQueryData(rosterKey, { data: [idleLead], next_cursor: null }));
@@ -397,6 +403,99 @@ it("uses loaded role rows for project activity without a roster", async () => {
   await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
   await waitFor(() => expect(within(header).queryByTestId("running-dot")).toBeNull());
 });
+
+it.each([
+  ["error", false],
+  ["error", true],
+  ["awaiting", false],
+  ["awaiting", true],
+  ["disconnected", false],
+] as const)(
+  "shows running project activity over %s rows, except collapsed awaiting (expanded: %s)",
+  async (marker, expanded) => {
+    const { mine, namesake, sharing } = renderSharedProjects("all", true);
+    await screen.findByText(mine.title);
+    const header = screen.getByRole("button", { name: namesake.name });
+    const lead = wireListRow("idle-lead", {
+      project_id: namesake.id,
+      owner: mine.owner,
+      labels: { "omnigent.project_identity_id": "orchestrator" },
+    });
+    const markedRow = wireListRow(`marked-${marker}-${expanded}`, {
+      project_id: namesake.id,
+      owner: mine.owner,
+      status: marker === "error" ? "failed" : "idle",
+      pending_elicitations_count: marker === "awaiting" ? 1 : 0,
+      labels: marker === "disconnected" ? { "omnigent.latest_activity_error": "disconnected" } : {},
+    });
+    sharing.ownedFactory = true;
+    sharing.loadedOwnedSessions = [lead, markedRow];
+    sharing.ownedProjectSessions = sharing.loadedOwnedSessions;
+    const builder = {
+      id: "builder",
+      name: "Builder",
+      is_lead: false,
+      active_session_id: "hidden-worker",
+      active_session: {
+        id: "hidden-worker",
+        title: "Hidden worker",
+        state: "idle",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+      },
+    };
+    sharing.ownedIdentities = [
+      { id: "orchestrator", name: "Lead", is_lead: true, active_session_id: lead.id },
+      builder,
+    ];
+    act(() => {
+      client.setQueryData(factoryKeys.settings(namesake.id), { enabled: true });
+      client.setQueryData(factoryKeys.identities(namesake.id), {
+        data: sharing.ownedIdentities,
+        next_cursor: null,
+      });
+    });
+    await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+    const markerLabel = {
+      error: "Latest message is an error",
+      awaiting: "1 approval prompt waiting",
+      disconnected: "Host disconnected",
+    }[marker];
+    await waitFor(() => expect(within(header).getByLabelText(markerLabel)).toBeVisible());
+    expect(within(header).queryByTestId("running-dot")).toBeNull();
+    sharing.ownedIdentities = [
+      sharing.ownedIdentities[0],
+      { ...builder, active_session: { ...builder.active_session, state: "running" } },
+    ];
+    act(() => {
+      client.setQueryData(factoryKeys.identities(namesake.id), {
+        data: [...sharing.ownedIdentities],
+        next_cursor: null,
+      });
+    });
+    if (expanded) {
+      fireEvent.click(header.querySelector("[data-section-toggle]")!);
+      expect(header).toHaveAttribute("aria-expanded", "true");
+      const row = (await screen.findByText(markedRow.title!)).closest("li")!;
+      expect(
+        within(row).getByLabelText(
+          marker === "awaiting" ? "1 approval prompt waiting" : "Latest message is an error",
+        ),
+      ).toBeVisible();
+    }
+    expect(screen.queryByText(builder.active_session.title)).toBeNull();
+    if (marker === "awaiting" && !expanded) {
+      await waitFor(() => expect(within(header).getByText("Needs response")).toBeVisible());
+      expect(within(header).queryByTestId("running-dot")).toBeNull();
+    } else {
+      await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
+      expect(within(header).getByTestId("running-dot")).toHaveClass("animate-spin");
+      expect(within(header).queryByText("Needs response")).toBeNull();
+      expect(within(header).queryByLabelText("Latest message is an error")).toBeNull();
+    }
+  },
+);
 
 it.each(["shared", "owned"] as const)(
   "updates off-window %s role summaries, including failed ones, through the existing session watch",

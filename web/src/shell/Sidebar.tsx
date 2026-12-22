@@ -2754,7 +2754,11 @@ function ProjectFolder({
             )
           }
           active={headerActive}
-          marker={marker ?? (factoryRunning ? { kind: "running" } : null)}
+          marker={
+            factoryRunning && (expanded || marker?.kind !== "awaiting")
+              ? { kind: "running" }
+              : marker
+          }
           markerAlwaysVisible={factoryRunning}
           muted={menuActions.mute?.muted}
           conversations={folderRows}
@@ -2871,8 +2875,10 @@ function SharedProjectFolder({
         className={cn(
           SIDEBAR_ROW,
           SIDEBAR_HOVER_HIGHLIGHT,
-          "flex items-center pl-8 text-foreground",
-          temporary ? "w-full pr-36 mobile-app:pr-2" : "w-full pr-10 md:pr-2 mobile-app:pr-2",
+          "relative flex items-center pl-8 text-foreground",
+          temporary
+            ? "w-full pr-36 mobile-app:pr-2"
+            : cn("w-full pr-10 md:pr-2 mobile-app:pr-2", running && "pr-8 md:pr-8 mobile-app:pr-8"),
           homeActive && SIDEBAR_ACTIVE_HIGHLIGHT,
         )}
         onClick={(event) => {
@@ -2890,7 +2896,13 @@ function SharedProjectFolder({
           </span>
         )}
         {running ? (
-          <span className="ml-auto mr-7 flex w-6 shrink-0 items-center justify-center transition-opacity mobile-app:mr-0 mobile-app:opacity-100 md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0">
+          <span
+            className={cn(
+              SESSION_STATE_SLOT_CLASS,
+              SESSION_STATE_DOT_SLOT_CLASS,
+              "top-1/2 right-1 mobile-app:opacity-100 md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0",
+            )}
+          >
             <SessionStateBadge state={{ kind: "running" }} inSidebar />
           </span>
         ) : !temporary ? (
@@ -5340,7 +5352,7 @@ function UngroupDropZone({ nest }: { nest: boolean }) {
 
 // The shared collapsible header used by every sidebar section and section
 // group, so they all align and animate identically (icon · title ·
-// hover-chevron · collapsed marker).
+// hover-chevron · row marker or persistent project activity).
 function SectionHeader({
   headerDrag,
   title,
@@ -5531,9 +5543,8 @@ function SectionHeader({
             : "md:opacity-0 md:group-hover:opacity-100 md:group-focus-visible:opacity-100",
         )}
       />
-      {/* A hidden row inside this collapsed section carries a marker — surface
-            the exact same badge a row would show, pinned to the right edge. A
-            muted project shows its bell there instead; a live state wins. */}
+      {/* Show hidden rows' badge or persistent project activity at the right edge.
+          A muted project shows its bell there instead; a live state wins. */}
       {hasTrailingBadge && (
         <span
           className={cn(
@@ -6074,7 +6085,7 @@ function ConversationSection({
   title?: string;
   /** Optional icon rendered before the title (e.g. project folder icon). */
   icon?: ReactNode;
-  /** When collapsed, the aggregate marker of hidden rows (same badge as a row). */
+  /** Hidden rows' aggregate badge, or persistent project activity when expanded. */
   marker?: SessionState | null;
   markerAlwaysVisible?: boolean;
   /** Whether the header's project is muted (bell pinned to the trailing slot). */
