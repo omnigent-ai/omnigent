@@ -171,7 +171,7 @@ def _settings_response(
     )
     if caller.is_owner:
         view["approval_delegation"] = factory.approval_delegation_enabled()
-        view["approval_label_filters"] = view["approval_delegation"]
+        view["approval_label_filters"] = factory.approval_label_filters_enabled()
     return view
 
 

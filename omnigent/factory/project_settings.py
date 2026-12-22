@@ -379,6 +379,7 @@ def _check_approvers(
     settings: dict[str, Any],
     previous: dict[str, Any],
     enabled: Callable[[], bool],
+    filters_enabled: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
@@ -391,10 +392,10 @@ def _check_approvers(
     has_filters = isinstance(work, WorkRules) and any(
         condition.labels is not None for rule in work.approvals for condition in rule.when
     )
-    if (selected or has_filters) and not enabled():
-        raise OmnigentError(
-            "Approval delegation or label filters are unavailable", code=ErrorCode.CONFLICT
-        )
+    if has_filters and not filters_enabled():
+        raise OmnigentError("Approval label filters are unavailable", code=ErrorCode.CONFLICT)
+    if selected and not enabled():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
@@ -522,8 +523,10 @@ class SqlAlchemyFactorySettingsStore:
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
         approval_delegation_enabled: Callable[[], bool] | None = None,
+        approval_label_filters_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
+        self._approval_label_filters_enabled = approval_label_filters_enabled or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -739,6 +742,7 @@ class SqlAlchemyFactorySettingsStore:
                             settings,
                             unchanged,
                             self._approval_delegation_enabled,
+                            self._approval_label_filters_enabled,
                         )
                     continue
                 if value is None:

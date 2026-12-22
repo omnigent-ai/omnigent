@@ -4098,6 +4098,9 @@ def create_app(
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
             ticket_numbers_ready=project_store.ticket_numbers_ready,
+            approval_label_filters_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_label_filter_writers_ready, "factory_label_filter_writers_ready"
+            ),
             approval_delegation_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_approval_writers_ready, "factory_approval_writers_ready"
             ),
@@ -6163,6 +6166,7 @@ def create_app(
     # Only a deployment enforcing compatible readers and membership writers, including
     # rollback targets, can attest readiness. Factory opt-in alone is insufficient.
     app.state.factory_approval_writers_ready = lambda: False
+    app.state.factory_label_filter_writers_ready = lambda: False
 
     if user_settings_store is not None:
         app.include_router(

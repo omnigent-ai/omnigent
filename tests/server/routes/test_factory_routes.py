@@ -311,6 +311,9 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert (await save()).status_code == 409
     app.state.factory_approval_writers_ready = lambda: True
     assert (await _view(client, project))["approval_delegation"]
+    assert not (await _view(client, project))["approval_label_filters"]
+    assert (await save()).status_code == 409
+    app.state.factory_label_filter_writers_ready = lambda: True
     configured = await save()
     assert configured.status_code == 200, configured.text
     opened = configured.json()
@@ -318,6 +321,12 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     rules = opened["work_rules"]
     del rules["approvals"][0]["when"][0]["labels"]
     assert (await save()).status_code == 409
+    app.state.factory_label_filter_writers_ready = lambda: False
+    rules["approvals"][0]["when"][0]["labels"] = []
+    cleared = await save()
+    assert cleared.status_code == 200, cleared.text
+    opened = cleared.json()
+    assert "labels" not in opened["work_rules"]["approvals"][0]["when"][0]
     state = (await client.get(url, headers=AS_BOB)).json()
     delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
     assert (

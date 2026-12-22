@@ -447,6 +447,7 @@ class FactoryRuntime:
         sql_grants_ready: Callable[[], bool] | None = None,
         ticket_numbers_ready: Callable[[], bool] | None = None,
         approval_delegation_enabled: Callable[[], bool] | None = None,
+        approval_label_filters_enabled: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
         ticket_writes: TicketWrites | None = None,
@@ -459,6 +460,7 @@ class FactoryRuntime:
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._ticket_numbers_ready = ticket_numbers_ready or self.tables_ready
         self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
+        self._approval_label_filters_enabled = approval_label_filters_enabled or (lambda: False)
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
@@ -827,6 +829,10 @@ class FactoryRuntime:
     def approval_delegation_enabled(self) -> bool:
         """Delegation requires deployment opt-in and transactional SQL sharing."""
         return self._approval_delegation_enabled() and self.uses_sql_sharing()
+
+    def approval_label_filters_enabled(self) -> bool:
+        """All ticket writers and rollback targets must understand label filters."""
+        return self._approval_label_filters_enabled()
 
     def owner_handoffs_enabled(self) -> bool:
         """Whether deployment has opted in after upgrading every owner-preserving writer."""
@@ -2068,6 +2074,7 @@ class FactoryRuntime:
                 self._storage_location,
                 session_ids=self._session_ids(),
                 approval_delegation_enabled=self.approval_delegation_enabled,
+                approval_label_filters_enabled=self.approval_label_filters_enabled,
             ),
         )
 

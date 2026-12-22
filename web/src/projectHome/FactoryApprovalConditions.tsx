@@ -283,16 +283,28 @@ export function FactoryApprovalConditions({
       );
     }
     return (
-      <div key={group.rowId} className="space-y-2">
+      <div
+        key={group.rowId}
+        className={
+          adding || (!fields.length && groups.length === 1)
+            ? "col-start-2 row-start-1"
+            : "col-span-2 mt-1 space-y-1"
+        }
+      >
         {index > 0 && !adding && <p className="text-xs text-muted-foreground">OR</p>}
         <div className="flex items-center gap-1">
+          {!fields.length && !adding && <span className="text-muted-foreground">All tickets</span>}
           <Popover>
             <PopoverTrigger asChild>
               <Button
                 size="sm"
-                variant={fields.length ? "ghost" : "outline"}
+                variant="ghost"
                 type="button"
-                className="h-auto min-w-0 shrink flex-wrap justify-start gap-1.5 whitespace-normal px-2 py-1.5"
+                className={
+                  fields.length
+                    ? "h-auto min-w-0 shrink flex-wrap justify-start gap-1.5 whitespace-normal px-0 py-1"
+                    : "ml-auto"
+                }
                 aria-label={
                   fields.length || (!adding && groups.length > 1)
                     ? `Edit condition ${index + 1}`
@@ -311,13 +323,13 @@ export function FactoryApprovalConditions({
                 ) : (
                   <>
                     <PlusIcon aria-hidden />
-                    {adding ? "Add condition (OR)" : "Add condition"}
+                    Add
                   </>
                 )}
               </Button>
             </PopoverTrigger>
             <PopoverContent
-              align="start"
+              align={fields.length ? "start" : "end"}
               className="max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,90vw)] overflow-y-auto p-2"
             >
               <GroupMenu
@@ -327,6 +339,7 @@ export function FactoryApprovalConditions({
                 labelFilters={labelFilters}
                 edit={(patch) => {
                   const next = { ...group, ...patch };
+                  if (adding && !parts(next, work).length) return;
                   if (!parts(next, work).length && groups.length > 1 && !adding) {
                     remove();
                     return;
@@ -351,7 +364,6 @@ export function FactoryApprovalConditions({
               <XIcon aria-hidden />
             </Button>
           )}
-          {!fields.length && !adding && <span className="text-muted-foreground">All tickets</span>}
         </div>
       </div>
     );

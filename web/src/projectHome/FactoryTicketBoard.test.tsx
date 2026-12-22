@@ -12932,18 +12932,23 @@ describe("Config contents", () => {
       });
       fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
       expect(section.getByText("Save")).toBeDisabled();
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Managers" }));
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      fireEvent.click(section.getByRole("button", { name: "Remove Managers" }));
       expect(section.getByRole("button", { name: "Remove Editors" })).toBeVisible();
       expect(section.getByRole("button", { name: "Remove @editor@example.com" })).toBeVisible();
-      await chooseRule(section.getByRole("button", { name: "Action" }), "Ask before starting");
-      await waitFor(() => expect(section.getByRole("button", { name: "Action" })).toHaveFocus());
+      await chooseRule(section.getByRole("button", { name: "Rule" }), "Ask before starting");
+      await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
       const addCondition = () =>
         fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+      expect(section.getByText("All tickets")).toBeVisible();
+      expect(section.queryByText("Action")).toBeNull();
       addCondition();
       const menu = within(await screen.findByRole("dialog"));
       fireEvent.click(menu.getByText("Bug"));
+      expect(section.queryByText("All tickets")).toBeNull();
       fireEvent.click(menu.getByText("Feature"));
       fireEvent.click(menu.getByText("Requester"));
       fireEvent.click(menu.getByText("External requester"));

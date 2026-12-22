@@ -227,8 +227,8 @@ function ApproverSelector({
     })),
   ];
   return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="flex min-w-0 flex-1 flex-wrap items-start gap-2">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
         {rule.approvers ? (
           selected.map(({ name, remove }) => (
             <button
@@ -243,69 +243,71 @@ function ApproverSelector({
             </button>
           ))
         ) : (
-          <span>{signer(rule)}</span>
+          <span className="leading-8">{signer(rule)}</span>
         )}
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="sm" type="button">
-              <PlusIcon aria-hidden /> {rule.approvers ? "Add approver" : "Choose approvers"}
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="min-w-56 max-h-80 overflow-y-auto">
-            {(["owner", "manager", "editor"] as const).map((role) => (
-              <DropdownMenuCheckboxItem
-                key={role}
-                checked={roles.includes(role)}
-                onSelect={(event) => event.preventDefault()}
-                onCheckedChange={(checked) =>
-                  change({
-                    roles: checked ? [...roles, role] : roles.filter((entry) => entry !== role),
-                    members,
-                  })
-                }
-              >
-                {approverRoles[role]}
-              </DropdownMenuCheckboxItem>
-            ))}
-            <DropdownMenuSeparator />
-            {options.map((id) => (
-              <DropdownMenuCheckboxItem
-                key={`member-${id}`}
-                disabled={members.length >= 20 && !members.includes(id)}
-                checked={members.includes(id)}
-                onSelect={(event) => event.preventDefault()}
-                onCheckedChange={(checked) =>
-                  change({
-                    roles,
-                    members: checked ? [...members, id] : members.filter((entry) => entry !== id),
-                  })
-                }
-              >
-                @{id}
-              </DropdownMenuCheckboxItem>
-            ))}
-            {people.loadMore && (
-              <Button variant="ghost" size="sm" onClick={people.loadMore}>
-                Load more people
-              </Button>
-            )}
-            {(people.loading || people.unavailable || !options.length) && (
-              <p className="p-2 text-xs text-muted-foreground">
-                {people.unavailable
-                  ? "Member list unavailable"
-                  : people.loading
-                    ? "Loading members…"
-                    : "No Editors or Managers"}
-              </p>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
       </div>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="sm" type="button" aria-label="Add approver">
+            <PlusIcon aria-hidden /> Add
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-56 max-h-80 overflow-y-auto">
+          {(["owner", "manager", "editor"] as const).map((role) => (
+            <DropdownMenuCheckboxItem
+              key={role}
+              checked={roles.includes(role)}
+              onSelect={(event) => event.preventDefault()}
+              onCheckedChange={(checked) =>
+                change({
+                  roles: checked ? [...roles, role] : roles.filter((entry) => entry !== role),
+                  members,
+                })
+              }
+            >
+              {approverRoles[role]}
+            </DropdownMenuCheckboxItem>
+          ))}
+          <DropdownMenuSeparator />
+          {options.map((id) => (
+            <DropdownMenuCheckboxItem
+              key={`member-${id}`}
+              disabled={members.length >= 20 && !members.includes(id)}
+              checked={members.includes(id)}
+              onSelect={(event) => event.preventDefault()}
+              onCheckedChange={(checked) =>
+                change({
+                  roles,
+                  members: checked ? [...members, id] : members.filter((entry) => entry !== id),
+                })
+              }
+            >
+              @{id}
+            </DropdownMenuCheckboxItem>
+          ))}
+          {people.loadMore && (
+            <Button variant="ghost" size="sm" onClick={people.loadMore}>
+              Load more people
+            </Button>
+          )}
+          {(people.loading || people.unavailable || !options.length) && (
+            <p className="p-2 text-xs text-muted-foreground">
+              {people.unavailable
+                ? "Member list unavailable"
+                : people.loading
+                  ? "Loading members…"
+                  : "No Editors or Managers"}
+            </p>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
       {rule.approvers && !roles.length && !members.length && (
-        <p role="alert">Select at least one approver.</p>
+        <p className="basis-full" role="alert">
+          Select at least one approver.
+        </p>
       )}
       {rule.key === "approved" && (
-        <p className="text-muted-foreground">
+        <p className="basis-full text-muted-foreground">
           Selecting people or roles replaces reviewer agents for this rule.
         </p>
       )}
@@ -389,7 +391,7 @@ export function FactoryApprovalRules({
       save.mutate({ next: { ...work, approvals }, revision });
     }
     return (
-      <fieldset disabled={save.isPending} className="min-w-0 space-y-5">
+      <fieldset disabled={save.isPending} className="min-w-0 space-y-3">
         {deleting ? (
           <div className="space-y-1">
             <h4 className="font-medium break-words">Delete “{rule.name}”?</h4>
@@ -573,22 +575,19 @@ function ApprovalForm({
 }) {
   return (
     <>
-      <div className="space-y-3">
-        {!rule.enabled && (
-          <p className="text-muted-foreground">This approval is paused. Saving will activate it.</p>
-        )}
-        <label className="grid gap-1.5">
-          <span className="font-medium">Approval name</span>
-          <Input
-            autoFocus
-            value={rule.name}
-            maxLength={80}
-            placeholder="e.g. Publishing review"
-            onChange={(event) => update({ name: event.target.value })}
-          />
-        </label>
-      </div>
-      <div className="space-y-3 border-t pt-4">
+      {!rule.enabled && (
+        <p className="text-muted-foreground">This approval is paused. Saving will activate it.</p>
+      )}
+      <Input
+        autoFocus
+        aria-label="Approval name"
+        className="h-auto border-0 bg-transparent px-1 text-lg font-semibold shadow-none md:text-lg"
+        value={rule.name}
+        maxLength={80}
+        placeholder="Approval name"
+        onChange={(event) => update({ name: event.target.value })}
+      />
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 rounded-lg border bg-muted/30 px-3 py-2">
         <h4 className="font-medium">Conditions</h4>
         <FactoryApprovalConditions
           groups={rule.when}
@@ -598,25 +597,22 @@ function ApprovalForm({
           change={(when) => update({ when })}
         />
       </div>
-      <div className="space-y-2 border-t pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 rounded-lg border bg-muted/30 px-3 py-2">
         <h4 className="font-medium">Rule</h4>
-        <div className="flex flex-wrap items-baseline gap-x-2 text-ui leading-5">
-          <span className="text-muted-foreground">Action</span>
-          <FactoryRuleMenu
-            label="Action"
-            value={action(rule)}
-            options={timing}
-            onChange={(value) =>
-              update({
-                required: value !== "info",
-                ask_at: value === "start" ? "start" : "completion",
-              })
-            }
-          />
-        </div>
+        <FactoryRuleMenu
+          label="Rule"
+          value={action(rule)}
+          options={timing}
+          onChange={(value) =>
+            update({
+              required: value !== "info",
+              ask_at: value === "start" ? "start" : "completion",
+            })
+          }
+        />
       </div>
-      <div className="space-y-2 border-t pt-4">
-        <h4 className="font-medium">Approvers</h4>
+      <div className="flex flex-wrap items-start gap-3 rounded-lg border bg-muted/30 px-3 py-2">
+        <h4 className="font-medium leading-8">Approvers</h4>
         <ApproverSelector
           people={people}
           rule={rule}

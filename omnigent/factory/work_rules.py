@@ -462,6 +462,10 @@ def check_work_rules_change(
             raise OmnigentError(
                 "Reload the approval editor to change label filters", code=ErrorCode.CONFLICT
             )
+        # An explicit clear is a write instruction, never persist it on older readers.
+        for condition in rule["when"]:
+            if condition.get("labels") == []:
+                del condition["labels"]
         choices = candidate.approvers
         if old and old.approvers and not choices:
             raise OmnigentError("Select approvers for this rule", code=ErrorCode.INVALID_INPUT)
