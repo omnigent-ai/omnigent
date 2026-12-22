@@ -44,6 +44,7 @@ import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
+import { FactoryAccessRow } from "./FactoryAccessRow";
 
 export const FACTORY_SHARE_LEVEL_LABELS: Record<FactoryShareLevel, string> = {
   viewer: "Viewer",
@@ -130,6 +131,9 @@ export function FactoryShareDialog({
     return previousSuggestions.current;
   }, [shares.data, newUserId, userSearch.suggestions]);
   const [newLevel, setNewLevel] = useState<FactoryShareLevel>("viewer");
+  const grantableLevels = shares.data?.pages[0]?.grantable_levels ?? FACTORY_SHARE_LEVELS;
+  const selectedNewLevel = grantableLevels.includes(newLevel) ? newLevel : grantableLevels[0];
+  const sharingUnavailable = grantableLevels.length === 0;
   const [error, setError] = useState<string | null>(null);
   // A change that may end the caller's own Manager access waits for them to confirm it.
   const [selfChange, setSelfChange] = useState<ShareChange | null>(null);
@@ -186,6 +190,10 @@ export function FactoryShareDialog({
   function apply(change: ShareChange, confirmed = false) {
     const { userId, level, fromForm } = change;
     if (queryClient.isMutating(writeFilter) > 0) return;
+    if (level !== null && !grantableLevels.includes(level)) {
+      setError("Sharing permissions changed. Choose an available level.");
+      return;
+    }
     setError(null);
     const caller = level !== "manager" && mayBeCaller(change);
     if (caller && !confirmed) {
@@ -215,7 +223,7 @@ export function FactoryShareDialog({
   function submit(event: FormEvent) {
     event.preventDefault();
     const userId = newUserId.trim();
-    if (userId) apply({ userId, level: newLevel, fromForm: true });
+    if (userId && selectedNewLevel) apply({ userId, level: selectedNewLevel, fromForm: true });
   }
 
   const header = (
@@ -276,28 +284,37 @@ export function FactoryShareDialog({
               searchError={userSearch.hasError ? { retry: userSearch.retrySearch } : undefined}
               value={newUserId}
               onChange={setNewUserId}
-              disabled={busy}
+              disabled={busy || sharingUnavailable}
             />
           </div>
           <Select
-            value={newLevel}
+            value={selectedNewLevel ?? ""}
             onValueChange={(next) => setNewLevel(next as FactoryShareLevel)}
-            disabled={busy}
+            disabled={busy || sharingUnavailable}
           >
             <SelectTrigger size="sm" className="w-28" aria-label="Level for the new share">
               <SelectValue />
             </SelectTrigger>
-            <LevelOptions />
+            <LevelOptions levels={grantableLevels} />
           </Select>
           <Button
             type="submit"
             size="sm"
             loading={grant.isPending}
-            disabled={busy || newUserId.trim() === ""}
+            disabled={busy || sharingUnavailable || newUserId.trim() === ""}
           >
             Share
           </Button>
         </form>
+        {sharingUnavailable ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            Adding shared access is disabled by this project's sharing policy.
+          </p>
+        ) : grantableLevels.length === 1 && grantableLevels[0] === "viewer" ? (
+          <p className="text-sm text-muted-foreground">
+            Only read-only sharing is available for this project.
+          </p>
+        ) : null}
         {/* Shown above the scrolling list, so they stay in view whichever row asked. */}
         {selfChange && (
           <SelfChangeAlert
@@ -320,57 +337,70 @@ export function FactoryShareDialog({
               <span className="text-muted-foreground">Owner</span>
             </li>
             {listed.map((share) => (
-              <li key={share.user_id} className="flex items-center gap-2 text-sm">
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate">
-                    {share.user_id}
-                    {isSelf(share.user_id) && <span className="text-muted-foreground"> (you)</span>}
-                  </span>
-                  {share.factory_enabled === false && (
-                    <span className="text-xs text-muted-foreground">
-                      Factory is off for their account: they can use this project, but not create
-                      their own.
-                    </span>
-                  )}
-                </span>
-                <Select
-                  value={share.level}
-                  onValueChange={(next) =>
-                    apply({
-                      userId: share.user_id,
-                      level: next as FactoryShareLevel,
-                      fromForm: false,
-                      current: share.level,
-                    })
+              <li key={share.user_id}>
+                <FactoryAccessRow
+                  id={share.user_id}
+                  name={isSelf(share.user_id) ? `${share.user_id} (you)` : undefined}
+                  description={
+                    share.factory_enabled === false ? (
+                      <>
+                        Factory is off for their account: they can use this project, but not create
+                        their own.
+                      </>
+                    ) : undefined
                   }
-                  disabled={busy}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    className="w-28 shrink-0"
-                    aria-label={`Level for ${share.user_id}`}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <LevelOptions />
-                </Select>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={`Stop sharing with ${share.user_id}`}
-                  disabled={busy}
-                  onClick={() =>
-                    apply({
-                      userId: share.user_id,
-                      level: null,
-                      fromForm: false,
-                      current: share.level,
-                    })
+                  trailing={
+                    <>
+                      {grantableLevels.includes(share.level) ? (
+                        <Select
+                          value={share.level}
+                          onValueChange={(next) =>
+                            apply({
+                              userId: share.user_id,
+                              level: next as FactoryShareLevel,
+                              fromForm: false,
+                              current: share.level,
+                            })
+                          }
+                          disabled={busy}
+                        >
+                          <SelectTrigger
+                            size="sm"
+                            className="w-28 shrink-0"
+                            aria-label={`Level for ${share.user_id}`}
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <LevelOptions levels={grantableLevels} />
+                        </Select>
+                      ) : (
+                        <span
+                          className="w-28 shrink-0 text-muted-foreground"
+                          aria-label={`Level for ${share.user_id}`}
+                        >
+                          {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                        </span>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Stop sharing with ${share.user_id}`}
+                        disabled={busy}
+                        onClick={() =>
+                          apply({
+                            userId: share.user_id,
+                            level: null,
+                            fromForm: false,
+                            current: share.level,
+                          })
+                        }
+                      >
+                        <Trash2Icon />
+                      </Button>
+                    </>
                   }
-                >
-                  <Trash2Icon />
-                </Button>
+                />
               </li>
             ))}
             {shares.isSuccess && listed.length === 0 && (
@@ -465,10 +495,10 @@ function SelfChangeAlert({
   );
 }
 
-function LevelOptions() {
+function LevelOptions({ levels }: { levels: readonly FactoryShareLevel[] }) {
   return (
     <SelectContent>
-      {FACTORY_SHARE_LEVELS.map((level) => (
+      {levels.map((level) => (
         <SelectItem key={level} value={level}>
           {FACTORY_SHARE_LEVEL_LABELS[level]}
         </SelectItem>
