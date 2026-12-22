@@ -302,15 +302,10 @@ class GenieExecutor(CodexExecutor):
     ) -> dict[str, str | None]:
         """Sandbox and approval params for this session's ``thread/start``.
 
-        Under the agent's own read-only or workspace-write policy, an approved escalation
-        would leave the sandbox, so the mode asks nothing. Under Omnigent's outer sandbox
-        the inner sandbox can't run, so the sandbox is ``danger-full-access`` and "on
-        request" becomes ``untrusted``, which still asks for every command. "Approve for
-        me" falls back to the user when Genie's reviewer model isn't served or the admin
-        policy disallows the reviewer. In an unattended (automation) session nobody would
-        answer, so it refuses instead, as ``genie exec`` does: ``never`` where the sandbox
-        enforces it, and otherwise every approval Genie asks for is declined. What Genie's
-        admin policy disallows is narrowed or left to Genie (:func:`_within_admin_policy`).
+        The mode's settings, kept within the agent's own sandbox, the reviewer that is
+        available and Genie's admin policy. A mode that asks always ends with a sandbox or
+        an approval policy that stops unreviewed commands; with nobody to answer, every
+        approval Genie asks for is declined.
 
         :raises RuntimeError: When a mode that asks runs under Omnigent's sandbox with full
             access and the admin policy forbids ``untrusted``, so commands would go unreviewed.

@@ -4314,10 +4314,7 @@ function NewChatLandingContent({
   );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
-  // Genie's picker shows wherever the summary has a Permission row; a hidden pick isn't sent.
-  // A host whose runners predate Genie's modes would ignore the pick and run with full
-  // access, so its sessions get no picker (and no flag) rather than a mode they won't apply.
-  // A sandbox's runner is the server's to vouch for, so it needs the server's support.
+  // Offer Genie's modes only when the selected host, or a sandbox's server, confirms support.
   const geniePermissionPickable =
     isGenieAgent &&
     !(sandboxHasModelCatalog && selectedNativeHarness === null) &&
@@ -4337,11 +4334,12 @@ function NewChatLandingContent({
   readRememberedRef.current = readRememberedHarnessOptions;
   const selectedAgentId = selectedAgent?.id;
   useEffect(() => {
+    // Until the agent resolves, its harness isn't known, so a restored seed stays.
+    if (selectedAgentId === undefined) return;
     if (!isGenieAgent) {
       genieSeededForRef.current = null;
       return;
     }
-    if (selectedAgentId === undefined) return;
     const seedKey = `${selectedAgentId}|${pickedHarness ?? ""}`;
     if (genieSeededForRef.current === seedKey) return;
     genieSeededForRef.current = seedKey;

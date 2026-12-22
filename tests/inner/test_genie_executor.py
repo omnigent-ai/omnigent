@@ -1203,7 +1203,7 @@ class TestAutoReviewCache:
 @pytest.mark.parametrize(
     ("mode_env", "source_env", "expected", "unattended"),
     [
-        # The runner sets the mode empty for a session whose launch args name no mode.
+        # An absent or empty value supports harnesses started outside the runner.
         (None, None, _THREAD_START_BY_MODE["full-access"], False),
         ("", None, _THREAD_START_BY_MODE["full-access"], False),
         ("ask-for-approval", None, _THREAD_START_BY_MODE["ask-for-approval"], False),

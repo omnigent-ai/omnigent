@@ -6639,29 +6639,48 @@ describe("NewChatLandingScreen", () => {
     expect(body.terminal_launch_args).toEqual(["--genie-permission-mode", "full-access"]);
   });
 
-  it("keeps the Genie mode a restored draft was written with over the remembered one", () => {
-    mockHosts([genieModesHost()]);
-    mockAgents([
-      ...DEFAULT_LANDING_AGENTS,
-      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
-    ]);
-    localStorage.setItem(LAST_AGENT_KEY, "g1");
-    writeHarnessOption("genie", { mode: "ask-for-approval" });
-    landingDrafts.set(null, {
-      draft: {
-        project: "",
-        message: "",
-        pickedAgentId: "g1",
-        approvalMode: "full-access",
-        mcpRegistryServices: [],
-      },
-      revision: 0,
-    } as unknown as ReturnType<typeof landingDrafts.get> & object);
-    renderLanding();
-    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-      "Permission mode: Full Access",
-    );
-  });
+  it.each([
+    ["ready", "full-access", "ask-for-approval", "Full Access"],
+    // The draft restores before the agent list loads, so its harness isn't known yet.
+    ["still loading", "ask-for-approval", "full-access", "Ask for approval"],
+  ])(
+    "keeps the Genie mode a restored draft was written with over the remembered one (agents %s)",
+    async (agentsState, drafted, remembered, label) => {
+      mockHosts([genieModesHost()]);
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      const agents = [
+        ...DEFAULT_LANDING_AGENTS,
+        testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      ];
+      mockAgents(agentsState === "ready" ? agents : undefined);
+      localStorage.setItem(LAST_AGENT_KEY, "g1");
+      writeHarnessOption("genie", { mode: remembered });
+      landingDrafts.set(null, {
+        draft: {
+          project: "",
+          message: "",
+          pickedAgentId: "g1",
+          approvalMode: drafted,
+          mcpRegistryServices: [],
+        },
+        revision: 0,
+      } as unknown as ReturnType<typeof landingDrafts.get> & object);
+      const view = renderLanding();
+      if (agentsState !== "ready") {
+        mockAgents(agents);
+        view.rerenderWith({});
+      }
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        `Permission mode: ${label}`,
+      );
+
+      const { body } = await submitAndReadBody();
+      expect(body.terminal_launch_args).toEqual(["--genie-permission-mode", drafted]);
+    },
+  );
 
   it("seeds the remembered Genie mode when a restored Codex draft switches to Genie", () => {
     mockHosts([genieModesHost()]);
