@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ServerInfo } from "./capabilities";
 import { CapabilitiesContext } from "./CapabilitiesContext";
-import { joinTitle, useDocumentTitle } from "./documentTitle";
+import { joinTitle, useAppNameTitle, useDocumentTitle } from "./documentTitle";
 import { EmbeddedProvider } from "./embedded";
 
 function Page({ title }: { title: string | null }) {
@@ -32,9 +32,15 @@ describe("useDocumentTitle", () => {
     view.rerender(withInfo(<Page key="untitled" title={null} />, branded));
     expect(document.title).toBe("Acme Agent");
     view.rerender(withInfo(<Page key="inbox" title="Inbox" />, branded));
+    expect(document.title).toBe("Inbox");
     view.unmount();
     // A page without its own title never keeps the last page's.
     expect(document.title).toBe("Acme Agent");
+  });
+
+  it("falls back to the default name when the branded name is blank", () => {
+    render(withInfo(<Page title={null} />, { branding: { app_name: " " } } as ServerInfo));
+    expect(document.title).toBe("Omnigent");
   });
 
   it("leaves the host page's title alone when embedded", () => {
@@ -49,6 +55,28 @@ describe("useDocumentTitle", () => {
     expect(document.title).toBe("Host page");
     view.unmount();
     expect(document.title).toBe("Host page");
+  });
+});
+
+describe("useAppNameTitle", () => {
+  function Root({ children }: { children: ReactNode }) {
+    useAppNameTitle("Acme Agent");
+    return withInfo(children, branded);
+  }
+
+  it("titles a page that sets no title with the branded name, and lets a page's title win", () => {
+    document.title = "Omnigent";
+    const view = render(
+      <Root>
+        <Page title="Inbox" />
+      </Root>,
+    );
+    expect(document.title).toBe("Inbox");
+    view.unmount();
+    // A first load straight onto a page without its own title.
+    document.title = "Omnigent";
+    render(<Root>{null}</Root>);
+    expect(document.title).toBe("Acme Agent");
   });
 });
 

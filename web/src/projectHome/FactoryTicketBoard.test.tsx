@@ -1385,6 +1385,8 @@ describe("Factory project home gate", () => {
       }
       const view = render(<Home loading />);
       expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
+      // The view isn't known yet, so the tab names only the project.
+      expect(document.title).toBe("Payments");
       expect(screen.queryByTestId("sessions-board")).toBeNull();
       expect(recorded).toEqual([]);
       view.rerender(<Home loading={false} />);

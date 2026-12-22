@@ -51,7 +51,7 @@ const PAGES: { path: string; route: string; Page: ComponentType; title: string }
     Page: SettingsPage,
     title: "Appearance · Settings",
   },
-  // The board titles its tab while it still loads.
+  // Without Factory, a project shows its sessions board.
   {
     path: "/projects/Payments",
     route: "/projects/:projectName",

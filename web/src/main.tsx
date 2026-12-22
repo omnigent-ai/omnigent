@@ -19,6 +19,7 @@ import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
 import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
+import { useAppNameTitle } from "./lib/documentTitle";
 import { followPullRequestMetadataGate } from "./lib/pullRequestMetadata/lifecycle";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
 import { createBootServerInfo, followServerInfo, withBootTimeout } from "./lib/bootCapabilities";
@@ -147,6 +148,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(() => followServerInfo(bootServerInfo.settled, setInfo), []);
   // While the pull request metadata catalog is off, its database is deleted.
   useEffect(() => followPullRequestMetadataGate(info), [info]);
+  useAppNameTitle(info === "loading" ? null : info.branding?.app_name);
   useEffect(() => {
     if (info === "loading") return;
     const faviconUrl = info.branding?.logos.favicon;

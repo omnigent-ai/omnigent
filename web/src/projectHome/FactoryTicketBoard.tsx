@@ -214,9 +214,8 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
-  const placeholderTitle = (
-    <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS.board)} />
-  );
+  // The view isn't known until the project's settings load, so name only the project.
+  const placeholderTitle = <DocumentTitle title={projectName} />;
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>

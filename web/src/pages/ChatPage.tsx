@@ -933,10 +933,8 @@ export function ChatPage() {
     launchedAt: runnerLaunchedAt,
   });
 
-  // Browser tab title mirrors the header; "● " flags main-session work in background tabs.
-  // Sessions missing from the loaded sidebar rows use their snapshot (sub-agent name for
-  // children). A role session is named after its project, and untitled sessions and the
-  // new-session view read "New session" to match the sidebar.
+  // The tab mirrors the header ("● " = background work). Role sessions use their project,
+  // sessions missing from the sidebar their snapshot, and untitled ones "New session".
   const factoryRoleTabTitle = useFactoryRoleTabTitle(activeSession);
   const sessionTabTitle =
     activeSession?.parentSessionId != null
