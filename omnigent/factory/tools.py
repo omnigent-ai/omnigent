@@ -238,7 +238,7 @@ class _ArtifactSave(_Arguments):
         max_length=files.FILENAME_MAX_CHARS,
         description="Its name, with a text extension such as .md, .txt or .json.",
     )
-    content: str = Field(min_length=1, max_length=MAX_TEXT_UPLOAD_BYTES)
+    content: str = Field(min_length=1)
     title: str | None = Field(default=None, max_length=files.TITLE_MAX_CHARS)
     description: str | None = Field(default=None, max_length=files.DESCRIPTION_MAX_CHARS)
     ticket_id: str | None = Field(
