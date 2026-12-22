@@ -106,6 +106,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
+from omnigent.runner.transports.ws_tunnel.registry import tenant_scope_workspace_id
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import (
     CHROME_BROWSER_PROFILE_SETUP_GATE,
@@ -1210,7 +1211,11 @@ async def _receive_loop(
             # here is why" to the client still waiting for the runner to connect.
             if runner_exit_reports is not None:
                 runner_exit_reports.record(
-                    frame.runner_id, frame.error, conn.owner, had_connected=frame.had_connected
+                    frame.runner_id,
+                    frame.error,
+                    conn.owner,
+                    had_connected=frame.had_connected,
+                    workspace_id=tenant_scope_workspace_id(conn.workspace_id),
                 )
             if on_runner_exited is None:
                 log_runner_exited(host_id, frame.runner_id, frame.error)
