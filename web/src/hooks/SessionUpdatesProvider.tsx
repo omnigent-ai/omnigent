@@ -76,6 +76,7 @@ import {
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
 import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
@@ -507,7 +508,12 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     } else {
       summaryOnlyIdsRef.current.clear();
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    const prioritized = [
+      ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
+    ];
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    );
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
