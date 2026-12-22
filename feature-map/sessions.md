@@ -76,7 +76,11 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  the search. Type `#123` or `PR 123` to find sessions linked to that exact PR
+  number, including sessions with several PRs. A bare `123` puts linked sessions
+  first and also searches titles and messages. **Search older sessions** checks
+  another page of links. The session switcher also matches PR numbers among
+  active sessions. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
   step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
