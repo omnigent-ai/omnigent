@@ -7044,6 +7044,7 @@ async def _get_runner_client_impl(
     for_control: bool = False,
     label_keys: tuple[str, ...] | None = None,
     raise_wrong_replica: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -7073,6 +7074,8 @@ async def _get_runner_client_impl(
                 else runner_router.client_for_session_resources
             )
             if for_control:
+                if ancestry is not None:
+                    resolve = partial(resolve, ancestry=ancestry)
                 if label_keys is None and raise_wrong_replica:
                     label_keys = ROUTING_LABEL_KEYS
                 if label_keys is not None:

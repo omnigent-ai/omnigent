@@ -46,6 +46,7 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.mcp_identity import session_turn_user
 from omnigent.server.routes._sessions.common import _INTERRUPT_LABEL_KEYS, _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
@@ -441,6 +442,7 @@ class InProcessTurnDelivery:
             request.session_id,
             request.project_id,
             target_label_keys=_INTERRUPT_LABEL_KEYS,
+            lineage_label_keys=ROUTING_LABEL_KEYS,
             ancestry=ancestry,
         )
         if conversation is None:

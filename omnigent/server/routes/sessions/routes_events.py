@@ -2885,6 +2885,7 @@ def register_events_routes(
                     conversation=conv,
                     for_control=True,
                     label_keys=ROUTING_LABEL_KEYS,
+                    ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
                     raise_wrong_replica=True,
                 )
                 if runner_client is None:
@@ -5273,6 +5274,7 @@ def register_events_routes(
                 session_id,
                 conversation=conversation,
                 label_keys=ROUTING_LABEL_KEYS,
+                ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
             )
             if route_only:
                 return {}

@@ -168,6 +168,7 @@ def _assert_bounded_label_reads(statements: list[str]) -> None:
         "remote-inherited",
         "remote-default",
         "remote-unreachable",
+        "remote-inherited-unreachable",
         "remote-lost-after-cancel",
         "remote-send-failed",
         "remote-timeout",
@@ -201,6 +202,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "ask-decline",
         "ask-moved",
         "remote-unreachable",
+        "remote-inherited-unreachable",
         "remote-lost-after-cancel",
         "remote-send-failed",
         "remote-timeout",
@@ -228,7 +230,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         # Drop the tunnel during authorization, after the receiver's initial route check.
         if (
             plane_calls
-            and state == "remote-unreachable"
+            and state in ("remote-unreachable", "remote-inherited-unreachable")
             and current_query_name() == "omnigent.permission_store.resolve_access"
             and target in context.compiled_parameters[0].values()
         ):
@@ -384,7 +386,12 @@ async def test_lead_interrupt_matches_a_persons_stop(
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
                 parent_id = None
-                if state in ("inherited", "remote-inherited", "remote-default"):
+                if state in (
+                    "inherited",
+                    "remote-inherited",
+                    "remote-inherited-unreachable",
+                    "remote-default",
+                ):
                     assert store.replace_runner_id(target, runner_id)
                     parent_id = target
                     target = store.create_conversation(parent_conversation_id=parent_id).id
@@ -510,6 +517,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             if no_stop:
                                 if state in (
                                     "remote-unreachable",
+                                    "remote-inherited-unreachable",
                                     "remote-lost-after-cancel",
                                     "remote-send-failed",
                                     "remote-timeout",
@@ -555,6 +563,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                 assert pending_inputs.has_pending(target)
                                 assert queued in pending_inputs.pending_ids(target)
                                 assert len(plane_calls) == int(remote)
+                                if state == "remote-inherited-unreachable":
+                                    assert receiver_parent_reads == 1
                                 continue
                         else:
                             result = json.loads(
