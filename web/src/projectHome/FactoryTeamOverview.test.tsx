@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
+import { useState } from "react";
+import { afterEach, expect, it } from "vitest";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { FactoryTeamOverview } from "./FactoryTeamOverview";
 
@@ -44,7 +45,6 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
       model: "build-model",
     },
   };
-  const onEditTeam = vi.fn();
   const roles: ProjectIdentity[] = [
     { ...base, id: "retired", name: "Former role", retired: { retired_at: 1, reason: "Finished" } },
     base,
@@ -97,47 +97,117 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
         blocked_on: null,
       },
     },
+    {
+      ...base,
+      id: "starting",
+      name: "Starting role",
+      active_session: {
+        ...base.active_session!,
+        host_id: null,
+        sandbox_status: "starting",
+      },
+    },
+    {
+      ...base,
+      id: "failed-sandbox",
+      name: "Failed sandbox role",
+      active_session: {
+        ...base.active_session!,
+        host_id: null,
+        sandbox_status: "failed",
+        state: "error",
+      },
+    },
+    {
+      ...base,
+      id: "defaults",
+      name: "Default role",
+      active_session: {
+        ...base.active_session!,
+        host_id: null,
+        harness: null,
+        model: null,
+        harness_uses_agent_default: true,
+        model_uses_agent_default: true,
+      },
+    },
+    {
+      ...base,
+      id: "remote",
+      name: "Remote role",
+      active_session: {
+        ...base.active_session!,
+        host_id: "unlisted-host",
+      },
+    },
   ];
+  function OverviewHarness() {
+    const [selected, setSelected] = useState("");
+    return (
+      <>
+        <FactoryTeamOverview identities={roles} onEditTeam={setSelected} />
+        <output aria-label="Selected role">{selected}</output>
+      </>
+    );
+  }
   const view = render(
     <QueryClientProvider client={client}>
-      <FactoryTeamOverview identities={roles} onEditTeam={onEditTeam} />
+      <OverviewHarness />
     </QueryClientProvider>,
   );
   const overview = screen.getByRole("list", { name: "Team overview" });
   const rows = within(overview).getAllByRole("button");
   expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
-    "Edit team: Lead",
-    "Edit team: Builder",
-    "Edit team: New role",
-    "Edit team: Unknown role",
-    "Edit team: Reviewer",
-    "Edit team: Unreadable role",
-    "Edit team: Older server role",
-    "Edit team: Former role",
+    "Lead",
+    "Builder",
+    "New role",
+    "Unknown role",
+    "Reviewer",
+    "Unreadable role",
+    "Older server role",
+    "Starting role",
+    "Failed sandbox role",
+    "Default role",
+    "Remote role",
+    "Former role",
   ]);
   expect(rows[0]).toHaveTextContent("Developer laptop");
   expect(rows[0]).toHaveTextContent("Needs response");
   for (const value of ["codex", "build-model", "Modal Sandbox", "Running"]) {
     expect(rows[1]).toHaveTextContent(value);
   }
+  expect(rows[1]).toHaveAccessibleName("Builder");
+  expect(rows[1]).toHaveAccessibleDescription(
+    "Harness: codex. Model: build-model. Environment: Modal Sandbox. Status: Running",
+  );
   expect(rows[2]).toHaveTextContent("No session");
   expect(within(rows[2]).getAllByText("—")).toHaveLength(3);
   expect(rows[3]).toHaveTextContent("Local machine");
   expect(within(rows[3]).getAllByText("Unknown")).toHaveLength(3);
   expect(rows[4]).toHaveTextContent("Test-sandbox Sandbox");
   expect(rows[4]).toHaveTextContent("Failed");
+  expect(within(rows[4]).getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   expect(within(rows[5]).getAllByText("Unknown")).toHaveLength(4);
   expect(within(rows[6]).getAllByText("Unknown")).toHaveLength(4);
   expect(rows[6]).not.toHaveTextContent("Local machine");
-  expect(rows[7]).toHaveTextContent("Retired");
+  expect(rows[7]).toHaveTextContent("Sandbox (starting)");
+  expect(rows[7]).not.toHaveTextContent("Local machine");
+  expect(rows[7]).toHaveAccessibleDescription(
+    "Harness: codex. Model: build-model. Environment: Sandbox (starting). Status: Running",
+  );
+  expect(rows[8]).toHaveTextContent("Sandbox (failed)");
+  expect(rows[8]).not.toHaveTextContent("Local machine");
+  expect(within(rows[9]).getAllByText("Agent default")).toHaveLength(2);
+  expect(rows[10]).toHaveTextContent("Connected host");
+  expect(rows[10]).not.toHaveTextContent("unlisted-host");
+  expect(rows[11]).toHaveTextContent("Retired");
   expect(screen.queryByText("hidden-saved-model")).not.toBeInTheDocument();
   expect(screen.queryByText("hidden-saved-host")).not.toBeInTheDocument();
   await userEvent.click(rows[1]);
-  expect(onEditTeam).toHaveBeenLastCalledWith("builder");
+  expect(screen.getByLabelText("Selected role")).toHaveTextContent("builder");
   rows[0].focus();
   await userEvent.keyboard("{Enter}");
-  expect(onEditTeam).toHaveBeenLastCalledWith("lead");
-  expect(onEditTeam).toHaveBeenCalledTimes(2);
+  expect(screen.getByLabelText("Selected role")).toHaveTextContent("lead");
   view.unmount();
   client.clear();
 });

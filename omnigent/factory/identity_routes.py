@@ -33,13 +33,18 @@ from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
 from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.models.model_metadata import concrete_reported_model
+from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.launch_resolver import _spec_harness
+from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
+from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    STARTUP_LABEL,
     ConversationStore,
 )
 from omnigent.util.session_lifecycle import (
@@ -157,6 +162,40 @@ class ReviewerChoice(BaseModel):
 
 IdentityId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 
+_ROSTER_SESSION_LABEL_KEYS = (
+    *LIVE_IDENTITY_LABEL_KEYS,
+    LATEST_ACTIVITY_ERROR_LABEL_KEY,
+    REQUESTED_HOST_ID_LABEL_KEY,
+    STARTUP_LABEL,
+)
+
+
+def _session_metadata(session: Conversation, spec: AgentSpec | None) -> dict[str, Any]:
+    """Describe the bound session from persisted fields and an already cached spec."""
+    harness = session.harness_override
+    if not harness or harness == "auto":
+        harness = (session.inference_snapshot or {}).get("harness")
+    if not harness and session.harness_override is None and spec is not None:
+        harness = _spec_harness(spec)
+    model = concrete_reported_model(session.reported_model) or session.model_override
+    if (
+        model is None
+        and spec is not None
+        and not harness_owns_its_credential(session.harness_override or _spec_harness(spec))
+    ):
+        model = spec.executor.model
+    sandbox_status = None
+    if session.host_id is None and session.labels.get(REQUESTED_HOST_ID_LABEL_KEY):
+        sandbox_status = "failed" if session.labels.get(STARTUP_LABEL) == "failed" else "starting"
+    return {
+        "host_id": session.host_id,
+        "harness": harness if harness != "auto" else None,
+        "model": model,
+        "harness_uses_agent_default": session.harness_override is None,
+        "model_uses_agent_default": session.model_override is None,
+        "sandbox_status": sandbox_status,
+    }
+
 
 def _include_active_sessions(
     access: FactoryAccess,
@@ -164,6 +203,7 @@ def _include_active_sessions(
     conversations: ConversationStore | None,
     rows: list[dict[str, Any]],
     loaded_sessions: dict[str, Conversation | None],
+    cached_agent_specs: dict[str, AgentSpec],
 ) -> None:
     """Attach readable, live project sessions with at most one bounded bulk read."""
     active_ids = [
@@ -172,9 +212,7 @@ def _include_active_sessions(
         if row["active_session_id"] and row["active_session_id"] not in loaded_sessions
     ]
     sessions = (
-        conversations.get_conversations(
-            active_ids, label_keys=(*LIVE_IDENTITY_LABEL_KEYS, LATEST_ACTIVITY_ERROR_LABEL_KEY)
-        )
+        conversations.get_conversations(active_ids, label_keys=_ROSTER_SESSION_LABEL_KEYS)
         if conversations is not None and active_ids
         else {}
     )
@@ -194,9 +232,6 @@ def _include_active_sessions(
     readable = _readable(access, caller.principal_id, eligible)
     for row in rows:
         session = sessions.get(row["active_session_id"])
-        harness = session.harness_override if session is not None else None
-        if session is not None and (not harness or harness == "auto"):
-            harness = (session.inference_snapshot or {}).get("harness")
         row["active_session"] = (
             {
                 "id": session.id,
@@ -205,9 +240,7 @@ def _include_active_sessions(
                 "pending_elicitations_count": session.pending_elicitation_count or 0,
                 "blocked_on": session.blocked_on,
                 "updated_at": session.updated_at,
-                "host_id": session.host_id,
-                "harness": harness if harness != "auto" else None,
-                "model": concrete_reported_model(session.reported_model) or session.model_override,
+                **_session_metadata(session, cached_agent_specs.get(session.agent_id or "")),
             }
             if session is not None and session.id in readable
             else None
@@ -243,6 +276,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         include_sessions: bool = Query(default=False),
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
+        cached_agent_specs: dict[str, AgentSpec] = {}
         result = await run(
             request,
             caller,
@@ -250,6 +284,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             launch_request=request,
             after=after,
             limit=limit,
+            cached_agent_specs=cached_agent_specs if include_sessions else None,
         )
         result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
@@ -261,11 +296,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             CLOSED_LABEL_KEY,
         )
         if include_sessions:
-            label_keys = tuple(
-                dict.fromkeys(
-                    (*label_keys, *LIVE_IDENTITY_LABEL_KEYS, LATEST_ACTIVITY_ERROR_LABEL_KEY)
-                )
-            )
+            label_keys = tuple(dict.fromkeys((*label_keys, *_ROSTER_SESSION_LABEL_KEYS)))
         for item in result["data"]:
             if item["is_lead"] and item["active_session_id"] and conversations is not None:
                 session = await asyncio.to_thread(
@@ -301,6 +332,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 conversations,
                 result["data"],
                 loaded_sessions,
+                cached_agent_specs,
             )
         return result
 

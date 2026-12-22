@@ -51,6 +51,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -59,6 +60,7 @@ from omnigent.stores.conversation_store import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    STARTUP_LABEL,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -67,7 +69,7 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import build_agent_bundle, create_test_agent
 from tests.server.routes.test_factory_identity_sessions import _agent_in
 from tests.server.routes.test_factory_routes import (
     ALICE,
@@ -143,7 +145,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Project readers see prompt waits without per-session grants, with batched reads
-    # and no extra labels.
+    # and bounded label reads.
     client, app, project_id = board
     url = _url(project_id)
     assert (await client.get(url, headers=AS_ALICE)).status_code == 200
@@ -211,6 +213,9 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
                 "host_id": None,
                 "harness": None,
                 "model": None,
+                "harness_uses_agent_default": True,
+                "model_uses_agent_default": True,
+                "sandbox_status": None,
             }
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
@@ -309,7 +314,11 @@ async def test_roster_session_metadata_respects_read_access(
         "harness": harness if harness != "auto" else None,
         "model": expected_model,
     }
+    assert summary["harness_uses_agent_default"] is (harness is None)
+    assert summary["model_uses_agent_default"] is (model_override is None)
 
+    # Restricted sharing excludes a session whose workspace is unknown.
+    conversations.clear_host_binding(session_id)
     app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
     response = await client.get(
         _url(project_id), params={"include_sessions": True}, headers=AS_BOB
@@ -317,6 +326,97 @@ async def test_roster_session_metadata_respects_read_access(
     assert response.status_code == 200, response.text
     restricted = next(row for row in response.json()["data"] if row["id"] == role.id)
     assert restricted["active_session"] is None
+
+
+@pytest.mark.parametrize(
+    ("cached", "harness_override", "model_override"),
+    [
+        (False, None, None),
+        (True, None, None),
+        (True, "claude-native", None),
+        (True, None, "selected-model"),
+    ],
+)
+async def test_roster_uses_only_cached_agent_defaults(
+    board: Any,
+    db_uri: str,
+    tmp_path: Path,
+    cached: bool,
+    harness_override: str | None,
+    model_override: str | None,
+) -> None:
+    client, app, project_id = board
+    agent_id = uuid.uuid4().hex
+    location = f"{agent_id}/bundle"
+    bundle = build_agent_bundle(
+        "cached-agent",
+        executor={
+            "type": "omnigent",
+            "model": "cached-agent",
+            "config": {"harness": "claude-sdk", "permission_mode": "default"},
+        },
+    )
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(location, bundle)
+    SqlAlchemyAgentStore(db_uri).create_user_agent(agent_id, "cached-agent", location, owner=ALICE)
+    role = app.state.factory.identities.create_identity(
+        project_id, actor_user_id=ALICE, name="Builder", agent_id=agent_id
+    )
+    session_id = _agent_in(db_uri, project_id, agent_id=agent_id)[ORCHESTRATION_SOURCE_HEADER]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
+    conversations.update_conversation_with_changes(
+        session_id, harness_override=harness_override, model_override=model_override
+    )
+    cache = app.state.factory.agent_cache
+    if cached:
+        cache.load_spec(agent_id, location)
+    else:
+        assert cache.peek_spec(agent_id, location) is None
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    summary = next(row for row in response.json()["data"] if row["id"] == role.id)[
+        "active_session"
+    ]
+    assert summary["harness"] == (harness_override or ("claude-sdk" if cached else None))
+    assert summary["model"] == (model_override or ("cached-agent" if cached else None))
+    assert summary["harness_uses_agent_default"] is (harness_override is None)
+    assert summary["model_uses_agent_default"] is (model_override is None)
+    assert (cache.peek_spec(agent_id, location) is not None) is cached
+
+
+@pytest.mark.parametrize("startup", ["pending", "failed"])
+async def test_roster_identifies_a_sandbox_before_its_host_binds(
+    board: Any, db_uri: str, startup: str
+) -> None:
+    client, app, project_id = board
+    role = app.state.factory.identities.create_identity(
+        project_id, actor_user_id=ALICE, name="Builder"
+    )
+    session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(session_id, project_id)
+    conversations.clear_host_binding(session_id)
+    conversations.set_labels(
+        session_id,
+        {
+            PROJECT_IDENTITY_LABEL_KEY: role.id,
+            REQUESTED_HOST_ID_LABEL_KEY: uuid.uuid4().hex,
+            STARTUP_LABEL: startup,
+        },
+    )
+    assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    summary = next(row for row in response.json()["data"] if row["id"] == role.id)[
+        "active_session"
+    ]
+    assert summary["host_id"] is None
+    assert summary["sandbox_status"] == ("failed" if startup == "failed" else "starting")
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])

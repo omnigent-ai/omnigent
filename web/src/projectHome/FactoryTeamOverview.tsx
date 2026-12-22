@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
+import { Badge } from "@/components/ui/badge";
 import { useHosts } from "@/hooks/useHosts";
 import { getSessionState, type SessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
@@ -42,6 +43,7 @@ export function FactoryTeamOverview({
   identities: ProjectIdentity[];
   onEditTeam: (memberId: string) => void;
 }) {
+  const descriptionPrefix = useId();
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
@@ -68,15 +70,25 @@ export function FactoryTeamOverview({
         {roles.map((identity) => {
           const session = identity.active_session;
           const hasSession = !identity.retired && identity.active_session_id !== null;
-          // A null host_id is the local machine; an older server omits the field.
-          const environment =
-            session && session.host_id !== undefined
-              ? sessionLocationLabel(session, hostsById)
-              : "Unknown";
+          // A sandbox can be starting or failed before its host binds.
+          let environment = "Unknown";
+          if (session?.sandbox_status) {
+            environment = `Sandbox (${session.sandbox_status})`;
+          } else if (session && session.host_id !== undefined) {
+            environment =
+              session.host_id && !hostsById.has(session.host_id)
+                ? "Connected host"
+                : sessionLocationLabel(session, hostsById);
+          }
           const values = [
             identity.name,
-            hasSession ? session?.harness || "Unknown" : "—",
-            hasSession ? session?.model || "Unknown" : "—",
+            hasSession
+              ? session?.harness ||
+                (session?.harness_uses_agent_default ? "Agent default" : "Unknown")
+              : "—",
+            hasSession
+              ? session?.model || (session?.model_uses_agent_default ? "Agent default" : "Unknown")
+              : "—",
             hasSession ? environment : "—",
             identity.retired
               ? "Retired"
@@ -86,14 +98,22 @@ export function FactoryTeamOverview({
                   ? rosterStatus(session)
                   : "Unknown",
           ];
+          const descriptionId = `${descriptionPrefix}-${identity.id}`;
           return (
             <li key={identity.id}>
               <button
                 type="button"
-                aria-label={`Edit team: ${identity.name}`}
+                aria-label={identity.name}
+                aria-describedby={descriptionId}
                 onClick={() => onEditTeam(identity.id)}
                 className={`grid w-full cursor-pointer gap-2 rounded-md border p-3 text-left text-sm hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @min-[32rem]/overview:gap-3 @min-[32rem]/overview:border-transparent ${GRID}`}
               >
+                <span id={descriptionId} className="sr-only">
+                  {values
+                    .slice(1)
+                    .map((value, index) => `${COLUMNS[index + 1]}: ${value}`)
+                    .join(". ")}
+                </span>
                 {values.map((value, index) => (
                   <span
                     key={COLUMNS[index]}
@@ -102,7 +122,13 @@ export function FactoryTeamOverview({
                     <span className="w-24 shrink-0 text-muted-foreground @min-[32rem]/overview:hidden">
                       {COLUMNS[index]}
                     </span>
-                    <span className="min-w-0 break-words">{value}</span>
+                    {index === 4 && value === "Failed" ? (
+                      <Badge variant="destructive" className="shrink-0">
+                        {value}
+                      </Badge>
+                    ) : (
+                      <span className="min-w-0 break-words">{value}</span>
+                    )}
                   </span>
                 ))}
               </button>

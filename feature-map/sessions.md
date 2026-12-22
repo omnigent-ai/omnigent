@@ -269,7 +269,13 @@ the header menu), and each place is a separate entry point.
   Lead and the active roles. Selecting any member with an active session opens
   its chat beside the board; the row remains a normal full-session link for new-tab
   and modified-click actions. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. On desktop the
+  in the Team dialog, where it starts. The
+  tool's **List / Overview** toggle switches between session links and an overview
+  of each role's harness, model, environment and status, with retired roles last.
+  Select an overview row to open that role in **Edit team**; Viewers get read-only
+  details. Narrow panels stack the overview fields. **Agent default** means the
+  session inherits a default whose value is not cached on this server.
+  On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
