@@ -21,10 +21,12 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -108,6 +110,16 @@ def _local_data_dir() -> Path:
 # Pidfile carrying the background local server's PID + port (two lines).
 # Read back by the CLI to discover the daemon-started server's URL.
 _LOCAL_SERVER_PID_PATH = _local_data_dir() / "local_server.pid"
+
+# One ``<pid>.json`` (``{"pid": ..., "port": ...}``) per running dedicated
+# loopback server (explicit --port, --database-uri or --artifact-location).
+# Those stay out of the pidfile, so the daemon never reuses them, but the
+# desktop shell reads these records to keep agent browser views off their ports.
+_DEDICATED_SERVERS_DIR = _local_data_dir() / "dedicated_servers"
+
+# Set on the server the daemon spawns: it passes explicit --port/--database-uri/
+# --artifact-location but is tracked by the pidfile, so it writes no record.
+DAEMON_SPAWNED_SERVER_ENV = "OMNIGENT_DAEMON_SPAWNED_SERVER"
 
 # Sidecar carrying the config signature (resolved auth source) the
 # running local server was spawned under. Reuse is gated on this so a
@@ -964,6 +976,7 @@ def _spawn_local_server(
     # (header↔accounts changes the owner). Deployed multi-user servers never
     # set this, preserving the W2-class host-hijack boundary.
     child_env["OMNIGENT_LOCAL_SINGLE_USER"] = "1"
+    child_env[DAEMON_SPAWNED_SERVER_ENV] = "1"
     _accounts_mode = resolve_auth_source() == "accounts"
     if _accounts_mode:
         if "OMNIGENT_ACCOUNTS_COOKIE_SECRET" not in os.environ:
@@ -1196,6 +1209,62 @@ def register_local_server(port: int, *, two_process: bool = False) -> None:
         server_config_signature(two_process=two_process),
         _resolve_effective_base_path(),
     )
+
+
+def register_dedicated_server(port: int) -> None:
+    """Record THIS process as a dedicated loopback server listening on ``port``.
+
+    Skipped for the daemon-spawned server, which the pidfile tracks. Records of
+    servers that died without clearing theirs (SIGKILL, Windows termination) are
+    removed first, and a SIGTERM handler clears this one: uvicorn re-raises
+    SIGTERM after shutdown, which would end the process before any ``finally``.
+
+    Best-effort: a failed write only means the desktop shell doesn't learn of
+    this server.
+
+    :param port: The port this server bound, e.g. ``8123``.
+    """
+    if os.environ.get(DAEMON_SPAWNED_SERVER_ENV) == "1":
+        return
+    path = _DEDICATED_SERVERS_DIR / f"{os.getpid()}.json"
+    with contextlib.suppress(OSError):
+        _DEDICATED_SERVERS_DIR.mkdir(parents=True, exist_ok=True)
+        _remove_dead_dedicated_server_records()
+        tmp = path.with_name(f"{path.name}.tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "port": port}))
+        os.replace(tmp, path)
+    _clear_dedicated_server_record_on_sigterm()
+
+
+def _remove_dead_dedicated_server_records() -> None:
+    for record in _DEDICATED_SERVERS_DIR.glob("*.json"):
+        try:
+            pid = int(record.stem)
+        except ValueError:
+            continue
+        if pid != os.getpid() and not _pid_alive(pid):
+            with contextlib.suppress(OSError):
+                record.unlink()
+
+
+def _clear_dedicated_server_record_on_sigterm() -> None:
+    if threading.current_thread() is not threading.main_thread():
+        return
+    if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return
+
+    def _clear_then_terminate(signum: int, _frame: object) -> None:
+        clear_dedicated_server_record()
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+
+    signal.signal(signal.SIGTERM, _clear_then_terminate)
+
+
+def clear_dedicated_server_record() -> None:
+    """Remove THIS process's dedicated-server record, if any."""
+    with contextlib.suppress(OSError):
+        (_DEDICATED_SERVERS_DIR / f"{os.getpid()}.json").unlink()
 
 
 def clear_local_server_record() -> None:
