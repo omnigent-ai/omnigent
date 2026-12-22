@@ -3463,6 +3463,7 @@ async def _resolve_elicitation(
     if resolution_claim is False:
         return
     registration_tasks: tuple[asyncio.Task[None], ...] = ()
+    server_verdict_committed = False
     try:
         if isinstance(elicitation_id, str):
             registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
@@ -3544,6 +3545,7 @@ async def _resolve_elicitation(
                     )
                 else:
                     harness_future.set_result(verdict_result)
+                    server_verdict_committed = True
                     # The waiter may be a zombie: a proxy can sever the
                     # long-poll client-side while holding the backend
                     # connection open, so the verdict set above is written to
@@ -3605,6 +3607,7 @@ async def _resolve_elicitation(
                         request_fingerprint=gap_fingerprint,
                     )
                 )
+                server_verdict_committed = True
                 _prune_pre_resolved_harness_elicitations()
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
         # Future: setting the Future alone races the sever/re-park cycle and the
@@ -3648,9 +3651,22 @@ async def _resolve_elicitation(
         # Runner-side elicitations (policy approvals, scaffold dispatch)
         # resolve when the canonical approval event reaches the runner.
         if not runner_forwarded:
-            await _forward_approval_to_runner(
-                session_id, data, runner_router, resolved_by=resolved_by, conversation=conversation
-            )
+            try:
+                await _forward_approval_to_runner(
+                    session_id,
+                    data,
+                    runner_router,
+                    resolved_by=resolved_by,
+                    conversation=conversation,
+                )
+            except Exception:
+                if question_claim is None or not server_verdict_committed:
+                    raise
+                _logger.warning(
+                    "Native question answered; secondary runner notification failed for %r",
+                    session_id,
+                    exc_info=True,
+                )
     finally:
         from omnigent.server.child_questions import finish_child_question
 

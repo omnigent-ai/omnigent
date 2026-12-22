@@ -195,6 +195,7 @@ def register_elicitations_routes(
         if not isinstance(body, dict):
             raise HTTPException(422, "Invalid child question answer")
         family = None
+        child = None
         child_id = body.get("conversation_id")
         if isinstance(child_id, str):
             access = await _require_access_and_level(
@@ -222,6 +223,24 @@ def register_elicitations_routes(
             family = (child, parent)
         if not child_questions_enabled():
             return await disable_child_question(body)
+        if child is not None and runner_router is not None and child.runner_id:
+            from omnigent.host.frames import CAP_MCP_REGISTRY
+            from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+            from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
+            from omnigent.server.runtime_compatibility import registry_services
+
+            def runtime_selection_labels() -> dict[str, str]:
+                if runner_router.runner_has_capability(child.runner_id, CAP_MCP_REGISTRY):
+                    return {}
+                spec = _load_agent_spec_for_session(child, agent_store)
+                services = registry_services(spec)
+                registry = getattr(request.app.state, "mcp_registry", None)
+                if registry is not None:
+                    services.update(registry.services)
+                keys = tuple(MCP_SELECTION_PREFIX + service for service in sorted(services))
+                return conversation_store.get_labels(child.id, keys) if keys else {}
+
+            child.labels.update(await asyncio.to_thread(runtime_selection_labels))
         return await answer_child_question(
             caller, body, conversation_store, runner_router, family=family
         )

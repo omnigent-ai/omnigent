@@ -10084,12 +10084,13 @@ async def test_parent_answer_reaches_sdk_question_hook(
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
     from tests._helpers.child_questions import question_family
+    from tests._helpers.statements import is_write_statement, recorded_statements
 
     executor = ClaudeSDKExecutor()
     adapter = ExecutorAdapter(executor_factory=lambda: executor)
     child_app = adapter.build()
     assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
-    answer_gate = asyncio.Event() if failed_delivery == "cancelled" else None
+    answer_gate = asyncio.Event()
     async with question_family(
         db_uri,
         "claude-sdk",
@@ -10120,23 +10121,38 @@ async def test_parent_answer_reaches_sdk_question_hook(
         try:
             event = await asyncio.wait_for(queue.get(), 3)
             await family.offer(event.model_dump(), "claude-sdk")
-            if failed_delivery == "exception":
-                with pytest.raises(RuntimeError, match="Runner forward failed"):
-                    await family.answer()
-            elif answer_gate is not None:
-                answering = asyncio.create_task(family.answer())
-                try:
-                    await asyncio.wait_for(family.answer_started.wait(), 3)
+            answering = asyncio.create_task(family.answer())
+            try:
+                await asyncio.wait_for(family.answer_started.wait(), 3)
+                deliveries_before = len(family.answer_deliveries)
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    response = await family.client.post(
+                        f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                        json={"action": "accept", "content": {"Color?": "Green"}},
+                    )
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["code"] == "parent_answer_in_flight" and error["retryable"] is True
+                assert "retry" in error["message"].lower()
+                assert len(family.answer_deliveries) == deliveries_before
+                assert not [sql for sql in statements if is_write_statement(sql)]
+                assert not request.done()
+                if failed_delivery == "exception":
+                    answer_gate.set()
+                    with pytest.raises(RuntimeError, match="Runner forward failed"):
+                        await answering
+                elif failed_delivery == "cancelled":
                     answering.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await answering
-                finally:
+                else:
                     answer_gate.set()
-                    await asyncio.gather(answering, return_exceptions=True)
-            else:
-                assert await family.answer() == (
-                    {"error": "delivery_failed"} if failed_delivery else {"status": "answered"}
-                )
+                    assert await answering == (
+                        {"error": "delivery_failed"} if failed_delivery else {"status": "answered"}
+                    )
+            finally:
+                answer_gate.set()
+                await asyncio.gather(answering, return_exceptions=True)
             if failed_delivery:
                 from omnigent.runtime import pending_elicitations
 
@@ -10157,6 +10173,11 @@ async def test_parent_answer_reaches_sdk_question_hook(
                 )
                 assert response.status_code == 202, response.text
                 assert len(family.deliveries) == 1
+            else:
+                response = await family.client.get(
+                    f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}"
+                )
+                assert response.json()["status"] == "resolved"
             result = await asyncio.wait_for(request, 3)
             assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {
                 "Color?": "Green" if failed_delivery else "Blue"

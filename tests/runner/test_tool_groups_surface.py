@@ -53,10 +53,9 @@ def _relay_names(spec: AgentSpec) -> set[str]:
     return {schema["name"] for schema in build_native_relay_tool_schemas(spec)}
 
 
-@pytest.mark.parametrize("path", ["manager", "native", "spec_less_native"])
 @pytest.mark.asyncio
 async def test_child_question_tool_follows_live_flag(
-    monkeypatch: pytest.MonkeyPatch, path: str, db_uri: str
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.session_init_protocol import build_runner_session_init_payload
@@ -103,13 +102,14 @@ async def test_child_question_tool_follows_live_flag(
                     schema["name"] for schema in build_native_relay_tool_schemas(None)
                 },
             }
-            assert ("sys_session_answer_question" in surfaces[path]) is bool(enabled)
-            assert (
-                _ungranted_tool_reason(
-                    "sys_session_answer_question", None if path == "spec_less_native" else spec
-                )
-                is None
-            ) is bool(enabled)
+            for path, names in surfaces.items():
+                assert ("sys_session_answer_question" in names) is bool(enabled), path
+                assert (
+                    _ungranted_tool_reason(
+                        "sys_session_answer_question", None if path == "spec_less_native" else spec
+                    )
+                    is None
+                ) is bool(enabled), path
     manager.shutdown()
 
 

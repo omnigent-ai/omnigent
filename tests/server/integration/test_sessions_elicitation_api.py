@@ -198,6 +198,115 @@ async def test_server_shutdown_joins_question_registration(app: FastAPI, db_uri:
             )
 
 
+@pytest.mark.parametrize("service_enabled", [False, True], ids=["disabled_service", "committed"])
+async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, service_enabled: bool
+) -> None:
+    from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+    from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runtime import get_agent_cache, get_agent_store, get_runner_client
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.session import bundle_files
+    from tests.runner.test_routing import _FakeWebSocket, _hello
+
+    bundle = bundle_files(
+        {
+            "config.yaml": b"""spec_version: 1
+name: question-agent
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+tools:
+  tracker:
+    type: mcp
+    transport: registry
+""",
+        }
+    )
+    created = await client.post(
+        "/v1/sessions",
+        data={"metadata": "{}"},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert created.status_code == 201, created.text
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_id = store.get_conversation(created.json()["session_id"]).agent_id
+    registry = TunnelRegistry()
+    router = RunnerRouter(
+        registry=registry,
+        conversation_store=store,
+        agent_store=get_agent_store(),
+        agent_cache=get_agent_cache(),
+    )
+    async with question_family(
+        db_uri, "claude-native", bound_agent_id=agent_id, runner_router=router
+    ) as family:
+        child_runner = "older-runner"
+        registry.register(
+            child_runner, _FakeWebSocket(), _hello(harnesses=["claude-native"], capabilities=[])
+        )
+        parent = store.get_conversation(family.parent_id)
+        registry.register(
+            parent.runner_id,
+            _FakeWebSocket(),
+            _hello(harnesses=["claude-native"], capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS]),
+        )
+        store.set_runner_id(family.child_id, child_runner)
+        router._clients[child_runner] = get_runner_client()
+        store.set_labels(
+            family.child_id,
+            {
+                MCP_SELECTION_PREFIX + "tracker": "1" if service_enabled else "0",
+                **{f"extra_{index}": "value" for index in range(128)},
+            },
+        )
+        hook, event = await _park_permission_hook_on(
+            family.client,
+            family.child_id,
+            family.parent_id,
+            payload=_claude_ask_user_question_payload(),
+        )
+        try:
+            await asyncio.wait_for(family.delivered.wait(), 5)
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                result = await family.answer(
+                    content={"Which database should the worker target?": "sqlite"}
+                )
+            assert result == {"status": "answered"}
+            response = await asyncio.wait_for(hook, 5)
+            decision = response.json()["hookSpecificOutput"]["decision"]
+            assert decision["updatedInput"]["answers"] == {
+                "Which database should the worker target?": "sqlite"
+            }
+            assert len(family.answer_deliveries) == (0 if service_enabled else 1)
+            assert (
+                pending_elicitations.lookup(
+                    event["elicitation_id"], conversation_id=family.child_id
+                )
+                is None
+            )
+            conversation_reads = [sql for sql in statements if "FROM conversations" in sql]
+            label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+            assert len(conversation_reads) == 4, conversation_reads
+            assert (
+                sum(
+                    "conversations.id =" in sql.translate(str.maketrans("", "", '"`[]'))
+                    for sql in conversation_reads
+                )
+                == 2
+            ), conversation_reads
+            assert label_reads and all(
+                "key IN" in sql.translate(str.maketrans("", "", '"`[]')) for sql in label_reads
+            ), label_reads
+        finally:
+            hook.cancel()
+            await asyncio.gather(hook, return_exceptions=True)
+            router._clients.clear()
+
+
 @pytest.mark.parametrize("chunked", [False, True], ids=["content_length", "chunked"])
 async def test_child_question_answer_bounds_body_before_decoding(
     db_uri: str, chunked: bool

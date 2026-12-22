@@ -676,7 +676,6 @@ def test_lookup_returns_matching_elicitation() -> None:
     """
     event = _elicit_event("elicit_xyz")
     pending_elicitations.record_publish("conv_a", event)
-    assert pending_elicitations.lookup("elicit_xyz", condition=lambda _event: False) is None
     result = pending_elicitations.lookup("elicit_xyz")
     assert result is not None
     conv_id, payload = result

@@ -11,8 +11,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.responses import JSONResponse
 
+from omnigent.errors import OmnigentError
+from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import _globals, pending_elicitations, session_stream
 from omnigent.server import child_questions, feature_flags
 from omnigent.server._elicitation_registry import reset_for_tests
@@ -100,6 +103,7 @@ async def question_family(
     delivery_cancelled: asyncio.Event | None = None,
     delivery_cancel_gate: asyncio.Event | None = None,
     answer_errors: list[BaseException] | None = None,
+    runner_router: RunnerRouter | None = None,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -117,11 +121,21 @@ async def question_family(
         harness_override=None if bound_agent_id else source,
     )
     app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def handle_error(request: Request, error: OmnigentError) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.http_status,
+            content={"error": {**error.fields, "code": error.code, "message": error.message}},
+        )
+
     app.state.runner_tunnel_tokens = None
     router = APIRouter(prefix="/v1")
     agents = SqlAlchemyAgentStore(db_uri)
     register_hooks_routes(router, conversation_store=store, agent_store=agents)
-    register_elicitations_routes(router, conversation_store=store, agent_store=agents)
+    register_elicitations_routes(
+        router, conversation_store=store, agent_store=agents, runner_router=runner_router
+    )
     app.include_router(router)
     deliveries: list[dict[str, Any]] = []
     delivered = asyncio.Event()
@@ -173,10 +187,10 @@ async def question_family(
             )
         answer_deliveries.append(payload)
         answer_started.set()
-        if answer_errors:
-            raise answer_errors.pop(0)
         if answer_gate is not None:
             await answer_gate.wait()
+        if answer_errors:
+            raise answer_errors.pop(0)
         if child_client is not None:
             status = answer_statuses.pop(0) if answer_statuses else 200
             if status != 200:

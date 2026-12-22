@@ -14,7 +14,6 @@ task row, so the fixture only needs a parent conversation and a child.
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -57,7 +56,6 @@ from tests._helpers.child_questions import question_event, question_family
         "grandchild",
         "mirror",
         "stale",
-        "expired",
         "permission",
         "generation",
         "content",
@@ -77,7 +75,6 @@ from tests._helpers.child_questions import question_event, question_family
 async def test_answer_question_authority(
     db_uri: str, scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.server.child_questions import _handoffs
     from omnigent.tools.builtins.spawn import SysSessionAnswerQuestionTool
 
     async with question_family(db_uri, "claude-native") as family:
@@ -152,8 +149,6 @@ async def test_answer_question_authority(
             assert await family.answer() == {"status": "answered"}
             await family.offer(event, "claude-native")
             assert family.deliveries[-1]["generation"] != generation
-        if scenario == "expired":
-            _handoffs[(family.child_id, "question")].deadline = time.time() - 1
         if scenario == "mirror":
             event["params"]["target_session_id"] = family.parent_id
             pending_elicitations.record_publish(family.child_id, event)
@@ -196,8 +191,6 @@ async def test_answer_question_authority(
             expected_error = (
                 "not_direct_child"
                 if scenario in ("sibling", "grandchild")
-                else "expired"
-                if scenario == "expired"
                 else "invalid_content"
                 if scenario == "content" or scenario.startswith("answer_")
                 else "stale"

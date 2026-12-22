@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Agent, Conversation
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_plugins import harness_capabilities
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.async_utils import track_background_task
@@ -421,6 +421,12 @@ def claim_question_resolution(
             return False
         handoff.state = "answered"
         return handoff.generation
+    if handoff.state == "answering":
+        raise OmnigentError(
+            "The parent is sending an answer. Retry your answer when that attempt finishes.",
+            code=ErrorCode.PARENT_ANSWER_IN_FLIGHT,
+            fields={"retryable": True},
+        )
     return handoff.generation if _transition(handoff, "human") is None else False
 
 
