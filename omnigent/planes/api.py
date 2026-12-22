@@ -74,6 +74,7 @@ class TurnDelivery(Protocol):
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for saved, False to drop, or None to retry.
 
+        A delivery must refuse a closed or archived session and save no input to it.
         Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
         """
         ...
