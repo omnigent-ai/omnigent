@@ -27,7 +27,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import JsonValue, SkipJsonSchema
 
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
@@ -4583,6 +4583,8 @@ GRANTABLE_PERMISSION_LEVELS: tuple[int, ...] = (
     LEVEL_MANAGE,
     LEVEL_COMMENT,
 )
+#: The same levels, typed for the grant request's JSON schema ``enum``.
+_GRANTABLE_PERMISSION_LEVELS_JSON: list[JsonValue] = [*GRANTABLE_PERMISSION_LEVELS]
 
 
 class GrantPermissionRequest(BaseModel):
@@ -4600,7 +4602,7 @@ class GrantPermissionRequest(BaseModel):
     user_id: str
     # A plain int, not a Literal, so a numeric string such as "2" still
     # coerces the way it did before the comment level existed.
-    level: int = Field(json_schema_extra={"enum": list(GRANTABLE_PERMISSION_LEVELS)})
+    level: int = Field(json_schema_extra={"enum": _GRANTABLE_PERMISSION_LEVELS_JSON})
     ensure_minimum: bool = False
 
     @field_validator("level")
