@@ -5424,38 +5424,41 @@ describe("Set up my project", () => {
     expect(screen.getByRole("region", { name: "Set up this project" })).toBeVisible();
   });
 
-  it.each(["proposals", "roster"])("holds notices back until the %s are read", async (pending) => {
-    let finishRead: (() => void) | undefined;
-    const roster = serveRoster();
-    const proposalsPath = `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`;
-    const rosterPath = `/v1/projects/${PROJECT_ID}/identities`;
-    serve({
-      mandate: "",
-      owned: true,
-      level: LEVEL_EDIT,
-      betaAvailable: true,
-      override: (method, path) => {
-        const response: Reply | undefined =
-          path === proposalsPath ? [200, { items: [], next_cursor: null }] : roster(method, path);
-        if (method === "GET" && path === (pending === "proposals" ? proposalsPath : rosterPath)) {
-          return new Promise<Reply>((resolve) => {
-            finishRead = () => resolve(response!);
-          });
-        }
-        return response;
-      },
-    });
-    renderHome(true);
+  it.each(["the proposals have", "the roster has"])(
+    "holds notices back until %s loaded",
+    async (pending) => {
+      let finishRead: (() => void) | undefined;
+      const roster = serveRoster();
+      const proposalsPath = `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`;
+      const rosterPath = `/v1/projects/${PROJECT_ID}/identities`;
+      serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) => {
+          const response: Reply | undefined =
+            path === proposalsPath ? [200, { items: [], next_cursor: null }] : roster(method, path);
+          if (method === "GET" && path === (pending === "proposals" ? proposalsPath : rosterPath)) {
+            return new Promise<Reply>((resolve) => {
+              finishRead = () => resolve(response!);
+            });
+          }
+          return response;
+        },
+      });
+      renderHome(true);
 
-    await screen.findByRole("region", { name: "Open" });
-    await waitFor(() => expect(finishRead).toBeTypeOf("function"));
-    // Setup may still be available, so the missing-mandate notice must wait too.
-    expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
-    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
-    await act(async () => finishRead!());
-    expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
-    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
-  });
+      await screen.findByRole("region", { name: "Open" });
+      await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+      // Setup may still be available, so the missing-mandate notice must wait too.
+      expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
+      expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+      await act(async () => finishRead!());
+      expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+      expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+    },
+  );
 
   it("says why the Lead didn't start even after the viewer opened another view", async () => {
     const error = vi.spyOn(toast, "error");

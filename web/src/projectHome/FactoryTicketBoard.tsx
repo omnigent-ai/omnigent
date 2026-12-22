@@ -883,7 +883,9 @@ function FactoryProjectHome({
                     >
                       <AlertDescription className="min-w-0 flex-1">
                         {proposalWaiting
-                          ? "A mandate proposal is waiting."
+                          ? mandateProposals.count === 1
+                            ? "A mandate proposal is waiting."
+                            : `${mandateProposals.count} mandate proposals are waiting.`
                           : "No mandate yet. The team has no instructions."}
                       </AlertDescription>
                       <Button size="sm" onClick={() => setRulesDialog("mandate")}>
