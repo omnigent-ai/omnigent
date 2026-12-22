@@ -136,7 +136,10 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    TunnelRegistry,
+    tenant_scope_workspace_id,
+)
 from omnigent.runtime import (
     disconnect_outcome,
     get_policy_store,
@@ -7231,6 +7234,7 @@ async def ensure_runner_connected(
                         launch_attempt.runner_id,
                         _refusal_message,
                         owner=host_conn.owner,
+                        workspace_id=tenant_scope_workspace_id(host_conn.workspace_id),
                     )
             if _refusal_code is None:
                 relaunched_runner_id = launch_attempt.runner_id
