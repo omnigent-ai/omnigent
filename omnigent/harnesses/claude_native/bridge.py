@@ -5962,10 +5962,7 @@ def _paste_and_submit(
             terminal_paste.paste_image_paths(socket_path, tmux_target, image_paths)
         except ValueError as exc:
             raise ClaudeMessageNotAccepted(str(exc)) from exc
-        pane = _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
-        # Only recorded native images are pasted, so the forwarder hears the flag is on.
-        record_native_images_delivered(bridge_dir)
-        return pane
+        return _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
 
     def paste_and_wait() -> tuple[bool, str, int, int, float]:
         if image_paths:
@@ -6033,6 +6030,10 @@ def _paste_and_submit(
     )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
+    if image_paths:
+        # Only recorded native images are pasted, so the forwarder hears the flag is on;
+        # noted once submitted, so a delivery that failed before Enter leaves no token.
+        record_native_images_delivered(bridge_dir)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
         # The draft was never observed, so its absence proves nothing —

@@ -8,6 +8,7 @@ parallel. ``data.source_id`` makes the persist idempotent.
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -315,3 +316,72 @@ async def test_an_image_alone_echo_is_recorded_only_while_the_flag_is_on(
     assert resp.status_code in (200, 201, 202), resp.text
     assert resp.headers[CLAUDE_NATIVE_IMAGES_HEADER] == ("1" if flag else "0")
     assert len(await _message_texts(client, session_id)) == (1 if recorded else 0)
+
+
+# A 1x1 transparent PNG, small enough to keep its bytes and hash id unchanged on upload.
+_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
+async def test_an_image_alone_delivered_after_turn_off_settles_its_queued_message(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    """Uploaded on, delivered after off, then text: both settle, nothing reads as not received."""
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {"omnigent.wrapper": "claude-code-native-ui"}},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.CLAUDE_NATIVE_IMAGES}))
+    uploaded = await client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("image.png", _PNG, "image/png")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    image = {"type": "input_image", "file_id": uploaded.json()["id"], "filename": "image.png"}
+    pending_inputs.reset_for_tests()
+    try:
+        pending_inputs.record(session_id, [image], created_by="sender@example.test")
+        pending_inputs.record(
+            session_id,
+            [{"type": "input_text", "text": "and now this"}],
+            created_by="sender@example.test",
+        )
+        app.state.feature_flags = FeatureFlags(frozenset())
+        # The host's echoes: the image alone as its label and count, unmarked because a
+        # queued chat image was pasted, then the text.
+        for source_id, content, extra in (
+            ("rec-image:0:message", "[Image #1]", {"native_image_count": 1}),
+            ("rec-text:0:message", "and now this", {}),
+        ):
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": content}],
+                        },
+                        "response_id": "resp_claude_echo",
+                        "source_id": source_id,
+                        **extra,
+                    },
+                },
+            )
+            assert resp.status_code in (200, 201, 202), resp.text
+        listed = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        # No "error" item reports the image as not received.
+        items = [item for item in listed if item["type"] in ("message", "error")]
+        assert [item["type"] for item in items] == ["message", "message"]
+        assert items[0]["content"] == [image]
+        assert items[1]["content"] == [{"type": "input_text", "text": "and now this"}]
+        assert pending_inputs.snapshot_for(session_id) == []
+    finally:
+        pending_inputs.reset_for_tests()

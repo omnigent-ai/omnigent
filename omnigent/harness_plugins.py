@@ -373,6 +373,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Chat images reach Claude Code as attached images while the server's
+        # claude_native_images flag is on, and as file paths its Read tool opens otherwise.
+        images=True,
         # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
         workspace_trust_preanswered=True,
         factory_role_mode="default",
@@ -632,6 +635,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Chat images go to the model as image content blocks.
+        images=True,
         # Runs roles without a launch mode; claude-native carries the native default.
         factory_role_mode=None,
     ),
