@@ -1463,15 +1463,31 @@ def _posted_types(capturing: CapturingRunnerClient, event_type: str) -> int:
 async def _park_first_attempt(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    policy: str,
+    policy: str | None,
     capturing: CapturingRunnerClient | None = None,
+    *,
+    pi_ask: bool = False,
 ) -> tuple[str, _AttemptConnections, CapturingRunnerClient, asyncio.Task[httpx.Response]]:
-    """Park a Bash ASK from a hook's first attempt and return its handles."""
-    _patch_default_policies(monkeypatch, f"{__name__}.{policy}")
+    """Park a Bash ASK from a hook's first attempt and return its handles.
+
+    :param policy: The asking test policy, or ``None`` when a Pi ``ask`` session's guard asks.
+    :param pi_ask: Run the session as Pi in its ``ask`` mode.
+    """
+    if policy is not None:
+        _patch_default_policies(monkeypatch, f"{__name__}.{policy}")
     connections = _AttemptConnections()
     monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", connections.wait_closed)
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
+    if pi_ask:
+        from omnigent.runtime import get_conversation_store
+
+        await asyncio.to_thread(
+            get_conversation_store().update_conversation,
+            session_id,
+            harness_override="pi-native",
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+        )
     if capturing is None:
         capturing = CapturingRunnerClient()
     monkeypatch.setattr("omnigent.runtime._globals._runner_client", capturing)
@@ -1581,6 +1597,32 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     assert len(previews) == 2
     assert _posted_types(capturing, "cost_approval_popup") == 1
     assert _posted_types(capturing, "interrupt") == 0
+
+
+async def test_a_pi_ask_retry_joined_to_the_card_gets_the_ask_ack(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    In a Pi ``ask`` session, one Approve answers a retry joined to the guard's
+    card with the ALLOW and ask-mode ack the extension needs, from one card.
+    """
+    session_id, _connections, capturing, first = await _park_first_attempt(
+        client, monkeypatch, None, pi_ask=True
+    )
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(lambda: _joined_retries() == 1)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+
+    allowed = {"result": "POLICY_ACTION_ALLOW", "permission_mode": "ask"}
+    assert (await asyncio.wait_for(retry, timeout=5.0)).json() == allowed
+    assert (await asyncio.wait_for(first, timeout=5.0)).json() == allowed
+    assert _posted_types(capturing, "cost_approval_popup") == 1
 
 
 async def test_tool_call_ask_joined_retry_fails_like_first_when_label_write_fails(
