@@ -15,6 +15,7 @@ import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
@@ -324,25 +325,32 @@ export function FactoryTeamPanel({
                   onOpenSession={() => onOpenSession(identity)}
                 />
                 {featureOn && (
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    disabled={viewerId === null}
-                    aria-label={`${isPinned(projectId, identity) ? "Unpin" : "Pin"} ${identity.name}`}
-                    aria-pressed={isPinned(projectId, identity)}
-                    className={
-                      isPinned(projectId, identity)
-                        ? "shrink-0 text-muted-foreground"
-                        : "shrink-0 text-muted-foreground opacity-0 group-hover/team-member:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
-                    }
-                    onClick={() => togglePin(projectId, identity)}
-                  >
-                    <PinIcon
-                      aria-hidden
-                      className={isPinned(projectId, identity) ? "fill-current" : undefined}
-                    />
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        disabled={viewerId === null}
+                        aria-label={`Pin ${identity.name}`}
+                        aria-pressed={isPinned(projectId, identity)}
+                        className={
+                          isPinned(projectId, identity)
+                            ? "shrink-0 text-muted-foreground"
+                            : "shrink-0 text-muted-foreground opacity-0 group-hover/team-member:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
+                        }
+                        onClick={() => togglePin(projectId, identity)}
+                      >
+                        <PinIcon
+                          aria-hidden
+                          className={isPinned(projectId, identity) ? "fill-current" : undefined}
+                        />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      {isPinned(projectId, identity) ? "Unpin from sidebar" : "Pin to sidebar"}
+                    </TooltipContent>
+                  </Tooltip>
                 )}
               </li>
             ))}

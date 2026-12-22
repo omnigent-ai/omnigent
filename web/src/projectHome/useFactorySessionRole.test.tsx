@@ -15,11 +15,13 @@ import {
   useSidebarTeamSessions,
 } from "./useFactorySessionRole";
 import { useFactoryLead } from "./useFactoryLead";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  localStorage.clear();
 });
 
 it("shares one summary-enabled roster request between the reader and board", async () => {
@@ -76,7 +78,7 @@ it("shares one summary-enabled roster request between the reader and board", asy
 });
 
 it.each([true, false])(
-  "keeps the Lead, awaiting and failed roles flat until resolved, with session summaries %s",
+  "keeps roles flat and deduplicates pinned attention roles, with session summaries %s",
   async (includeSessions) => {
     const projectId = "example-project";
     const role = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
@@ -157,13 +159,20 @@ it.each([true, false])(
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
+    const pinControls = renderHook(() => useFactoryRolePins([projectId], "viewer", true), {
+      wrapper,
+    });
     const { result, rerender, unmount } = renderHook(
-      ({ sessions }) => useSidebarTeamSessions(sessions),
+      ({ sessions }) => useSidebarTeamSessions(sessions, "viewer"),
       { initialProps: { sessions: rows }, wrapper },
     );
     await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }));
     const ids = () => result.current.map((row) => row.id);
     await waitFor(() => expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]));
+    const awaitingRole = roster.find((identity) => identity.id === "question")!;
+    act(() => pinControls.result.current.togglePin(projectId, awaitingRole));
+    expect(ids().filter((id) => id === "question")).toHaveLength(1);
+    act(() => pinControls.result.current.togglePin(projectId, awaitingRole));
     for (const row of result.current) {
       expect(row.family).toBeUndefined();
       expect(row.parent_session_id ?? null).toBeNull();
@@ -266,6 +275,7 @@ it.each([true, false])(
     unmount();
     questionRow.unmount();
     approvalRow.unmount();
+    pinControls.unmount();
     client.clear();
   },
 );

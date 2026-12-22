@@ -395,7 +395,7 @@ it.each(["shared", "owned"] as const)(
     await userEvent.tab();
     expect(screen.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
-    expect(screen.getByRole("button", { name: "Unpin Reviewer" })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -404,7 +404,7 @@ it.each(["shared", "owned"] as const)(
     await userEvent.click(within(folder).getByRole("link", { name: /Reviewer session/ }));
     expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
     // The session link took focus; return to the pin to verify Space too.
-    screen.getByRole("button", { name: "Unpin Reviewer" }).focus();
+    screen.getByRole("button", { name: "Pin Reviewer" }).focus();
     await userEvent.keyboard(" ");
     await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
     await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
@@ -420,11 +420,11 @@ it.each(["shared", "owned"] as const)(
       client.setQueryData(factoryKeys.identities(projectId), { data: awaiting, next_cursor: null }),
     );
     await waitFor(() => expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1));
-    await userEvent.click(screen.getByRole("button", { name: "Unpin Reviewer" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
     expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
     await userEvent.click(screen.getByRole("button", { name: "Pin Writer" }));
     expect(within(folder).queryByText("Writer session")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Unpin Lead" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pin Lead" }));
     await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
     remount();
     folder =

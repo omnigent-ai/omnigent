@@ -18,6 +18,8 @@ import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const LIST_KEY = ["project-sessions", "Payments"];
@@ -105,6 +107,7 @@ afterEach(() => {
   sessionUpdatesSocket.stop();
   TeamSocket.instances = [];
   client.clear();
+  localStorage.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -133,26 +136,28 @@ function renderTeam(factoryOn = false) {
   return render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factoryOn }}>
-        <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
-          <SessionUpdatesProvider>
-            <Routes>
-              <Route
-                path="/projects/:name"
-                element={
-                  <FactoryTeamPanel
-                    projectId={PROJECT_ID}
-                    reviewerSetupNeeded={false}
-                    focusOnOpen={false}
-                    onClose={() => {}}
-                    onEditTeam={() => {}}
-                    onOpenSession={openSession}
-                  />
-                }
-              />
-              <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
-            </Routes>
-          </SessionUpdatesProvider>
-        </MemoryRouter>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
+            <SessionUpdatesProvider>
+              <Routes>
+                <Route
+                  path="/projects/:name"
+                  element={
+                    <FactoryTeamPanel
+                      projectId={PROJECT_ID}
+                      reviewerSetupNeeded={false}
+                      focusOnOpen={false}
+                      onClose={() => {}}
+                      onEditTeam={() => {}}
+                      onOpenSession={openSession}
+                    />
+                  }
+                />
+                <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
+              </Routes>
+            </SessionUpdatesProvider>
+          </MemoryRouter>
+        </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
@@ -160,16 +165,38 @@ function renderTeam(factoryOn = false) {
 
 const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
 
-it("shows no pin controls or pin preference reads while Factory is off", () => {
+it("shows no pin controls or pin preference reads while Factory is off", async () => {
   const reads = vi.spyOn(Storage.prototype, "getItem");
   setSession({ status: "idle" });
   renderTeam();
+  await act(async () => {
+    await resolveIdentity();
+  });
+  expect(getCurrentUserId()).toBe("viewer@example.test");
   expect(reviewer()).toBeVisible();
   expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
   expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
     [],
   );
   reads.mockRestore();
+});
+
+it("keeps the pin toggle's name fixed and describes its action in a tooltip", async () => {
+  setSession({ status: "idle" });
+  renderTeam(true);
+  const pin = screen.getByRole("button", { name: "Pin Reviewer" });
+  await waitFor(() => expect(pin).toBeEnabled());
+  expect(pin).toHaveAttribute("aria-pressed", "false");
+  await userEvent.hover(pin);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
+  await userEvent.click(pin);
+  expect(pin).toHaveAccessibleName("Pin Reviewer");
+  expect(pin).toHaveAttribute("aria-pressed", "true");
+  await userEvent.unhover(pin);
+  await userEvent.hover(pin);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Unpin from sidebar");
+  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
 });
 
 it("follows a listed role session through its states without any request", () => {

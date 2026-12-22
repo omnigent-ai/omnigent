@@ -66,7 +66,7 @@ function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
   );
 }
 
-/** A role session the sidebar lists beside the Lead: it needs a response or has failed. */
+/** Roles needing a response or with a failed session stay visible even when unpinned. */
 function needsAttention(row: Conversation) {
   const kind = rowSessionState(row)?.kind;
   return kind === "awaiting" || kind === "error";
@@ -257,8 +257,8 @@ function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | nul
   };
 }
 
-/** Reuse an owned folder's cached roster even with no loaded role session.
- * Fetch only when a role label or cached settings already establish Factory. */
+/** List pinned and attention roles once per session, with the Lead pinned by default.
+ * Cached rosters also supply rows outside the loaded session pages. */
 export function useSidebarTeamSessions(
   rows: Conversation[],
   viewerId: string | null = null,
