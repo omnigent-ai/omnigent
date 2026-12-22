@@ -173,6 +173,40 @@ async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNam
     assert (item["status"], item["resolution"]) == ("unread", "none")
 
 
+async def test_post_stores_a_terminal_link(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session_id = _session(stores)
+    link = {"type": "terminal", "ref": session_id, "terminal": "bash", "terminal_session": "s1"}
+
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(links=[link]), headers=_from(session_id)
+    )
+
+    assert resp.status_code == 200, resp.text
+    item = resp.json()["item"]
+    assert item["links"] == [link]
+    assert item["primary_link"] == f"terminal:{session_id.replace('-', '')}/terminal_bash_s1"
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"type": "terminal", "ref": "0123456789abcdef0123456789abcdef", "terminal": "bash"},
+        {"type": "session", "ref": "0123456789abcdef0123456789abcdef", "terminal": "bash"},
+    ],
+    ids=["terminal-without-session-key", "terminal-fields-on-a-session-link"],
+)
+async def test_post_rejects_mismatched_terminal_fields(
+    client: httpx.AsyncClient, stores: SimpleNamespace, link: dict[str, str]
+) -> None:
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(links=[link]), headers=_from(_session(stores))
+    )
+
+    assert resp.status_code == 422, resp.text
+
+
 async def test_post_event_identifies_owner_and_source_without_content(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
@@ -474,6 +508,108 @@ async def test_post_requires_a_bound_inbox_agent_session(
     resp = await client.post("/v1/inbox/items", json=_body(), headers=headers_for(session_id))
 
     assert resp.status_code == 403, resp.text
+
+
+async def test_terminal_notification_keeps_one_unread_card_per_terminal(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    # The server owns the card, so the agent needs no Inbox tool group.
+    session_id = _session(stores, _PLAIN_AGENT)
+    notify = {"terminal": "bash", "terminal_session": "s1", "body": "Pick *one* [variant]"}
+
+    first = await client.post(
+        "/v1/inbox/terminal-notifications", json=notify, headers=_from(session_id)
+    )
+    assert first.status_code == 200, first.text
+    card = first.json()["item"]
+    assert first.json()["duplicate"] is False
+    assert (card["kind"], card["title"], card["agent_id"]) == ("info", "bash · s1", _PLAIN_AGENT)
+    # The program's text shows as written, not as Markdown.
+    assert card["body_md"] == "Pick \\*one\\* \\[variant\\]"
+    assert card["links"] == [
+        {
+            "type": "terminal",
+            "ref": session_id,
+            "terminal": "bash",
+            "terminal_session": "s1",
+            "label": "bash · s1",
+        }
+    ]
+    assert card["primary_link"] == f"terminal:{session_id.replace('-', '')}/terminal_bash_s1"
+
+    repeat = await client.post(
+        "/v1/inbox/terminal-notifications",
+        json={**notify, "title": "Round"},
+        headers=_from(session_id),
+    )
+    assert (repeat.json()["duplicate"], repeat.json()["item"]["id"]) == (True, card["id"])
+
+    other = await client.post(
+        "/v1/inbox/terminal-notifications",
+        json={**notify, "terminal_session": "s2"},
+        headers=_from(session_id),
+    )
+    assert other.json()["duplicate"] is False
+
+    read = await client.patch(f"/v1/inbox/items/{card['id']}", json={"status": "read"})
+    assert read.status_code == 200, read.text
+    after_read = await client.post(
+        "/v1/inbox/terminal-notifications",
+        json={**notify, "title": "Round", "body": ""},
+        headers=_from(session_id),
+    )
+    fresh = after_read.json()["item"]
+    assert after_read.json()["duplicate"] is False
+    assert fresh["id"] != card["id"]
+    assert (fresh["title"], fresh["body_md"]) == ("Round", "bash · s1 needs you.")
+
+
+async def test_terminal_notifications_do_not_count_against_the_session_cap(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session_id = _session(stores)
+    for n in range(MAX_ITEMS_PER_SESSION):
+        posted = await client.post(
+            "/v1/inbox/items", json=_body(topic=f"t{n}"), headers=_from(session_id)
+        )
+        assert posted.status_code == 200, posted.text
+
+    resp = await client.post(
+        "/v1/inbox/terminal-notifications",
+        json={"terminal": "bash", "terminal_session": "s1", "body": "done"},
+        headers=_from(session_id),
+    )
+
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize(
+    ("bound", "headers_for", "expected"),
+    [
+        (True, lambda session_id: {RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}, 403),
+        (True, lambda session_id: _from("9" * 32), 403),
+        (False, _from, 403),
+        (True, lambda session_id: _from(session_id, token="another-runner"), 403),
+        (True, lambda session_id: {}, 403),
+    ],
+    ids=["no-source-session", "unknown-session", "unbound", "wrong-runner", "not-a-runner"],
+)
+async def test_terminal_notification_requires_the_sessions_runner(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    bound: bool,
+    headers_for: Any,
+    expected: int,
+) -> None:
+    session_id = _session(stores, bound=bound)
+
+    resp = await client.post(
+        "/v1/inbox/terminal-notifications",
+        json={"terminal": "bash", "terminal_session": "s1", "body": "done"},
+        headers=headers_for(session_id),
+    )
+
+    assert resp.status_code == expected, resp.text
 
 
 async def test_post_cap_holds_under_concurrency_and_id_spellings(

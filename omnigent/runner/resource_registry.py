@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 class _TerminalLaunchOptions(TypedDict, total=False):
     program_status_app: str
+    program_notifications: bool
     prepare_terminal: Callable[[TerminalInstance], Awaitable[None]]
 
 
@@ -1745,6 +1746,12 @@ class SessionResourceRegistry:
             Feature.CLAUDE_OSC_STATUS
         ):
             launch_options["program_status_app"] = "claude-code"
+        # Named terminals and shell tabs only: agent harness terminals already
+        # report attention through session status.
+        if resource_role is None and resolve_feature_flags().enabled(
+            Feature.TERMINAL_NOTIFICATIONS
+        ):
+            launch_options["program_notifications"] = True
         if prepare_terminal is not None:
             launch_options["prepare_terminal"] = prepare_terminal
         try:

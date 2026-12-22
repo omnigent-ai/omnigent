@@ -1303,6 +1303,9 @@ class TerminalInstance:
     # Runtime-owned observation; never part of the portable terminal spec.
     program_status_app: str | None = None
     program_status: ProgramStatusReader | None = field(default=None, init=False, repr=False)
+    # Whether the relay spools the pane's OSC 9 / OSC 777 notifications, and where.
+    program_notifications: bool = False
+    notification_spool: Path | None = field(default=None, init=False, repr=False)
     # Owned per-launch egress proxy. ``None`` when the sandbox
     # carries no ``egress_rules`` or the backend doesn't need a
     # spawn-time wrap (the ``none`` backend does nothing here). Cleaned
@@ -1986,17 +1989,23 @@ class TerminalInstance:
             inner_cmd = [launcher_path, *self.args]
         else:
             inner_cmd = [self.command, *self.args]
-        if self.program_status_app is not None:
+        if self.program_status_app is not None or self.program_notifications:
             status_path = self.private_dir / "program-status.json"
             status_path.unlink(missing_ok=True)
-            self.program_status = program_status.ProgramStatusReader(status_path)
+            relay_options: list[str] = []
+            if self.program_status_app is not None:
+                self.program_status = program_status.ProgramStatusReader(status_path)
+                relay_options += ["--app", self.program_status_app]
+            if self.program_notifications:
+                self.notification_spool = self.private_dir / program_status.SPOOL_FILE_NAME
+                self.notification_spool.unlink(missing_ok=True)
+                relay_options += ["--notify-file", str(self.notification_spool)]
             inner_cmd = [
                 sys.executable,
                 str(Path(program_status.__file__)),
                 "--state-file",
                 str(status_path),
-                "--app",
-                self.program_status_app,
+                *relay_options,
                 "--",
                 *inner_cmd,
             ]

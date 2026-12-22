@@ -19,8 +19,9 @@ class InboxItem:
     :param kind: ``"followup"``, ``"info"``, or ``"reminder"``.
     :param title: One-line summary shown on the collapsed card.
     :param body_md: Markdown body.
-    :param links: Evidence links, each ``{"type": "session" | "pr" | "url",
-        "ref": ..., "label": ...}``; the first is the primary link.
+    :param links: Evidence links, each ``{"type": "session" | "pr" | "url" |
+        "terminal", "ref": ..., "label": ...}``; a ``terminal`` link also has
+        ``terminal`` and ``terminal_session``. The first is the primary link.
     :param actions: Agent-defined actions, each ``{"label": ..., "prompt": ...}``.
         Choosing one opens a new session prefilled with its prompt.
     :param media: Typed rich-content blocks drawn on the card, such as

@@ -2407,16 +2407,25 @@ def create_app(
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         from omnigent.runner import pr_reports
+        from omnigent.runner.terminal_notifications import terminal_notification_forwarder
 
         await _start_pm()
         reporter = pr_reports.PullRequestReporter(
             lambda *args, **kwargs: server_client.post(*args, **kwargs)
         )
         pr_reports.install(reporter)
+        # Idle until a terminal launches with notifications on.
+        notifications = terminal_notification_forwarder(
+            lambda *args, **kwargs: server_client.post(*args, **kwargs),
+            asyncio.get_running_loop(),
+        )
+        _terminal_registry.notification_forwarder = notifications
         try:
             with monitor_event_loop(process_role="runner"):
                 yield
         finally:
+            _terminal_registry.notification_forwarder = None
+            notifications.stop()
             pr_reports.install(None)
             await reporter.aclose()
             await _stop_pm()

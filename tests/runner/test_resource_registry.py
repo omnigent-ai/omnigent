@@ -484,6 +484,43 @@ async def test_program_status_respects_flag_and_claude_role(
     assert seen == [expected]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "features", "expected"),
+    [
+        (None, None, False),
+        (None, "terminal_notifications", True),
+        (None, "terminal_notifications,-terminal_notifications", False),
+        (CLAUDE_NATIVE_TERMINAL_ROLE, "terminal_notifications", False),
+        (CODEX_NATIVE_TERMINAL_ROLE, "terminal_notifications", False),
+    ],
+)
+async def test_program_notifications_follow_the_flag_for_plain_terminals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str | None,
+    features: str | None,
+    expected: bool,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    terminals = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminals)
+    # Read at each launch, so a change after startup applies to the next terminal.
+    if features is not None:
+        monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    seen = []
+
+    async def launch(**kwargs):
+        seen.append(kwargs.get("program_notifications", False))
+        return make_test_terminal_instance("bash", "s1", tmp_path)
+
+    monkeypatch.setattr(terminals, "launch", launch)
+    await registry.launch_auxiliary_terminal(
+        "flag-test", "bash", "s1", TerminalEnvSpec(), resource_role=role
+    )
+    assert seen == [expected]
+
+
 @dataclass
 class _FakeOSEnvironment(OSEnvironment):
     """Minimal concrete OSEnvironment for registry tests."""
