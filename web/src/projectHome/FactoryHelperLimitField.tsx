@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { factoryKeys, updateMaxConcurrentHelpers, writeErrorMessage } from "@/lib/factoryApi";
 
 /** The sanity ceiling the server also enforces on the limit. */
-const MAX_CONCURRENT_HELPERS_CEILING = 20;
+const MAX_CONCURRENT_HELPERS_CEILING = 1000;
 
 /**
  * The helper limit a Manager or the owner sets for each role. Enter and Save both save only

@@ -104,7 +104,7 @@ const projectGet = vi.fn<() => Promise<Project>>();
 const projectPatch = vi.fn<(id: string, config: ProjectConfig) => Promise<Project>>();
 const projectPost = vi.fn<(name: string) => Promise<Project>>();
 
-function renderDialog(projectId: string | null = "p_1") {
+function renderDialog(projectId = "p_1") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onOpenChange = vi.fn();
   const view = render(
@@ -440,19 +440,6 @@ describe("ProjectSettingsDialog", () => {
     // The online host is offered, but no "Sandbox" option (managed sandboxes off).
     expect(screen.getAllByText("Laptop").length).toBeGreaterThan(0);
     expect(screen.queryByText(/Sandbox/)).not.toBeInTheDocument();
-  });
-
-  it("promotes a label-only folder (id=null) on save via createProject", async () => {
-    projectPost.mockResolvedValue({ id: "p_new", name: "Work" });
-    renderDialog(null);
-    // No fetch for a label-only folder (nothing to read).
-    expect(projectGet).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("project-settings-worktree"));
-    fireEvent.click(screen.getByTestId("project-settings-save"));
-
-    await waitFor(() => expect(projectPost).toHaveBeenCalledWith("Work"));
-    expect(projectPatch).toHaveBeenCalledWith("p_new", { use_worktree: true });
   });
 
   it("persists host, workspace, and agent from a seeded config on save", async () => {

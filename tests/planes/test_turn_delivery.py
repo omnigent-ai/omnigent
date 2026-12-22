@@ -69,6 +69,40 @@ FIXTURE_HASHES = {
 
 
 @pytest.mark.asyncio
+async def test_a_session_closed_after_an_earlier_delivery_is_refused_at_delivery(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    # The outbox may hold an answer read before the close; the delivery re-reads the session.
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(
+            project_id=PROJECT, agent_id=uuid.uuid4().hex, runner_id="plane-runner"
+        )
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory,factory_digest_writes", host_sharded=True)
+        app.state.session_inputs = inputs
+        app.state.tunnel_registry = {"plane-runner": object()}
+        SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
+        app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
+        delivery = InProcessTurnDelivery(app, inputs)
+
+        def request(stable_id: str) -> TurnDeliveryRequest:
+            return TurnDeliveryRequest(
+                workspace_id=WORKSPACE,
+                project_id=PROJECT,
+                stable_id=stable_id,
+                text="A saved turn",
+                user_id=None,
+                automatic="ticket_update",
+            )
+
+        assert await delivery.deliver(conv.id, request("c" * 32)) is True
+        store.set_labels(conv.id, {"omnigent.closed": "true"})
+        assert await delivery.deliver(conv.id, request("e" * 32)) is False
+        assert len(store.list_pending_inputs(conv.id)) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 @pytest.mark.parametrize(
     "target,expected,status,pending_count",

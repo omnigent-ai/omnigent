@@ -923,7 +923,7 @@ async def _resume_codex_side_chat(
     if (
         conv.parent_conversation_id is not None
         and conv.runner_id is not None
-        and not is_session_closed(conv.labels, conv.title)
+        and not is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
     ):
         parent = await asyncio.to_thread(
             conversation_store.get_conversation, conv.parent_conversation_id
@@ -948,7 +948,7 @@ async def _resume_codex_side_chat(
         raise OmnigentError(
             "No runner is available to resume this side chat.", code=ErrorCode.RUNNER_UNAVAILABLE
         )
-    if not is_session_closed(conv.labels, conv.title):
+    if not is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
         return conv
     assert conv.parent_conversation_id is not None
     await _recover_retry_session(
@@ -1002,12 +1002,12 @@ async def _resume_codex_side_chat(
             "This runner cannot resume side chats. Update the host and restart the session.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
-    if is_session_closed(conv.labels, conv.title):
-        if conv.title != title_without_closed_marker(conv.title):
+    if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
+        if conv.title != title_without_closed_marker(conv.title, conversation_id=conv.id):
             await asyncio.to_thread(
                 conversation_store.update_conversation,
                 conv.id,
-                title=title_without_closed_marker(conv.title),
+                title=title_without_closed_marker(conv.title, conversation_id=conv.id),
             )
         await asyncio.to_thread(conversation_store.delete_label, conv.id, CLOSED_LABEL_KEY)
         refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
@@ -1944,6 +1944,7 @@ def register_events_routes(
                 in (
                     _EXTERNAL_CONVERSATION_ITEM_TYPE,
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
+                    _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
                 ),
                 label_keys=label_keys,
                 loaded=interrupt_target,
@@ -2589,7 +2590,7 @@ def register_events_routes(
         if (
             body.type == "message"
             and body.data.get("role") == "user"
-            and is_session_closed(conv.labels, conv.title)
+            and is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         ):
             raise OmnigentError(
                 "Session is closed. Start a new sub-agent session to continue.",
@@ -2908,7 +2909,9 @@ def register_events_routes(
             and _is_codex_native_subagent(conv)
             and is_side_chat_child(conv.labels)
         )
-        if stop_codex_side_chat and is_session_closed(conv.labels, conv.title):
+        if stop_codex_side_chat and is_session_closed(
+            conv.labels, conv.title, conversation_id=conv.id
+        ):
             return {"queued": False}
         if body.type == _INTERRUPT_TYPE or stop_codex_side_chat:
             target_session_id = session_id

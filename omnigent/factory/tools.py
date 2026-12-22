@@ -903,6 +903,12 @@ TOOLS: tuple[_Tool, ...] = (
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
         "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
+        "Optional source_ticket_id files a follow-up of a same-project ticket you can edit: "
+        "the source is linked as related. For automatic follow-ups, both requester and owner "
+        "use the source owner when you independently decide to extend that ticket; "
+        "for an explicit human request, set follow_up_for=caller. "
+        "Source labels and approvals are not copied; the actual filer is recorded for audit. "
+        "Ordinary approval rules use the chosen requester. "
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
         "last_position. ticket_get reads the whole ticket." + _SCOPE,
         TicketCreate,

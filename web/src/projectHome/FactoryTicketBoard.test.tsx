@@ -61,7 +61,12 @@ import { useProjectToolsColumnStore } from "./FactoryProjectToolsRail";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
-import { projectLeadLandingPath, projectTicketChatSearch } from "./projectHomeNavigation";
+import {
+  projectLeadLandingPath,
+  projectTicketChatSearch,
+  teamEditorReturnState,
+  withPreviousPanelSession,
+} from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
 import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
@@ -104,15 +109,22 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
     panelTitle,
     notice,
     emptyStatus,
+    back,
     onClose,
   }: {
     sessionId: string;
     panelTitle?: string;
     notice?: ReactNode;
     emptyStatus?: string;
+    back?: { label: string; onBack: () => void };
     onClose: () => void;
   }) => (
     <section data-testid="project-session-panel">
+      {back && (
+        <button type="button" onClick={back.onBack}>
+          {back.label}
+        </button>
+      )}
       {panelTitle ?? `Chat with ${sessionId}`}
       {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
       {emptyStatus && <p role="status">{emptyStatus}</p>}
@@ -437,6 +449,8 @@ function renderHome(
     sideChat?: boolean;
     fullSession?: ReactNode;
     reactStrictMode?: boolean;
+    /** History to start from, ending at the shown entry; replaces *entry*. */
+    entries?: (string | { pathname: string; search?: string; state?: unknown })[];
   } = {},
 ) {
   const client =
@@ -461,7 +475,7 @@ function renderHome(
         }}
       >
         <TooltipProvider>
-          <MemoryRouter basename={options.basename} initialEntries={[entry]}>
+          <MemoryRouter basename={options.basename} initialEntries={options.entries ?? [entry]}>
             <Routes>
               <Route
                 path="/projects/:projectName"
@@ -740,7 +754,7 @@ describe("Expanded Factory ticket", () => {
         const panel = await screen.findByTestId("factory-ticket-panel");
         const roles = await within(panel).findByRole("region", { name: "Roles and sessions" });
         const card = await within(roles).findByRole("link", {
-          name: new RegExp(`${names[index]}.*${index === 1 ? "Respond" : "Open chat"}`),
+          name: new RegExp(`^${names[index]}`),
         });
         await waitFor(() =>
           expect(within(roles).getAllByRole("link")).toHaveLength(sessionIds.length),
@@ -1349,9 +1363,12 @@ describe("Expanded Factory ticket", () => {
 });
 
 describe("Factory project home gate", () => {
-  it.each([false, true])(
+  it.each([
+    [false, "?tab=rules", "Payments · Config"],
+    [true, "", "Payments · Board"],
+  ])(
     "waits for server capabilities before mounting a board (factory=%s)",
-    async (factory) => {
+    async (factory, search, loadingTitle) => {
       const recorded = serve({ owned: true, level: LEVEL_READ });
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       function Home({ loading }: { loading: boolean }) {
@@ -1365,7 +1382,7 @@ describe("Factory project home gate", () => {
                     : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
                 }
               >
-                <MemoryRouter initialEntries={["/projects/Payments"]}>
+                <MemoryRouter initialEntries={[`/projects/Payments${search}`]}>
                   <Routes>
                     <Route
                       path="/projects/:projectName"
@@ -1385,6 +1402,8 @@ describe("Factory project home gate", () => {
       }
       const view = render(<Home loading />);
       expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
+      // Until the settings load, the tab names the view the link asks for.
+      expect(document.title).toBe(loadingTitle);
       expect(screen.queryByTestId("sessions-board")).toBeNull();
       expect(recorded).toEqual([]);
       view.rerender(<Home loading={false} />);
@@ -1997,12 +2016,12 @@ describe("Factory project spend", () => {
       override: (_method, path) => (path === spendPath ? [200, spend] : undefined),
     });
     const client = renderHome(false, undefined, { factoryAvailable: true, title: true });
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Approximate spend: $2.35 · 7 days · Beta" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Total spend: $2.35 · 7 days" }));
     const details = await screen.findByRole("dialog", { name: "Project spend" });
     expect(within(details).getByRole("table")).toHaveTextContent("Day (UTC)");
-    expect(within(details).getByRole("heading")).toHaveTextContent("Beta");
+    expect(within(details).getByRole("heading")).toHaveTextContent(
+      "Project spend · last 7 days · Beta",
+    );
     expect(within(details).getAllByRole("row")).toHaveLength(8);
     expect(within(details).getByRole("row", { name: "2024-10-04 $0.00" })).toBeInTheDocument();
     expect(within(details).getByRole("row", { name: "2024-10-10 $2.35" })).toBeInTheDocument();
@@ -2019,7 +2038,7 @@ describe("Factory project spend", () => {
       );
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Project spend" })).toBeNull());
-    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Total spend/ })).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
@@ -2052,9 +2071,7 @@ describe("Factory project spend", () => {
             : undefined,
       });
       renderHome(true, undefined, { title: true });
-      fireEvent.click(
-        await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
-      );
+      fireEvent.click(await screen.findByRole("button", { name: "Total spend: $0.00 · 7 days" }));
       const details = await screen.findByRole("dialog", { name: "Project spend" });
       expect(within(details).queryByText("No spend recorded in this window.") !== null).toBe(
         !unreadable,
@@ -2079,14 +2096,12 @@ describe("Factory project spend", () => {
             : undefined,
       });
       const client = renderHome(true, undefined, { title: true });
-      await screen.findByRole("button", { name: /Approximate spend/ });
+      await screen.findByRole("button", { name: /Total spend/ });
       failed = true;
       await act(async () => {
         await client.invalidateQueries({ queryKey: factoryKeys.spend(PROJECT_ID, 7) });
       });
-      await waitFor(() =>
-        expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull(),
-      );
+      await waitFor(() => expect(screen.queryByRole("button", { name: /Total spend/ })).toBeNull());
       expect(screen.queryByRole("button", { name: "Retry spend" }) !== null).toBe(status === 500);
       if (status === 500) {
         expect(screen.getByText("Spend unavailable")).toHaveAttribute("role", "status");
@@ -2109,7 +2124,7 @@ describe("Factory project spend", () => {
           : undefined,
     });
     renderHome(true, undefined, { title: true });
-    await screen.findByRole("button", { name: /Approximate spend/ });
+    await screen.findByRole("button", { name: /Total spend/ });
     const reads = () => recorded.filter(({ path }) => path.startsWith(spendPath)).length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(59_000);
@@ -2131,7 +2146,7 @@ describe("Factory project spend", () => {
     expect(reads()).toBe(3);
     failed = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry spend" }));
-    await screen.findByRole("button", { name: /Approximate spend/ });
+    await screen.findByRole("button", { name: /Total spend/ });
     expect(reads()).toBe(4);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
@@ -2591,7 +2606,8 @@ describe("Factory project navigation", () => {
     },
   );
 
-  it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
+  it("counts waiting mandate proposals on Rules and the phone header for a Manager", async () => {
+    viewport.phone = true;
     const roster = serveRoster();
     serve({
       owned: true,
@@ -2610,12 +2626,24 @@ describe("Factory project navigation", () => {
     });
     renderHome(true, "/projects/Payments?tab=rules&rules_section=mandate", {
       factoryAvailable: true,
+      title: true,
     });
     const content = await screen.findByTestId("factory-rules-content");
     const edit = await within(content).findByRole("button", {
       name: "Edit mandate, 1 proposal waiting",
     });
     expect(within(edit).getByTestId("attention-count")).toHaveTextContent("1");
+    const mandateButton = await screen.findByRole("button", {
+      name: "Mandate, 1 proposal waiting",
+    });
+    expect(mandateButton.querySelector("svg")?.parentElement).toHaveClass(
+      "size-8",
+      "rounded-full",
+      "bg-primary/15",
+      "text-primary",
+      "group-hover/button:bg-primary/20",
+      "group-active/button:bg-primary/20",
+    );
   });
 
   it("keeps the ticket draft and related link through Rules and side chat navigation", async () => {
@@ -2629,12 +2657,14 @@ describe("Factory project navigation", () => {
     const panel = await screen.findByTestId("factory-ticket-panel");
     const draft = await within(panel).findByRole("textbox", { name: "Comment" });
     fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
+    expect(document.title).toBe("Payments · Board");
     const beforeRules = recorded.length;
     fireEvent.click(projectViews().getByRole("link", { name: "Config" }));
     const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
     const sections = within(rules().getByRole("navigation", { name: "Config sections" }));
     const rulesSections = () => sections;
     expect(rules().getByRole("heading", { name: "Config" })).toBeVisible();
+    expect(document.title).toBe("Payments · Config");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(
@@ -3884,7 +3914,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
       target: { value: "Previous project draft" },
     });
@@ -3904,7 +3934,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
   });
 
@@ -3982,7 +4012,7 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
     );
     fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     const draft = within(panel).getByRole("textbox", { name: "New folder name" });
     fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
     refuseSettings = true;
@@ -5868,6 +5898,163 @@ describe("Factory team session panel", () => {
   });
 
   it.each([
+    ["", false],
+    [", keeping it while the board restores a saved filter", true],
+  ])(
+    "offers Back to the chat the panel moved from, as the browser's Back does%s",
+    async (_case, savedFilter) => {
+      identity.owner = "owner@example.com";
+      if (savedFilter)
+        writeSavedTicketFilters(ticketFilterStorageKey(PROJECT_ID, "owner@example.com"), {
+          needs: "input",
+          owners: [],
+        });
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        extraSettings: () =>
+          savedFilter
+            ? {
+                ticket_filters: true,
+                ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+              }
+            : {},
+        override: serveRoster(
+          rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+        ),
+      });
+      renderHome(true, "/projects/Payments?session=designer-1");
+      const history = within(screen.getByTestId("history-controls"));
+      let panel = await screen.findByRole("complementary", { name: "Designer chat" });
+      // The panel opened on this chat, so there's no earlier one to go back to.
+      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+      panel = await screen.findByRole("complementary", { name: "Lead chat" });
+      // The push arrives without filters, so the board replaces its entry to add the saved one.
+      if (savedFilter)
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent("needs=input"),
+        );
+      fireEvent.click(await within(panel).findByRole("button", { name: "Back to Designer" }));
+      panel = await screen.findByRole("complementary", { name: "Designer chat" });
+      expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
+      expect(panel).toHaveFocus();
+      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+
+      // Forward keeps the way back, and the browser's Back takes it too.
+      fireEvent.click(history.getByRole("button", { name: "Forward once" }));
+      panel = await screen.findByRole("complementary", { name: "Lead chat" });
+      expect(within(panel).getByRole("button", { name: "Back to Designer" })).toBeVisible();
+      fireEvent.click(history.getByRole("button", { name: "Back once" }));
+      expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
+    },
+  );
+
+  it("doesn't offer Back to the chat the panel already shows", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, undefined, {
+      entries: [
+        {
+          pathname: "/projects/Payments",
+          search: "?session=lead-1",
+          state: withPreviousPanelSession(null, "lead-1"),
+        },
+      ],
+    });
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+  });
+
+  it("offers Config's Back only while the chat's role is live on that session", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    renderHome(true, undefined, {
+      factoryAvailable: true,
+      entries: [
+        "/projects/Payments?session=lead-0",
+        {
+          pathname: "/projects/Payments",
+          search: "?tab=rules&rules_section=team",
+          state: teamEditorReturnState("lead-0"),
+        },
+      ],
+    });
+    const team = within(await screen.findByRole("navigation", { name: "Team" }));
+    await team.findByRole("button", { name: "Lead" });
+    // The Lead has moved on to a new session, so there's no chat left to name.
+    expect(screen.queryByRole("button", { name: /^Back to/ })).toBeNull();
+  });
+
+  it("leaves focus alone when Config's Back lands without a chat panel", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    renderHome(true, undefined, {
+      factoryAvailable: true,
+      entries: [
+        // The card was read away from the side panel, so Back lands on the board alone.
+        "/projects/Payments",
+        {
+          pathname: "/projects/Payments",
+          search: "?tab=rules&rules_section=team",
+          state: teamEditorReturnState("lead-1"),
+        },
+      ],
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Back to Lead" }));
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("tab="));
+    expect(screen.queryByRole("complementary", { name: /chat$/ })).toBeNull();
+    // A panel opened later the usual way doesn't take focus for that Back.
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).not.toHaveFocus();
+  });
+
+  it("returns from the team editor to the chat whose team card opened it", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    renderHome(true, undefined, {
+      factoryAvailable: true,
+      entries: [
+        "/projects/Payments",
+        "/projects/Payments?session=lead-1",
+        {
+          pathname: "/projects/Payments",
+          search: "?tab=rules&rules_section=team&team_member=designer",
+          state: teamEditorReturnState("lead-1"),
+        },
+      ],
+    });
+    await screen.findByTestId("factory-team-editor");
+    // Another role picked in the editor keeps the way back to the chat.
+    fireEvent.click(
+      within(await screen.findByRole("navigation", { name: "Team" })).getByRole("button", {
+        name: "Lead",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).not.toHaveTextContent("team_member="),
+    );
+    // So does another Config section, and a click on the open one adds no entry.
+    const sections = within(screen.getByRole("navigation", { name: "Config sections" }));
+    fireEvent.click(sections.getByRole("link", { name: "Mandate" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).not.toHaveTextContent("rules_section="),
+    );
+    fireEvent.click(sections.getByRole("link", { name: "Mandate" }));
+    const back = await screen.findByRole("button", { name: "Back to Lead" });
+    // The label stays short; the accessible name and tooltip name the chat.
+    expect(back).toHaveTextContent(/^Back$/);
+    fireEvent.click(back);
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(screen.getByTestId("location")).toHaveTextContent(/\?session=lead-1$/);
+    await waitFor(() => expect(panel).toHaveFocus());
+  });
+
+  it.each([
     [
       "retired member",
       "archivist-1",
@@ -6748,6 +6935,8 @@ describe("Factory project tools", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(
       "tab=rules&rules_section=team&team_member=reviewer",
     );
+    // Opened from the Team panel, not a chat's team card, the editor has no Back to a chat.
+    expect(screen.queryByRole("button", { name: /^Back to/ })).toBeNull();
     fireEvent.click(
       within(screen.getByTestId("history-controls")).getByText("Back once", {
         selector: "button",
@@ -7043,7 +7232,7 @@ describe("Factory project tools", () => {
     expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(marked);
   });
 
-  it("marks the phone's project menu and its Team item until a reviewer is chosen", async () => {
+  it("opens Team from a phone header button until a reviewer is chosen, keeping the menu unmarked", async () => {
     viewport.phone = true;
     const reviewers = serveReviewers([]);
     serve({
@@ -7054,18 +7243,32 @@ describe("Factory project tools", () => {
       override: reviewers.override,
     });
     renderHome(true, undefined, { title: true });
-    const trigger = await screen.findByRole("button", {
-      name: "Project actions for Payments, Team: No reviewer set",
-    });
-    expect(within(trigger).getByTestId("attention-dot")).toBeInTheDocument();
+    const teamButton = await screen.findByRole("button", { name: "Team: No reviewer set" });
+    expect(teamButton.querySelector("svg")?.parentElement).toHaveClass(
+      "size-8",
+      "rounded-full",
+      "bg-primary/15",
+      "text-primary",
+      "group-hover/button:bg-primary/20",
+      "group-active/button:bg-primary/20",
+    );
+    const trigger = screen.getByRole("button", { name: "Project actions for Payments" });
+    expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(trigger, { button: 0 });
     const team = await screen.findByRole("menuitem", { name: "Team: No reviewer set" });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
-    // With no rail, the menu's Team opens the panel full screen, which leads to the fix.
     fireEvent.click(team);
+    const fromMenu = await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.click(within(fromMenu).getByRole("button", { name: "Close team" }));
+    fireEvent.click(teamButton);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
+    expect(within(panel).getByRole("heading", { name: "Team" })).toHaveFocus();
     fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
     await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Team: No reviewer set" })).toBeNull(),
+    );
     const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(cleared, { button: 0 });
@@ -7186,7 +7389,7 @@ describe("Factory project tools", () => {
       fireEvent.scroll(laneScroller);
       // A folder draft survives a failed settings refresh.
       fireEvent.pointerDown(within(files).getByRole("button", { name: "New" }), { button: 0 });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
       const draft = within(files).getByRole("textbox", { name: "New folder name" });
       fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
       refuseSettings = true;
@@ -9223,16 +9426,24 @@ describe("Factory board groups", () => {
 });
 
 describe("Factory board retained state", () => {
-  it("keeps a legacy own project instead of selecting a shared project with the same name", async () => {
+  it("keeps an own project instead of selecting a shared project with the same name", async () => {
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+      override: (_method, path) => {
+        if (path === "/v1/sessions/projects")
+          return [200, [{ id: "project-payments", name: "Payments" }]];
+        if (path === "/v1/sessions")
+          return [
+            200,
+            sessionRowsPage([wireListRow("owned-session", { project_id: "project-payments" })]),
+          ];
+        return undefined;
+      },
     });
     renderHome(true);
     expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
-    expect(factoryRequests(recorded)).toEqual([]);
+    expect(factoryRequests(recorded)).toEqual(["/v1/projects/project-payments/factory"]);
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
@@ -9982,7 +10193,7 @@ describe("Factory board retained state", () => {
           "1",
         );
         await waitFor(() =>
-          expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+          expect(within(panel).getByRole("link", { name: /^Lead/ })).toHaveFocus(),
         );
         return;
       }
@@ -9990,9 +10201,7 @@ describe("Factory board retained state", () => {
       expect(panel).toBeVisible();
       expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
       expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
-      await waitFor(() =>
-        expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
-      );
+      await waitFor(() => expect(within(panel).getByRole("link", { name: /^Lead/ })).toHaveFocus());
       if (view === "seen" || view === "aborted") {
         fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
         fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
@@ -12653,7 +12862,7 @@ describe("Config contents", () => {
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(
+      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
         owner,
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
@@ -12693,9 +12902,9 @@ describe("Config contents", () => {
       select("Approvals");
       expect(within(rules).queryByText(/Router:/)).toBeNull();
       select("Ownership & access");
-      expect(within(rules).queryByText(/Board readers:/)?.textContent ?? null).toBe(
-        owner ? "Board readers: reader-project" : null,
-      );
+      const readers = within(rules).queryByRole("list", { name: "Board readers" });
+      if (owner) expect(readers).toHaveTextContent("reader-project");
+      else expect(readers).toBeNull();
       if (level >= LEVEL_MANAGE) {
         if (legacy)
           await within(rules).findByText("Shared access is not available on this server.");
@@ -12736,7 +12945,7 @@ describe("Config contents", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       if (owner) {
         select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults…" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
         fireEvent.keyDown(settings, { key: "Escape" });
@@ -12883,8 +13092,23 @@ describe("Config contents", () => {
 
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
-      server.saved = { ...template, approvals: [{ ...template.approvals[0], enabled: false }] };
-      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      server.delegation = true;
+      server.labelFilters = true;
+      server.saved = {
+        ...template,
+        approvals: [
+          {
+            ...template.approvals[0],
+            enabled: false,
+            required: false,
+            when: [
+              template.approvals[0].when[0],
+              { ...template.approvals[0].when[0], kinds: ["bug"] },
+            ],
+          },
+        ],
+      };
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
@@ -12892,29 +13116,84 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+      expect(section.getByRole("button", { name: "Rule" })).toHaveTextContent("Optional");
+      const condition = section.getByRole("button", { name: "Edit condition 1" });
+      fireEvent.click(condition);
+      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+      await waitFor(() => expect(condition).toHaveFocus());
       fireEvent.click(section.getByText("Save and activate"));
       await section.findByRole("button", { name: "Edit Technical review" });
       expect(section.queryByText(/Paused/)).toBeNull();
       expect(writes()[0]).toMatchObject({
-        work_rules: { approvals: [{ key: "approved", enabled: true }] },
+        work_rules: {
+          approvals: [
+            {
+              key: "approved",
+              enabled: true,
+              required: false,
+              when: [{ kinds: [] }, { kinds: ["bug"] }],
+            },
+          ],
+        },
       });
       fireEvent.click(section.getByText("Add approval"));
+      expect(section.getByRole("heading", { name: "Approvers" })).toBeVisible();
+      expect(section.getByRole("button", { name: "Remove Project owner" })).toBeVisible();
       fireEvent.change(section.getByLabelText("Approval name"), {
         target: { value: "Legal" },
       });
-      await chooseRule(section.getByRole("button", { name: "Risk label" }), "Without risk");
-      await chooseRule(section.getByRole("button", { name: "Action" }), "Ask before starting");
-      fireEvent.pointerDown(section.getByRole("button", { name: "Ticket kinds" }), {
+      fireEvent.pointerDown(section.getByRole("button", { name: "Add approver" }), {
         button: 0,
         pointerType: "mouse",
         ctrlKey: false,
       });
-      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Bug" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Feature" }));
+      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
+      expect(section.getByText("Save")).toBeDisabled();
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Project owner" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Managers" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-      fireEvent.click(section.getByText("Add another group (OR)"));
+      fireEvent.click(section.getByRole("button", { name: "Remove Managers" }));
+      expect(section.getByRole("button", { name: "Remove Editors" })).toBeVisible();
+      expect(section.getByRole("button", { name: "Remove @editor@example.com" })).toBeVisible();
+      const timing = section.getByRole("button", { name: "Rule" });
+      expect(timing).toHaveTextContent("Ask before completing");
+      fireEvent.pointerDown(timing, { button: 0, pointerType: "mouse", ctrlKey: false });
+      expect(await screen.findAllByRole("menuitemradio")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Ask before starting" }));
+      await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
+      expect(section.getByText("All tickets")).toBeVisible();
+      expect(section.queryByText("Action")).toBeNull();
+      fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+      const menu = within(await screen.findByRole("dialog"));
+      fireEvent.click(menu.getByText("Bug"));
+      expect(section.queryByText("All tickets")).toBeNull();
+      fireEvent.click(menu.getByText("Feature"));
+      fireEvent.click(menu.getByText("Requester"));
+      fireEvent.click(menu.getByText("External requester"));
+      fireEvent.click(menu.getByText("Labels"));
+      fireEvent.change(menu.getByLabelText("Label name"), { target: { value: "waiting" } });
+      expect(menu.getByText("Add label")).toBeDisabled();
+      fireEvent.change(menu.getByLabelText("Label name"), { target: { value: "priority" } });
+      fireEvent.change(menu.getByLabelText("Exact value"), { target: { value: "high" } });
+      fireEvent.click(menu.getByText("Add label"));
+      await chooseRule(menu.getByRole("button", { name: "Label operator" }), "Do not include");
+      fireEvent.change(menu.getByLabelText("Label name"), { target: { value: "draft" } });
+      fireEvent.click(menu.getByText("Add label"));
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      expect(section.getByText("priority = high")).toBeVisible();
+      expect(section.getAllByText("AND")).toHaveLength(3);
+      expect(section.getByText("Exclude label")).toBeVisible();
+      expect(section.getByText("draft")).toBeVisible();
+      await waitFor(() =>
+        expect(section.getByRole("button", { name: "Edit condition 1" })).toHaveFocus(),
+      );
+      fireEvent.click(section.getByRole("button", { name: "Add OR group" }));
+      fireEvent.click(within(await screen.findByRole("dialog")).getByText("No kind"));
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       expect(section.getByText("OR")).toBeVisible();
-      fireEvent.click(section.getByRole("button", { name: "Remove group 2" }));
+      fireEvent.click(section.getByRole("button", { name: "Delete condition 2" }));
       expect(section.queryByText("OR")).toBeNull();
       expect(section.queryByText("Add approval")).toBeNull();
       expect(writes()).toHaveLength(1);
@@ -12925,6 +13204,12 @@ describe("Config contents", () => {
       server.refuse = false;
       fireEvent.click(section.getByText("Save"));
       await section.findByText("Legal");
+      expect(section.getByText("priority = high")).toBeVisible();
+      const overflow = section.getByRole("button", { name: /^\+1 approver/ });
+      fireEvent.pointerUp(overflow, { pointerType: "touch" });
+      expect(await screen.findByText("All approvers (3)")).toBeVisible();
+      expect(screen.getByText("@editor@example.com")).toBeVisible();
+      fireEvent.keyDown(overflow, { key: "Escape" });
       expect(writes()[2]).toMatchObject({
         work_rules: {
           format: 2,
@@ -12933,14 +13218,34 @@ describe("Config contents", () => {
             {
               key: "",
               name: "Legal",
+              approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
               required: true,
               ask_at: "start",
-              when: [{ risk: false, kinds: ["bug", "feature"] }],
+              when: [
+                {
+                  requester: "external",
+                  labels: [
+                    { key: "priority", value: "high", exclude: false },
+                    { key: "draft", value: null, exclude: true },
+                  ],
+                  kinds: ["bug", "feature"],
+                },
+              ],
             },
           ],
           kinds: [{ id: "feature" }, { id: "bug" }],
         },
       });
+      fireEvent.click(section.getByRole("button", { name: "Edit Legal" }));
+      server.labelFilters = undefined;
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      expect(await section.findByRole("alert")).toHaveTextContent("Settings changed");
+      expect(section.getByText("Save")).toBeDisabled();
+      expect(section.getByText("priority = high")).toBeVisible();
+      server.labelFilters = true;
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      await waitFor(() => expect(section.getByText("Save")).toBeEnabled());
+      fireEvent.click(section.getByText("Cancel"));
       fireEvent.click(section.getByRole("button", { name: "Delete Legal" }));
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toHaveLength(3);
@@ -12954,6 +13259,30 @@ describe("Config contents", () => {
       expect(await section.findByText("No approvals configured.")).toBeVisible();
       expect(preconditions).toEqual(['"0"', '"1"', '"1"', '"2"', '"3"']);
       expect(writes()[4]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
+    });
+
+    it("keeps kind, requester and risk editable on servers without label filters", async () => {
+      const { server, writes } = serveWorkRules(true);
+      server.delegation = true;
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
+      fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+      fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+      const menu = within(await screen.findByRole("dialog"));
+      expect(menu.queryByText("Labels")).toBeNull();
+      fireEvent.click(menu.getByText("Bug"));
+      fireEvent.click(menu.getByText("Requester"));
+      fireEvent.click(menu.getByText("External requester"));
+      fireEvent.click(menu.getByText("Risk"));
+      await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      fireEvent.click(section.getByText("Save"));
+      await section.findByRole("button", { name: "Edit Technical review" });
+      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+      expect(saved?.[0].when).toMatchObject([
+        { kinds: ["bug"], requester: "external", risk: false },
+      ]);
+      expect(saved?.[0].when[0]).not.toHaveProperty("labels");
     });
 
     it("protects a draft when another save changes the approval list", async () => {
@@ -13003,6 +13332,7 @@ describe("Config contents", () => {
       expect(saved).toHaveLength(21);
       expect(saved?.[0]).toMatchObject(confirmation);
       expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
+      expect(saved?.[20]).not.toHaveProperty("approvers");
       expect(section.getByText("Add approval")).toBeDisabled();
       fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
       fireEvent.click(section.getByText("Delete approval"));
@@ -13016,6 +13346,8 @@ describe("Config contents", () => {
     }
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
+        delegation: undefined as boolean | undefined,
+        labelFilters: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
@@ -13026,6 +13358,8 @@ describe("Config contents", () => {
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
+          approval_delegation: server.delegation,
+          approval_label_filters: server.labelFilters,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -13033,6 +13367,14 @@ describe("Config contents", () => {
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
+          if (path === project + "/factory/shares")
+            return [
+              200,
+              {
+                data: [{ user_id: "editor@example.com", level: "editor", factory_enabled: true }],
+                next_cursor: null,
+              },
+            ];
           if (path === project)
             return [200, { config: { factory: { enabled: true, work_rules: server.saved } } }];
           if (method === "PATCH" && path === `${project}/factory/settings`) {
@@ -13058,6 +13400,12 @@ describe("Config contents", () => {
                     kinds: { name: string; start: { instructions: string } }[];
                   };
             };
+            if (
+              !server.delegation &&
+              "approvals" in work_rules &&
+              work_rules.approvals?.some((rule) => "approvers" in rule)
+            )
+              return [422, { detail: "Unknown approvers" }];
             const current = server.saved ?? (unified ? template : defaults);
             server.saved =
               "action" in work_rules
@@ -13086,6 +13434,8 @@ describe("Config contents", () => {
                 permission_level: LEVEL_MANAGE,
                 stages: { stages: [] },
                 mandate: "",
+                approval_delegation: server.delegation,
+                approval_label_filters: server.labelFilters,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -13124,7 +13474,7 @@ describe("Config contents", () => {
         "Feature",
       );
       expect(section.queryByText("Bug")).toBeNull();
-      expect(section.getByText(/Feature · Requested by someone else/)).toBeVisible();
+      expect(section.getByText(/Feature AND Requester: Someone else/)).toBeVisible();
       expect(section.getByText(/Ask before completing · Owner or Manager/)).toBeVisible();
       fireEvent.click(section.getByRole("checkbox", { name: "Product approval" }));
       expect(section.queryByText("Ticket kinds to create")).toBeNull();

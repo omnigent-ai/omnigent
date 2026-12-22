@@ -266,6 +266,8 @@ class _TimerServer:
     ``requests`` records ``(method, path, json body or None)``. ``info`` is the
     ``/v1/info`` body, e.g. ``{}`` for an older server without ``session_timers``.
     ``lost_reply_path`` names a path whose requests time out after arriving.
+    ``actor`` is the session's turn-actor label, served with ``labels_status`` by the
+    labels route; ``reads`` records each ``(path, key params)`` actor read.
     """
 
     def __init__(
@@ -275,14 +277,25 @@ class _TimerServer:
         status_code: int = 201,
         reply: dict[str, Any] | None = None,
         lost_reply_path: str | None = None,
+        actor: str | None = None,
+        labels_status: int = 200,
     ) -> None:
         self.info = info if info is not None else {"session_timers": True}
         self.status_code = status_code
         self.reply = reply or {"durable": True, "timer_id": "t1", "status": "scheduled"}
         self.lost_reply_path = lost_reply_path
+        self.labels = {"omnigent.turn_actor": actor} if actor else {}
+        self.labels_status = labels_status
         self.requests: list[tuple[str, str, Any]] = []
+        self.reads: list[tuple[str, list[str]]] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        # The timer reads the session's turn actor before it picks where the timer lives.
+        if request.method == "GET" and request.url.path.startswith("/v1/sessions/conv_parent"):
+            self.reads.append((request.url.path, request.url.params.get_list("key")))
+            if request.url.path.endswith("/labels"):
+                return httpx.Response(self.labels_status, json={"labels": self.labels})
+            return httpx.Response(200, json={"labels": self.labels})
         body = json.loads(request.content) if request.content else None
         self.requests.append((request.method, request.url.path, body))
         if request.url.path == self.lost_reply_path:
@@ -381,6 +394,104 @@ async def test_a_failed_save_is_reported_and_starts_no_runner_timer(
     assert error in result["error"]
     assert ("may still have been set" in result["error"]) is (error != "server returned 400")
     # A save that may have landed must not also start a runner timer, or it could fire twice.
+    assert registered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "server", "saved"),
+    [
+        # A collaborator's timer is sent with its actor, declined by the server, and kept here.
+        (
+            "bob@example.com",
+            _TimerServer(
+                status_code=200,
+                reply={
+                    "durable": False,
+                    "reason": "a timer set in a collaborator's turn isn't saved",
+                },
+            ),
+            False,
+        ),
+        # The owner's timer is sent with the owner as its actor and saved on the server.
+        ("alice@example.com", _TimerServer(), True),
+        # A server that refuses the created_by field keeps the timer in the runner.
+        (
+            "bob@example.com",
+            _TimerServer(status_code=400, reply={"detail": "unknown timer fields: created_by"}),
+            False,
+        ),
+    ],
+    ids=["collaborator", "owner", "older-server"],
+)
+async def test_a_timer_names_the_turn_actor_and_the_server_saves_only_the_owners(
+    caller: str, server: _TimerServer, saved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner import app as runner_app
+
+    registered: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(runner_app, "register_timer", lambda *args: registered.append(args))
+    async with _client(server) as client:
+        output = await execute_tool(
+            tool_name="sys_timer_set",
+            arguments=json.dumps({"seconds": 300}),
+            conversation_id="conv_parent",
+            server_client=client,
+            caller_user_id=caller,
+        )
+    result = json.loads(output)
+    posts = [body for method, path, body in server.requests if method == "POST"]
+    assert posts == [{"seconds": 300.0, "repeat": False, "note": None, "created_by": caller}]
+    assert result["durable"] is saved
+    assert len(registered) == (0 if saved else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labels_status", "reads"),
+    [
+        (200, [("/v1/sessions/conv_parent/labels", ["omnigent.turn_actor"])]),
+        # A server without the labels route answers from the session snapshot.
+        (
+            404,
+            [
+                ("/v1/sessions/conv_parent/labels", ["omnigent.turn_actor"]),
+                ("/v1/sessions/conv_parent", []),
+            ],
+        ),
+    ],
+    ids=["label", "older-server"],
+)
+async def test_a_timer_without_a_caller_reads_only_the_turn_actor_label(
+    labels_status: int, reads: list[tuple[str, list[str]]]
+) -> None:
+    server = _TimerServer(actor="bob@example.com", labels_status=labels_status)
+    async with _client(server) as client:
+        result = await _call(client, "sys_timer_set", {"seconds": 300})
+    assert result == server.reply
+    assert server.reads == reads
+    posts = [body for method, _path, body in server.requests if method == "POST"]
+    assert posts == [
+        {"seconds": 300.0, "repeat": False, "note": None, "created_by": "bob@example.com"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_timer_whose_turn_actor_cannot_be_read_is_not_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import tool_dispatch
+
+    registered: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(runner_app, "register_timer", lambda *args: registered.append(args))
+    monkeypatch.setattr(tool_dispatch, "_DEFERRED_WAKE_ACTOR_RETRY_DELAY_S", 0)
+    server = _TimerServer(labels_status=503)
+    async with _client(server) as client:
+        result = await _call(client, "sys_timer_set", {"seconds": 300})
+    assert "The timer was not set" in result["error"]
+    assert len(server.reads) == 3
+    assert server.requests == []
     assert registered == []
 
 

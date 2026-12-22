@@ -890,8 +890,7 @@ class SqlConversationMetadata(OmnigentBase):
     # Why a running session's agent is parked on a terminal prompt; NULL = not parked.
     blocked_on: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # First-class project membership. Relates to projects.id; no DB FK
-    # (Rule R032). NULL = unfiled. Coexists with the implicit ``omni_project``
-    # label via the store's dual-read until labels are consolidated.
+    # (Rule R032). NULL = unfiled.
     project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     # Independent peers share a stable ID; NULL means a standalone session.
     family_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
@@ -954,8 +953,7 @@ class SqlProject(OmnigentBase):
 
     A user-defined, owner-private container that groups sessions (see
     ``designs/PROJECTS_PRD.md``). A project row exists independently of its
-    member sessions, so it can be empty, renamed, and carry its own config —
-    the things the implicit ``omni_project`` label could not. Session
+    member sessions, so it can be empty, renamed, and carry its own config. Session
     membership lives on ``omnigent_conversation_metadata.project_id``, not
     here; there is no DB foreign key (Rule R032).
 
