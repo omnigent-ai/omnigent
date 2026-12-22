@@ -2894,6 +2894,10 @@ describe("terminal key bar", () => {
     fireEvent.click(within(keyBar()).getByRole("button", { name: "Esc" }));
     fireEvent.click(within(keyBar()).getByRole("button", { name: "Up" }));
     expect(session.sendTouchKey.mock.calls).toEqual([["escape"], ["up"]]);
+    // A tap leaves focus, and with it the on-screen keyboard, where it was.
+    for (const name of ["Esc", "Tab", "Ctrl", "Left"]) {
+      expect(fireEvent.pointerDown(within(keyBar()).getByRole("button", { name }))).toBe(false);
+    }
 
     const ctrl = within(keyBar()).getByRole("button", { name: "Ctrl" });
     const focusCalls = session.focus.mock.calls.length;

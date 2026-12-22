@@ -83,6 +83,8 @@ with their own terminal retain the switcher.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
+- On a touch device, the terminal key bar (Esc, Tab, Ctrl, arrows) sits under
+  the agent terminal. It isn't shown with a mouse or to a read-only viewer.
 - Choose Resume when the terminal shows as stopped.
 - With Terminal selected, open a side chat (**+ → Start a new side chat**); its
   Workspace tab shows its terminal once the side chat starts. Switch to Chat and
@@ -120,6 +122,8 @@ with their own terminal retain the switcher.
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
   on a phone.
+- On a touch device, the same key bar sits under each shell. The `touch-keys`
+  e2e test opens a shell from the phone's header menu (**Shells → New shell**).
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.

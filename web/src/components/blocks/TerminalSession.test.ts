@@ -485,7 +485,7 @@ describe("touch key bytes", () => {
     expect(terminalTouchKeyBytes("escape", false)).toBe("\x1b");
     expect(terminalTouchKeyBytes("tab", false)).toBe("\t");
     expect(
-      ["up", "down", "right", "left"].map((key) => terminalTouchKeyBytes(key as "up", false)),
+      (["up", "down", "right", "left"] as const).map((key) => terminalTouchKeyBytes(key, false)),
     ).toEqual(["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"]);
     expect(terminalTouchKeyBytes("up", true)).toBe("\x1bOA");
   });
@@ -968,7 +968,7 @@ describe("TerminalSession", () => {
       socket.open();
       const onUsed = vi.fn();
       session.armCtrl(onUsed);
-      // A paste or an escape sequence is not the chord's letter.
+      // Longer input, such as an escape sequence, is not the chord's letter.
       term.input("ls", true);
       expect(onUsed).not.toHaveBeenCalled();
       term.input("b", true);
@@ -980,6 +980,31 @@ describe("TerminalSession", () => {
       session.armCtrl(null);
       term.input("c", true);
       expect(sentInput(socket).at(-1)).toBe("c");
+      session.dispose();
+    });
+
+    it("passes a one-character paste through and keeps Ctrl for the next typed character", async () => {
+      const { socket, session } = makeSession();
+      const term = (session as unknown as { term: Terminal }).term;
+      const pasteEvent = (text: string) => {
+        const event = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+        return event;
+      };
+      socket.open();
+      const onUsed = vi.fn();
+      session.armCtrl(onUsed);
+      term.textarea!.dispatchEvent(pasteEvent("c"));
+      term.element!.dispatchEvent(pasteEvent("c"));
+      session.pasteCommand("c", vi.fn(), { submit: true });
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?2004h", resolve);
+      });
+      term.textarea!.dispatchEvent(pasteEvent("c"));
+      expect(onUsed).not.toHaveBeenCalled();
+      term.input("b", true);
+      expect(sentInput(socket)).toEqual(["c", "c", "c", "\r", "\x1b[200~c\x1b[201~", "\x02"]);
+      expect(onUsed).toHaveBeenCalledOnce();
       session.dispose();
     });
 

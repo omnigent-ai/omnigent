@@ -740,6 +740,8 @@ export class TerminalSession implements DraftTerminal {
   private lastUserInputAt = 0;
   /** Set while the touch key bar's Ctrl waits for the next typed character. */
   private armedCtrl: (() => void) | null = null;
+  /** Set while a paste turns into input, which an armed Ctrl must leave alone. */
+  private pasting = false;
   /** ``performance.now()`` of the last output parsed onto the screen. */
   private lastOutputAt = 0;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
@@ -868,6 +870,21 @@ export class TerminalSession implements DraftTerminal {
       },
       { capture: true, signal },
     );
+
+    // Bracket xterm's own paste listeners, on its element and textarea, so a
+    // one-character paste can't be taken for the letter of an armed Ctrl.
+    const endPaste = () => {
+      this.pasting = false;
+    };
+    this.term.element?.addEventListener(
+      "paste",
+      () => {
+        this.pasting = true;
+      },
+      { capture: true, signal },
+    );
+    this.term.element?.addEventListener("paste", endPaste, { signal });
+    this.term.textarea?.addEventListener("paste", endPaste, { signal });
 
     this.ws.addEventListener(
       "open",
@@ -1137,7 +1154,7 @@ export class TerminalSession implements DraftTerminal {
 
   /**
    * Make the next typed character its Ctrl chord, as a held Ctrl would, then
-   * call *onUsed*. Null disarms. Longer input, such as a paste, passes unchanged.
+   * call *onUsed*. Null disarms. Pastes and longer input pass unchanged.
    */
   armCtrl(onUsed: (() => void) | null): void {
     this.armedCtrl = onUsed;
@@ -1152,7 +1169,7 @@ export class TerminalSession implements DraftTerminal {
 
   private applyArmedCtrl(data: string): string {
     const onUsed = this.armedCtrl;
-    if (onUsed === null || [...data].length !== 1) return data;
+    if (onUsed === null || this.pasting || [...data].length !== 1) return data;
     this.armedCtrl = null;
     onUsed();
     return ctrlChord(data) ?? data;
@@ -1211,8 +1228,13 @@ export class TerminalSession implements DraftTerminal {
         onResult("The shell disconnected. Nothing was sent.");
         return;
       }
-      this.term.paste(command);
-      if (submit) this.term.input("\r", true);
+      this.pasting = true;
+      try {
+        this.term.paste(command);
+        if (submit) this.term.input("\r", true);
+      } finally {
+        this.pasting = false;
+      }
       onResult(null);
     };
     listener = this.term.onWriteParsed(tryPaste);
