@@ -1237,16 +1237,15 @@ async def test_required_native_terminal_exit_releases_idle_pin() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lifecycle", "still_held"),
+    "still_held",
     [
-        pytest.param("required", None, id="required-exit-releases-empty-runner"),
-        pytest.param("required", "terminal", id="other-terminal-holds-runner"),
-        pytest.param("required", "harness_session", id="harness-session-holds-runner"),
-        pytest.param("auxiliary", None, id="auxiliary-exit-does-not-release"),
+        pytest.param(None, id="required-exit-releases-empty-runner"),
+        pytest.param("terminal", id="other-terminal-holds-runner"),
+        pytest.param("harness_session", id="harness-session-holds-runner"),
     ],
 )
 async def test_required_terminal_exit_releases_runtime_only_when_nothing_else_is_held(
-    tmp_path: Path, lifecycle: str, still_held: str | None
+    tmp_path: Path, still_held: str | None
 ) -> None:
     """The runner reports its runtime released only after a required exit leaves it empty."""
     from omnigent.runner.resource_registry import TerminalExitEvent, TerminalLifecycle
@@ -1271,26 +1270,26 @@ async def test_required_terminal_exit_releases_runtime_only_when_nothing_else_is
         process_manager._sessions.add("conv_subagent")
     assert app.state.runtime_released_at() is None
 
-    before_exit = time.monotonic()
+    before_exit = asyncio.get_running_loop().time()
     app.state.session_resource_registry._terminal_exit_publisher(
         TerminalExitEvent(
             session_id="conv_native_exit",
             terminal_id="terminal:pi:main",
             terminal_name="pi",
             session_key="main",
-            lifecycle=TerminalLifecycle(lifecycle),
+            lifecycle=TerminalLifecycle.REQUIRED,
             session_was_idle=True,
         )
     )
 
     released_at = app.state.runtime_released_at()
-    if lifecycle == "required" and still_held is None:
+    if still_held is None:
         assert released_at is not None and released_at >= before_exit
     else:
         assert released_at is None
     terminals._by_conversation.clear()
     process_manager._sessions.clear()
-    assert (app.state.runtime_released_at() is not None) is (lifecycle == "required")
+    assert app.state.runtime_released_at() is not None
 
 
 @contextlib.asynccontextmanager

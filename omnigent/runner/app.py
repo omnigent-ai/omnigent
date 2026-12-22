@@ -2946,7 +2946,7 @@ def create_runner_app(
     def _runtime_released_at() -> float | None:
         """Return when a required terminal last exited, once the runner holds nothing else.
 
-        :returns: Monotonic exit time, or ``None`` while any terminal, harness
+        :returns: Exit time on the event-loop clock, or ``None`` while any terminal, harness
             session or Codex app-server remains, or before any required exit.
         """
         exited_at = _required_terminal_exited_at[0]
@@ -2977,7 +2977,7 @@ def create_runner_app(
         # app-server turn; the native-terminal ensure path can recreate it.
         if event.lifecycle != TerminalLifecycle.REQUIRED:
             return
-        _required_terminal_exited_at[0] = time.monotonic()
+        _required_terminal_exited_at[0] = asyncio.get_running_loop().time()
 
         exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
         exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
