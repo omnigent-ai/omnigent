@@ -1,6 +1,7 @@
 import { ExternalLinkIcon, GitPullRequestIcon } from "lucide-react";
 import type { TicketPullRequestRead } from "@/lib/factoryApi";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { pullRequestStatusPresentation } from "@/lib/pullRequestStatus";
 import { cn } from "@/lib/utils";
 import { TicketPullRequestPills } from "./TicketPullRequestPills";
 
@@ -35,6 +36,11 @@ export function TicketPullRequestLink({
   const label = parts?.repository
     ? `${parts.repository} #${parts.number}`
     : `${parsed.host}${parsed.pathname}`;
+  const merged =
+    status?.availability !== "unavailable" && status?.state === "MERGED"
+      ? pullRequestStatusPresentation("merged")
+      : null;
+  const Icon = merged?.Icon ?? GitPullRequestIcon;
   return (
     <a
       href={url}
@@ -42,11 +48,15 @@ export function TicketPullRequestLink({
       rel="noopener noreferrer"
       title={url}
       className={cn(
-        "flex min-w-0 items-center gap-3 text-foreground transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+        "flex min-w-0 items-center gap-3 transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+        merged?.className ?? "text-foreground",
         compact ? "rounded-md p-2" : "p-3",
       )}
     >
-      <GitPullRequestIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      <Icon
+        aria-hidden
+        className={cn("size-4 shrink-0", merged?.className ?? "text-muted-foreground")}
+      />
       <span className="min-w-0 flex-1">
         <span className={cn("block text-sm font-medium", compact ? "wrap-anywhere" : "truncate")}>
           {label}
