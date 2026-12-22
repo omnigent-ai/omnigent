@@ -95,6 +95,19 @@ gets an ID derived from it.
 Do not edit or delete records unless asked or an action says so. In a project's Home, the Lead may
 proactively add and update the page's own data collections it maintains, without waiting to be asked.
 
+### Choosing record shapes
+
+Make one record for each unit that is written together, not one for each unit that is shown. See
+`references/revisions.md` for the limits and costs behind this.
+
+| Data | Shape |
+| --- | --- |
+| Figures one writer refreshes together, such as a dashboard's charts | One record per refresh or chart. Not a record or collection per series. |
+| A series that keeps growing | One record per time bucket (day or week); only the newest is rewritten. |
+| Items edited separately, such as tasks, tickets or comments | One record per item. |
+| Settings or configuration | One record. |
+| Data each viewer keeps for themselves | A viewer-scoped collection (`collection_scopes`). |
+
 ## Building or changing the space
 
 To make a new space, call `sys_space_create` and leave `session_id` out. The space then shows
