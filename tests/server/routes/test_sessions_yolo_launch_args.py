@@ -32,8 +32,9 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.server.routes._sessions.helpers import _inherited_parent_permission_launch_args
+from omnigent.server.routes._sessions.orchestration import _parent_permission_launch_options
 from omnigent.server.routes.sessions import _derive_terminal_launch_args_from_spec
+from omnigent.server.schemas import SessionCreateRequest
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
 
@@ -447,14 +448,29 @@ _CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
 @pytest.mark.parametrize(
     ("parent_harness", "parent_labels", "parent_launch_args", "child_harness", "expected"),
     [
-        # A Codex parent's recorded mode can go stale, so it passes nothing on.
         pytest.param(
             "codex-native",
             {"omnigent.codex_native.approval_mode": "approve-for-me"},
             PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
             "claude-native",
+            PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+            id="codex-auto-to-claude",
+        ),
+        pytest.param(
+            "codex-native",
+            {"omnigent.codex_native.approval_mode": "ask-for-approval"},
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
+            id="codex-live-downgrade",
+        ),
+        pytest.param(
+            "codex-native",
+            {},
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            "codex-native",
             None,
-            id="codex-parent-passes-nothing",
+            id="no-inherited-runner",
         ),
         # The launch flags stand in until the parent's runtime reports its mode.
         pytest.param(
@@ -491,7 +507,7 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
     child_harness: str,
     expected: list[str] | None,
 ) -> None:
-    """A child with no mode of its own starts in its Claude Code parent's current mode."""
+    """A child with no mode of its own gets the closest safe match to the parent's mode."""
     wrapper = native_coding_agent_for_harness(parent_harness).wrapper_label
     parent = Conversation(
         id="parent",
@@ -501,4 +517,12 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
         labels={WRAPPER_LABEL_KEY: wrapper, **parent_labels},
         terminal_launch_args=parent_launch_args,
     )
-    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+    options = _parent_permission_launch_options(
+        parent,
+        child_harness,
+        _spec_with_config({"harness": child_harness}),
+        request=None,
+        body=SessionCreateRequest(agent_id="worker", parent_session_id=parent.id),
+        runner_id=None,
+    )
+    assert (options[0] if options else None) == expected
