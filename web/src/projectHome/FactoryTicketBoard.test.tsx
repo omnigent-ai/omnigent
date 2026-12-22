@@ -9403,16 +9403,24 @@ describe("Factory board groups", () => {
 });
 
 describe("Factory board retained state", () => {
-  it("keeps a legacy own project instead of selecting a shared project with the same name", async () => {
+  it("keeps an own project instead of selecting a shared project with the same name", async () => {
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+      override: (_method, path) => {
+        if (path === "/v1/sessions/projects")
+          return [200, [{ id: "project-payments", name: "Payments" }]];
+        if (path === "/v1/sessions")
+          return [
+            200,
+            sessionRowsPage([wireListRow("owned-session", { project_id: "project-payments" })]),
+          ];
+        return undefined;
+      },
     });
     renderHome(true);
     expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
-    expect(factoryRequests(recorded)).toEqual([]);
+    expect(factoryRequests(recorded)).toEqual(["/v1/projects/project-payments/factory"]);
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
