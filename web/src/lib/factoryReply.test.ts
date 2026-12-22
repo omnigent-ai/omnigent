@@ -1,11 +1,7 @@
 // Guards when a Lead's newest reply leaves a question open for the owner.
 import { describe, expect, it } from "vitest";
 import { type AnyBlock, type BlockContext, LIVE_ITEM_PREFIX } from "./blocks";
-import {
-  newestReplyFactoryFences,
-  openFactoryQuestion,
-  openFactoryQuestionReply,
-} from "./factoryReply";
+import { openFactoryQuestion, openFactoryQuestionReply } from "./factoryReply";
 
 const ctx: BlockContext = {
   agent: null,
@@ -120,35 +116,5 @@ describe("openFactoryQuestionReply", () => {
     const other = `${ask("Who reviews?")}\n${ask("Who is it for?")}`;
     expect(openFactoryQuestionReply([user("Go"), text(twice)], 0)?.repeatsQuestion).toBe(true);
     expect(openFactoryQuestionReply([user("Go"), text(other)], 0)?.repeatsQuestion).toBe(false);
-  });
-});
-
-describe("newestReplyFactoryFences", () => {
-  it("lists the newest reply's blocks in order, with the one it ends on", () => {
-    const blocks = [
-      text(TEAM),
-      user("Go"),
-      text(`Here's the team:\n\n${TEAM}\n\nMore text.`),
-      toolGroup,
-      text(ask("Ship it?")),
-    ];
-    const reply = newestReplyFactoryFences(blocks);
-    expect(reply?.fences.map((fence) => fence.kind)).toEqual(["team", "question"]);
-    expect(reply?.trailing).toEqual({
-      kind: "question",
-      question: "Ship it?",
-      suggestion: "Owners",
-    });
-  });
-
-  it("has no trailing block when the reply's last text doesn't end on one", () => {
-    expect(newestReplyFactoryFences([user("Go"), text(`${TEAM}\nDone.`)])).toMatchObject({
-      fences: [{ kind: "team" }],
-      trailing: null,
-    });
-  });
-
-  it("is null before the reply starts", () => {
-    expect(newestReplyFactoryFences([text(TEAM), user("Go")])).toBeNull();
   });
 });

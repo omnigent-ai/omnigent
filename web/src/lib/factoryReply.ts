@@ -17,7 +17,7 @@ interface MarkdownNode {
 }
 
 /** A reply's Factory blocks in order, and the one it ends on, if any. */
-export interface ReplyFactoryFences {
+interface ReplyFactoryFences {
   fences: FactoryFence[];
   /** The block that closes the reply's last text, when nothing ran after that text. */
   trailing: FactoryFence | null;
@@ -88,21 +88,6 @@ function endingText(blocks: readonly AnyBlock[]): TextDone | null {
     return finished ? block : null;
   }
   return null;
-}
-
-/**
- * The Factory blocks in the reply after the chat's last user message, or `null` when there
- * is no reply yet. Each finished text is parsed once.
- */
-export function newestReplyFactoryFences(blocks: readonly AnyBlock[]): ReplyFactoryFences | null {
-  const start = blocks.findLastIndex((block) => block.type === "user_message") + 1;
-  const reply = blocks.slice(start);
-  if (reply.length === 0) return null;
-  const ending = endingText(reply);
-  return {
-    fences: reply.flatMap((block) => (block.type === "text_done" ? textFences(block).fences : [])),
-    trailing: ending === null ? null : textFences(ending).trailing,
-  };
 }
 
 /**
