@@ -130,7 +130,7 @@ export function FilesPageViewer({
     localSelection && localSelection.externalId === commentSelection?.id
       ? localSelection.request
       : commentSelection;
-  // The ref keeps an effect run twice from handling a request twice; the state redraws.
+  // The ref stops a doubled effect run (StrictMode) handling a request twice; the state re-renders.
   const processedRequest = useRef<string | undefined>(undefined);
   const [processedId, setProcessedId] = useState<string>();
   // An accepted selection outlives the request that brought it, which a later open of this
@@ -147,8 +147,10 @@ export function FilesPageViewer({
     if (processedRequest.current === request.id) return;
     processedRequest.current = request.id;
     setProcessedId(request.id);
-    const outcome = content === null ? null : resolveCommentSelection(request, content);
-    if (!outcome || outcome.kind === "moved" || content === null) {
+    // Bytes that aren't text take no selection; the viewer shows them as before.
+    if (content === null) return;
+    const outcome = resolveCommentSelection(request, content);
+    if (outcome.kind === "moved") {
       toast.error("The selected text has changed since; select it again to comment.");
       return;
     }

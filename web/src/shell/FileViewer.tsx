@@ -497,7 +497,6 @@ interface FileViewerProps {
   sort?: ChangedSort;
 }
 
-/** The preview can't show comment anchors, so a linked or picked comment opens Source. */
 /** The selection, tied to the open comment whose range it matches exactly, if any. */
 function withMatchingComment(
   selection: ActiveSelection,
@@ -510,6 +509,7 @@ function withMatchingComment(
   return comment ? { ...selection, comment_id: comment.id } : selection;
 }
 
+/** The preview can't show comment anchors, so a linked or picked comment opens Source. */
 function previewHidesComments(path: string): boolean {
   return isDataTablePath(path) || isVegaLitePath(path);
 }
