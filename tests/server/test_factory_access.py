@@ -18,7 +18,6 @@ from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
 from omnigent.errors import OmnigentError
-from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import (
@@ -353,11 +352,10 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 
 @pytest.mark.asyncio
 async def test_session_lists_ask_the_provider_in_bounded_batches(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
-    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
     app, provider = _app(db_uri, tmp_path, "factory")
     permissions = SqlAlchemyPermissionStore(db_uri)
     async with _client(app) as client:
@@ -379,11 +377,10 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
 
         assert sorted(row["id"] for row in bob_rows) == sorted(session_ids)
         assert {row["permission_level"] for row in bob_rows} == {LEVEL_EDIT}
-        assert asked == [2, 2, 1]
+        assert asked == [5]
         # The owner's rows already hold more than a project confers, so nothing is asked.
         assert len(alice_rows) == 5 and provider.calls == []
 
-        monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", MAX_LEVELS_BATCH)
         root_ids = session_ids + [
             sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id).id
             for _ in range(501 - len(session_ids))
@@ -515,7 +512,7 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cleanup_case", ["live", "manager", "off", "capped-orphan", "split-family"]
+    "cleanup_case", ["live", "manager", "off", "capped-orphan", "split-family", "mid-batch-off"]
 )
 async def test_factory_project_session_cleanup_and_delete(
     runtime_init: None, db_uri: str, tmp_path: Path, cleanup_case: str
@@ -547,6 +544,7 @@ async def test_factory_project_session_cleanup_and_delete(
                 return
             summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
             assert summaries[0]["factory_enabled"] and summaries[0]["project_sessions_cleanup"]
+            assert summaries[0]["sessions_follow_project_acl"] is True
             unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
             before = sessions.get_conversation(session_id)
             refused = await client.patch(
@@ -555,7 +553,7 @@ async def test_factory_project_session_cleanup_and_delete(
             assert refused.status_code == 403, refused.text
             assert sessions.get_conversation(session_id) == before
             member_ids = [session_id]
-            additional = 130 if cleanup_case == "live" else 1
+            additional = 130 if cleanup_case in ("live", "mid-batch-off") else 1
             if cleanup_case == "capped-orphan":
                 additional = _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST + 1
             for index in range(additional):
@@ -581,10 +579,28 @@ async def test_factory_project_session_cleanup_and_delete(
                         sa.delete(SqlConversation).where(SqlConversation.id == orphan_id)
                     )
                 assert sessions.get_session_family(orphan_id) == []
+                assert not sessions.set_conversation_project(
+                    orphan_id, None, expected_project_id="f" * 32
+                )
+                assert orphan_id in sessions.list_project_conversation_ids_page(project_id)
             if cleanup_case == "off":
                 permissions.grant(BOB, member_ids[1], LEVEL_OWNER)
                 permissions.grant(ALICE, member_ids[1], LEVEL_EDIT)
-                enabled_users.clear()
+                enabled_users.remove(ALICE)
+                permissions.grant(BOB, session_id, LEVEL_MANAGE)
+                with _statements(db_uri) as owner_off_reads:
+                    shown = await client.get(f"/v1/sessions/{session_id}", headers=AS_BOB)
+                assert shown.status_code == 200, shown.text
+                project_reads = [
+                    sql
+                    for name, sql in owner_off_reads
+                    if name
+                    and name.endswith("select_projects_for_access")
+                    and sql.lstrip().startswith("SELECT")
+                ]
+                assert len(project_reads) == 1, project_reads
+                summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+                assert summaries[0]["sessions_follow_project_acl"] is False
                 with recorded_statements(db_uri, own_work_only=True) as statements:
                     refused = await client.post(cleanup_url, headers=AS_ALICE)
                 assert refused.status_code == 409, refused.text
@@ -607,12 +623,34 @@ async def test_factory_project_session_cleanup_and_delete(
                         .where(SqlConversationMetadata.id == member_ids[1])
                         .values(project_id=other["id"])
                     )
+                earlier = sessions.create_conversation(
+                    conversation_id="0" * 31 + "1",
+                    agent_id=AGENT_ID,
+                    project_id=project_id,
+                    labels={"omni_project": "Board"},
+                )
+                peer = sessions.create_conversation(
+                    conversation_id="0" * 31 + "2",
+                    agent_id=AGENT_ID,
+                    project_id=project_id,
+                )
+                sessions.add_new_sibling(earlier.id, peer.id, user_id=ALICE, move_existing=True)
+                sessions.set_labels(earlier.id, {"omni_project": "Board", "keep": "value"})
+                assert max(earlier.id, peer.id) < min(member_ids)
+                before_members = {
+                    sid: sessions.get_conversation(sid)
+                    for sid in [*member_ids, earlier.id, peer.id]
+                }
                 with recorded_statements(db_uri, own_work_only=True) as statements:
                     refused = await client.post(cleanup_url, headers=AS_ALICE)
                 assert refused.status_code == 409, refused.text
                 error = refused.json()["error"]
                 assert error["cleanup_code"] == "family_spans_projects"
                 assert "owner" in error["message"] and "representative" in error["message"]
+                assert "turn Factory off for the project" in error["message"]
+                assert {
+                    sid: sessions.get_conversation(sid) for sid in before_members
+                } == before_members
                 assert not any(map(is_write_statement, statements))
                 assert projects.get(project_id, user_id=ALICE) is not None
                 return
@@ -621,6 +659,24 @@ async def test_factory_project_session_cleanup_and_delete(
             assert refused.status_code == 409, refused.text
             assert refused.json()["error"]["cleanup_code"] == "members_remaining"
             assert not any(map(is_write_statement, statements))
+            if cleanup_case == "mid-batch-off":
+
+                def turn_off_after_archive(_connection, _cursor, statement, *_args):
+                    if statement.startswith("UPDATE conversations SET"):
+                        enabled_users.clear()
+
+                engine = get_or_create_engine(db_uri)
+                sa.event.listen(engine, "after_cursor_execute", turn_off_after_archive)
+                try:
+                    interrupted = await client.post(cleanup_url, headers=AS_ALICE)
+                finally:
+                    sa.event.remove(engine, "after_cursor_execute", turn_off_after_archive)
+                assert interrupted.status_code == 409, interrupted.text
+                error = interrupted.json()["error"]
+                assert error["cleanup_code"] == "partly_completed" and error["retryable"] is True
+                assert "partly run" in error["message"]
+                assert projects.get(project_id, user_id=ALICE) is not None
+                return
             cleaned = await client.post(cleanup_url, headers=AS_ALICE)
             assert cleaned.status_code == 200, cleaned.text
             if cleanup_case == "capped-orphan":

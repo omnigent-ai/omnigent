@@ -23,6 +23,7 @@ import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
 import { joinTitle } from "@/lib/documentTitle";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { findCachedListRow } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
 import { projectHomePath } from "./projectHomeNavigation";
 import {
@@ -60,13 +61,30 @@ export function useIsFactoryLeadSession(
 
 /** Use the existing project catalog; rendering session actions starts no request. */
 export function useFactorySessionProjectSharePath(
-  session: { project_id?: string | null } | null | undefined,
+  session:
+    | { id?: string; project_id?: string | null; parent_session_id?: string | null }
+    | null
+    | undefined,
 ): string | null {
+  const queryClient = useQueryClient();
   const { data: projects } = useProjects({ enabled: false });
-  const projectId = session?.project_id;
+  let governing = session;
+  const visited = new Set<string>();
+  while (governing?.parent_session_id) {
+    const parentId = governing.parent_session_id;
+    if (visited.has(parentId)) return null;
+    visited.add(parentId);
+    const loaded = queryClient.getQueryData<Session>(["session", parentId]);
+    governing = loaded
+      ? { id: loaded.id, project_id: loaded.projectId, parent_session_id: loaded.parentSessionId }
+      : (findCachedListRow(queryClient, parentId) ??
+        queryClient.getQueryData<Conversation>(["conversation-backfill", parentId]));
+    if (!governing) return null;
+  }
+  const projectId = governing?.project_id;
   if (!projectId) return null;
   const project = projects?.find((candidate) => candidate.id === projectId);
-  if (project?.factory_enabled !== true) return null;
+  if (project?.sessions_follow_project_acl !== true) return null;
   return `${projectHomePath(project.name, projectId)}&share=open`;
 }
 

@@ -5420,9 +5420,11 @@ describe("useDeleteProject", () => {
     [true, true, undefined, 1],
     [true, true, "family_spans_projects", 0],
     [true, true, undefined, 2],
+    [true, true, "budget", 1],
   ] as const)(
     "uses separate cleanup safely (factory=%s, capability=%s, cleanup error=%s, delete races=%s)",
     async (factoryEnabled, capability, cleanupError, deleteRaces) => {
+      vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
       fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
@@ -5432,6 +5434,7 @@ describe("useDeleteProject", () => {
           has_more: false,
         }),
       );
+      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 0 }));
       const serverCleanup = factoryEnabled && capability === true;
       const fallback =
         !serverCleanup || cleanupError === "not_found" || cleanupError === "factory_off";
@@ -5446,11 +5449,21 @@ describe("useDeleteProject", () => {
           },
           { ok: false, status: 409 },
         );
+      const budgetCase = cleanupError === "budget";
+      if (budgetCase) {
+        vi.useFakeTimers();
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+        for (let request = 0; request < 9; request++) {
+          fetchMock.mockResolvedValueOnce(mockResponse({ remaining: true }));
+        }
+      }
       if (serverCleanup) {
         fetchMock.mockResolvedValueOnce(
           cleanupError === "not_found"
             ? mockResponse({}, { ok: false, status: 404 })
-            : cleanupError
+            : cleanupError && !budgetCase
               ? conflict(cleanupError)
               : mockResponse({ remaining: false }),
         );
@@ -5487,11 +5500,20 @@ describe("useDeleteProject", () => {
         createElement(QueryClientProvider, { client: queryClient }, children);
       const { result } = renderHook(() => useDeleteProject(), { wrapper });
       result.current.mutate({ id: "p_1", name: "Sprint 42" });
-      const failed = cleanupError === "family_spans_projects" || deleteRaces === 2;
+      const failed = cleanupError === "family_spans_projects" || deleteRaces === 2 || budgetCase;
+      if (budgetCase) {
+        await act(async () => {
+          await vi.runAllTimersAsync();
+        });
+        expect(result.current.isError).toBe(true);
+        vi.useRealTimers();
+      }
       await waitFor(() =>
         expect(failed ? result.current.isError : result.current.isSuccess).toBe(true),
       );
-      if (failed) {
+      if (budgetCase) {
+        expect(result.current.error?.message).toContain("Session cleanup is incomplete");
+      } else if (failed) {
         expect(result.current.error?.message).toBe(
           "An owner must move the family's representative.",
         );
@@ -5516,12 +5538,16 @@ describe("useDeleteProject", () => {
           project_id: "",
           labels: { omni_project: "" },
         });
-      const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-      expect(posts).toHaveLength(serverCleanup ? 1 + (deleteRaces > 0 ? 1 : 0) : 0);
+      const posts = fetchMock.mock.calls.filter(([url]) =>
+        String(url).endsWith("/sessions:cleanup"),
+      );
+      expect(posts).toHaveLength(
+        budgetCase ? 10 : serverCleanup ? 1 + (deleteRaces > 0 ? 1 : 0) : 0,
+      );
       for (const [url] of posts) expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
       const deletes = fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE");
       expect(deletes).toHaveLength(
-        cleanupError === "family_spans_projects" ? 0 : deleteRaces > 0 ? 2 : 1,
+        cleanupError === "family_spans_projects" ? 0 : budgetCase ? 1 : deleteRaces > 0 ? 2 : 1,
       );
       for (const [url] of deletes) expect(url).toBe("/v1/projects/p_1");
       if (fallback) expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe("DELETE");

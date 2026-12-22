@@ -264,7 +264,13 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const sharingReadOnly = sharingMode === "read_only" || sharingMode === "restricted_read_only";
   const { session, error: sessionError } = useSession(open && !sharingOff ? sessionId : null);
   const projectSharePath = useFactorySessionProjectSharePath(
-    sessionId !== null && session?.id === sessionId ? { project_id: session.projectId } : null,
+    sessionId !== null && session?.id === sessionId
+      ? {
+          id: session.id,
+          project_id: session.projectId,
+          parent_session_id: session.parentSessionId,
+        }
+      : null,
   );
   const sharingWorkspace = workspace ?? (filePath ? session?.workspace : undefined);
   const workspaceBlocked =

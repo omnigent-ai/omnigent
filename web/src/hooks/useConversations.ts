@@ -88,6 +88,7 @@ import {
   deleteProjectTickets,
   clearProjectTickets,
   cleanupProjectSessions,
+  type ProjectSessionCleanupBudget,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   type ProjectConfig,
@@ -2777,8 +2778,9 @@ export function useAutomationsEnabled(): boolean {
 export interface ProjectSummary {
   id: string;
   name: string;
-  /** Whether the project's config enables Factory; absent from older servers. */
+  /** Whether Factory is enabled for the project. Older servers also return this. */
   factory_enabled?: boolean;
+  sessions_follow_project_acl?: boolean;
   /** Whether Factory session cleanup is available; absent on older servers. */
   project_sessions_cleanup?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
@@ -3384,7 +3386,8 @@ export function useDeleteProject() {
             project.project_sessions_cleanup === true,
         );
       let ticketsCleared = false;
-      if (factoryCleanup && (await cleanupProjectSessions(id))) {
+      const cleanupBudget: ProjectSessionCleanupBudget = { requests: 0 };
+      if (factoryCleanup && (await cleanupProjectSessions(id, cleanupBudget))) {
         if (deleteTickets && preview?.remaining !== "unknown") {
           await clearProjectTickets(id, onTicketProgress);
           ticketsCleared = true;
@@ -3400,7 +3403,7 @@ export function useDeleteProject() {
             error.errorFields.cleanup_code !== "members_remaining"
           )
             throw error;
-          cleaned = await cleanupProjectSessions(id);
+          cleaned = await cleanupProjectSessions(id, cleanupBudget);
           if (cleaned) await apiDeleteProject(id);
         }
         if (cleaned) {

@@ -11,6 +11,7 @@ import { projectByIdKey } from "@/lib/projectsApi";
 import {
   useFactoryRoleTabTitle,
   useFactorySessionTeam,
+  useFactorySessionProjectSharePath,
   useSidebarSharedTeamSessions,
   useSidebarTeamSessions,
 } from "./useFactorySessionRole";
@@ -368,3 +369,35 @@ describe("useFactoryRoleTabTitle", () => {
     expect(requests).toEqual([]);
   });
 });
+
+it.each([true, false])(
+  "uses a cached governing parent for project sharing (loaded=%s)",
+  (loaded) => {
+    const client = new QueryClient();
+    client.setQueryData(
+      ["projects"],
+      [{ id: "project", name: "Work", factory_enabled: true, sessions_follow_project_acl: true }],
+    );
+    if (loaded)
+      client.setQueryData(["conversation-backfill", "parent"], {
+        id: "parent",
+        project_id: "project",
+      });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(
+      () =>
+        useFactorySessionProjectSharePath({
+          id: "child",
+          parent_session_id: "parent",
+          project_id: null,
+        }),
+      { wrapper },
+    );
+    expect(result.current).toBe(loaded ? "/projects/Work?projectId=project&share=open" : null);
+    expect(fetchMock).not.toHaveBeenCalled();
+  },
+);

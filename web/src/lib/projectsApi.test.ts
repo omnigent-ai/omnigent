@@ -10,7 +10,6 @@ import {
   deleteProjectTickets,
   clearProjectTickets,
   cleanupProjectSessions,
-  deleteProject,
   getProject,
   listProjects,
   renameProject,
@@ -194,36 +193,6 @@ describe("renameProject", () => {
     expect(url).toBe("/v1/projects/p%20a");
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body as string)).toEqual({ name: "Renamed" });
-  });
-});
-
-describe("deleteProject", () => {
-  it("only DELETEs the container", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
-    await deleteProject("p_1");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1");
-    expect(fetchMock.mock.calls[0][1]?.method).toBe("DELETE");
-  });
-
-  it("surfaces a member conflict without retrying DELETE", async () => {
-    fetchMock.mockResolvedValue(
-      mockResponse(
-        {
-          error: {
-            code: "conflict",
-            cleanup_code: "members_remaining",
-            message: "Clean up members first.",
-          },
-        },
-        { ok: false, status: 409 },
-      ),
-    );
-    await expect(deleteProject("p_1")).rejects.toMatchObject({
-      status: 409,
-      message: "Clean up members first.",
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 

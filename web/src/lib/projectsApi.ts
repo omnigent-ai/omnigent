@@ -207,9 +207,23 @@ export async function deleteProject(id: string): Promise<void> {
   if (!res.ok) throw await apiErrorFromResponse(res);
 }
 
+export interface ProjectSessionCleanupBudget {
+  requests: number;
+}
+
 /** Clean up Factory sessions; false asks the caller to use session PATCHes. */
-export async function cleanupProjectSessions(id: string): Promise<boolean> {
-  for (let request = 0; request < CLEANUP_REQUESTS_PER_CLICK; request++) {
+export async function cleanupProjectSessions(
+  id: string,
+  budget: ProjectSessionCleanupBudget = { requests: 0 },
+): Promise<boolean> {
+  while (budget.requests < CLEANUP_REQUESTS_PER_CLICK) {
+    if (budget.requests > 0) {
+      // oxlint-disable-next-line no-await-in-loop
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 250 * budget.requests);
+      });
+    }
+    budget.requests++;
     // Every batch must commit before another request can resume it.
     // oxlint-disable-next-line no-await-in-loop
     const res = await authenticatedFetch(
@@ -236,12 +250,6 @@ export async function cleanupProjectSessions(id: string): Promise<boolean> {
     if (typeof progress.remaining !== "boolean")
       throw new Error("Invalid session cleanup response.");
     if (!progress.remaining) return true;
-    if (request + 1 < CLEANUP_REQUESTS_PER_CLICK) {
-      // oxlint-disable-next-line no-await-in-loop
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 250 * (request + 1));
-      });
-    }
   }
   throw new Error("Session cleanup is incomplete. Retry deleting the project to continue.");
 }

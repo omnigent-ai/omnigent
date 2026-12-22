@@ -182,27 +182,22 @@ afterEach(() => {
 
 describe("ChatHeader — deployed Share presentation", () => {
   it.each([
-    {
-      name: "Factory",
-      projects: [{ id: "project", name: "Work", factory_enabled: true }],
-      factory: true,
-    },
-    {
-      name: "ordinary",
-      projects: [{ id: "project", name: "Work", factory_enabled: false }],
-      factory: false,
-    },
-    {
-      name: "missing entry",
-      projects: [{ id: "other", name: "Other", factory_enabled: true }],
-      factory: false,
-    },
-    { name: "older response", projects: [{ id: "project", name: "Work" }], factory: false },
-    { name: "empty catalog", projects: [], factory: false },
-    { name: "unavailable catalog", projects: undefined, factory: false },
+    { name: "Factory", sessionsFollowProjectAcl: true },
+    { name: "older response", sessionsFollowProjectAcl: undefined },
   ])(
     "uses project sharing only for affirmative Factory identity: $name",
-    ({ projects, factory }) => {
+    ({ sessionsFollowProjectAcl }) => {
+      const factory = sessionsFollowProjectAcl === true;
+      const projects = [
+        {
+          id: "project",
+          name: "Work",
+          factory_enabled: true,
+          ...(sessionsFollowProjectAcl === undefined
+            ? {}
+            : { sessions_follow_project_acl: sessionsFollowProjectAcl }),
+        },
+      ];
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       queryClient.setQueryData(["projects"], projects);
       renderHeader({

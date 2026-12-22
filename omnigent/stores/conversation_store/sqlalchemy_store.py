@@ -3848,6 +3848,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        expected_project_id: str | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -3857,12 +3859,13 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
+        :param expected_project_id: Required source project when detaching orphan metadata.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no metadata row.
         """
 
         source = self.get_conversation(conversation_id)
-        if source is None and project_id is not None:
+        if source is None and (project_id is not None or expected_project_id is None):
             return False
         if source is None or source.family_id is None:
 
@@ -3873,8 +3876,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if source is not None:
                     statement = statement.where(SqlConversationMetadata.family_id.is_(None))
+                else:
+                    statement = statement.where(
+                        SqlConversationMetadata.project_id == expected_project_id
+                    )
                 result = session.execute(statement.values(project_id=project_id))
                 if not cast(_RowCountResult, result).rowcount:
+                    if source is None:
+                        return False
                     if (
                         session.get(
                             SqlConversationMetadata, (current_workspace_id(), conversation_id)

@@ -167,7 +167,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
     clients: list[httpx.AsyncClient] = []
 
     def make(
-        features: str,
+        features: str | FeatureFlags,
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
@@ -209,7 +209,11 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             if authenticated
             else None,
             account_store=account_store,
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            feature_flags=(
+                features
+                if isinstance(features, FeatureFlags)
+                else resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            ),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
             space_store=space_store,
@@ -5555,7 +5559,6 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
 async def test_uploaded_child_uses_the_project_owners_factory_flag(
     client_for: Any,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     expected: str | None,
 ) -> None:
@@ -5564,7 +5567,17 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
     globally_off = scenario == "direct-grant-globally-off"
-    client = client_for("" if globally_off else "factory")
+    enabled_users = {ALICE}
+    if scenario == "direct-grant-collaborator-only":
+        enabled_users = {BOB}
+    elif globally_off or scenario.endswith("owner-off"):
+        enabled_users = set()
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    client = client_for("" if globally_off else OwnerFlags())
     project_id, identity_id = await _project_with_identity(
         client, db_uri, factory_on=scenario != "project-off"
     )
@@ -5573,14 +5586,6 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     if scenario == "collaborator":
         _share(db_uri, project_id, LEVEL_EDIT)
     client.headers.update(AS_BOB if collaborator else HEADERS)
-    enabled_users = {ALICE}
-    if scenario == "direct-grant-collaborator-only":
-        enabled_users = {BOB}
-    elif globally_off or scenario.endswith("owner-off"):
-        enabled_users = set()
-    monkeypatch.setattr(
-        client._transport.app.state.factory, "_enabled_for", enabled_users.__contains__
-    )
     agent_id = NATIVE_AGENT_ID
     parent_args = (
         None if collaborator or scenario == "claude-bundle" else ["--permission-mode", "plan"]

@@ -6827,6 +6827,7 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param sessions_follow_project_acl: Whether live policy enforces project-only session access.
     :param project_sessions_cleanup: Whether the Factory session cleanup endpoint is available.
     """
 
@@ -6835,6 +6836,7 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    sessions_follow_project_acl: bool = False
     project_sessions_cleanup: bool = False
 
 

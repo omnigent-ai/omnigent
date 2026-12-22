@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
@@ -437,6 +437,8 @@ def create_projects_router(
             raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
         after = None
         remaining_members = _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST
+        batches: list[tuple[str, list[Conversation]]] = []
+        selected: set[str] = set()
         for _ in range(_PROJECT_DELETE_PAGES_PER_REQUEST):
             member_ids = await asyncio.to_thread(
                 conversation_store.list_project_conversation_ids_page,
@@ -445,37 +447,49 @@ def create_projects_router(
                 limit=_PROJECT_DELETE_PAGE_SIZE,
             )
             if not member_ids:
-                return {"remaining": False}
+                break
             for session_id in member_ids:
+                if session_id in selected:
+                    continue
                 members = await asyncio.to_thread(
                     conversation_store.get_session_family, session_id
                 )
-                if not members:
-                    if remaining_members == 0:
-                        return {"remaining": True}
-                    # A missing conversation row still has project metadata to detach.
-                    await asyncio.to_thread(
-                        conversation_store.update_conversation, session_id, archived=True
-                    )
-                    await asyncio.to_thread(
-                        conversation_store.set_conversation_project, session_id, None
-                    )
-                    await asyncio.to_thread(
-                        conversation_store.delete_label, session_id, RETIRED_PROJECT_LABEL_KEY
-                    )
-                    remaining_members -= 1
-                    continue
-                if not any(member.project_id == project_id for member in members):
+                if members and not any(member.project_id == project_id for member in members):
                     continue
                 if any(member.project_id != project_id for member in members):
                     raise OmnigentError(
-                        "Session family spans projects; an owner must move or unfile the "
-                        "family's representative before retrying cleanup.",
+                        "Session family spans projects; turn Factory off for the project, "
+                        "then have an owner move or unfile the family's representative "
+                        "before retrying cleanup.",
                         code=ErrorCode.CONFLICT,
                         fields={"cleanup_code": "family_spans_projects"},
                     )
-                if len(members) > remaining_members:
-                    return {"remaining": True}
+                member_count = len(members) or 1
+                if member_count > remaining_members:
+                    break
+                batches.append((session_id, members))
+                selected.update(member.id for member in members)
+                selected.add(session_id)
+                remaining_members -= member_count
+            else:
+                after = member_ids[-1]
+                continue
+            break
+        # Every selected family is validated before the first committed mutation.
+        try:
+            for session_id, members in batches:
+                if not members:
+                    detached = await asyncio.to_thread(
+                        conversation_store.set_conversation_project,
+                        session_id,
+                        None,
+                        expected_project_id=project_id,
+                    )
+                    if detached:
+                        await asyncio.to_thread(
+                            conversation_store.delete_label, session_id, RETIRED_PROJECT_LABEL_KEY
+                        )
+                    continue
                 for member in members:
                     if not await request.app.state.session_archive(
                         request, user_id, member.id, cleanup_project=project
@@ -490,11 +504,15 @@ def create_projects_router(
                     await asyncio.to_thread(
                         conversation_store.delete_label, member.id, RETIRED_PROJECT_LABEL_KEY
                     )
-                remaining_members -= len(members)
-            after = member_ids[-1]
-        remaining = await asyncio.to_thread(
-            conversation_store.list_project_conversation_ids_page, project_id, limit=1
-        )
+            remaining = await asyncio.to_thread(
+                conversation_store.list_project_conversation_ids_page, project_id, limit=1
+            )
+        except Exception as error:
+            raise OmnigentError(
+                "Session cleanup may have partly run; retry cleanup to continue.",
+                code=ErrorCode.CONFLICT,
+                fields={"cleanup_code": "partly_completed", "retryable": True},
+            ) from error
         return {"remaining": bool(remaining)}
 
     @router.delete("/projects/{project_id}")

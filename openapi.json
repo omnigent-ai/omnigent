@@ -13454,6 +13454,12 @@
             "description": "Whether the Factory session cleanup endpoint is available.",
             "title": "Project Sessions Cleanup",
             "type": "boolean"
+          },
+          "sessions_follow_project_acl": {
+            "default": false,
+            "description": "Whether live policy enforces project-only session access.",
+            "title": "Sessions Follow Project Acl",
+            "type": "boolean"
           }
         },
         "required": [

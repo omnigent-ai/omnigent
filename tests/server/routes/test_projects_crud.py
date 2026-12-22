@@ -463,6 +463,7 @@ async def test_session_projects_ignores_retired_labels(
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "sessions_follow_project_acl": False,
             "project_sessions_cleanup": True,
         },
         {
@@ -471,6 +472,7 @@ async def test_session_projects_ignores_retired_labels(
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "sessions_follow_project_acl": False,
             "project_sessions_cleanup": True,
         },
     ]
@@ -507,6 +509,7 @@ async def test_session_projects_surfaces_config_icon(
             "icon": "🔥",
             "muted": False,
             "factory_enabled": False,
+            "sessions_follow_project_acl": False,
             "project_sessions_cleanup": True,
         },
         {
@@ -515,6 +518,7 @@ async def test_session_projects_surfaces_config_icon(
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "sessions_follow_project_acl": False,
             "project_sessions_cleanup": True,
         },
     ]
@@ -541,6 +545,7 @@ async def test_session_projects_surfaces_config_muted(
             "icon": None,
             "muted": True,
             "factory_enabled": False,
+            "sessions_follow_project_acl": False,
             "project_sessions_cleanup": True,
         },
         {
@@ -549,6 +554,7 @@ async def test_session_projects_surfaces_config_muted(
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "sessions_follow_project_acl": False,
             "project_sessions_cleanup": True,
         },
     ]

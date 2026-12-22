@@ -13,9 +13,14 @@ the header menu), and each place is a separate entry point.
   **Project Share** in its header and menu. Session Share commands are hidden, and
   opening its sharing dialog shows **Project access** with a Project Share link.
   Execution children follow their root's project, including children with no filing.
-  Unknown, missing, failed, or older project-catalog responses keep ordinary Share.
+  The project summary must affirm `sessions_follow_project_acl`; `factory_enabled`
+  alone (including older servers) keeps ordinary Share. A child uses its governing
+  project only when its parent chain is already cached; otherwise Share stays visible
+  and the server provides project-sharing guidance on refusal. No reads start for this UI check.
   Existing session grants are retained and count again when the owner's live Factory
-  flag or the project's Factory setting turns off.
+  flag or the project's Factory setting turns off. When some owners enable Factory,
+  filtering another owner's legacy grant may read its project by primary key before
+  discovering that owner's flag is off. Missing governing roots are read in batches of 200.
 
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination

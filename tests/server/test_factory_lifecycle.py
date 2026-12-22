@@ -906,10 +906,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     if identity_state == "deleted_identity":
         assert identities.delete_identity(project_id, identity.id, actor_user_id=None)
     elif identity_state == "deleted_project":
+        cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+        assert cleaned.status_code == 200 and cleaned.json() == {"remaining": False}, cleaned.text
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
-        if command == "native":
-            store.set_conversation_project(source_id, None)
+        resumed = await client.patch(f"/v1/sessions/{source_id}", json={"archived": False})
+        assert resumed.status_code == 200, resumed.text
     elif identity_state == "globally_disabled":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":

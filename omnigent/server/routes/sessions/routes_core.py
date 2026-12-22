@@ -3614,6 +3614,7 @@ def register_core_routes(
                         user_id=user_id,
                     )
                 for proj in projects:
+                    follows_project_acl = project_uses_factory(proj)
                     icon = proj.config.get("icon")
                     summaries.append(
                         SessionProjectSummary(
@@ -3621,7 +3622,8 @@ def register_core_routes(
                             name=proj.name,
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
-                            factory_enabled=project_uses_factory(proj),
+                            factory_enabled=follows_project_acl,
+                            sessions_follow_project_acl=follows_project_acl,
                             project_sessions_cleanup=True,
                         )
                     )

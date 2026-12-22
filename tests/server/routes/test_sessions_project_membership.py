@@ -139,9 +139,19 @@ def test_file_and_unfile_session_single_user(db_uri: str, request: pytest.Fixtur
     sessions = SqlAlchemyConversationStore(db_uri)
     inside = sessions.create_conversation(agent_id=AGENT_ID, project_id=project["id"])
     for moving, destination in ((conv, project["id"]), (inside, "")):
-        refused = client.patch(f"/v1/sessions/{moving.id}", json={"project_id": destination})
+        sessions.set_labels(moving.id, {"purpose": "original"})
+        before = sessions.get_conversation(moving.id)
+        refused = client.patch(
+            f"/v1/sessions/{moving.id}",
+            json={
+                "project_id": destination,
+                "title": "Changed title",
+                "archived": True,
+                "labels": {"purpose": "changed"},
+            },
+        )
         assert refused.status_code == 403, refused.text
-        assert sessions.get_conversation(moving.id).project_id == moving.project_id
+        assert sessions.get_conversation(moving.id) == before
 
 
 def test_standalone_projects_router_defaults_factory_rollout_off(db_uri: str) -> None:
