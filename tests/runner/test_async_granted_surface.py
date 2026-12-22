@@ -159,6 +159,8 @@ async def test_sys_call_async_runs_its_target_only_after_the_session_policy_chec
                 session_inbox=inbox,
                 session_async_tasks=tasks,
                 server_client=client,
+                # A dispatch that names its caller reads no session metadata for its wake.
+                caller_user_id="owner@example.com",
             )
         )
         await tasks[handle["handle_id"]][0]
