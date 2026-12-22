@@ -93,8 +93,13 @@ def load_global_config(path: Path | None = None, *, strict: bool = False) -> _Co
     return _read_config_file(path or global_config_path(), strict=strict)
 
 
-def load_local_config(path: Path | None = None) -> _Config:
-    """Load the project-level config, returning an empty mapping when absent."""
+def load_local_config(path: Path | None = None, *, strict: bool = False) -> _Config:
+    """
+    Load the project-level config, returning an empty mapping when absent.
+
+    :param path: Config file to read; defaults to ``.omnigent/config.yaml`` in cwd.
+    :param strict: Raise when the file can't be read; see :func:`load_global_config`.
+    """
     global _cwd_missing_warned
     if path is None:
         try:
@@ -107,7 +112,7 @@ def load_local_config(path: Path | None = None) -> _Config:
             return {}
     else:
         resolved_path = path
-    return _read_config_file(resolved_path)
+    return _read_config_file(resolved_path, strict=strict)
 
 
 # Keys that name something to launch or a credential to use. A cloned repository
@@ -326,7 +331,8 @@ def save_global_config(
     :param path: Config path override (defaults to :func:`global_config_path`).
     """
     resolved = path or global_config_path()
-    cfg = load_global_config(resolved)
+    # Strict, so a config that can't be read is never replaced by *settings* alone.
+    cfg = load_global_config(resolved, strict=True)
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)

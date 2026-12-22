@@ -557,5 +557,11 @@ def test_strict_load_raises_for_an_unreadable_config(tmp_path: Path) -> None:
         assert load_global_config(cfg) == {}
         with pytest.raises(PermissionError):
             load_global_config(cfg, strict=True)
+        # The runtime writers raise too, rather than replacing the unread config.
+        with pytest.raises(PermissionError):
+            save_global_config({"server": "https://example.com"}, path=cfg)
+        with pytest.raises(PermissionError):
+            set_github_account_preference("/work/repo", "octocat", cfg)
     finally:
         _os.chmod(cfg, 0o600)
+    assert cfg.read_text() == "theme: dark\n"

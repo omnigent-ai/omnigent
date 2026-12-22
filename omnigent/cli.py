@@ -1356,7 +1356,8 @@ def _save_local_config(
         e.g. ``("harness",)``.
     """
     path = Path.cwd() / _LOCAL_CONFIG_RELPATH
-    cfg = _load_local_config()
+    # Strict for the same reason as :func:`_save_global_config`.
+    cfg = load_local_config(path, strict=True)
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)
@@ -13625,6 +13626,22 @@ def config_server(json_output: bool) -> None:
         click.echo(resolved.api_base)
 
 
+def _config_set_path(is_global: bool) -> Path:
+    """Return the config file ``config set`` / ``config unset`` writes."""
+    return _effective_global_config_path() if is_global else Path.cwd() / _LOCAL_CONFIG_RELPATH
+
+
+@contextlib.contextmanager
+def _config_write_errors(config_path: Path) -> Iterator[None]:
+    """Report a config that can't be read or written as a CLI error, not a crash."""
+    try:
+        yield
+    except OSError as exc:
+        raise click.ClickException(
+            f"Could not update {config_path}: {exc.strerror or exc}"
+        ) from exc
+
+
 @config_grp.command("set")
 @click.option(
     "--global",
@@ -13661,12 +13678,12 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
     parsed = _parse_config_settings(settings, resolve_paths=is_global)
     _validate_config_set_scope(parsed, is_global=is_global)
     deep_keys = _harness_deep_merge_keys(parsed)
-    if is_global:
-        _save_global_config(parsed, (), deep_keys)
-        config_path: Path = _effective_global_config_path()
-    else:
-        _save_local_config(parsed, (), deep_keys)
-        config_path = Path.cwd() / _LOCAL_CONFIG_RELPATH
+    config_path = _config_set_path(is_global)
+    with _config_write_errors(config_path):
+        if is_global:
+            _save_global_config(parsed, (), deep_keys)
+        else:
+            _save_local_config(parsed, (), deep_keys)
     click.echo(f"Set {len(parsed)} key(s) in {config_path}")
 
 
@@ -13687,12 +13704,12 @@ def config_unset(is_global: bool, keys: tuple[str, ...]) -> None:
     :param keys: Keys to remove, e.g. ``("server", "model")``.
     """
     validated = _validate_unset_keys(keys)
-    if is_global:
-        _save_global_config({}, tuple(validated))
-        config_path: Path = _effective_global_config_path()
-    else:
-        _save_local_config({}, tuple(validated))
-        config_path = Path.cwd() / _LOCAL_CONFIG_RELPATH
+    config_path = _config_set_path(is_global)
+    with _config_write_errors(config_path):
+        if is_global:
+            _save_global_config({}, tuple(validated))
+        else:
+            _save_local_config({}, tuple(validated))
     click.echo(f"Unset {len(validated)} key(s) from {config_path}")
 
 
@@ -15562,7 +15579,6 @@ def _remember_default_server(server: str) -> None:
         ``"https://example.databricks.com/api/2.0/omnigent"``. Stored as-is
         (the wire form); the confirmation shows the display form.
     """
-    from omnigent.config import global_config_path
     from omnigent.util.server_url import display_server_url
 
     # The grant is already stored and usable by the time this runs, so a
@@ -15573,7 +15589,7 @@ def _remember_default_server(server: str) -> None:
         _save_global_config({"server": server})
     except OSError as exc:
         click.echo(
-            f"Warning: could not save {global_config_path()} as the default server: "
+            f"Warning: could not save the default server to {_effective_global_config_path()}: "
             f"{exc.strerror or exc}. Pass --server explicitly.",
             err=True,
         )
@@ -15591,7 +15607,8 @@ def login(server_url: str) -> None:
     \b
     - accounts mode: prompts for username + password (no browser
       needed), POSTs ``/auth/login``, stores the session JWT in
-      ``~/.omnigent/auth_tokens.json`` keyed by server URL.
+      ``auth_tokens.json`` under ``$OMNIGENT_DATA_DIR`` (default
+      ``~/.omnigent``) keyed by server URL.
     - OIDC mode: opens the browser, polls the CLI ticket endpoint,
       stores the session JWT when the browser flow completes.
     - header mode: no login needed (proxy injects identity); we
@@ -15608,7 +15625,8 @@ def login(server_url: str) -> None:
     successful login also records the server as the user-level default
     (the ``server`` key in ``~/.omnigent/config.yaml``), so a bare
     ``omnigent`` afterwards targets it instead of whatever default
-    ``setup`` baked in.
+    ``setup`` baked in. That file is ``$OMNIGENT_CONFIG_HOME/config.yaml``
+    when set; ``OMNIGENT_DATA_DIR`` moves only the token file, not it.
 
     \b
     Example:

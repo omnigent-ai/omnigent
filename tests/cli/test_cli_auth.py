@@ -1242,8 +1242,7 @@ def test_remember_default_server_warns_instead_of_crashing_the_login(
         os.chmod(locked, 0o755)
 
     captured = capsys.readouterr()
-    assert "could not save" in captured.err
-    assert str(locked / "config.yaml") in captured.err
+    assert f"could not save the default server to {locked / 'config.yaml'}" in captured.err
     assert "Pass --server explicitly." in captured.err
     # The success line is the one the user must NOT see when nothing was saved.
     assert "as your default server" not in captured.out
