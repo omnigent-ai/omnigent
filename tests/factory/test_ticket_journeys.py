@@ -1796,6 +1796,77 @@ async def test_list_card_stall_clock_follows_the_scanner(
 
 
 @pytest.mark.parametrize(
+    ("text", "kind", "expected"),
+    [
+        ("/side explain this", "side", "explain this"),
+        ("!pwd", "shell", "pwd"),
+        ("/goal finish the task", "goal", "finish the task"),
+        ("Read the waiting messages", None, None),
+    ],
+    ids=["side", "shell", "goal", "message"],
+)
+async def test_role_backlog_preserves_codex_control_commands(
+    text: str, kind: str | None, expected: str | None
+) -> None:
+    """Guard command classification and cooldown when an assigned role is stalled."""
+    from omnigent.entities import Conversation
+    from omnigent.factory.backlog import RoleBacklog
+    from omnigent.harnesses.codex_native.shell_input import (
+        native_shell_authorization,
+        native_shell_command_is_authorized,
+        shell_command_from_content,
+    )
+    from omnigent.harnesses.codex_native.side_chat import side_chat_question_from_content
+    from omnigent.inner.codex_goal_command import goal_objective_from_content
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    now = int(time.time())
+    conversation = Conversation(
+        id="session_example",
+        root_conversation_id="session_example",
+        created_at=now,
+        updated_at=now,
+        project_id="project_example",
+        harness_override="codex-native",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+    )
+    backlog = RoleBacklog()
+    backlog.enabled = lambda: True
+    backlog.observe(
+        conversation.project_id, "stalled_work", conversation.id, "generation", True, now
+    )
+    original = [{"type": "input_text", "text": text}]
+    forwarded = await backlog.content(conversation, original, (), "codex-native")
+    parsers = {
+        "side": side_chat_question_from_content,
+        "shell": shell_command_from_content,
+        "goal": goal_objective_from_content,
+    }
+    if kind is None:
+        assert framework_notices(forwarded)
+        assert forwarded[-1] == original[0]
+        assert all(parser(forwarded) is None for parser in parsers.values())
+        return
+
+    assert not framework_notices(forwarded)
+    assert forwarded == original
+    parsed = parsers[kind](forwarded)
+    assert parsed == expected
+    if kind == "shell":
+        with native_shell_authorization(None):
+            assert not native_shell_command_is_authorized(parsed)
+        with native_shell_authorization(parsed):
+            assert native_shell_command_is_authorized(parsed)
+            assert not native_shell_command_is_authorized("echo different")
+    backlog.delivered(conversation, forwarded, context_injected=False)
+    assert not backlog.notes
+    assert not backlog.attempts
+    plain = [{"type": "input_text", "text": "Read the waiting messages"}]
+    assert framework_notices(await backlog.content(conversation, plain, (), "codex-native"))
+
+
+@pytest.mark.parametrize(
     "scenario",
     [
         "behind-session",
