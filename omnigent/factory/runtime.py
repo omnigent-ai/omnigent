@@ -64,6 +64,7 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
+from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TicketWrites, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
@@ -1215,6 +1216,10 @@ class FactoryRuntime:
                     self._activity_listeners.remove(listener)
 
         return remove
+
+    def forward_ticket_activity(self, forwarder: TicketActivityForwarder) -> None:
+        """Send each local activity hint through *forwarder*; remote hints never are."""
+        self.on_ticket_activity(forwarder.offer)
 
     def ticket_activity_hinted(
         self, project_id: str, ticket_ids: Iterable[str] | None = None

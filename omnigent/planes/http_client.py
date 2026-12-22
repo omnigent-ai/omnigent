@@ -31,6 +31,8 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    TicketActivityRequest,
+    TicketActivityUnsupported,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -640,3 +642,26 @@ class HttpSessionEvents:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
+
+
+class HttpTicketActivity:
+    """Post ticket activity hints to the plane that holds a project's open sockets.
+
+    The caller's client carries the base URL and plane token, so tests can aim it at an
+    in-process plane app.
+    """
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._client = client
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        response = self._client.post(
+            f"/internal/v1/projects/{quote(project_id, safe='')}/ticket-activity",
+            json=request.model_dump(mode="json"),
+            headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+            timeout=2.0,
+        )
+        if response.status_code == 404:
+            raise TicketActivityUnsupported("The peer has no ticket activity route")
+        if response.status_code != 200:
+            raise RuntimeError(f"Ticket activity was refused ({response.status_code})")

@@ -26,6 +26,7 @@ from omnigent.planes.api import (
     PlaneError,
     RoleSessionRequest,
     SessionEventsRequest,
+    TicketActivityRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -349,6 +350,23 @@ def create_project_plane_app(project_app: Any, *, auth: PlaneAuth) -> FastAPI:
             ):
                 return _error(503, "retry", "Session events are unavailable")
             await InProcessSessionEvents(runtime).send(project_id, body)
+            return {}
+
+    @app.post("/internal/v1/projects/{project_id}/ticket-activity")
+    async def ticket_activity(project_id: str, body: TicketActivityRequest) -> Any:
+        with workspace_scope(body.workspace_id):
+            runtime = project_app.state.factory
+            # Unknown or closed projects answer 409, so a 404 means only a missing route.
+            if runtime is None or not await asyncio.to_thread(
+                runtime.session_events_open, project_id
+            ):
+                return _error(409, "not_found", "Ticket activity project is unavailable")
+            await asyncio.to_thread(
+                runtime.ticket_activity_received,
+                body.workspace_id,
+                project_id,
+                body.ticket_ids,
+            )
             return {}
 
     return app
