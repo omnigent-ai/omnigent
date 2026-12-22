@@ -5597,3 +5597,109 @@ def test_draft_detected_when_single_long_paragraph_scrolled_with_more_lines() ->
     assert all(needle not in region for needle in needles)
     assert _mod._draft_in_input_region(pane, needles[0], baseline, tuple(needles[1:]))
     assert not _mod._draft_in_input_region(pane, needles[0], region, tuple(needles[1:]))
+
+
+# agy 1.6's mode hints drawn on the prompt row of a fresh composer with no draft.
+_AGY_MODE_PLACEHOLDER_ROWS = [
+    "Plan mode: research & plan only (shift+tab to cycle)",
+    "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+]
+
+
+@pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
+def test_mode_placeholder_on_an_unframed_composer_is_an_empty_draft(
+    tmp_path: Path, placeholder: str
+) -> None:
+    """A fresh agy 1.6 composer shows its mode hint on the prompt row; it holds no draft."""
+    pane = f"> {placeholder}\n? for shortcuts"
+
+    assert _mod._agy_draft_candidate_lines(_mod._agy_input_box_rows(pane) or "") == []
+    assert _mod._pane_with_empty_input_box(tmp_path, _AGY_SOCKET, "main", pane) == pane
+
+
+@pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
+def test_mode_placeholder_in_a_framed_composer_is_an_empty_draft(placeholder: str) -> None:
+    """The same hint inside agy's ruled box is still an empty composer."""
+    sep = "─" * 60
+    pane = f"{sep}\n> {placeholder}\n{sep}\n? for shortcuts"
+
+    assert _mod._agy_draft_candidate_lines(_mod._agy_input_region(pane)) == []
+
+
+@pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
+def test_mode_placeholder_does_not_count_as_a_rendered_paste(placeholder: str) -> None:
+    """A paste check never mistakes the composer's hint for the message it typed."""
+    pane = f"> {placeholder}\n? for shortcuts"
+    baseline = _mod._agy_input_region("> \n? for shortcuts")
+
+    assert not _mod._draft_in_input_region(pane, "Reply with exactly WORKING", baseline)
+    assert not _mod._draft_in_input_region(pane, "", baseline)
+
+
+@pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
+def test_fresh_agy_composer_with_mode_placeholder_accepts_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    placeholder: str,
+) -> None:
+    """Delivery proceeds past the empty-box gate and submits, as on a plain empty composer."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    content = "Reply with exactly WORKING"
+    captured: list[list[str]] = []
+    tui = {"pane": f"> {placeholder}\n? for shortcuts"}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = f"> {content}\n? for shortcuts"
+        if cmd[-1] == "Enter":
+            tui["pane"] = "> \nesc to cancel"
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert any("paste-buffer" in cmd for cmd in captured)
+    assert captured[-1][-1] == "Enter"
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        # A real draft typed after the hint's prompt glyph is still a draft.
+        f"> {_AGY_MODE_PLACEHOLDER_ROWS[2]} typed by hand\n? for shortcuts",
+        # Only the exact hint with its suffix is the placeholder; a lookalike is a draft.
+        "> Auto mode: edits & safe commands auto-approved\n? for shortcuts",
+        "> Auto mode: edits & safe commands auto-approved (shift+tab)\n? for shortcuts",
+        "> Auto mode: my own note about the plan (shift+tab to cycle)\n? for shortcuts",
+    ],
+)
+def test_real_or_lookalike_draft_still_blocks_delivery(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, leftover: str
+) -> None:
+    """Only agy's exact mode hint is treated as an empty composer."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = leftover
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
+def test_framed_composer_with_a_real_draft_keeps_its_text() -> None:
+    """The placeholder exemption leaves an ordinary framed draft as a candidate."""
+    sep = "─" * 60
+    region = _mod._agy_input_region(f"{sep}\n> hello there\n{sep}\n? for shortcuts")
+
+    assert _mod._agy_draft_candidate_lines(region) == ["hello there"]
