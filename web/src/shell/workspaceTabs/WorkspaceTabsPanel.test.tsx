@@ -716,6 +716,44 @@ describe("a changed file's own Diffs tab", () => {
 });
 
 describe("WorkspaceTabsPanel diff links", () => {
+  it("opens a review's comment selection at its place in the file", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () =>
+      placeViews.latest.get("changes:")!.onCommentOnFile!({
+        id: "selection-1",
+        path: "src/app.ts",
+        start_index: 0,
+        end_index: 4,
+        anchor_content: "code",
+        text: "code",
+      }),
+    );
+    await waitFor(() =>
+      expect(session.store.selectedTab()).toMatchObject({
+        place: { kind: "files", path: "src/app.ts", select: { start: 0, end: 4, anchor: "code" } },
+      }),
+    );
+  });
+
+  it("does not offer review comments to a read-only viewer", async () => {
+    const sessionId = "s-review-comment-read-only";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_READ }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")).toBeDefined());
+    expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeUndefined();
+  });
+
   it("opens a diff link's cited lines in the review, replacing an earlier citation", async () => {
     const sessionId = "s-diff-link";
     renderPanels([{ conversationId: sessionId }]);

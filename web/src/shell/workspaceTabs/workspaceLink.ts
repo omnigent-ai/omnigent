@@ -11,6 +11,7 @@ import type {
   ExplicitRange,
   LineRange,
   PullRequestView,
+  TextSelection,
   WorkspaceLink,
   WorkspacePlace,
 } from "./workspacePlace";
@@ -74,6 +75,18 @@ function parsePositive(value: string, name: string): number {
     refuse(`“${value}” isn't a valid ${name}.`);
   }
   return number;
+}
+
+/** `start-end` text offsets, end after start; a link keeps no words, so none are known. */
+function parseTextSelection(value: string | null): TextSelection | undefined {
+  if (value === null) return undefined;
+  const match = /^(\d+)-(\d+)$/.exec(value);
+  const start = Number(match?.[1]);
+  const end = Number(match?.[2]);
+  if (!match || !Number.isSafeInteger(end) || end <= start) {
+    refuse(`“${value}” isn't a valid text selection.`);
+  }
+  return { start, end };
 }
 
 /** `12` or `12-20`, plus an optional column of the first line. */
@@ -169,9 +182,11 @@ function parsePlace(kind: string, id: string | undefined, params: Params): Works
       const path = params.path("path");
       const line = parseLineRange(params.get("line"), params.get("column"));
       const comment = params.get("comment");
+      const select = parseTextSelection(params.get("select"));
       if (path !== undefined) place.path = path;
       if (line !== undefined) place.line = line;
       if (comment !== null) place.comment = comment;
+      if (select !== undefined) place.select = select;
       return place;
     }
     case "changes": {
@@ -336,6 +351,9 @@ function placeParams(place: WorkspacePlace): [string, string][] {
       if (place.path !== undefined) entries.push(["path", place.path]);
       if (place.line) entries.push(...formatLine(place.line));
       if (place.comment !== undefined) entries.push(["comment", place.comment]);
+      if (place.kind === "files" && place.select) {
+        entries.push(["select", `${place.select.start}-${place.select.end}`]);
+      }
       if (place.kind === "changes" && place.range) {
         entries.push(["base", place.range.base]);
         if (place.range.head !== undefined) entries.push(["head", place.range.head]);

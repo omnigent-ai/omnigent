@@ -435,18 +435,45 @@ describe("FilesPageViewer", () => {
       comment("other", { path: "src/other.ts" }),
     ];
     const onOpenComment = vi.fn();
-    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+    const onStartComment = vi.fn();
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "const a = 1;\n") },
+      { onOpenComment, onStartComment },
+    );
 
     const options = captured.editor!.commentOptions!;
     expect(options.comments.map((each) => each.id)).toEqual(["open"]);
-    expect(options.canComment).toBe(false);
+    expect(options.canComment).toBe(true);
+    // Add comment on other text starts a comment there, in the app's viewer.
     act(() =>
       options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
     );
     expect(onOpenComment).not.toHaveBeenCalled();
+    expect(onStartComment).toHaveBeenCalledWith({ start: 0, end: 5, anchor: "const" });
     // The editor reports a click on a mark as the comment's range, without its ID.
     act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
     expect(onOpenComment).toHaveBeenCalledWith("open");
+    expect(onStartComment).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts no comments without a way to start one", () => {
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    expect(captured.editor!.commentOptions!.canComment).toBe(false);
+  });
+
+  it("shows a text file at a selection to comment on in the app's viewer", () => {
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "const a = 1;\n") },
+      { select: { start: 0, end: 5, anchor: "const" } },
+    );
+    expect(screen.queryByTestId("editor")).toBeNull();
+    expect(captured.viewer!.initialSelection).toEqual({
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+    });
   });
 
   it("drops the marks and ignores a click on one while the file has unsaved edits", () => {

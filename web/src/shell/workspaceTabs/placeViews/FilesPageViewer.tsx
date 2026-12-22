@@ -46,6 +46,7 @@ import { SaveStatusChip } from "@/shell/SaveStatusChip";
 import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
 
 import { WORKSPACE_SIDEBAR_LAYOUT, WORKSPACE_TOOLBAR_CLASS } from "../WorkspaceSidebarLayout";
+import type { TextSelection } from "../workspacePlace";
 import { FileActionsMenu } from "./FileActionsMenu";
 
 export const SHOW_CHANGES_LABEL = "Show changes";
@@ -77,6 +78,10 @@ export interface FilesPageViewerProps {
   commentId?: string;
   /** Opens a saved comment's thread, from a click on its mark in the text editor. */
   onOpenComment?: (commentId: string) => void;
+  /** Text to start a comment on, which the app's viewer opens its comment box on. */
+  select?: TextSelection;
+  /** Starts a comment on text selected in the editor; without it, the editor starts none. */
+  onStartComment?: (select: TextSelection) => void;
 }
 
 export function FilesPageViewer({
@@ -93,6 +98,8 @@ export function FilesPageViewer({
   permissionLevel,
   commentId,
   onOpenComment,
+  select,
+  onStartComment,
 }: FilesPageViewerProps) {
   const { root: workspaceRoot } = useWorkspacePaths();
   // The path as breadcrumbs, each folder listing the files beside it.
@@ -115,9 +122,16 @@ export function FilesPageViewer({
   // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
   const rich =
     file.data != null &&
-    (commentId !== undefined || hasRichPreview(path, contentType, { chartsEnabled }));
+    (commentId !== undefined ||
+      select !== undefined ||
+      hasRichPreview(path, contentType, { chartsEnabled }));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
+    initialSelection: select && {
+      start_index: select.start,
+      end_index: select.end,
+      anchor_content: select.anchor,
+    },
     conversationId,
     path,
     position,
@@ -212,6 +226,7 @@ export function FilesPageViewer({
           onSearchOpenChange={setSearchOpen}
           onSaveStatusChange={setSaveStatus}
           onOpenComment={onOpenComment}
+          onStartComment={onStartComment}
         />
       )}
     </FilesPage>
@@ -293,6 +308,7 @@ function TextFile({
   onSearchOpenChange,
   onSaveStatusChange,
   onOpenComment,
+  onStartComment,
 }: {
   conversationId: string;
   path: string;
@@ -307,31 +323,36 @@ function TextFile({
   onSearchOpenChange: (open: boolean) => void;
   onSaveStatusChange: (status: SaveStatus) => void;
   onOpenComment?: (commentId: string) => void;
+  onStartComment?: (select: TextSelection) => void;
 }) {
   const [dirty, setDirty] = useState(false);
   const openComments = useOpenFileComments(conversationId, path, content);
   // Comments anchor to the saved file, and opening one leaves the editor, so unsaved edits
   // show no marks and a click opens nothing.
   const comments = dirty ? NO_COMMENTS : openComments;
-  // Marks only: a click on one opens its thread; new comments start in the app's viewer.
+  // The editor writes no comments: a mark opens its thread, and Add comment opens the selection
+  // in the app's viewer, which has the comment box.
   const commentOptions = useMemo(
     () => ({
       comments,
       activeSelection: null,
       // A click on a mark reports the comment's range; the comment it marks is the one to open.
       onSetActiveSelection: (selection: ActiveSelection | null) => {
-        const clicked =
-          selection &&
-          comments.find(
-            (comment) =>
-              comment.start_index === selection.start_index &&
-              comment.end_index === selection.end_index,
-          );
+        if (!selection) return;
+        const clicked = comments.find(
+          (comment) =>
+            comment.start_index === selection.start_index &&
+            comment.end_index === selection.end_index,
+        );
         if (clicked) onOpenComment?.(clicked.id);
+        else {
+          const { start_index: start, end_index: end, anchor_content: anchor } = selection;
+          onStartComment?.({ start, end, anchor });
+        }
       },
-      canComment: false,
+      canComment: onStartComment !== undefined,
     }),
-    [comments, onOpenComment],
+    [comments, onOpenComment, onStartComment],
   );
   const stickyScroll = useStickyScroll();
   const leave = useUnsavedChangesQuestion();

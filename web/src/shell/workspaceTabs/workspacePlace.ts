@@ -14,6 +14,14 @@ export interface LineRange {
   column?: number;
 }
 
+/** Text in a file to start a comment on: offsets in its text, and the words when known. */
+export interface TextSelection {
+  start: number;
+  end: number;
+  /** The selected words, which find the text again if the file has moved them. */
+  anchor?: string;
+}
+
 /** A comparison other than the session's own: `base` against `head`, or the working copy. */
 export interface ExplicitRange {
   base: string;
@@ -27,7 +35,7 @@ export type WorkspacePlace =
   /** The new-tab page; `app: "terminal"` has the shell chooser open. */
   | { kind: "new"; app?: "terminal" }
   /** The Files tree, or a file in it. */
-  | { kind: "files"; path?: string; line?: LineRange; comment?: string }
+  | { kind: "files"; path?: string; line?: LineRange; comment?: string; select?: TextSelection }
   /**
    * The session's changes (or an explicit comparison), with a file cursor. `fileTab` marks
    * a tab opened for `path` on its own, which is named for that file.

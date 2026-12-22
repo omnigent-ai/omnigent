@@ -347,6 +347,20 @@ describe("Files tab", () => {
     );
   });
 
+  it("starts a comment in the same tab, at the place of its selection", () => {
+    const { onNavigate } = renderView({
+      kind: "files",
+      path: "a.ts",
+      select: { start: 0, end: 4, anchor: "code" },
+    });
+    expect(captured.viewer!.select).toEqual({ start: 0, end: 4, anchor: "code" });
+    captured.viewer!.onStartComment!({ start: 6, end: 9, anchor: "fix" });
+    expect(onNavigate).toHaveBeenCalledWith(
+      { kind: "files", path: "a.ts", select: { start: 6, end: 9, anchor: "fix" } },
+      { replace: false },
+    );
+  });
+
   it("gives the file's viewer the session's permission level, so a viewer can't edit", () => {
     renderView({ kind: "files", path: "a.ts" }, { permissionLevel: 1 });
     expect(captured.viewer!.permissionLevel).toBe(1);

@@ -400,8 +400,12 @@ function FilesPlaceView({
           registerLeaveGuard={registerLeaveGuard}
           permissionLevel={files.permissionLevel}
           commentId={place.comment}
+          select={place.select}
           onOpenComment={(comment) =>
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
+          }
+          onStartComment={(select) =>
+            onNavigate({ kind: "files", path: place.path, select }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
           onShowAllFiles={filesTab ? showAllFiles : undefined}

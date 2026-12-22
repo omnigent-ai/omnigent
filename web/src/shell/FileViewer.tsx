@@ -16,6 +16,7 @@ import {
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
+import { resolveCommentSelection } from "./commentSelectionHandoff";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
 // Layout:
@@ -423,6 +424,8 @@ interface FileViewerProps {
   syncUrl?: boolean;
   /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
   linkedCommentId?: string;
+  /** Text to start a comment on once the file loads; without its words, they're read there. */
+  initialSelection?: { start_index: number; end_index: number; anchor_content?: string };
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -540,6 +543,7 @@ function FileViewerBody({
   projectFallback,
   syncUrl = true,
   linkedCommentId,
+  initialSelection,
   position,
   open,
   mediaActive = true,
@@ -592,7 +596,7 @@ function FileViewerBody({
   const initialDiffRef = useRef(syncUrl && searchParams.get("diff") === "1");
   const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
   const initialCommentIdRef = useRef(
-    linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
+    linkedCommentId ?? (syncUrl && !initialSelection ? searchParams.get("comment") : null),
   );
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
@@ -1632,6 +1636,42 @@ function FileViewerBody({
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
   const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  // Each new selection opens the comment box once its text and the comments are known, but not
+  // over a comment being written, whose text a new selection would clear.
+  const appliedSelectionRef = useRef<string | undefined>(undefined);
+  const selectionKey =
+    initialSelection && `${initialSelection.start_index}-${initialSelection.end_index}`;
+  useEffect(() => {
+    if (!initialSelection || appliedSelectionRef.current === selectionKey) return;
+    if (!open || !fileQuery.data || fileQuery.isFetching || commentsQuery.isPending) return;
+    if (isEditorDirty) return;
+    appliedSelectionRef.current = selectionKey;
+    if (pendingBodyRef.current.trim()) {
+      toast.error("Post or clear the comment you're writing first.");
+      return;
+    }
+    const { start_index, end_index } = initialSelection;
+    const anchor = initialSelection.anchor_content ?? fileContent.slice(start_index, end_index);
+    const request = { id: "", path, start_index, end_index, anchor_content: anchor, text: "" };
+    const outcome = resolveCommentSelection(request, fileContent);
+    if (outcome.kind === "moved") {
+      toast.error("The selected text has changed since; select it again to comment.");
+      return;
+    }
+    setCommentLinkFileView(true);
+    handleSetActiveSelection(outcome.selection);
+  }, [
+    initialSelection,
+    selectionKey,
+    open,
+    fileQuery.data,
+    fileQuery.isFetching,
+    commentsQuery.isPending,
+    isEditorDirty,
+    fileContent,
+    path,
+    handleSetActiveSelection,
+  ]);
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;

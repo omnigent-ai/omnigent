@@ -319,6 +319,24 @@ describe("CodeMirrorFileEditor editing keys and comments", () => {
     expect(view().state.doc.line(1).text).toMatch(/^\s+const alpha/);
   });
 
+  it("does not offer new comments without edit access", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    const { view } = renderEditor({
+      commentOptions: {
+        comments: [],
+        activeSelection: null,
+        onSetActiveSelection: () => {},
+        canComment: true,
+      },
+    });
+    act(() => view().dispatch({ selection: { anchor: 0, head: 5 } }));
+    expect(
+      Object.values(usePaletteCommandsStore.getState().groups).filter(
+        (group) => group.heading === "Selection",
+      ),
+    ).toHaveLength(0);
+  });
+
   it("pauses new comments while there are unsaved edits", () => {
     const { view } = renderEditor({
       commentOptions: {
