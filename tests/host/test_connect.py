@@ -3916,7 +3916,7 @@ async def test_watch_runner_reports_refused_credentials_as_sign_in(
         assert died.attributes["error_category"] == "config"
         assert died.attributes["error_phase"] == "runner_launch"
         [check] = checks
-        assert (check.method, check.url.path) == ("GET", "/v1/me")
+        assert (check.method, check.url.path) == ("GET", "/v1/runners/_/status")
         assert check.headers["Authorization"] == "Bearer warm-host-token"
         tunnel.transport.abort.assert_called_once_with()  # type: ignore[attr-defined]
         assert host._auth_token_factory is None
@@ -4238,7 +4238,7 @@ async def test_idle_credential_probe_drops_a_tunnel_only_on_a_confirmed_refusal(
         with contextlib.suppress(asyncio.CancelledError):
             await probe
 
-    assert set(checks) == {"/v1/me"}
+    assert set(checks) == {"/v1/runners/_/status"}
     assert transport.abort.called is drops_tunnel
 
 

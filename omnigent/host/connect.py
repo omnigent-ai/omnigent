@@ -3360,7 +3360,7 @@ class HostProcess:
 
         The tunnel authenticates only at upgrade, so it can outlive a rejected credential.
         Dropping it marks the host offline until a reconnect presents one that works.
-        Managed hosts are skipped because ``/v1/me`` does not accept their launch token.
+        Managed hosts are skipped because the probe does not accept their launch token.
         """
         from omnigent.host.identity import HOST_TOKEN_ENV_VAR
 
@@ -3456,11 +3456,15 @@ class HostProcess:
                 await self._drop_tunnel_if_credentials_rejected()
 
     def _server_rejects_credentials(self) -> bool:
-        """Return whether ``GET /v1/me`` refuses the tunnel's own headers as unauthenticated."""
+        """Return whether the server refuses the tunnel's own headers as unauthenticated.
+
+        Probes a route that scoped machine tokens may reach (``/v1/me`` refuses them
+        even while valid). The id matches no runner, so only authentication is tested.
+        """
         from omnigent.runner._entry import _is_login_redirect_or_unauthorized
 
         response = httpx.get(
-            f"{self._server_url}/v1/me",
+            f"{self._server_url}/v1/runners/_/status",
             headers=self._build_connect_headers(),
             timeout=10.0,
             verify=client_ssl_context(),
