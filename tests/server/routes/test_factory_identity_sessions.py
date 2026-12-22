@@ -6287,6 +6287,63 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
     assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
 
 
+async def test_lead_prefers_codex_on_a_shared_host_for_new_sessions_only(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        AGENT_SPECS, uuid.uuid4().hex, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, reviewer = await _project_without_agents(client, db_uri)
+    host_id = _online_host(app, monkeypatch)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, user_id=ALICE, config={"workspace": "/work/p", "host_id": host_id}
+    )
+    hosts = app.state.host_store
+    url = f"/v1/projects/{project_id}"
+    hosts.update_harness_readiness(host_id, {"claude-native": True, "codex-native": True})
+    lead = await client.get(f"{url}/identities/orchestrator", headers=HEADERS)
+    assert lead.json()["effective_harness"] == "codex-native"
+
+    hosts.update_harness_readiness(host_id, {"claude-native": True, "codex-native": False})
+    store = app.state.factory.conversation_store
+    first = await _start(client, project_id, "orchestrator")
+    assert first.status_code == 200, first.text
+    session_id = first.json()["session_id"]
+    assert store.get_conversation(session_id).agent_id == _native_copy_id(
+        project_id, LEAD_IDENTITY_UUID, CLAUDE_NATIVE_AGENT_NAME
+    )
+
+    hosts.update_harness_readiness(host_id, {"claude-native": True, "codex-native": True})
+    resumed = await _start(client, project_id, "orchestrator")
+    assert resumed.json() == {**first.json(), "created": False}
+    store.update_conversation(session_id, archived=True)
+
+    listing = await client.get(f"{url}/identities", headers=HEADERS)
+    assert {role["id"]: role["effective_harness"] for role in listing.json()["data"]} == {
+        "orchestrator": "codex-native",
+        reviewer: "claude-native",
+    }
+    placement = await client.get(
+        f"{url}/factory/identities/orchestrator/placement", headers=HEADERS
+    )
+    assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
+    saved = await client.patch(
+        f"{url}/identities/orchestrator",
+        json={"session_overrides": {"permission_mode": "read-only"}},
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    session = store.get_conversation(started.json()["session_id"])
+    assert session.agent_id == _native_copy_id(
+        project_id, LEAD_IDENTITY_UUID, CODEX_NATIVE_AGENT_NAME
+    )
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
+
+
 @pytest.mark.parametrize(
     ("placement_source", "codex_available"),
     [

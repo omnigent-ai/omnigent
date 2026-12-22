@@ -313,6 +313,7 @@ def default_project_agent(
     factory: FactoryRuntime,
     host_id: str | None,
     *,
+    is_lead: bool,
     configured_harnesses: Mapping[str, object] | None,
     by_name: dict[str, Agent | None] | None = None,
 ) -> tuple[Agent | None, list[str]]:
@@ -326,7 +327,12 @@ def default_project_agent(
         return cache[name]
 
     unavailable = []
-    for native in NATIVE_CODING_AGENTS:
+    candidates = (
+        sorted(NATIVE_CODING_AGENTS, key=lambda native: native.harness != "codex-native")
+        if is_lead
+        else NATIVE_CODING_AGENTS
+    )
+    for native in candidates:
         if native.agent_name in suppressed:
             continue
         available, _ = harness_launch_availability(
@@ -760,7 +766,11 @@ async def _start_identity_session(
         memo_key = (saved_host, repr(sorted(harnesses.items())) if harnesses else "")
         if memo_key not in native_defaults:
             native_defaults[memo_key] = default_project_agent(
-                request, factory, saved_host, configured_harnesses=harnesses
+                request,
+                factory,
+                saved_host,
+                is_lead=identity.is_lead,
+                configured_harnesses=harnesses,
             )
         agent, blocked_harnesses = native_defaults[memo_key]
         if agent is None:

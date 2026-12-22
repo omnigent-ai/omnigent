@@ -108,7 +108,7 @@ class _RoleAgents:
         self.request = request
         self.agents: dict[str, Agent | None] = {}
         self.by_name: dict[str, Agent | None] = {}
-        self.defaults: dict[str | None, Agent | None] = {}
+        self.defaults: dict[tuple[str | None, bool], Agent | None] = {}
         self.specs: dict[str, AgentSpec | None] = {}
 
     def prefetch(self, identities: Sequence[ProjectIdentity]) -> None:
@@ -163,6 +163,8 @@ class _RoleAgents:
         self,
         agent_id: str | None,
         settings: Mapping[str, Any],
+        *,
+        is_lead: bool,
         role_copy: tuple[str, str] | None = None,
     ) -> Agent | None:
         """The agent a session with these settings runs, as Start resolves it.
@@ -183,7 +185,7 @@ class _RoleAgents:
         if agent_id:
             # A deleted assignment requires an explicit replacement.
             return None
-        host_default = self._host_default(settings)
+        host_default = self._host_default(settings, is_lead=is_lead)
         if role_copy is None:
             return host_default
         identity_id, copy_id = role_copy
@@ -191,14 +193,15 @@ class _RoleAgents:
             self.project, identity_id, copy_id, host_default, self.get(copy_id)
         )
 
-    def _host_default(self, settings: Mapping[str, Any]) -> Agent | None:
+    def _host_default(self, settings: Mapping[str, Any], *, is_lead: bool) -> Agent | None:
         """The native default the settings' host resolves, or ``None``."""
         from omnigent.factory.identity_sessions import default_project_agent
 
         host_id = settings.get("host_id")
         if host_id is not None and not isinstance(host_id, str):
             return None
-        if host_id not in self.defaults:
+        key = (host_id, is_lead)
+        if key not in self.defaults:
             host = None
             if self.host_store is not None and host_id:
                 from omnigent.server.routes._host_launch import require_host_owner
@@ -211,19 +214,20 @@ class _RoleAgents:
                         user_id=self.project.user_id,
                     )
                 except HTTPException:
-                    self.defaults[host_id] = None
+                    self.defaults[key] = None
                     return None
             agent, _ = default_project_agent(
                 self.request,
                 self.factory,
                 host_id,
+                is_lead=is_lead,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
             )
-            self.defaults[host_id] = agent
+            self.defaults[key] = agent
             if agent:
                 self.agents[agent.id] = agent
-        return self.defaults[host_id]
+        return self.defaults[key]
 
     def spec(self, agent: Agent, *, memory_only: bool = False) -> AgentSpec | None:
         failure_key = (current_workspace_id(), agent.id)
@@ -313,7 +317,13 @@ class _RoleAgents:
             if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
                 return
         role_copy = (current.id, selected[1]) if current and selected[1] else None
-        harness, _ = self.launch(selected[0], proposed, name, role_copy=role_copy)
+        harness, _ = self.launch(
+            selected[0],
+            proposed,
+            name,
+            is_lead=current is not None and current.is_lead,
+            role_copy=role_copy,
+        )
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
@@ -323,11 +333,12 @@ class _RoleAgents:
         overrides: Mapping[str, Any],
         name: str,
         *,
+        is_lead: bool,
         memory_only: bool = False,
         role_copy: tuple[str, str] | None = None,
     ) -> tuple[str | None, AgentSpec | None]:
         settings = self._launch_settings(overrides)
-        agent = self.resolve(agent_id, settings, role_copy)
+        agent = self.resolve(agent_id, settings, is_lead=is_lead, role_copy=role_copy)
         if agent is None:
             raise OmnigentError(
                 "Choose an agent for this role before setting its permission mode, "
@@ -383,6 +394,7 @@ class _RoleAgents:
                 explicit,
                 identity.session_overrides,
                 identity.name,
+                is_lead=identity.is_lead,
                 # An automatic copy's harness is its bundle's, which a name cannot tell after an
                 # edit, so its spec is loaded when it is not in memory.
                 memory_only=automatic is None,

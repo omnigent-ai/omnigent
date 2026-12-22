@@ -108,6 +108,7 @@ class PlacementChoices:
                 request,
                 factory,
                 host_id,
+                is_lead=identity.is_lead,
                 configured_harnesses=(
                     host.configured_harnesses if host is not None and self._owned(host) else None
                 ),
