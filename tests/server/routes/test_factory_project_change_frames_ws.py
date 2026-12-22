@@ -87,13 +87,16 @@ class _DatabaseFaults:
     """Faults for the project reads a worker thread runs, injected at the engine's cursor.
 
     The reader, its session and the store code run unchanged. The test thread's own writes are
-    never faulted, so the test controls only the server's reads.
+    never faulted, so the test controls only the server's reads. ``hold`` makes the next such
+    read wait at a barrier: it sets ``entered`` and resumes once the test sets ``release``.
     """
 
     def __init__(self) -> None:
         self.test_thread = threading.get_ident()
         self.fail = False
-        self.delay_next_s = 0.0
+        self.hold = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
 
     def before_cursor_execute(
         self, conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, many: bool
@@ -102,9 +105,10 @@ class _DatabaseFaults:
             return
         if self.fail:
             raise OperationalError(statement, parameters, Exception("injected database failure"))
-        if self.delay_next_s:
-            delay, self.delay_next_s = self.delay_next_s, 0.0
-            time.sleep(delay)
+        if self.hold:
+            self.hold = False
+            self.entered.set()
+            self.release.wait(DEADLINE_S)
 
 
 @contextlib.contextmanager
@@ -143,17 +147,36 @@ def test_a_local_settings_write_reaches_only_its_owner_and_project(
         client.websocket_connect(_path(project), headers=AS_ALICE) as owner,
         client.websocket_connect(_path(project), headers=AS_BOB) as reader,
         client.websocket_connect(_path(other), headers=AS_ALICE) as unrelated,
+        client.websocket_connect(_path(project), headers=AS_ALICE) as plain,
     ):
         _watch(owner, ["settings"])
         _watch(unrelated, ["settings"])
         reader.send_json({"type": "watch", "session_ids": []})
         _recv_until(reader, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
+        plain.send_json({"type": "watch", "session_ids": []})
+        _recv_until(plain, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
         # Each project's registration holds only its own admitted socket.
         assert len(registry[_key(app, project)]) == 1
         assert len(registry[_key(app, other)]) == 1
+        # Idle: no writes, no statements, and no frames for the sockets that didn't opt in.
+        with recorded_statements(db_uri) as idle:
+            _quiet(owner, 0.5)
+            assert SETTINGS_FRAME not in _types(_quiet(plain, 0.5))
+        assert idle == []
+        # A refused write sends nothing: a stale expected config rolls it back.
+        with pytest.raises(OmnigentError):
+            app.state.factory.settings.update(
+                project,
+                actor_user_id=ALICE,
+                changes={"mandate": "Never stored"},
+                expected_config={"stale": True},
+            )
+        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
+        # The successful write still reaches its owner, and only its owner and project.
         _local_mandate(app, project, "Synthetic mandate")
         assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
         assert SETTINGS_FRAME not in _types(_quiet(reader, 0.5))
+        assert SETTINGS_FRAME not in _types(_quiet(plain, 0.5))
         assert project not in [item.get("project_id") for item in _quiet(unrelated, 0.5)]
     # Closing removes the registrations.
     assert _key(app, project) not in registry
@@ -195,8 +218,8 @@ def test_a_writer_outside_update_sends_settings_changed_locally(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("root", [False, True])
-def test_sockets_that_did_not_opt_in_get_no_change_frames_and_no_reads(
+@pytest.mark.parametrize("root", [True])
+def test_a_root_watch_never_becomes_a_settings_subscription(
     board: Any, db_uri: str, root: bool
 ) -> None:
     app, client, project, _ticket = board
@@ -216,16 +239,6 @@ def test_sockets_that_did_not_opt_in_get_no_change_frames_and_no_reads(
             frames = _quiet(owner, 0.5)
         assert SETTINGS_FRAME not in _types(frames)
     assert not [sql for sql in statements if "FROM projects" in sql]
-
-
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_an_owner_socket_with_no_writes_issues_no_statements(board: Any, db_uri: str) -> None:
-    _app, client, project, _ticket = board
-    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
-        _watch(owner, ["settings"])
-        with recorded_statements(db_uri) as statements:
-            _quiet(owner, 0.5)
-    assert statements == []
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -345,27 +358,58 @@ def test_a_burst_of_hints_yields_one_frame_per_gap() -> None:
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_watch_with_ticket_interests_leaves_an_existing_settings_subscription_alone(
+def test_a_settings_subscription_ignores_ticket_interests_and_reads_no_tickets(
     board: Any, db_uri: str
 ) -> None:
     app, client, project, ticket = board
-    registry = app.state.factory_settings_dispatch._subscribers
     with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
         _watch(owner, ["settings"])
-        assert len(registry[_key(app, project)]) == 1
-        # A combined watch ignores `changes`, so the subscription it already has stays.
         owner.send_json(
             {
                 "type": "watch",
                 "session_ids": [],
                 "tickets": [{"project_id": project, "ticket_id": ticket}],
-                "changes": ["settings"],
+                "changes": [],
+            }
+        )
+        with recorded_statements(db_uri) as statements:
+            _recv_until(owner, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
+            frames = _quiet(owner, 0.5)
+        assert not [sql for sql in statements if "project_tickets" in sql]
+        assert "ticket_activity" not in _types(frames)
+        _local_mandate(app, project, "Still subscribed")
+        assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_ticket_socket_cannot_subscribe_to_settings_and_its_ticket_watch_keeps_working(
+    board: Any,
+) -> None:
+    app, client, project, ticket = board
+    registry = app.state.factory_settings_dispatch._subscribers
+    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
+        owner.send_json(
+            {
+                "type": "watch",
+                "session_ids": [],
+                "tickets": [{"project_id": project, "ticket_id": ticket}],
             }
         )
         _recv_until(owner, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
-        assert len(registry[_key(app, project)]) == 1
-        _local_mandate(app, project, "After a combined watch")
-        assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
+        owner.send_json({"type": "watch", "session_ids": [], "changes": ["settings"]})
+        _recv_until(owner, {"snapshot"}, deadline=time.monotonic() + DEADLINE_S)
+        # Not registered: a ticket socket is never a settings subscription.
+        assert _key(app, project) not in registry
+        _local_mandate(app, project, "Not for a ticket socket")
+        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
+        # The ticket watch still delivers activity.
+        response = client.post(
+            f"/v1/projects/{project}/tickets/{ticket}/comments",
+            json={"text": "Ticket activity while watched"},
+            headers=AS_ALICE,
+        )
+        assert response.status_code == 200, response.text
+        assert _recv_until(owner, {"ticket_activity"}, deadline=time.monotonic() + DEADLINE_S)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -378,16 +422,14 @@ def test_two_writes_inside_one_gap_send_a_second_frame_after_the_gap(
         client.websocket_connect(_path(project), headers=AS_ALICE) as owner,
     ):
         _watch(owner, ["settings"])
-        # The first frame's ownership read is slow; the second write commits during it.
-        faults.delay_next_s = 1.5
-        written_at = time.monotonic()
+        faults.hold = True
         _local_mandate(app, project, "First")
-        _local_mandate(app, project, "Second, during the first ownership check")
-        first = _settings_frame(owner)
+        # The first frame's ownership read is held at the barrier; the second write commits now.
+        assert faults.entered.wait(DEADLINE_S)
+        _local_mandate(app, project, "Second, during the held ownership check")
+        faults.release.set()
+        assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
         first_at = time.monotonic()
-        # The first frame waited for the delayed database read, so the delay is real.
-        assert first_at - written_at >= 1.0
-        assert first == {"type": SETTINGS_FRAME, "project_id": project}
         assert _settings_frame(owner) == {"type": SETTINGS_FRAME, "project_id": project}
         second_at = time.monotonic()
         # The gap runs from the first frame's transmission, so the second frame waits for it.
@@ -433,38 +475,41 @@ def test_a_cleanup_ends_the_owners_subscription_with_4020(board: Any) -> None:
         assert _closed_code(owner) == SETTINGS_ENDED_CLOSE_CODE
 
 
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_rolled_back_settings_write_sends_nothing(board: Any) -> None:
-    app, client, project, _ticket = board
-    with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
-        _watch(owner, ["settings"])
-        # A stale expected config makes the write refuse under its lock, so it rolls back.
-        with pytest.raises(OmnigentError):
-            app.state.factory.settings.update(
-                project,
-                actor_user_id=ALICE,
-                changes={"mandate": "Never stored"},
-                expected_config={"stale": True},
-            )
-        assert SETTINGS_FRAME not in _types(_quiet(owner, 0.5))
+def test_a_dispatch_walks_a_project_in_batches_and_restarts_once_per_hint() -> None:
+    async def run() -> None:
+        runtime = Mock()
+        runtime.on_ticket_activity.return_value = lambda: None
+        runtime.on_settings_changed.return_value = lambda: None
+        project = "00000000000000000000000000000002"
+        key = (current_workspace_id(), project)
+        dispatch = ticket_updates.SettingsDispatch()
+        visits = [0] * 128
+        steps: list[int] = []
+        counted = [0]
+        original_step = dispatch._step
 
+        def counted_step(walk: Any, hint: Any) -> None:
+            before = counted[0]
+            original_step(walk, hint)
+            steps.append(counted[0] - before)
 
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_write_visits_every_admitted_socket_once_in_bounded_batches(
-    board: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, client, project, _ticket = board
-    monkeypatch.setattr(ticket_updates, "SETTINGS_DISPATCH_BATCH", 1)
-    with (
-        client.websocket_connect(_path(project), headers=AS_ALICE) as first,
-        client.websocket_connect(_path(project), headers=AS_ALICE) as second,
-        client.websocket_connect(_path(project), headers=AS_ALICE) as third,
-    ):
-        sockets = (first, second, third)
-        for socket in sockets:
-            _watch(socket, ["settings"])
-        _local_mandate(app, project, "One write, three sockets")
-        for socket in sockets:
-            assert _settings_frame(socket) == {"type": SETTINGS_FRAME, "project_id": project}
-            # Exactly once: no second frame from the same write.
-            assert SETTINGS_FRAME not in _types(_quiet(socket, 0.5))
+        dispatch._step = counted_step  # type: ignore[method-assign]
+        for index in range(len(visits)):
+            socket = ticket_updates.SocketTickets(runtime, ALICE, project_id=project)
+            socket.set_changes(["settings"])
+
+            def visit(hint: Any, index: int = index) -> None:
+                visits[index] += 1
+                counted[0] += 1
+
+            socket.settings_written = visit  # type: ignore[method-assign]
+            dispatch.add(socket, key)
+        dispatch._dispatch(SettingsHint(current_workspace_id(), project))
+        # A second hint arrives while the first walk is in progress.
+        dispatch._dispatch(SettingsHint(current_workspace_id(), project))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert steps and max(steps) <= ticket_updates.SETTINGS_DISPATCH_BATCH
+        assert visits == [2] * len(visits)
+
+    asyncio.run(run())

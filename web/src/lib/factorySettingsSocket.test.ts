@@ -138,3 +138,33 @@ it("restarts after the terminal close when a watcher for the same project mounts
   second();
   stopRoute();
 });
+
+async function expectNoSettingsConnection(advertised: boolean | undefined): Promise<void> {
+  vi.resetModules();
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(
+        JSON.stringify({
+          features: { factory: true },
+          ticket_activity_push: true,
+          factory_project_updates: true,
+          ...(advertised === undefined ? {} : { factory_project_settings_changes: advertised }),
+        }),
+      ),
+  );
+  const freshCapabilities = await import("./capabilities");
+  await freshCapabilities.resolveServerInfo();
+  const ticketActivity = await import("./ticketActivityUpdates");
+  const stopRoute = ticketActivity.showFactoryProject("project-one");
+  const unwatch = ticketActivity.watchProjectSettings(() => {});
+  expect(FakeWebSocket.instances).toHaveLength(0);
+  unwatch();
+  stopRoute();
+}
+
+// An older server, and one that answers the capability false, both keep the board's poll.
+it("opens no settings connection when the server does not advertise the capability", async () => {
+  await expectNoSettingsConnection(undefined);
+  await expectNoSettingsConnection(false);
+});

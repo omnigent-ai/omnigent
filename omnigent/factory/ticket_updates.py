@@ -9,6 +9,10 @@ once a minute, batched by project, as a safety net for a lost hint.
 
 A per-project socket may also opt in to ``settings_changed`` frames with ``changes`` on its
 watch message. They go only to the project's owner, for settings written on this server.
+
+A socket is either a ticket socket or a settings socket, never both. Settings admission needs a
+socket with no ticket watches. An admitted settings subscription ignores ticket interests until
+a settings-only watch with ``changes: []`` unsubscribes it.
 """
 
 from __future__ import annotations
@@ -158,7 +162,8 @@ class SettingsDispatch:
         self._walks.pop(walk, None)
         again = self._again.pop(walk, None)
         if again is not None:
-            self._dispatch(again)
+            # Its first batch runs in a callback of its own, so no callback exceeds one batch.
+            here.call_soon(self._dispatch, again)
 
     def add(self, socket: SocketTickets, key: tuple[int, str]) -> None:
         """On the event loop that admitted *socket* only."""
@@ -284,6 +289,9 @@ class SocketTickets:
             if kind in self._changes
         }
         self.sync_settings_registration()
+
+    def has_ticket_watches(self) -> bool:
+        return bool(self._watched)
 
     def settings_subscribed(self) -> bool:
         """Whether this socket is a live per-project settings subscription."""
@@ -993,32 +1001,34 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     continue
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
+                # A settings subscription ignores ticket interests, so its socket reads no tickets.
+                ignore_tickets = tickets.settings_subscribed() and bool(message.get("tickets"))
                 accepted = await admitted_changes(message) if "changes" in message else None
                 async with emit_lock:
                     if accepted is not None:
                         tickets.set_changes(accepted)
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
                     await send({"type": "snapshot", "items": []})
-                    if tickets.watch(message):
+                    if not ignore_tickets and tickets.watch(message):
                         await emit(snapshot=True)
                 await rejoin()
 
         sweep = _sweep_for(websocket.app.state)
 
         async def admitted_changes(message: dict[str, Any]) -> list[str] | None:
-            """The change kinds this watch sets: settings for its owner on a settings-only watch,
-            an empty list to unsubscribe, or ``None`` to leave the subscription as it is.
+            """The change kinds this watch sets, or ``None`` to leave the subscription as it is.
 
-            A watch with ticket interests runs its own access check and ignores ``changes``, so
-            it returns ``None``; the subscription it already has stays.
+            Settings are admitted for the project's owner, on a socket with no ticket watches.
+            An empty list unsubscribes. A watch with ticket interests, or a settings request
+            from a socket that is a ticket socket, is ignored and returns ``None``.
             """
             requested = message.get("changes")
-            if message.get("tickets"):
-                return None
-            if project_id is None or not isinstance(requested, list):
-                return []
+            if message.get("tickets") or project_id is None or not isinstance(requested, list):
+                return None if message.get("tickets") else []
             if CHANGE_SETTINGS not in requested:
                 return []
+            if tickets.has_ticket_watches():
+                return None
             # The viewer must be the owner, so the gate is read in memory before any project read.
             if not _factory_on_for(runtime, user_id):
                 raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
