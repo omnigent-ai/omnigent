@@ -279,7 +279,9 @@ the header menu), and each place is a separate entry point.
   fold under **Agent & model**, marked **Project defaults** or **Custom**.
   This section shows the effective harness and permission mode when available.
   The owner can use **Permission mode** to replace an unsupported choice or
-  **Remove permission_mode** to inherit the default.
+  **Remove permission_mode** to inherit the default. On pi-native it offers only
+  **Ask before Pi’s changes**, and only on a server that declares Pi's role mode;
+  an older server offers none (see [Factory rules](factory-rules.md#sub-features)).
   Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
@@ -549,8 +551,10 @@ the header menu), and each place is a separate entry point.
   project** send the `setup-project` skill, with any queued brief, every line of
   it, as its arguments. A terminal Lead gets it in its own syntax:
   `$setup-project` in Codex, `/skill:setup-project` in Pi, `/setup-project`
-  elsewhere. Pi Leads can't start yet: Factory roles keep approvals, and Pi has
-  no approval prompts.
+  elsewhere. A Pi Lead starts in Omnigent's `ask` mode: the server asks before
+  Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
+  and `sys_session_create`, and before `project_ticket_file` files on another
+  board. Other Factory tools follow Omnigent policy only.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session

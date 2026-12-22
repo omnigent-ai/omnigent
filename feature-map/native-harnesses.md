@@ -158,7 +158,13 @@ implements them separately, so a fix for one harness does not reach the others.
   a verified live worker, routine edits and continuations in another owned
   session in the same project can proceed without a second prompt. Target
   permissions and administrator policies still apply (see
-  [Automations](../docs/AUTOMATIONS.md)).
+  [Automations](../docs/AUTOMATIONS.md)). Pi has no approval prompts of its
+  own. In Omnigent's `ask` mode (`--omnigent-approval=ask`, where Factory roles
+  on Pi start; see
+  `project-create-run-on` in [sessions](sessions.md)), the server asks before
+  Pi's own tools except reads and `manage_todo_list`, and before
+  `sys_terminal_launch`, `sys_terminal_send`, `sys_session_create` and filing on
+  another board. In this mode Pi also keeps the scheduled-task review.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
@@ -1683,7 +1689,7 @@ accounting is covered by `tests/runtime/test_tool_call_deadline.py`.
 
 For a human check in an isolated instance, use a native session in Chat, in a mode
 that asks for approval (in a session you started, automatic modes, modes that skip
-approval and Pi create it unreviewed), to ask
+approval and Pi outside Omnigent's `ask` mode create it unreviewed), to ask
 for an automation named "Approval deadline check" with harmless instructions
 and a first run well after the test. Leave its create approval pending for
 more than five minutes:

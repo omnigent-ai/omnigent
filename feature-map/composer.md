@@ -784,8 +784,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reason. A selected one is swapped, in this composer only, for the harness's
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
-  start (Pi, or Cursor without Ask, Plan or Auto-review) gets a note and a
-  disabled Create. In a sandbox, the profile picker shows and keeps the
+  start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
   provider's default profile, which the project's sandboxes use; a provider
   without a default, or whose default it no longer lists, is refused the same
   way; if it lists profiles, the picker reads **No default profile**. File tags

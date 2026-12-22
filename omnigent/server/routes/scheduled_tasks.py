@@ -1531,6 +1531,7 @@ def create_scheduled_tasks_router(
             conv,
             host_store=getattr(request.app.state, "host_store", None),
             permission_store=permission_store,
+            liveness_lookup=liveness_lookup,
         )
         if problem is None:
             assert conv is not None
@@ -1908,6 +1909,7 @@ def create_scheduled_tasks_router(
             conv,
             host_store=getattr(request.app.state, "host_store", None),
             permission_store=permission_store,
+            liveness_lookup=liveness_lookup,
         )
         if problem is not None and problem[1] == UNATTENDED_PERMISSION_ERROR_CODE:
             raise OmnigentError(

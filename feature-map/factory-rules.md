@@ -41,6 +41,10 @@ Only project owners can edit **Approvals**.
   Agent & model, Team shows the effective harness and permission mode when
   available. The owner can pick a supported mode, inherit the default, or
   remove an unsupported mode with **Remove permission_mode**.
+  On pi-native, this picker and Project settings' **Default permission mode**
+  offer only **Ask before Pi’s changes** (Omnigent's `ask` mode), and only when
+  `/v1/harnesses` declares Pi's `factory_role_modes` entry. An older server
+  declares none, so they offer no Pi mode and a Pi role doesn't start there.
   Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most

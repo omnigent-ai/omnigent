@@ -946,6 +946,9 @@ async def test_guarded_project_continuation(
 ) -> None:
     """A project manager can schedule a different owned session and edit its effort."""
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY as CLAUDE_LAUNCH_MODE_LABEL,
+    )
 
     project = await _make_project(auth_client, "Triage")
     _turn_factory_on(db_uri, project)
@@ -960,6 +963,10 @@ async def test_guarded_project_continuation(
         terminal_launch_args=None
         if caller_mode == "sdk"
         else PERMISSION_LAUNCH_ARGS[harness][caller_mode],
+        # An approval-skipping mode runs only when the owner chose it, which leaves memory.
+        labels={CLAUDE_LAUNCH_MODE_LABEL: caller_mode}
+        if caller_mode == "bypassPermissions"
+        else {},
     )
     token = "scheduled-project-token"
     SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
@@ -1047,6 +1054,57 @@ async def test_guarded_project_continuation(
     assert saved["reasoning_effort"] == "medium"
     for field in ("session_mode", "session_id", "prompt", "permission_mode", "project_id"):
         assert saved[field] == initial[field]
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_project_continuation_into_a_pi_ask_session_keeps_its_review(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the server makes Pi ask, so an automatic caller's continuation into Pi still asks."""
+    from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    project = await _make_project(auth_client, "Triage")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    source = _owned_session(
+        db_uri,
+        project_id=project,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+    )
+    token = "scheduled-project-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_id = builtin_agent_id(PI_NATIVE_AGENT_NAME)
+    peer = _owned_session(
+        db_uri,
+        project_id=project,
+        agent_id=agent_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    arguments = {
+        **_create_body(
+            session_mode="continue",
+            session_id=peer,
+            agent_id=agent_id,
+            permission_mode=None,
+            project_id=project,
+        ),
+        "reasoning_effort": "medium",
+    }
+    review = await _scheduled_task_mcp(
+        auth_app, auth_client, monkeypatch, source, token, "create", arguments
+    )
+    assert "requestState" in review, review
+    assert "__check_scheduled_task_change" in str(review), review
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert listed.json()["scheduled_tasks"] == []
 
 
 def _write_before_task_lock(monkeypatch: pytest.MonkeyPatch, write: Callable[[], object]) -> None:
