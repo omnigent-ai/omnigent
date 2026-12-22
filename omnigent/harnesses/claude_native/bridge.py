@@ -2800,6 +2800,7 @@ def build_hook_settings(
     launch_effort: str | None = None,
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    plugin_dirs: Sequence[Path] = (),
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2856,6 +2857,9 @@ def build_hook_settings(
         routing round trip (25s worst case on a degraded server) in front of
         every prompt of every native session, to be told every time that the
         session does not route.
+    :param plugin_dirs: Omnigent-materialized ``--plugin-dir`` bundles, e.g.
+        ``(Path("/tmp/tmpab12/bundle"),)``. With the config edit guard on,
+        agent edits under them are denied like the bridge directory's.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -3194,6 +3198,11 @@ def build_hook_settings(
     if config_edit_guard:
         permissions["ask"] = _claude_config_edit_rules()
         bridge_rules = _claude_bridge_edit_rules(bridge_dir)
+        # Claude Code live-loads the --plugin-dir bundles' skills, and Omnigent,
+        # not the agent, writes them, so agent edits there are denied too.
+        bridge_rules += [
+            rule for directory in plugin_dirs for rule in _claude_bridge_edit_rules(directory)
+        ]
         if bridge_rules:
             permissions["deny"] = bridge_rules
         settings["disableAllHooks"] = False
@@ -3538,6 +3547,7 @@ def augment_claude_args(
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
+        plugin_dirs=() if bundle_dir is None else (bundle_dir,),
     )
     hook_settings = _apply_native_mcp_settings(
         hook_settings,
