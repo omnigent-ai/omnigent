@@ -4,6 +4,7 @@ import { StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type * as AvailableAgentsModule from "@/hooks/useAvailableAgents";
 import type { Host } from "@/hooks/useHosts";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -12,6 +13,33 @@ import {
   writeLastProjectWorkspace,
 } from "@/lib/projectWorkspacePreferences";
 import { NewProjectButton } from "./NewProjectButton";
+
+// The agent picker reads the sidebar catalog, which this dialog-only test does not mount.
+vi.mock("@/hooks/useAvailableAgents", async (importOriginal) => ({
+  ...(await importOriginal<typeof AvailableAgentsModule>()),
+  useAvailableAgents: () => ({
+    data: [
+      {
+        id: "ag_claude",
+        name: "claude-native-ui",
+        display_name: "Claude Code",
+        harness: "claude-native",
+        description: null,
+        skills: [],
+      },
+      {
+        id: "ag_codex",
+        name: "codex-native-ui",
+        display_name: "Codex",
+        harness: "codex-native",
+        description: null,
+        skills: [],
+      },
+    ],
+    isPending: false,
+    isError: false,
+  }),
+}));
 
 const hosts = [
   { host_id: "host_1", name: "Laptop", status: "online" },
