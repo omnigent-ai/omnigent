@@ -1531,6 +1531,7 @@ def create_scheduled_tasks_router(
             conv,
             host_store=getattr(request.app.state, "host_store", None),
             permission_store=permission_store,
+            liveness_lookup=liveness_lookup,
         )
         if problem is None:
             assert conv is not None
@@ -1908,6 +1909,7 @@ def create_scheduled_tasks_router(
             conv,
             host_store=getattr(request.app.state, "host_store", None),
             permission_store=permission_store,
+            liveness_lookup=liveness_lookup,
         )
         if problem is not None and problem[1] == UNATTENDED_PERMISSION_ERROR_CODE:
             raise OmnigentError(
@@ -3872,7 +3874,8 @@ def create_scheduled_tasks_router(
             ``note`` (required) is the prompt each firing sends visibly and which replaces
             the running loop in this session (``docs/AUTOMATIONS.md``). A loop
             must repeat, at most every ``LOOP_MAX_INTERVAL_SECONDS``; any other origin
-            is refused.
+            is refused. An optional ``created_by`` names the user whose turn set the timer;
+            a timer set by anyone other than the caller is not saved (``durable`` false).
         :returns: ``durable`` true, ``timer_id``, ``status`` ``"scheduled"``, the UTC
             ``fire_at`` of the first firing, ``interval_seconds`` for a repeating timer
             (else ``None``), the ``seconds``, ``repeat``, ``note`` and ``origin`` it was
@@ -3888,19 +3891,24 @@ def create_scheduled_tasks_router(
                 "session_timers feature",
                 code=ErrorCode.INVALID_INPUT,
             )
-        unknown = sorted(set(body) - {"seconds", "repeat", "note", "origin"})
+        unknown = sorted(set(body) - {"seconds", "repeat", "note", "origin", "created_by"})
         if unknown:
             raise OmnigentError(
                 f"unknown timer fields: {', '.join(unknown)}", code=ErrorCode.INVALID_INPUT
             )
         origin = body.get("origin")
+        created_by = body.get("created_by")
+        if created_by is not None and not isinstance(created_by, str):
+            raise OmnigentError("created_by must be a string", code=ErrorCode.INVALID_INPUT)
         if origin == "loop" and not request.app.state.feature_flags.enabled(Feature.SESSION_LOOPS):
             raise OmnigentError(
                 "Loop creation is disabled on this server", code=ErrorCode.INVALID_INPUT
             )
         if origin is not None and origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        validated = validate_timer_set_args({k: v for k, v in body.items() if k != "origin"})
+        validated = validate_timer_set_args(
+            {k: v for k, v in body.items() if k not in ("origin", "created_by")}
+        )
         if isinstance(validated, str):
             raise OmnigentError(validated, code=ErrorCode.INVALID_INPUT)
         seconds, repeat, note = validated
@@ -3931,7 +3939,7 @@ def create_scheduled_tasks_router(
                 "This session is archived, so it can't take timers",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if is_session_closed(conv.labels, conv.title):
+        if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
             raise OmnigentError(
                 "This session is closed to new messages, so it can't take timers",
                 code=ErrorCode.INVALID_INPUT,
@@ -3953,6 +3961,11 @@ def create_scheduled_tasks_router(
             # It runs on another session's runner, so its timers stay in that runner.
             return JSONResponse(
                 {"durable": False, "reason": "a sub-agent's or side chat's timers aren't saved"}
+            )
+        # A saved timer fires as its owner; another user's timer stays in the runner.
+        if created_by and user_id is not None and created_by != user_id:
+            return JSONResponse(
+                {"durable": False, "reason": "a timer set in a collaborator's turn isn't saved"}
             )
         agent_id = conv.agent_id
         interval = max(1, math.ceil(seconds))

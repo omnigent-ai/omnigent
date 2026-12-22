@@ -66,6 +66,7 @@ class Feature(StrEnum):
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
+    TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -85,6 +86,7 @@ class Feature(StrEnum):
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
     ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
+    OWNER_ONLY_EXECUTABLE_CONFIG_WRITES = "owner_only_executable_config_writes"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -102,6 +104,7 @@ class Feature(StrEnum):
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
+    FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     FACTORY_HOME_IDEAS = "factory_home_ideas"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
@@ -393,6 +396,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.TIMER_IDENTITY_RETRIES,
+        description=(
+            "Fire a one-time timer again after a jittered, growing wait, for up to 30 minutes "
+            "after it was due, when the database scheduler couldn't act as its owner for a "
+            "reason other than revocation. Off, such a firing fails as before. Safe beside "
+            "older database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.SESSION_TRIGGERS,
         description=(
             "Automations that run on Omnigent session and project events; needs "
@@ -424,6 +439,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.OWNER_ONLY_EXECUTABLE_CONFIG_WRITES,
+        description=(
+            "Require OWNER to write, edit or delete harness configuration (.claude, .mcp.json, "
+            ".codex, .git, ...) inside a session workspace through the file API; collaborators "
+            "keep EDIT for every other path"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,
@@ -761,6 +787,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_TICKET_ACTIVITY_FORWARD,
+        description=(
+            "Forward local ticket activity hints to the other servers that hold open board "
+            "sockets, so their sockets update without a rescan"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
@@ -1085,6 +1121,15 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def factory_ticket_activity_forward_enabled() -> bool:
+    """
+    Whether local ticket activity hints are forwarded to other servers, right now.
+
+    Read per hint before anything is queued, so off costs one in-memory read per local write.
+    """
+    return _serving_feature_enabled(Feature.FACTORY_TICKET_ACTIVITY_FORWARD)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

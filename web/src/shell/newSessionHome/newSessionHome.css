@@ -50,7 +50,9 @@
   padding: clamp(48px, 10vh, 104px) 40px 40px;
 }
 
-.new-session-home-content-centered {
+/* Two classes so the embed, which flattens Tailwind's layers, still beats the
+   div's own `flex` and `min-h-0` utilities. */
+.new-session-home-content.new-session-home-content-centered {
   /* Equal outer rows center the composer; intrinsic minimums keep overflow reachable. */
   position: relative;
   display: grid;
@@ -273,7 +275,8 @@
   height: 100%;
   flex-direction: column;
   align-items: flex-start;
-  justify-content: space-between;
+  /* The copy sits a fixed gap under the icons; a taller card's spare room goes below it. */
+  justify-content: flex-start;
   gap: 24px;
   border: 1px solid transparent;
   border-radius: 12px;

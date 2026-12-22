@@ -180,17 +180,13 @@ FORK_CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 # normal approval/sandbox stance.
 CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypass_sandbox"
 
+# Retired project label: web clients and 0.27–0.28 runners still send "". In 0.29.0, remove
+# the web and runner sends, the store's family clears and the server delete together.
+RETIRED_PROJECT_LABEL_KEY = "omni_project"
+
 # Codex collaboration mode of a codex-native session (``"plan"`` / ``"default"``),
 # persisted by the in-session Plan toggle or seeded by the New Session screen.
 CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
-
-# Reserved label key that stores a session's sidebar "project" membership
-# (implicit collections — a project exists while ≥1 session carries this key).
-# Namespaced so it never collides with the user-facing "project" term or other
-# reserved keys, and is filtered out of generic label surfaces. Canonical home
-# is the store layer; the SQLAlchemy store and the server route both import it,
-# and the web client mirrors the literal as ``PROJECT_LABEL_KEY``.
-PROJECT_LABEL_KEY = "omni_project"
 
 
 class DailyCostState(TypedDict):
@@ -496,6 +492,8 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # The launch choice belongs to the source session, not its fork.
+    "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
     # and neither does the closure of the source's queue during a continuation.
     "omnigent.factory_forwarded_caps",
@@ -1744,16 +1742,9 @@ class ConversationStore(ABC):
             conversations are excluded. When ``True``, archived and
             non-archived conversations are both returned (the caller
             groups them). Powers the sidebar's "Show archived" toggle.
-        :param project: Filter by project NAME, dual-reading the
-            first-class projects entity and the legacy ``omni_project``
-            label (the sidebar's per-project folder fetch). A non-empty
-            string returns sessions that EITHER have a first-class
-            membership (``metadata.project_id`` → ``owned_by``'s project of
-            this name) OR carry the ``omni_project`` label with this value.
-            ``""`` returns sessions with NEITHER (unfiled). ``None`` disables
-            the filter. The name→id resolution is owner-scoped (projects are
-            owner-private), so pass ``owned_by`` alongside a specific name.
-            See ``designs/PROJECTS_PRD.md``.
+        :param project: Filter by the owner's project name through ``project_id``.
+            ``""`` returns sessions with no project id (unfiled); ``None``
+            disables the filter. Pass ``owned_by`` for owner-scoped resolution.
         :param pinned: When ``True``, only return sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -2086,6 +2077,20 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+    ) -> bool:
+        """Atomically upsert labels only while selected current values match.
+
+        A ``None`` expected value means the label must be absent. Returns
+        ``False`` without writing when any expected value changed.
+        """
+        ...
+
+    @abstractmethod
     def delete_label(
         self,
         conversation_id: str,
@@ -2095,13 +2100,11 @@ class ConversationStore(ABC):
         Delete a single label key from a conversation.
 
         No-op if the label does not exist. Counterpart to
-        :meth:`set_labels` for clearing one key — e.g. removing a
-        session from its sidebar project (deleting the
-        ``omni_project`` label).
+        :meth:`set_labels` for clearing one key.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
-        :param key: The label key to remove, e.g. ``"omni_project"``.
+        :param key: The label key to remove, e.g. ``"category"``.
         """
         ...
 
@@ -2212,36 +2215,6 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def list_projects(
-        self,
-        accessible_by: str | None = None,
-        owned_by: str | None = None,
-    ) -> list[str]:
-        """
-        Return all distinct sidebar "project" names, ordered ascending.
-
-        Projects are implicit: a project exists while at least one
-        *non-archived* conversation carries a
-        ``conversation_labels`` row with ``key="omni_project"``
-        naming it. Archived sessions keep their project label, but a
-        project whose every member is archived drops out of this list
-        (so "Delete project" — which archives all members — removes the
-        folder, while unarchiving a member restores it).
-
-        :param accessible_by: When set, restrict to projects on
-            sessions the user has a permission row for (mirrors the
-            ``list_conversations`` ACL filter). ``None`` returns
-            projects across all sessions.
-        :param owned_by: When set, restrict to projects that contain at
-            least one session the user owns (an ``owner``-level grant).
-            Projects are a "My sessions"-only surface, so this keeps a
-            project owned by someone else — but with a session shared to
-            the user — from appearing as one of the user's own folders.
-        :returns: List of project names ordered alphabetically.
-        """
-        ...
-
-    @abstractmethod
     def set_session_state(
         self,
         conversation_id: str,
@@ -2342,8 +2315,7 @@ class ConversationStore(ABC):
         File a conversation into a first-class project (or unfile it).
 
         Sets ``omnigent_conversation_metadata.project_id``; ``None`` unfiles
-        the session. The first-class counterpart to moving a session between
-        ``omni_project`` labels (see ``designs/PROJECTS_PRD.md``).
+        the session.
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.

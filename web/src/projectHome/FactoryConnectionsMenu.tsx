@@ -111,9 +111,13 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               size={props.compact ? "icon-sm" : "sm"}
               variant="outline"
               aria-label="Connections"
+              title={props.compact ? undefined : "Connections"}
+              className={props.compact ? undefined : "px-1.5 @3xl/project-header:px-2.5"}
             >
               <PlugIcon className="size-4" />
-              {!props.compact && "Connections"}
+              {!props.compact && (
+                <span className="hidden @3xl/project-header:inline">Connections</span>
+              )}
               {!props.owner && connections.data && connections.data.configured_count > 0 && (
                 <span aria-hidden className="rounded bg-muted px-1.5 text-xs">
                   {connections.data.configured_count}

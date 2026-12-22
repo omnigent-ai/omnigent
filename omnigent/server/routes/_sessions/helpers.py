@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -30,6 +31,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -112,7 +114,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -226,7 +228,10 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY,
     _CLAUDE_NATIVE_EDIT_TOOLS,
     _CLAUDE_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_OWNER_PERMISSION_MODES,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
     _CLAUDE_NATIVE_READABLE_PERMISSION_MODES,
     _CLAUDE_NATIVE_REMEMBER_INELIGIBLE_TOOLS,
@@ -423,6 +428,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
+    runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -2075,6 +2081,33 @@ class SessionLiveness:
     host_version: str | None = None
 
 
+def runner_tunnel_is_up(
+    runner_id: str | None,
+    runner_last_seen: int | None,
+    tunnel_registry: Any,
+    *,
+    now: int | None = None,
+) -> bool:
+    """Whether a bound runner's tunnel is registered here or fresh on the row.
+
+    The strict ``runner_online`` signal of :class:`SessionLiveness`.
+
+    :param runner_id: The session's runner binding, or ``None`` when unbound.
+    :param runner_last_seen: The row's ``runner_last_seen`` stamp, epoch seconds.
+    :param tunnel_registry: This replica's runner tunnel registry.
+    :param now: Epoch seconds to judge freshness against; defaults to now.
+    :returns: ``True`` when a runner is bound and its tunnel is up.
+    """
+    if runner_id is None:
+        return False
+    if tunnel_registry.get(runner_id) is not None:
+        return True
+    # Another replica may hold the tunnel: it stamps ``runner_last_seen`` on
+    # connect and a periodic sweep, and clears it on graceful disconnect. An
+    # ungraceful death goes stale and self-corrects after the TTL.
+    return runner_seen_is_fresh(runner_last_seen, now=now)
+
+
 async def _apply_liveness_to_items(
     items: list[SessionListItem],
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
@@ -3472,17 +3505,21 @@ async def _persist_external_permission_mode_change(
     """
     Persist a pane-observed claude-native permission mode as a session label.
 
-    The forwarder reports startup and observed shifts separately: a saved
-    label can outlive the process that observed it. Unlike the PATCH path,
-    this needs no runner confirmation because the pane is the source.
+    A pane report is not an owner action. It may update the displayed mode,
+    report ``unknown`` after the debounce, and persist a downgrade to a safe
+    mode (``default``/``plan``). It never writes the owner launch memory or an
+    approval-skipping launch mode, which only an authenticated owner action
+    grants. A failed revision compare-and-set raises a conflict so the forwarder
+    retries, and the launch-args write re-reads the row first.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
-    :param body: Event body; ``data.permission_mode`` must be a mode the pane
-        footer can report (the switchable modes plus ``bypassPermissions``).
+    :param body: Event body; ``data.permission_mode`` must be ``unknown`` or a
+        mode the pane footer can report (the switchable modes plus ``bypassPermissions``).
     :param conversation_store: Store used to upsert the mode label.
     :returns: None.
-    :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported.
+    :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported,
+        or the stored mode changed under the report (a retryable conflict).
     """
     raw_mode = body.data.get("permission_mode")
     if not isinstance(raw_mode, str) or not raw_mode.strip():
@@ -3492,7 +3529,7 @@ async def _persist_external_permission_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     mode = raw_mode.strip()
-    if mode not in _CLAUDE_NATIVE_READABLE_PERMISSION_MODES:
+    if mode != "unknown" and mode not in _CLAUDE_NATIVE_READABLE_PERMISSION_MODES:
         raise OmnigentError(
             "external_permission_mode_change requires data.permission_mode in "
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
@@ -3505,7 +3542,9 @@ async def _persist_external_permission_mode_change(
     )
 
     if role_requires_approval(conv.labels):
-        role_permission_args("claude-native", mode)
+        # ``unknown`` is not a launch mode; the role's stored args are still validated.
+        if mode != "unknown":
+            role_permission_args("claude-native", mode)
         role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
 
     # Legacy forwarders omit provenance; their reports may be passive startup
@@ -3516,25 +3555,76 @@ async def _persist_external_permission_mode_change(
             "external_permission_mode_change requires data.initial_observation to be a boolean",
             code=ErrorCode.INVALID_INPUT,
         )
+    if mode == "unknown":
+        if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
+            changed = await asyncio.to_thread(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {
+                    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: conv.labels.get(
+                        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+                    ),
+                    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: conv.labels.get(
+                        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY
+                    ),
+                },
+                {
+                    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode,
+                    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16),
+                },
+            )
+            if not changed:
+                raise OmnigentError(
+                    "external_permission_mode_change was based on a stale mode; retry",
+                    code=ErrorCode.CONFLICT,
+                )
+            _publish_permission_mode(session_id, mode)
+        return
+    # An observed mode may update the displayed mode and persist a downgrade to a
+    # safe mode. Owner launch memory and approval-skipping launch args are never
+    # written from a pane observation.
     merged_args = _merge_claude_permission_launch_args(
         conv.terminal_launch_args,
         mode,
         add_if_missing=not initial_observation,
     )
+    labels_to_set: dict[str, str] = {
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
+    }
+    if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
+        labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = mode
+    changed = await asyncio.to_thread(
+        conversation_store.set_labels_if_match,
+        session_id,
+        {
+            _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: conv.labels.get(
+                _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+            ),
+            _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: conv.labels.get(
+                _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY
+            ),
+        },
+        labels_to_set,
+    )
+    if not changed:
+        raise OmnigentError(
+            "external_permission_mode_change was based on a stale mode; retry",
+            code=ErrorCode.CONFLICT,
+        )
+    if conv.terminal_launch_args != merged_args:
+        # Re-read after the label commit so args derived from the pre-commit
+        # snapshot cannot overwrite a newer owner selection.
+        fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if fresh is None or fresh.terminal_launch_args != conv.terminal_launch_args:
+            merged_args = conv.terminal_launch_args
     if conv.terminal_launch_args != merged_args:
         await asyncio.to_thread(
-            conversation_store.update_conversation,
+            conversation_store.update_conversation_with_changes,
             session_id,
             terminal_launch_args=merged_args,
         )
-    if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == mode:
-        return
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        session_id,
-        {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode},
-    )
-    _publish_permission_mode(session_id, mode)
+    if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
+        _publish_permission_mode(session_id, mode)
 
 
 async def _persist_external_codex_approval_mode_change(
@@ -3663,24 +3753,78 @@ def _strip_claude_permission_launch_arg(args: list[str]) -> tuple[list[str], boo
     return stripped, had_flag
 
 
+def _claude_native_args_pin_mode(args: list[str] | None) -> str | None:
+    """Return the mode Claude Code launches in with *args*, using the launcher's parser."""
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        claude_launch_permission_mode,
+    )
+
+    return claude_launch_permission_mode(args)
+
+
+def _claude_native_owner_mode_from_args(args: list[str] | None) -> str | None:
+    """Return the approval-skipping or auto-accept mode explicitly selected in args, if any."""
+    mode = _claude_native_args_pin_mode(args)
+    return mode if mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES else None
+
+
+def _labels_with_remembered_launch_mode(
+    labels: dict[str, str] | None, args: list[str] | None, *, explicitly_selected: bool
+) -> dict[str, str] | None:
+    """
+    Merge the remembered owner mode into a create's label map.
+
+    Only a trusted owner-controlled choice can create launch memory; launch
+    args alone do not establish it.
+
+    :param labels: The create's label map, or ``None``.
+    :param args: The create's validated launch args.
+    :param explicitly_selected: Whether the request supplied the choice.
+    :returns: The merged label map, or ``None`` when both are empty.
+    """
+    merged = dict(labels or {})
+    merged.pop(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY, None)
+    owner_mode = _claude_native_owner_mode_from_args(args) if explicitly_selected else None
+    if owner_mode is not None:
+        merged[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = owner_mode
+    return merged or None
+
+
+def _remembered_claude_continuation_mode(
+    labels: dict[str, str], args: list[str] | None
+) -> str | None:
+    """Keep continuation provenance only while the source args still pin that mode."""
+    mode = labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    return mode if mode and _claude_native_owner_mode_from_args(args) == mode else None
+
+
+def _claude_launch_memory_labels_for_mode(conv: Conversation, mode: str) -> dict[str, str] | None:
+    """Remember a confirmed owner selection, clearing memory for safe modes."""
+    wanted = mode if mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES else ""
+    current = conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) or ""
+    return {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: wanted} if current != wanted else None
+
+
 def _merge_claude_permission_launch_args(
     existing_args: list[str] | None,
     mode: str,
     *,
     add_if_missing: bool = False,
 ) -> list[str] | None:
-    """Persist a Claude permission mode in the args used for relaunch.
+    """Persist only a safe-mode downgrade observed in the pane.
 
-    Explicit selections and observed live transitions add the flag even if
-    launch used a settings default. An initial footer observation only updates
-    an existing flag, so merely observing startup does not pin that default.
-    Selecting Manual pins ``default`` too: a selection overrides later settings edits.
+    An observed mode other than ``default`` or ``plan`` never reaches the launch
+    args: it is honored for the live session alone, and relaunching into it
+    needs the owner's authenticated choice. ``add_if_missing`` is false for a
+    startup observation, which must not pin a mode the owner never selected.
 
     :param existing_args: Current launch args, or ``None``.
-    :param mode: Confirmed permission mode, e.g. ``"auto"``.
+    :param mode: Observed permission mode, e.g. ``"plan"``.
     :param add_if_missing: Whether a mode selection requires adding the flag.
     :returns: Updated args preserving other flags, or the unchanged input.
     """
+    if mode not in {"default", "plan"}:
+        return existing_args
     stripped, had_flag = _strip_claude_permission_launch_arg(list(existing_args or ()))
     if not had_flag and not add_if_missing:
         return existing_args
@@ -3740,13 +3884,43 @@ def _drop_claude_launch_args_from_another_host(
     source_host_id = routing_host_id(source, conversation_store)
     if copied != source_args or source_host_id is None or source_host_id == conv.host_id:
         return conv
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    kept: list[str] = (
-        ["--permission-mode", mode]
-        if mode is not None and mode in _CLAUDE_NATIVE_PERMISSION_MODES
-        else []
+    # The pane's observed mode can only lower the rebuilt mode. An approval-skipping
+    # mode comes from owner memory that matches the stored args, or from the stored
+    # args alone when no memory exists.
+    observed = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    stored_mode = _claude_native_args_pin_mode(conv.terminal_launch_args)
+    remembered = conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    memory_absent = _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY not in conv.labels
+    if observed in {"default", "plan"}:
+        mode: str | None = observed
+    elif (
+        remembered
+        and remembered in _CLAUDE_NATIVE_PERMISSION_MODES
+        and remembered == _claude_native_owner_mode_from_args(conv.terminal_launch_args)
+    ):
+        mode = remembered
+    elif (memory_absent and stored_mode in {"auto", "acceptEdits"}) or stored_mode in {
+        "default",
+        "plan",
+    }:
+        mode = stored_mode
+    else:
+        mode = None
+    kept: list[str] = ["--permission-mode", mode] if mode is not None else []
+    # Absent memory is not revoked: an explicit revocation would turn a retained legacy
+    # auto or acceptEdits into default. Any other rebuild clears the memory so a grant
+    # never outlives the args it matches.
+    keeps_memory = mode is not None and mode == remembered
+    result = conversation_store.update_conversation_with_changes(
+        conv.id,
+        terminal_launch_args=kept,
+        label_updates=(
+            {}
+            if keeps_memory or memory_absent
+            else {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""}
+        ),
     )
-    return conversation_store.update_conversation(conv.id, terminal_launch_args=kept) or conv
+    return (result.conversation if result is not None else None) or conv
 
 
 def _pin_claude_permission_launch_args(
@@ -4045,10 +4219,23 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
+# switch for attributing deferred runner wakes to
+# the responsible actor. On unless OMNIGENT_DEFERRED_WAKE_ACTOR is "0" (the runner reads the
+# same variable); "0" restores the owner attribution and drops the forwarded resolver.
+_DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enforced() -> bool:
+    """Whether deferred runner wakes are attributed to the actor responsible for them."""
+    return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4069,6 +4256,8 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param resolved_by: Authenticated user who resolved it, sent beside ``data``
+        (which the client supplies) rather than inside it.
     """
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
@@ -4079,7 +4268,15 @@ async def _forward_approval_to_runner(
     try:
         await runner_client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
+            json={
+                "type": _APPROVAL_TYPE,
+                "data": data,
+                **(
+                    {"resolved_by": resolved_by}
+                    if resolved_by and deferred_wake_actor_enforced()
+                    else {}
+                ),
+            },
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError):
@@ -6845,6 +7042,9 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    label_keys: tuple[str, ...] | None = None,
+    raise_wrong_replica: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -6858,6 +7058,8 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
+    :param label_keys: Labels for control routing, including ancestor lookups.
+    :param raise_wrong_replica: Re-raise wrong-replica errors and default to routing labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -6871,12 +7073,21 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if for_control:
+                if ancestry is not None:
+                    resolve = partial(resolve, ancestry=ancestry)
+                if label_keys is None and raise_wrong_replica:
+                    label_keys = ROUTING_LABEL_KEYS
+                if label_keys is not None:
+                    resolve = partial(resolve, label_keys=label_keys)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
                 routed = await asyncio.to_thread(resolve, session_id, conversation=conversation)
             return routed.client
         except (LookupError, httpx.HTTPError, OmnigentError) as exc:
+            if raise_wrong_replica and isinstance(exc, WrongReplicaError):
+                raise
             if isinstance(exc, RuntimeSupportError) or (
                 isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
             ):
@@ -9161,6 +9372,54 @@ async def _persist_native_policy_notice(
         _publish_error_event(session_id, error)
 
 
+_DEFERRED_WAKE_NOT_RUN_CODE = "deferred_wake_not_run"
+_DEFERRED_WAKE_NOT_RUN_MESSAGE = (
+    "A wake-up set earlier in this session (a timer, background task, sub-agent result or "
+    "workflow answer) was not run, because the user it would run as can no longer edit this "
+    "session. Any results it would have announced are still in the session's inbox."
+)
+
+
+async def _persist_deferred_wake_not_run_notice(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist + publish the advisory recorded in place of a deferred wake that was not run.
+
+    Like :func:`_persist_native_policy_notice` it consumes no queued input and fails no
+    turn; it renders as a neutral notice (``level="info"``). It names no one, so other
+    readers of the session don't learn who lost access. Repeats collapse until the next
+    user message (see :func:`_relay_persist_error_once`).
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used for the durable append.
+    :returns: None.
+    """
+    error = ErrorData(
+        source="execution",
+        code=_DEFERRED_WAKE_NOT_RUN_CODE,
+        message=_DEFERRED_WAKE_NOT_RUN_MESSAGE,
+        # A notice, not a failure: no error card or sidebar error badge.
+        level="info",
+    )
+    persisted = await _relay_persist_error_once(
+        conversation_store,
+        session_id,
+        NewConversationItem(type="error", response_id=generate_task_id(), data=error),
+    )
+    if persisted != "persisted":
+        return
+    # Published as the stored item, like the workspace-recreated notice, so live clients
+    # render it at its info level rather than as a turn error.
+    latest = await asyncio.to_thread(
+        conversation_store.list_items, session_id, limit=1, order="desc"
+    )
+    for item in latest.data:
+        if isinstance(item.data, ErrorData) and item.data.code == _DEFERRED_WAKE_NOT_RUN_CODE:
+            _publish_external_conversation_item(session_id, item)
+
+
 def _extract_claude_native_runner_failure(resp: httpx.Response) -> str | None:
     """
     Return a harness failure message from a runner SSE response.
@@ -10783,8 +11042,14 @@ def _filesystem_attachment_in_history(
     retained = up_to_response_id is None and before_item_id is None
     items_after: str | None = None
     while True:
+        # A fork cutoff can land on any item. Once inside the retained
+        # history, only messages can reference the files we check here.
         page = conversation_store.list_items(
-            session_id, limit=1000, after=items_after, order="desc"
+            session_id,
+            limit=1000,
+            after=items_after,
+            order="desc",
+            type="message" if retained else None,
         )
         for item in page.data:
             if item.response_id == up_to_response_id:
@@ -12128,6 +12393,8 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
     mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    if mode == "unknown":
+        mode = "default"
     mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
     if not mode:
         return None
@@ -12467,6 +12734,21 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
+        )
+    # Permission state is server-owned: a copied value on create grants nothing,
+    # and a client may not set it on an existing session.
+    server_permission_keys = (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
+    )
+    if at_creation:
+        for key in server_permission_keys:
+            labels.pop(key, None)
+    elif _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels or any(
+        key in labels for key in server_permission_keys
+    ):
+        raise OmnigentError(
+            "permission-mode labels are server-internal", code=ErrorCode.INVALID_INPUT
         )
     reject_level_cap_labels(labels)
     # The browser-tool mode is fixed at creation: from the app's header, or the
@@ -13138,7 +13420,7 @@ def _child_session_summary_from_conversation(
         repeated.
     :returns: A populated :class:`ChildSessionSummary`.
     """
-    display_title = title_without_closed_marker(conv.title)
+    display_title = title_without_closed_marker(conv.title, conversation_id=conv.id)
     # Child sessions aren't pinnable (the pin affordance lives on top-level
     # sidebar rows only), but strip any per-user ``omnigent.pinned.<user>`` keys
     # defensively so a shared child's summary can never expose another viewer's
@@ -13151,7 +13433,7 @@ def _child_session_summary_from_conversation(
             (f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}.", SERVER_OWNED_LABEL_PREFIX)
         )
     }
-    labels = labels_with_closed_status(raw_labels, conv.title)
+    labels = labels_with_closed_status(raw_labels, conv.title, conversation_id=conv.id)
     tool: str | None
     session_name: str | None
     if _is_codex_native_subagent(conv):
@@ -14274,6 +14556,9 @@ __all__ = [
     "_canonical_tool_input",
     "_child_session_current_task_status_from_cached_status",
     "_child_session_summary_from_conversation",
+    "_claude_launch_memory_labels_for_mode",
+    "_claude_native_args_pin_mode",
+    "_claude_native_owner_mode_from_args",
     "_claude_native_remember_host",
     "_claude_subagent_display_tool",
     "_clear_model_options_hold",
@@ -14332,6 +14617,7 @@ __all__ = [
     "_is_codex_native_subagent",
     "_is_devin_native_subagent",
     "_is_kiro_native_session",
+    "_labels_with_remembered_launch_mode",
     "_last_task_error_from_labels",
     "_last_task_error_runner_id_from_labels",
     "_latest_assistant_text_from_store",
@@ -14433,6 +14719,7 @@ __all__ = [
     "_reject_server_reserved_label_seed",
     "_relay_persist",
     "_relay_persist_error_once",
+    "_remembered_claude_continuation_mode",
     "_remove_session_worktree_best_effort",
     "_repl_terminal_ui_labels",
     "_replace_text_in_message_body",
@@ -14493,4 +14780,5 @@ __all__ = [
     "cancel_managed_launch_tasks",
     "cost_display_hidden",
     "prefetch_session_routing_catalogs",
+    "runner_tunnel_is_up",
 ]
