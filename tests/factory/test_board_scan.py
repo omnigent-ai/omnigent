@@ -564,6 +564,7 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         ("live-role", False, 1, 1, 1),
         ("live-role-acts", True, 2, 0, 0),
         ("no-live-role", False, 0, 1, 0),
+        ("late-role", False, 1, 0, 0),
         ("router-assignee", False, 1, 1, 0),
         ("late-first-scan", False, 1, 1, 1),
     ],
@@ -575,17 +576,24 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
     # router follow-up needs a live role's reminder; a router that is the assignee hears once.
     board, clock = scan_board
     project = board.project()
-    lead = board.lead(project)
+    lead = None if case == "late-role" else board.lead(project)
     if case == "router-assignee":
         role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
     else:
-        role = board.role(project, "Engineer", running=case != "no-live-role")
+        role = board.role(project, "Engineer", running=case not in ("no-live-role", "late-role"))
     assert role is not None
     ticket = _ticket(board, project, role)
     # The late row's first scan is 61 minutes after the ticket went quiet: its reminder must
     # start the clock for the follow-up, so a rescan a minute later sends nothing.
     clock.now += 3660 if case == "late-first-scan" else 1801
     await board.worker._board_scan.maybe_scan(leased=False)
+    role_session = role.active_session_id
+    if case == "late-role":
+        # The assignee gets a session two days later, with the Lead still offline.
+        clock.now += 2 * 86400
+        await board.worker.run_pass()
+        role_session = board.session(project, role)
+        await board.worker._board_scan.maybe_scan(leased=False)
     clock.now += 181
     await board.worker.run_pass()
     if role_acts:
@@ -604,7 +612,7 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
         clock.now += 1801
         await board.worker._board_scan.maybe_scan(leased=False)
         await board.worker.run_pass()
-    assert len(_turns_to(board, role.active_session_id, "stalled")) == role_stalls
+    assert len(_turns_to(board, role_session, "stalled")) == role_stalls
     assert len(_turns_to(board, lead, "stalled")) == router_stalls
     assert len(_turns_to(board, lead, "has not acted")) == follow_ups
 
@@ -1256,6 +1264,7 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(
     # A stale ticket beyond the first budget catches prefix starvation and timestamp-only cursors.
     board, clock = scan_board
     project = board.project()
+    board.lead(project)
     role = board.role(project, "Engineer", running=False)
     board.factory._background_enabled = lambda: False
     created = [
@@ -1488,6 +1497,8 @@ async def test_project_read_failure_does_not_stall_other_projects(scan_board, ca
     board, clock = scan_board
     projects = [board.project(f"{number:x}" + "0" * 31) for number in range(1, 6)]
     broken, following, _, _, last = projects
+    board.lead(following)
+    board.lead(last)
     role = board.role(following, "Engineer", running=False)
     next_ticket = _ticket(board, following, role)
     last_role = board.role(last, "Engineer", running=False)

@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
@@ -28,7 +29,7 @@ from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from omnigent.db import envelope
-from omnigent.db.account_authority import current_account_user
+from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
@@ -2139,10 +2140,10 @@ async def test_one_projects_read_error_does_not_stall_other_projects(
     real_scope = notifications.project_background_scope
     failing = {"broken": True}
 
-    def flaky_scope(runtime: Any, workspace_id: int, project_id: str) -> Any:
+    def flaky_scope(runtime: Any, workspace_id: int, project_id: str, **options: Any) -> Any:
         if failing["broken"] and project_id == broken.id:
             raise RuntimeError("no workspace request context is set")
-        return real_scope(runtime, workspace_id, project_id)
+        return real_scope(runtime, workspace_id, project_id, **options)
 
     monkeypatch.setattr(notifications, "project_background_scope", flaky_scope)
     await board.worker.run_pass()
@@ -3489,8 +3490,13 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook, revoke", [(False, False), (True, False), (True, True)])
-async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bool) -> None:
+@pytest.mark.parametrize(
+    "hook, revoke, supplied_scope",
+    [(False, False, False), (True, False, False), (True, True, False), (False, False, True)],
+)
+async def test_poll_binds_owner_generation(
+    board: _Board, hook: bool, revoke: bool, supplied_scope: bool
+) -> None:
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -3504,6 +3510,13 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
     owner = accounts.create_user_with_password(OWNER, "initial")
     assert owner.account_generation is not None
     rejected = []
+    owner_scope_entries: list[str | None] = []
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        owner_scope_entries.append(owner_id)
+        with account_authority_scope(owner_id, owner.account_generation):
+            yield
 
     async def deliver(*args, **kwargs):
         if revoke:
@@ -3518,10 +3531,12 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
     worker = FactoryNotifications(
         board.factory,
         deliver,
+        owner_scope=owner_scope if supplied_scope else None,
         owned_projects=AsyncMock(return_value={project.id}) if hook else None,
         batch_writes_enabled=lambda: True,
     )
     await worker.run_pass()
+    assert set(owner_scope_entries) == ({OWNER} if supplied_scope else set())
     assert rejected == ([ErrorCode.UNAUTHORIZED] if revoke else [])
     assert board.sent.to() == ([] if revoke else [lead])
     assert board.states(project, ticket) == [

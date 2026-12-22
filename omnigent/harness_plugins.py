@@ -372,6 +372,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     "codex-native": _C(
         _IM.NATIVE_TUI,
@@ -388,6 +391,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Trust set pre-launch: _trust_codex_project (codex_native/app_server.py).
+        workspace_trust_preanswered=True,
     ),
     # streaming is declared True unless a live bench run proves a harness does
     # NOT emit token-level deltas. Only kiro-native is so proven (0 deltas over
@@ -427,6 +433,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # the bench's table (its tool probe is skipped), so leave shell_tool_* None.
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Pane prompt answered: _TRUST_MARKER (cursor_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # kiro_native_permissions.py: "TUI ACP recorder -> web elicitation".
     # streaming=False is LIVE-VERIFIED: a full SSE capture recorded 0 text
@@ -462,6 +471,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "goose-native": _C(
         _IM.NATIVE_TUI,
@@ -511,6 +521,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
+        # Pane prompt answered: _TRUST_HEADER (kimi_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # OpenCode 2.x: streaming is backed by session.text.delta /
     # session.reasoning.delta events (see tests/fixtures/opencode_v2/events.ndjson).
@@ -583,6 +595,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # channel; it has no --append-system-prompt). See write_devin_agent_rule.
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "hermes-native": _C(
         _IM.NATIVE_TUI,
@@ -614,6 +627,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "codex": _C(
         _IM.CLI_SUBPROCESS,
