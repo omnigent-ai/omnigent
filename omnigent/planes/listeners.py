@@ -66,11 +66,11 @@ def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
         )
 
 
-def open_ticket_activity_client(
-    stack: contextlib.ExitStack, transport: ChildTransport
-) -> httpx.Client:
-    """The project plane's client for ticket hints, posted to the session plane socket."""
-    return stack.enter_context(
+def wire_ticket_activity_peer(
+    app: Any, stack: contextlib.ExitStack, transport: ChildTransport
+) -> None:
+    """Send the project plane's ticket hints to the session plane's internal socket."""
+    client = stack.enter_context(
         httpx.Client(
             base_url="http://session-plane",
             headers={PLANE_TOKEN_HEADER: transport.token},
@@ -78,6 +78,7 @@ def open_ticket_activity_client(
             trust_env=False,
         )
     )
+    app.state.ticket_activity_peer = HttpTicketActivity(client)
 
 
 async def serve(
@@ -98,9 +99,7 @@ async def serve(
                 transport=httpx.AsyncHTTPTransport(uds=transport.internal_socket),
             )
             app.state.turn_delivery = delivery
-            app.state.ticket_activity_peer = HttpTicketActivity(
-                open_ticket_activity_client(stack, transport)
-            )
+            wire_ticket_activity_peer(app, stack, transport)
             public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:

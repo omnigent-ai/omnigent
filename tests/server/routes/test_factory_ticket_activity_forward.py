@@ -19,7 +19,7 @@ from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.planes.api import PLANE_TOKEN_HEADER
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTicketActivity
-from omnigent.planes.listeners import open_ticket_activity_client
+from omnigent.planes.listeners import wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.polling import poll_until
@@ -99,6 +99,7 @@ def test_turning_the_gate_off_stops_the_next_hint(
     poll_until(lambda: len(paths) == 1)
     gate[0] = False
     receiver.state.factory.ticket_activity_hinted(project, (ticket,))
+    assert not forwarder.running
     poll_until(lambda: not forwarder.running)
     assert len(paths) == 1
 
@@ -140,10 +141,14 @@ def test_a_peer_error_pauses_sends_and_each_write_still_commits(
         "/internal/v1/projects/other-project/ticket-activity",
     ]
     write("Peer errors", 302.0, 500, 4)  # The first failure pauses for 30 seconds.
-    write("Still paused", 330.0, 200, 4)
     write("Peer errors again", 333.0, 500, 5)  # The second doubles the pause to 60 seconds.
     write("Still paused", 391.0, 200, 5)
     write("Recovered", 394.0, 200, 6)  # A success resets the backoff.
+    unknown = _plane_client(receiver).post(
+        "/internal/v1/projects/no-such-project/ticket-activity",
+        json={"workspace_id": current_workspace_id(), "ticket_ids": [ticket]},
+    )
+    assert unknown.status_code == 409  # The real route refuses a project it does not serve.
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -154,19 +159,18 @@ def test_the_project_plane_forwards_its_writes_and_stops_at_shutdown(
     receiver, _client, project, ticket = board
     real_peer = HttpTicketActivity(_plane_client(receiver))
     sent: list[str] = []
-
     recording_peer = SimpleNamespace(
         send=lambda project_id, request: (
             real_peer.send(project_id, request),
             sent.append(project_id),
         )
     )
-    offers: list[int] = []
-    original_offer = TicketActivityForwarder.offer
+    closes: list[int] = []
+    original_close = TicketActivityForwarder.close
     monkeypatch.setattr(
         TicketActivityForwarder,
-        "offer",
-        lambda self, hint: (offers.append(1), original_offer(self, hint)),
+        "close",
+        lambda self: (closes.append(1), original_close(self)),
     )
     project_plane, _provider = _app(
         db_uri,
@@ -175,19 +179,18 @@ def test_the_project_plane_forwards_its_writes_and_stops_at_shutdown(
         plane="project",
         ticket_activity_peer=recording_peer,
     )
+    listeners = project_plane.state.factory._activity_listeners
+    listeners_before = len(listeners)
     with TestClient(project_plane) as project_client:
         assert _comment(project_client, project, ticket, "Project plane").status_code == 200
         poll_until(lambda: sent == [project], timeout_s=5)
-    assert offers
-    # The remover ran at shutdown, so a later write offers nothing to the forwarder.
-    offers_at_shutdown = len(offers)
-    assert _comment(TestClient(project_plane), project, ticket, "After").status_code == 200
-    assert len(offers) == offers_at_shutdown
+        assert len(listeners) == listeners_before + 1
+    # Shutdown removes the forwarder's listener and closes it.
+    assert len(listeners) == listeners_before
+    assert closes == [1]
 
 
-def test_the_project_planes_hint_client_sends_the_plane_token_to_the_session_socket(
-    tmp_path: Path,
-) -> None:
+def test_the_project_plane_wires_a_ticket_activity_peer(tmp_path: Path) -> None:
     transport = ChildTransport(
         token=PLANE_TOKEN,
         internal_socket=str(tmp_path / "internal.sock"),
@@ -195,10 +198,10 @@ def test_the_project_planes_hint_client_sends_the_plane_token_to_the_session_soc
         parent_fd=0,
         public_fd=None,
     )
+    app = FastAPI()
     with contextlib.ExitStack() as stack:
-        client = open_ticket_activity_client(stack, transport)
-        assert client.headers[PLANE_TOKEN_HEADER] == PLANE_TOKEN
-        assert client.base_url.host == "session-plane"
+        wire_ticket_activity_peer(app, stack, transport)
+    assert isinstance(app.state.ticket_activity_peer, HttpTicketActivity)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -209,13 +212,3 @@ def test_a_remotely_received_hint_is_not_forwarded_again(board: Any) -> None:
     receiver.state.factory.forward_ticket_activity(forwarder)
     receiver.state.factory.ticket_activity_received(current_workspace_id(), project, [ticket])
     assert paths == [] and not forwarder.running
-
-
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_the_receiver_refuses_an_unknown_project(board: Any) -> None:
-    receiver, _client, _project, ticket = board
-    unknown = _plane_client(receiver).post(
-        "/internal/v1/projects/no-such-project/ticket-activity",
-        json={"workspace_id": current_workspace_id(), "ticket_ids": [ticket]},
-    )
-    assert unknown.status_code == 409

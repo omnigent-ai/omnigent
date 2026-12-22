@@ -80,14 +80,14 @@ class TicketActivityForwarder:
 
     def offer(self, hint: TicketActivityHint) -> None:
         """Queue a local hint. The gate is read first, so while it is off nothing is queued."""
-        if hint.remote or self._stop.is_set():
-            return
-        if not deployment_gate_enabled(self._enabled, _GATE_NAME):
+        if hint.remote or not deployment_gate_enabled(self._enabled, _GATE_NAME):
             return
         key = (hint.workspace_id, hint.project_id)
         with self._lock:
-            if self._clock() < self._pause_until or (
-                key not in self._pending and len(self._pending) >= QUEUE_MAX
+            if (
+                self._stop.is_set()
+                or self._clock() < self._pause_until
+                or (key not in self._pending and len(self._pending) >= QUEUE_MAX)
             ):
                 return
             pending = self._pending.setdefault(key, _Pending(set()))

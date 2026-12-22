@@ -3325,7 +3325,7 @@ def create_app(
                     yield
             finally:
                 if remove_ticket_activity_forwarder is not None:
-                    remove_ticket_activity_forwarder()
+                    await asyncio.to_thread(remove_ticket_activity_forwarder)
                 session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -3696,7 +3696,7 @@ def create_app(
                 yield
         finally:
             if remove_ticket_activity_forwarder is not None:
-                remove_ticket_activity_forwarder()
+                await asyncio.to_thread(remove_ticket_activity_forwarder)
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
