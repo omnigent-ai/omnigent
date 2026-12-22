@@ -60,8 +60,8 @@ Only project owners can edit **Approvals**.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
-  summary above the team editor.
+  owner-only here, including the sandbox **Repository** editor. Config opens Share
+  from Ownership & access. Agent teams shows the routing summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.

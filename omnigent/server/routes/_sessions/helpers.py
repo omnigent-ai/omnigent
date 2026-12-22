@@ -123,6 +123,25 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.conversation_events import (
+    _optional_error_text as _optional_error_text,
+)
+from omnigent.runtime.conversation_events import (
+    assistant_text_item,
+    normalized_assistant_text,
+)
+from omnigent.runtime.conversation_events import (
+    error_item_from_event as _error_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    persistent_item_from_event as _extract_persistent_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    resource_item_from_event as _resource_event_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    routing_item_from_event as _routing_decision_item_from_sse,
+)
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
@@ -1268,6 +1287,33 @@ def _client_supplied_hook_elicitation_id(
             code=ErrorCode.INVALID_INPUT,
         )
     return raw
+
+
+def _refuse_foreign_harness_elicitation(elicitation_id: str, session_id: str) -> None:
+    """
+    Refuse a hook call whose ``elicitation_id`` another session has pending.
+
+    Called by the shared harness wait before it registers the id, so every hook
+    route that passes a caller-chosen id is covered. Re-parking under the same
+    session is allowed.
+
+    :param elicitation_id: The id the call would park, e.g. ``"elicit_agy_" + 32 hex``.
+    :param session_id: The calling session, e.g. ``"conv_abc123"``.
+    :raises OmnigentError: 400 when another session owns the id.
+    """
+    owner = _harness_elicitation_owners.get(elicitation_id)
+    if owner is None or owner == session_id:
+        return
+    _logger.warning(
+        "Harness elicitation hook for session %s named elicitation_id %r pending for session %s",
+        session_id,
+        elicitation_id,
+        owner,
+    )
+    raise OmnigentError(
+        "Hook 'elicitation_id' is pending for another session.",
+        code=ErrorCode.INVALID_INPUT,
+    )
 
 
 #: The Claude permission hook mints this id from 128 random bits for each prompt
@@ -6768,27 +6814,16 @@ def _codex_side_chat_resume_supported(
     return host is not None and CAP_CODEX_SIDE_CHAT_RESUME in host.hello.capabilities
 
 
-async def _runner_supports_side_chat_settings(
-    conv: Conversation,
-    conversation_store: ConversationStore,
+def _runner_supports_side_chat_settings(
+    parent: Conversation | None,
     tunnel_registry: TunnelRegistry | None,
 ) -> bool:
-    """Read the parent runner's advertised support; a child's runner binding may be stale."""
+    """Use the parent runner's advertised support; a child's runner binding may be stale."""
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
-    if (
-        tunnel_registry is None
-        or not _is_codex_native_subagent(conv)
-        or not is_side_chat_child(conv.labels)
-        or not conv.parent_conversation_id
-    ):
+    if tunnel_registry is None or parent is None or not parent.runner_id:
         return False
-    parent = await asyncio.to_thread(
-        conversation_store.get_conversation, conv.parent_conversation_id
-    )
-    connection = (
-        tunnel_registry.get(parent.runner_id) if parent is not None and parent.runner_id else None
-    )
+    connection = tunnel_registry.get(parent.runner_id)
     return connection is not None and CAP_SIDE_CHAT_SETTINGS in connection.hello.capabilities
 
 
@@ -9554,7 +9589,13 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id", "factory_delivery"}
+            if key
+            not in {
+                "user_authored",
+                "factory_level_cap",
+                "factory_source_session_id",
+                "factory_delivery",
+            }
         }
 
     if body.type == "terminal_command":
@@ -9627,6 +9668,9 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    for payload in (persisted_payload, request_payload):
+        if isinstance(options := payload.get("startup_options"), dict):
+            options.pop("user_authored", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
@@ -10214,266 +10258,6 @@ class _SessionEventDispatchResult:
     rejected: str | None = None
 
 
-def _extract_persistent_item_from_sse(
-    event: dict[str, Any],
-    response_id: str | None = None,
-) -> NewConversationItem | None:
-    """
-    Extract a persistable conversation item from a runner SSE event.
-
-    Returns a ``NewConversationItem`` for:
-
-    - ``response.output_item.done`` events carrying an assistant
-      message, function_call, or function_call_output.
-    - ``compaction`` events carrying a conversation summary from
-      the runner's compaction system.
-
-    Returns ``None`` for all other events (transient deltas, turn
-    lifecycle, compaction progress indicators, etc.).
-
-    :param event: Parsed SSE event dict from the runner stream.
-    :param response_id: Turn-scoped id from the most recent
-        ``response.in_progress`` event. All items persisted within
-        the same turn share this id so the web UI can group them
-        into a single bubble and pair function_calls with their
-        outputs. Falls back to a fresh uuid when unavailable.
-    :returns: A ``NewConversationItem`` ready for
-        ``conv_store.append()``, or ``None``.
-    """
-    import uuid
-
-    evt_type = event.get("type")
-
-    if evt_type == "compaction":
-        try:
-            data = parse_item_data("compaction", event)
-        except (ValueError, TypeError):
-            _logger.warning("Failed to parse compaction item from SSE")
-            return None
-
-        return NewConversationItem(
-            type="compaction",
-            response_id=f"compact_{uuid.uuid4().hex}",
-            data=data,
-        )
-
-    if evt_type != "response.output_item.done":
-        return None
-    item = event.get("item")
-    if not isinstance(item, dict):
-        return None
-    item_type = item.get("type")
-    if item_type not in ("message", "function_call", "function_call_output"):
-        return None
-    # Skip transient observed function_call events (status
-    # ``in_progress`` / ``action_required``).  Only ``completed``
-    # function_calls are durable — the scaffold emits them after
-    # the dispatch Future resolves.  Persisting interim statuses
-    # creates orphan conversation items whose spinners never
-    # resolve in the web UI.
-    if item_type == "function_call" and item.get("status") != "completed":
-        return None
-    try:
-        data = parse_item_data(item_type, item)
-    except (ValueError, TypeError):
-        _logger.warning(
-            "Failed to parse persistent item from SSE: %s",
-            item_type,
-        )
-        return None
-
-    return NewConversationItem(
-        type=item_type,
-        response_id=response_id or f"turn_{uuid.uuid4().hex}",
-        data=data,
-    )
-
-
-def _resource_event_item_from_sse(
-    session_id: str,
-    event: dict[str, Any],
-) -> NewConversationItem | None:
-    """
-    Build a ``resource_event`` conversation item from a runner SSE event.
-
-    The runner emits ``session.resource.created`` /
-    ``session.resource.deleted`` when an agent tool
-    (``sys_terminal_launch`` / ``sys_terminal_close``) materializes or
-    tears down a session resource mid-turn. The relay republishes the
-    raw event onto the live ``session_stream`` (so connected clients
-    update instantly); this helper produces the durable conversation
-    item so a client that reconnects mid-turn rediscovers the resource
-    in the snapshot — matching the REST resource path
-    (:func:`_publish_and_persist_resource_event`).
-
-    Returns ``None`` for every other event type, and for malformed
-    resource events (missing id / type) so a bad frame can't poison
-    the relay.
-
-    :param session_id: Session/conversation identifier,
-        e.g. ``"conv_abc123"``.
-    :param event: Parsed SSE event dict from the runner stream.
-    :returns: A ``resource_event`` :class:`NewConversationItem`, or
-        ``None``.
-    """
-    from omnigent.entities.conversation import ResourceEventData
-
-    evt_type = event.get("type")
-    if evt_type == "session.resource.created":
-        resource = event.get("resource")
-        if not isinstance(resource, dict):
-            return None
-        resource_id = resource.get("id")
-        resource_type = resource.get("type")
-    elif evt_type == "session.resource.deleted":
-        resource = None
-        resource_id = event.get("resource_id")
-        resource_type = event.get("resource_type")
-    else:
-        return None
-
-    # Require non-empty id/type. ``isinstance(x, str)`` alone admits
-    # ``""``, which would persist a malformed resource_event item the
-    # snapshot can't resolve back to a real resource. Drop the frame
-    # instead — the snapshot endpoint stays the source of truth.
-    if not resource_id or not isinstance(resource_id, str):
-        return None
-    if not resource_type or not isinstance(resource_type, str):
-        return None
-
-    return NewConversationItem(
-        type="resource_event",
-        response_id=session_id,
-        data=ResourceEventData(
-            event_type=evt_type,
-            resource_id=resource_id,
-            resource_type=resource_type,
-            resource=resource,
-        ),
-    )
-
-
-def _routing_decision_item_from_sse(
-    event: dict[str, Any],
-) -> NewConversationItem | None:
-    """
-    Build a ``routing_decision`` conversation item from a runner SSE event.
-
-    The runner's cost advisor emits a ``response.output_item.done`` with a
-    ``routing_decision`` item at the START of an advised turn (the
-    intelligent model router's pick). This produces the durable,
-    display-only transcript item so the pick survives reload at the right
-    position (BEFORE the turn's assistant output); the relay also
-    re-publishes a live event carrying the persisted item id so the live
-    chip and a turn-start snapshot refetch dedup by the same id (no
-    double render).
-
-    Returns ``None`` for every other event, and for a malformed routing
-    item (empty model) so a bad frame can't poison the relay.
-
-    :param event: Parsed SSE event dict from the runner stream.
-    :returns: A ``routing_decision`` :class:`NewConversationItem`, or
-        ``None``.
-    """
-    if event.get("type") != "response.output_item.done":
-        return None
-    item = event.get("item")
-    if not isinstance(item, dict) or item.get("type") != "routing_decision":
-        return None
-    try:
-        data = parse_item_data("routing_decision", item)
-    except (ValueError, TypeError):
-        _logger.warning("Failed to parse routing_decision item from SSE")
-        return None
-    # No turn response_id exists yet (emitted before response.in_progress),
-    # so stamp a fresh routing id — the chip renders as its own standalone
-    # line at turn start.
-    import uuid
-
-    return NewConversationItem(
-        type="routing_decision",
-        response_id=f"routing_{uuid.uuid4().hex}",
-        data=data,
-    )
-
-
-def _optional_error_text(value: object) -> str | None:
-    """Return *value* when it is a non-empty string, else ``None``."""
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _error_item_from_sse(
-    event: dict[str, Any],
-    response_id: str | None = None,
-) -> NewConversationItem | None:
-    """
-    Build a durable ``error`` item from a runner error SSE event.
-
-    The web UI already renders live ``response.error`` and
-    ``response.failed`` error payloads as real error banners. This
-    helper mirrors turn-scoped payloads into conversation history so the
-    banner survives refresh/reconnect.
-
-    A bare ``response.error`` emitted before ``response.in_progress`` is
-    a session/startup signal, not a transcript turn. Leaving it live-only
-    avoids creating an orphan banner at the top of the transcript; when
-    a user sends a message into the failed native terminal, the AP-side
-    fast-fail path records that user item and its sibling error in order.
-
-    :param event: Parsed runner SSE event.
-    :param response_id: Current response id, e.g. ``"resp_abc123"``.
-        ``None`` means no turn is active.
-    :returns: A ``type="error"`` item, or ``None`` when the event has
-        no structured error payload or is not tied to a turn.
-    """
-    evt_type = event.get("type")
-    raw_error: Any
-    source = event.get("source")
-    if evt_type == "response.error":
-        if response_id is None:
-            return None
-        raw_error = event.get("error")
-    elif evt_type == "response.failed":
-        raw_response = event.get("response")
-        raw_error = raw_response.get("error") if isinstance(raw_response, dict) else None
-        if raw_error is None:
-            raw_error = event.get("error")
-        source = event.get("source") or "execution"
-        if response_id is None and isinstance(raw_response, dict):
-            raw_response_id = raw_response.get("id")
-            if isinstance(raw_response_id, str) and raw_response_id:
-                response_id = raw_response_id
-    else:
-        return None
-    if response_id is None:
-        return None
-    if not isinstance(raw_error, dict):
-        return None
-    raw_code = raw_error.get("code")
-    raw_message = raw_error.get("message")
-    if not isinstance(raw_code, str) or not raw_code.strip():
-        return None
-    if not isinstance(raw_message, str) or not raw_message.strip():
-        return None
-    if source not in ("llm", "execution", "tool", "harness"):
-        source = "execution"
-    return NewConversationItem(
-        type="error",
-        response_id=response_id,
-        data=ErrorData(
-            source=source,
-            code=raw_code,
-            message=raw_message,
-            # A classified failure's headline and next step must survive a
-            # reload, or the card loses its sign-in link once it comes from
-            # history instead of the live stream.
-            title=_optional_error_text(raw_error.get("title")),
-            cause=_optional_error_text(raw_error.get("cause")),
-            remediation=_optional_error_text(raw_error.get("remediation")),
-        ),
-    )
-
-
 async def _relay_persist_error_once(
     conversation_store: ConversationStore | None,
     session_id: str,
@@ -10738,8 +10522,8 @@ async def _flush_relay_text(
     """
     if not text_acc:
         return None
-    text = "".join(text_acc)
-    if not text.strip():
+    text = normalized_assistant_text(text_acc)
+    if not text:
         # Whitespace-only: nothing worth persisting. Drop it so it neither
         # accumulates into the next segment nor replays as an empty bubble.
         text_acc.clear()
@@ -10769,22 +10553,8 @@ async def _flush_relay_text(
         # DENY could flip to ALLOW and leak the original text.
         text_acc[:] = [text]
         _publish_policy_deny(session_id, deny_reason)
-    import uuid
-
     try:
-        item = NewConversationItem(
-            type="message",
-            response_id=response_id or f"turn_{uuid.uuid4().hex}",
-            data=parse_item_data(
-                "message",
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "agent": model_id or "unknown",
-                    "content": [{"type": "output_text", "text": text}],
-                },
-            ),
-        )
+        item = assistant_text_item(text, response_id, model_id)
         persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
     except Exception:  # noqa: BLE001
         # Keep text_acc + the in-flight buffer so the narration isn't lost:

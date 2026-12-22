@@ -1245,7 +1245,24 @@ also settles the web messages still queued at that moment: they leave
 drains it without persisting a `native_prompt_not_recorded` error (an
 exact mirror of it still drains it normally, since the agent did record
 it). A message sent after the Stop, or an interrupt the runner did not
-accept, leaves the queue as it was. The internal terminal-observed
+accept, leaves the queue as it was. An interrupt the runner answers with
+an error status returns 503 `runner_unavailable` and emits no
+`session.interrupted`, since the turn is still running. When the runner
+cannot be reached at all, the route still emits `session.interrupted` so
+a client stuck on a gone runner can clear. `session.interrupted` names
+the turn the Stop targeted as `data.response_id` when the server knew
+it (the session's active response when the Stop arrived). When another
+turn is active by the time the runner answers (its response id differs
+from the stopped one), the server omits `session.interrupted` on both
+the accepted and the unreachable path, and does not settle the queued
+messages the Stop captured, since the newer turn may own them. The
+fence is left as it is on that path: the newer turn's running edge has
+already lifted it. Clients also ignore a `session.interrupted` whose
+`response_id` names a different, known active response, so an event
+from an older server or from a path the server cannot scope still does
+not finalize the wrong turn. A client with no active id, an event
+without `response_id` (a turn that had no id when stopped), or a
+matching id treats the event as the stop of its active turn. The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient
@@ -1639,7 +1656,7 @@ stream and surface queue/interrupt semantics.
 | `session.codex_approval_mode` | `SessionCodexApprovalModeEvent` | `{type, conversation_id, approval_mode: "ask-for-approval" \| "approve-for-me" \| "full-access" \| "read-only"}` |
 | `session.background_tasks` | `SessionBackgroundTasksEvent` | `{type, conversation_id, background_task_count: int, background_tasks: BackgroundTaskInfo[]}` |
 | `session.input.consumed` | `SessionInputConsumedEvent` | `{type, data: {queued_item_id, type, data, position}}` (nested envelope) |
-| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, queued_item_id?: null}}` (nested envelope) |
+| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, response_id?: string, queued_item_id?: null}}` (nested envelope; `response_id` is the Stopped turn, see above) |
 | `session.created` | `SessionCreatedEvent` | `{type, conversation_id: <parent>, child_conversation_id, agent_id, ...}` — emitted on the PARENT session's stream when a sub-agent is spawned. |
 
 > **Note on `session.input.consumed`:** This event name and payload

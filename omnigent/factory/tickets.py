@@ -830,7 +830,11 @@ def _settle(
             and ask.question is None
         ):
             raise _invalid(
-                "A needs-human ask needs the exact question: put it in `comment`, "
+                "A needs-human ask needs the exact question: "
+                "put it in the `needs-human` label value, "
+                "or create the ticket first and ask with ticket_update and `comment`."
+                if filing
+                else "A needs-human ask needs the exact question: put it in `comment`, "
                 "with an @mention of the person who decides."
             )
         return _Settled(after, raised=ask, previous=current)

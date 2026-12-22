@@ -34,7 +34,7 @@ import {
 import { cn } from "@/lib/utils";
 import { MessageVideo } from "./MessageVideo";
 import { isVideoFile } from "@/lib/video";
-import { useFileViewerConversationId, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { useChatLinkWorkspacePaths, useFileViewerConversationId } from "@/shell/FileViewerContext";
 
 export type WithHastNode<T> = T & { node?: unknown };
 
@@ -73,7 +73,7 @@ export function InlineCodeFileReference({
     [reference, lineNote],
   );
   const cited = reference?.citation.path ?? "";
-  const { open } = useFileReference(reference, {
+  const { open, verified } = useFileReference(reference, {
     position,
     openWhileAsleep: looksLikeWorkspaceFilePath(cited) || isVideoFile(cited) || /^[~/]/.test(cited),
   });
@@ -91,6 +91,7 @@ export function InlineCodeFileReference({
         )}
         aria-label={shortLabel ? text : undefined}
         title={shortLabel ? text : undefined}
+        data-unverified={verified ? undefined : ""}
         onClick={open}
         onKeyDown={activateOnKey(open)}
         {...codeProps}
@@ -158,6 +159,7 @@ export function ProseFileReference({
           data-streamdown="link"
           className={FILE_LINK_CLASS}
           title={resolved.path}
+          data-unverified={resolved.verified ? undefined : ""}
           onClick={resolved.open}
           onKeyDown={activateOnKey(resolved.open)}
         >
@@ -206,7 +208,7 @@ export function MarkdownFileLink({
   const copyPath = resolved.copyPath || path;
   const targetPath = resolved.path || null;
   const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
+  const { root, home } = useChatLinkWorkspacePaths();
 
   if (!resolved.open) {
     if (resolved.status === "missing" || resolved.status === "invalid") {
@@ -273,6 +275,7 @@ export function MarkdownFileLink({
         aria-label={shortLabel && linkText ? linkText : props["aria-label"]}
         title={title ?? path}
         data-streamdown="link"
+        data-unverified={resolved.verified ? undefined : ""}
         className={cn(FILE_LINK_CLASS, className)}
         onClick={resolved.open}
         onKeyDown={activateOnKey(resolved.open)}

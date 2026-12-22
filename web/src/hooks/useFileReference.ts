@@ -1,5 +1,6 @@
 import { useEffect } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import type { FileReference } from "@/lib/fileReferences";
 import { worthSearching } from "@/lib/fileReferences";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
@@ -19,6 +20,7 @@ import {
   useFileViewerConversationId,
   useFolderOpener,
   useChangedPathsLoading,
+  useChatLinkWorkspacePaths,
   useIsChangedPath,
   useWorkspacePaths,
   useWorkspaceSandboxResumable,
@@ -33,6 +35,7 @@ export interface ResolvedFileReference {
   path: string;
   copyPath: string;
   candidateIndex: number;
+  verified: boolean;
 }
 
 export interface FileReferenceOptions {
@@ -90,15 +93,21 @@ export function useFileReference(
   const isChangedPath = useIsChangedPath();
   const changedPathsLoading = useChangedPathsLoading();
   const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
+  const { root, home } = useChatLinkWorkspacePaths();
+  const environmentRoot = useWorkspacePaths().root;
   const serveable = useWorkspaceServeable(conversationId);
   const sandboxResumable = useWorkspaceSandboxResumable();
+  const queryClient = useQueryClient();
+  const runnerOnline = useSessionRunnerOnline(conversationId);
 
   const candidates = reference?.candidates ?? [];
   const renderedAt = firstRenderedAt(`${conversationId}\n${candidates.join("\n")}`);
-  const resolutions = candidates.map((candidate) =>
-    resolveReferenceCandidate(candidate, root, home),
-  );
+  const resolutions = candidates.map((candidate) => {
+    const resolution = resolveReferenceCandidate(candidate, root, home);
+    return resolution === null && environmentRoot === null && /^[/~]/.test(candidate)
+      ? "pending"
+      : resolution;
+  });
   const resolvedPaths = resolutions.map((resolution) =>
     resolution && resolution !== "pending" ? resolution.path : null,
   );
@@ -116,6 +125,8 @@ export function useFileReference(
         conversationId,
         path === null ? null : workspaceParentDirectory(path),
         checking && (firstChanged < 0 || index < firstChanged),
+        queryClient,
+        runnerOnline,
       ),
     ),
   });
@@ -222,7 +233,7 @@ export function useFileReference(
     shownPath === null
       ? (citation?.path ?? "")
       : (absoluteWorkspacePath(shownPath, root) ?? shownPath);
-  const base = { path: shownPath ?? "", copyPath, candidateIndex: winner };
+  const base = { path: shownPath ?? "", copyPath, candidateIndex: winner, verified: !!foundPath };
 
   if (!reference) return { ...base, status: "invalid", open: null };
   if (!openFile) return { ...base, status: "unavailable", open: null };

@@ -154,9 +154,11 @@ implements them separately, so a fix for one harness does not reach the others.
   to `prompt`; it reads memory without a card but asks before `memory_write`.
   `sys_scheduled_task_delete` and `sys_session_update` keep the harness's prompt,
   since they can delete another automation or archive another session. In a
-  session a person started in auto or in a mode that skips approval, the
-  scheduled-task review allows some changes without asking (see
-  `docs/AUTOMATIONS.md`).
+  person-started automatic or full-access session, including Claude SDK with
+  a verified live worker, routine edits and continuations in another owned
+  session in the same project can proceed without a second prompt. Target
+  permissions and administrator policies still apply (see
+  [Automations](../docs/AUTOMATIONS.md)).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to

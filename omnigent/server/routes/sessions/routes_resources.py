@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import hashlib
 import json
 import mimetypes
 import ntpath
@@ -256,11 +257,12 @@ class _RunnerJSONForwarded(Exception):
     parsed dicts to every caller that reads fields from them.
 
     :param body: The runner's response body, a JSON object.
+    :param etag: The runner's ``ETag`` for a file read, passed on to the caller.
     """
 
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, etag: str | None = None) -> None:
         super().__init__()
-        self.response = _RunnerJSONResponse(body)
+        self.response = _RunnerJSONResponse(body, headers={"ETag": etag} if etag else None)
 
 
 def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
@@ -981,7 +983,7 @@ def register_resources_routes(
                 detail="runner resource endpoint unavailable",
             ) from exc
         if forward_json and (body := _forwardable_runner_json(resp)) is not None:
-            raise _RunnerJSONForwarded(body)
+            raise _RunnerJSONForwarded(body, resp.headers.get("etag"))
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -1143,22 +1145,85 @@ def register_resources_routes(
         except _RunnerJSONForwarded as forwarded:
             return forwarded.response
 
+    async def _child_differs_from_host_session(
+        conv: Conversation,
+        owner: Conversation,
+        child_reach: tuple[list[Any], bool, str] | None,
+    ) -> bool:
+        """Whether *conv* reaches the host with a workspace or confinement of its own.
+
+        Fails closed: a workspace that is ``~`` or empty, a spelling other than
+        the host session's exact one, or a confinement that cannot be resolved
+        for either session, counts as different.
+
+        :param child_reach: *conv*'s reach on its own workspace, already resolved.
+        """
+
+        def _canonical(workspace: str | None) -> str | None:
+            # Compare the host's own spelling; a trailing separator names the same directory.
+            if not workspace or workspace.startswith("~"):
+                return None
+            return workspace.rstrip("/") or "/"
+
+        child_workspace = _canonical(conv.workspace or owner.workspace)
+        host_workspace = _canonical(owner.workspace)
+        if child_workspace is None or child_workspace != host_workspace:
+            return True
+        host_reach = await _environment_reach_for_session(owner, host_workspace)
+        if child_reach is None or host_reach is None:
+            return True
+        return child_reach[:2] != host_reach[:2]
+
     async def _session_host(
-        conv: Conversation, request: Request
-    ) -> tuple[str | None, HostConnection | None, str | None]:
-        """Return the host a session runs on, its tunnel here, and the session's workspace.
+        conv: Conversation,
+        request: Request,
+        *,
+        required_level: int = LEVEL_READ,
+        browse: bool = False,
+    ) -> tuple[str | None, HostConnection | None, str | None, tuple[list[Any], bool, str] | None]:
+        """Return the host a session runs on, its tunnel here, its workspace, and its reach.
 
         Side chats and sub-agents run on the host of the session that owns them,
         but keep their own workspace; like the runner, fall back to the owner's
-        workspace only when the session has none. The tunnel is ``None`` when the
-        host isn't connected here; a host live on another replica raises
-        :class:`WrongReplicaError`, so the client re-addresses.
+        workspace only when the session has none. When the host session is not
+        *conv*, the caller is re-authorized on it first, and a child whose
+        workspace or confinement differs from the host's requires its owner. The
+        tunnel is ``None`` when the host isn't connected here; a host live on
+        another replica raises :class:`WrongReplicaError`, so the client re-addresses.
 
         :param conv: The authorized session.
         :param request: The incoming request, for the app's host store.
-        :returns: ``(host id, local host connection or None, workspace)``.
+        :param required_level: The level the host session must grant, unless *browse*.
+        :param browse: Whether the call is a browse read, which checks the browse gate
+            on the host session.
+        :returns: ``(host id, local host connection or None, workspace, reach)``, where
+            ``reach`` is the session's own reach, or ``None`` without a connected host.
         """
         owner = await asyncio.to_thread(routing_host_session, conv, conversation_store) or conv
+        workspace = conv.workspace or owner.workspace
+        reach: tuple[list[Any], bool, str] | None = None
+        if owner.id != conv.id:
+            # A side chat or sub-agent can inherit a host from another authorization chain.
+            if browse:
+                await _authorize_browse_read(owner.id, request)
+            else:
+                await _validate_session(owner.id, request, required_level)
+            # Reaching the host's filesystem through a child that differs from the host
+            # session takes that session's owner, whatever the method's gate.
+            reach = await _environment_reach_for_session(conv, workspace)
+            if await _child_differs_from_host_session(
+                conv, owner, reach
+            ) and not await asyncio.to_thread(
+                _is_session_owner,
+                _get_user_id(request, auth_provider),
+                owner,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ):
+                raise OmnigentError(
+                    "Only the host session's owner can use this through the workspace API",
+                    code=ErrorCode.FORBIDDEN,
+                )
         host_id = owner.host_id
         host = host_registry.get(host_id) if host_registry is not None and host_id else None
         host_store = getattr(request.app.state, "host_store", None)
@@ -1167,7 +1232,11 @@ def register_resources_routes(
             absent = host_absent_error(record) if record is not None else None
             if isinstance(absent, WrongReplicaError):
                 raise absent
-        return host_id, host, conv.workspace or owner.workspace
+        if host is None:
+            return host_id, None, workspace, None
+        if reach is None:
+            reach = await _environment_reach_for_session(conv, workspace)
+        return host_id, host, workspace, reach
 
     async def _environment_reach_for_session(
         conversation: Conversation, workspace: str | None = None
@@ -1191,16 +1260,18 @@ def register_resources_routes(
         workspace = workspace or conversation.workspace
         if not workspace:
             return None
-        spec = await asyncio.to_thread(
-            _load_agent_spec_for_session,
-            conversation,
-            agent_store,
-        )
-        spec_os_env = getattr(spec, "os_env", None) if spec is not None else None
-        if spec_os_env is None:
-            return None
-        roots, unconfined = declared_filesystem_reach(Path(workspace), spec_os_env)
-        return roots, unconfined, workspace
+        root = workspace
+
+        def compute_reach() -> tuple[list[Any], bool, str] | None:
+            # Spec loading and path resolution both touch disk, so neither runs on the loop.
+            spec = _load_agent_spec_for_session(conversation, agent_store)
+            spec_os_env = getattr(spec, "os_env", None) if spec is not None else None
+            if spec_os_env is None:
+                return None
+            roots, unconfined = declared_filesystem_reach(Path(root), spec_os_env)
+            return roots, unconfined, root
+
+        return await asyncio.to_thread(compute_reach)
 
     def _runner_environment_segment(environment_id: str) -> str:
         """Preserve an environment identifier as one runner URL segment."""
@@ -1367,11 +1438,26 @@ def register_resources_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
-        # ``level is None`` means permissions are disabled (single-user) or, on a
-        # child session, access inherited from the parent chain with no direct
-        # grant. Edit collaborators keep the workspace unconditionally; a
-        # view-only grant reaches it only once the owner shares its files.
-        if access.level is None or access.level >= LEVEL_EDIT or conv.share_workspace_files:
+        # Edit collaborators keep the workspace unconditionally; a view-only grant
+        # reaches it only once the owner shares its files. A sub-agent's access is
+        # its parent's, so its edit check is made on the parent chain.
+        if permission_store is None or (
+            access.level is None and conv.parent_conversation_id is None
+        ):
+            # Permissions disabled, or an admin / top-level session with no direct grant.
+            return conv, await _owns_session(user_id, conv, access.level)
+        if conv.parent_conversation_id is None:
+            edit_ok = access.level is not None and access.level >= LEVEL_EDIT
+        else:
+            edit_ok = await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                conv.parent_conversation_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+            )
+        if edit_ok or conv.share_workspace_files:
             return conv, await _owns_session(user_id, conv, access.level)
         raise OmnigentError(
             f"{user_id!r} needs edit access to browse the workspace of session "
@@ -1841,6 +1927,7 @@ def register_resources_routes(
         conversation: Conversation,
         *,
         raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a PUT request to the runner.
 
@@ -1851,6 +1938,7 @@ def register_resources_routes(
         :param raw_body: An unparsed JSON body to forward instead of *body*. A runner
             that takes chunked bodies gets it as is and refuses a bad one itself; any
             other runner gets it parsed and re-encoded here, as a small body is.
+        :param headers: Request headers to forward, e.g. ``If-Match``.
         :returns: Tuple of (status_code, parsed_json_body).
         :raises HTTPException: On transport failure or an unreadable runner reply, or
             400 when another runner's *raw_body* isn't a JSON object.
@@ -1875,13 +1963,14 @@ def register_resources_routes(
                 resp = await runner_client.put(
                     path,
                     content=content,
-                    headers={"content-type": "application/json"},
+                    headers={"content-type": "application/json", **(headers or {})},
                     timeout=10.0,
                 )
             else:
                 resp = await runner_client.put(
                     path,
                     json=body,
+                    headers=headers,
                     timeout=10.0,
                 )
         except (httpx.HTTPError, ConnectionError) as exc:
@@ -3224,12 +3313,14 @@ def register_resources_routes(
                     runner_router=runner_router or get_server_runner_router(),
                     raise_host_refusal=True,
                 )
+            if_match = request.headers.get("if-match") if request is not None else None
             status, payload = await _proxy_put_to_runner(
                 session_id,
                 path,
                 body or {},
                 conv,
                 raw_body=raw_body,
+                headers={"If-Match": if_match} if if_match is not None else None,
             )
         elif method == "PATCH":
             status, payload = await _proxy_patch_to_runner(
@@ -3276,6 +3367,30 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
+    def _file_read_etag(payload: dict[str, Any]) -> str | None:
+        """Strong ``ETag`` over the content bytes of a complete file read, else ``None``.
+
+        A write's ``If-Match`` is compared with the same hash of the file's
+        current bytes, so a truncated read, which never covers the whole file,
+        gets none.
+        """
+        content = payload.get("content")
+        if (
+            payload.get("object") != "session.environment.filesystem.file_content"
+            or payload.get("truncated") is not False
+            or not isinstance(content, str)
+        ):
+            return None
+        try:
+            data = (
+                base64.b64decode(content)
+                if payload.get("encoding") == "base64"
+                else content.encode("utf-8")
+            )
+        except ValueError:
+            return None
+        return f'"{hashlib.sha256(data).hexdigest()}"'
+
     def _skip_gzip_for_binary(
         request: Request,
         response: Response,
@@ -3299,10 +3414,22 @@ def register_resources_routes(
         :returns: *payload*, for direct return by the caller.
         """
         if isinstance(payload, _RunnerJSONResponse):
+            # The runner's ETag moves behind the scope headers to match the
+            # header order of the parsed path below.
+            runner_etag = payload.headers.get("etag")
+            if runner_etag is not None:
+                del payload.headers["etag"]
             payload.headers.raw.extend(response.headers.raw)
+            if runner_etag is not None:
+                payload.headers["ETag"] = runner_etag
             binary = _BASE64_ENCODING_MEMBER in payload.body
         else:
             binary = payload.get("encoding") == "base64"
+            etag = _file_read_etag(payload)
+            if etag is not None:
+                # A host-served read has no runner to issue one; the validator is
+                # the same strong hash of the content bytes the runner computes.
+                response.headers["ETag"] = etag
         if binary:
             skip_gzip(request)
         return payload
@@ -3447,7 +3574,9 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=403, detail="Only the session owner can read its workspace directly"
             )
-        host_id, host, workspace = await _session_host(conv, request)
+        host_id, host, _workspace, reach = await _session_host(
+            conv, request, required_level=LEVEL_OWNER
+        )
         if host_id is None or host is None:
             raise HTTPException(status_code=404, detail="The session's host is not connected")
         socket_path = host.hello.workspace_socket
@@ -3457,7 +3586,6 @@ def register_resources_routes(
                 status_code=404, detail="The session's host offers no direct access"
             )
         # The session's own spec decides confinement, even on an inherited host.
-        reach = await _environment_reach_for_session(conv, workspace)
         if reach is None or not reach[1]:
             raise HTTPException(
                 status_code=404, detail="Direct access serves unconfined sessions only"
@@ -3542,9 +3670,13 @@ def register_resources_routes(
                 "Only the session's owner can use this through the workspace API",
                 code=ErrorCode.FORBIDDEN,
             )
-        _host_id, host, workspace = await _session_host(conv, request)
-        # The session's own spec decides confinement, even on an inherited host.
-        reach = await _environment_reach_for_session(conv, workspace) if host is not None else None
+        mutating = described.pull_request and not described.no_side_effects
+        _host_id, host, _workspace, reach = await _session_host(
+            conv,
+            request,
+            required_level=LEVEL_EDIT if mutating else LEVEL_READ,
+            browse=gate is WorkspaceGate.BROWSE,
+        )
         target: HostTarget | ConnectError
         if host is None or host_registry is None:
             target = ConnectError(Code.UNAVAILABLE, "The session's host is not connected")

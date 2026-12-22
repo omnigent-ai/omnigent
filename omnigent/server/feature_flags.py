@@ -80,9 +80,11 @@ class Feature(StrEnum):
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
     WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
     PROACTIVE_AGENT = "proactive_agent"
+    MAIN_SESSION = "main_session"
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
+    ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -118,6 +120,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    BOUNDED_STORE_READS = "bounded_store_reads"
 
 
 class FeatureIntent(StrEnum):
@@ -143,6 +146,18 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.ISOLATE_HOST_TOOL_PROCESSES,
+        description=(
+            "Start stdio MCP servers and uv-launched local Python tools for sandboxed agents "
+            "outside the agent-writable workspace, in a runner-private directory with no "
+            "workspace project or config discovery; a server may declare a cwd outside the "
+            "workspace; the runner must enable it"
+        ),
+        owner="runner",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",
@@ -576,6 +591,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.MAIN_SESSION,
+        description="A Main session per user, pinned in the sidebar and created from a setup page",
+        owner="server",
+        review_by_release="0.30.0",
+        # GET /v1/info reports the deployment's gate under this name.
+        frontend_visible=True,
+    ),
+    FeatureDefinition(
         feature=Feature.USER_INBOX,
         description="Agents post items to their owner's Inbox",
         owner="server",
@@ -855,6 +878,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_STORE_READS,
+        description=(
+            "Use bounded, index-ordered SQL statements for conversation-store reads so each "
+            "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -913,6 +947,9 @@ class FeatureFlags:
 DeploymentGate = bool | Callable[[], bool]
 HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
+
+
+CHROME_BROWSER_PROFILE_SETUP_GATE = "chrome_browser_profile_setup"
 
 
 # The flags this process serves with, read live, so what it sends runners can carry
@@ -1040,6 +1077,16 @@ def import_skip_known_enabled() -> bool:
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
 
 
+def bounded_store_reads_enabled() -> bool:
+    """
+    Whether conversation-store reads use the bounded, index-ordered query paths.
+
+    Read at the point of use so flipping the flag takes effect live; off keeps the
+    existing SQL statements unchanged.
+    """
+    return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
     """Resolve a deployment gate for the current request; a failing gate is off."""
     try:
@@ -1143,6 +1190,51 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
     return FeatureFlags(
         resolve_effective_features(FEATURE_DEFINITIONS, intents), MappingProxyType(intents)
     )
+
+
+def host_tool_isolation_enabled() -> bool:
+    """Whether the isolate_host_tool_processes feature is enabled for this process.
+
+    Defined here, not in ``omnigent.tools.local``: the runner entry point imports it at module
+    load, and importing the tools package pulls in the client SDK.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed. Isolation must not turn off
+        silently.
+    """
+    return resolve_feature_flags().enabled(Feature.ISOLATE_HOST_TOOL_PROCESSES)
+
+
+def host_tools_isolated_for_spec(spec: object) -> bool:
+    """Whether host-side tool processes for the agent *spec* start outside its workspace.
+
+    Only an agent its root runs explicitly sandboxed needs it: an ``os_env`` whose sandbox type
+    is one that confines the agent's writes (``linux_bwrap``, ``darwin_seatbelt``). A root agent
+    without ``os_env`` has no OS tools, and ``sandbox: none`` or ``windows_jobobject`` runs
+    unconfined, so those keep the workspace. A sub-agent follows its root, whose ``os_env``
+    AgentSpec stamps onto every nested sub-agent.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed.
+    """
+    if not host_tool_isolation_enabled():
+        return False
+    if getattr(spec, "host_tools_sub_agent", False):
+        os_env = getattr(spec, "host_tools_root_os_env", None)
+    else:
+        os_env = getattr(spec, "os_env", None)
+    return _os_env_confines_writes(os_env)
+
+
+def _os_env_confines_writes(os_env: object | None) -> bool:
+    if os_env is None:
+        return False
+    # Imported here: the sandbox module is large and only needed with the feature on.
+    from omnigent.inner.sandbox import (  # noqa: FlagLocalImports
+        _SPAWN_WRAP_BACKENDS,
+        _default_sandbox_for_platform,
+    )
+
+    sandbox = getattr(os_env, "sandbox", None) or _default_sandbox_for_platform()
+    return getattr(sandbox, "type", None) in _SPAWN_WRAP_BACKENDS
 
 
 def resolve_effective_features(

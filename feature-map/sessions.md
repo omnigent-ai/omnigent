@@ -28,6 +28,18 @@ the header menu), and each place is a separate entry point.
   **Remove from nest** target is also available without shifting rows.
   Ordinary forks remain standalone and may reuse the source host.
 
+- `main-session`: with `main_session` (off by default), the sidebar's logo opens
+  `/main` instead of New session; visiting `/main` directly does the same. That page reads the viewer's Main session
+  (`GET /v1/main-session`) and opens it, or, before they have one, shows setup:
+  host, directory, agent and model start as New session's do (the last-used host
+  and agent), and **Start** creates the session and makes it Main
+  (`PUT /v1/main-session`). If the session starts but naming it fails, the
+  button reads **Try again**, which names that same session instead of starting
+  another. A viewer has one: archiving or deleting it, alone,
+  in bulk or with its project, brings setup back, and unarchiving it before
+  another is made restores it. In the Main session, a message sent while it works
+  goes in at once even with Always steer off; Mod+Enter still queues it.
+
 - `session-grid`: with `grid_sessions_display_ui` (on by default), drag sidebar sessions into a
   conversation to split left/right or top/bottom with a hover preview. Up to four
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
@@ -144,6 +156,15 @@ the header menu), and each place is a separate entry point.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-panel-toggle`: on desktop the chat header's right-panel toggle sits
+  after Share and the session overview control whether the panel is open
+  (**Collapse right panel**) or closed (**Expand right panel**), in the same spot.
+  The open panel's header, classic or tabs, ends with a separate **Close right
+  panel** X after Full screen; the tabs strip hides that X below 240px, leaving the
+  header toggle. ⌘⇧B in the desktop app (Mod+Alt+] in a browser) toggles the panel.
+  The grid's shared panel and a narrow window's drawer have no X
+  (`web/src/shell/ChatHeader.test.tsx`, `web/src/shell/AppShell.test.tsx`,
+  `tests/e2e_ui/sessions/test_sharp_panes.py`).
 - `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
   tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
   workspace tab** for the selected tab. It closes the tab as Close does and shows
@@ -170,7 +191,9 @@ the header menu), and each place is a separate entry point.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
-  `web/src/shell/NewProjectButton.test.tsx`).
+  `web/src/shell/NewProjectButton.test.tsx`). A Factory project can also start
+  from a starter card on the new-session home; see
+  [project mode](composer.md#how-to-get-to-it-user-pov).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
@@ -510,8 +533,10 @@ the header menu), and each place is a separate entry point.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
-  creating the project. If setup cannot be confirmed, it keeps the created project
-  for retry, including when the open dialog is reopened from ⌘K. Turning the switch
+  creating the project. A Factory sandbox with a repository catalog offers only that
+  catalog and **Provider default**, without a branch; switching from a free-form
+  repository requires a supported pick or another host. If setup cannot be confirmed,
+  it keeps the created project for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
   (`web/src/shell/NewProjectButton.test.tsx`). Both the sidebar and canvas dialogs
   open a new Factory project's full-page Lead chat. The sidebar only expands
@@ -528,6 +553,10 @@ the header menu), and each place is a separate entry point.
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
   row; a rejected name shows a toast and keeps the old name.
+  On desktop, owners can also click a Factory board's title to rename it inline.
+  Other projects rename from the project menu or sidebar.
+  Enter or blur saves, Escape cancels, and editing stays disabled until the rename
+  finishes. A saved rename follows the new project URL without waiting for the list refresh.
   Agents rename projects and set their emoji with `sys_project_update`, and
   rename, pin or archive
   sessions with `sys_session_update` (see
@@ -1683,6 +1712,11 @@ composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
 create or select a closable Browser soft tab automatically.
+
+**Main session:** with `OMNIGENT_FEATURES=main_session` on the server, click the
+sidebar's logo. Before there is a Main session it opens setup; after, the Main
+session. `web/src/pages/MainSessionPage.test.tsx` and
+`tests/server/routes/test_main_session_routes.py` cover the page and the routes.
 
 **Desktop recent sessions:** hold Control and press Tab to open the five most
 recent sessions. Continue pressing Tab (or Shift+Tab) to cycle, release Control
