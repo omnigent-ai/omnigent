@@ -47,6 +47,7 @@ import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  type WorkspaceTabsLayout,
 } from "./workspaceTabPreferences";
 
 /** localStorage keys that constitute exportable user preferences. */
@@ -166,10 +167,13 @@ export function readSettingsFile(file: File): Promise<ExportedSettings> {
  * first to ensure a true overwrite (not merge). Returns the number of keys
  * written.
  */
-export function applyImportedSettings(imported: ExportedSettings): number {
+export function applyImportedSettings(
+  imported: ExportedSettings,
+  layout: WorkspaceTabsLayout = "classic",
+): number {
   if (typeof window === "undefined") return 0;
   const allowedKeys = new Set<string>(EXPORTABLE_KEYS);
-  const previousPins = readPinnedWorkspaceTabs();
+  const previousPins = readPinnedWorkspaceTabs(layout);
   const previousDefault = readDefaultWorkspaceTab();
 
   // Clear all exportable keys first to honor the "overwrite" contract.
@@ -202,7 +206,7 @@ export function applyImportedSettings(imported: ExportedSettings): number {
   notifySessionRowQuickActionsChanged();
   notifyNestedAgentsPlacementChanged();
   notifyTerminalThemeChanged();
-  const nextPins = readPinnedWorkspaceTabs();
+  const nextPins = readPinnedWorkspaceTabs(layout);
   const removedPins = previousPins.filter((tab) => !nextPins.includes(tab));
   unpinSessionWorkspaceTabs(removedPins);
   if (previousDefault !== readDefaultWorkspaceTab()) {

@@ -65,6 +65,22 @@ describe("workspaceTabPreferences — read/write", () => {
     expect(readPinnedWorkspaceTabs("classic")).toEqual(defaultWorkspaceTabs);
   });
 
+  it("keeps pages a session opened when the first pin is made in the tabs sidebar", () => {
+    const state: SessionWorkspaceState = { rightRailTab: "changes", openPanels: ["changes"] };
+    writeSessionWorkspaceState("conv", state);
+    writePinnedWorkspaceTabs(["files"], "tabs");
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual(["files"]);
+    expect(readSessionWorkspaceState("conv")).toEqual(state);
+  });
+
+  it("clears a page that a reset unpins in the tabs sidebar from sessions", () => {
+    writePinnedWorkspaceTabs(["files"], "tabs");
+    writeSessionWorkspaceState("conv", { rightRailTab: "files", open: true });
+    resetPinnedWorkspaceTabs("tabs");
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual([]);
+    expect(readSessionWorkspaceState("conv")).toEqual({ open: true });
+  });
+
   it.each([
     ["invalid-json", defaultWorkspaceTabs],
     ["null", defaultWorkspaceTabs],

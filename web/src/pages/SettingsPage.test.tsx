@@ -1276,6 +1276,7 @@ describe("SettingsPage", () => {
 
   it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
     mocks.workspaceSidebarV2 = true;
+    writeSessionWorkspaceState("opened", { rightRailTab: "changes", openPanels: ["changes"] });
     renderPage("/settings/appearance");
     for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
       expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
@@ -1295,6 +1296,11 @@ describe("SettingsPage", () => {
       "true",
     );
     expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
+    // A page the session opened from + stays open.
+    expect(readSessionWorkspaceState("opened")).toEqual({
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
   });
 
   it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {

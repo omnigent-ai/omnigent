@@ -850,7 +850,7 @@ function WorkspaceTabsControl() {
     const next = defaultWorkspaceTabs.filter((item) =>
       item === tab ? checked : pinned.includes(item),
     );
-    writePinnedWorkspaceTabs(next);
+    writePinnedWorkspaceTabs(next, layout);
   };
   return (
     <div className="flex flex-col gap-4">
@@ -1337,6 +1337,7 @@ function NestedAgentsPlacementControl() {
 
 function AppearanceSection() {
   const { setTheme } = useTheme();
+  const workspaceTabsLayout = useTabsSidebar() ? "tabs" : "classic";
   const [resetKey, setResetKey] = useState(0);
   const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
   const [isImportDialogOpen, setIsImportDialogOpen] = useState(false);
@@ -1358,7 +1359,7 @@ function AppearanceSection() {
     writeWorkspacePanelDefault(WORKSPACE_PANEL_DEFAULT);
 
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
-    resetPinnedWorkspaceTabs();
+    resetPinnedWorkspaceTabs(workspaceTabsLayout);
 
     writeHideUnconfiguredHarnesses(DEFAULT_HIDE_UNCONFIGURED_HARNESSES);
     writeFoldAssistantNarration(DEFAULT_FOLD_ASSISTANT_NARRATION);
@@ -1432,7 +1433,7 @@ function AppearanceSection() {
     setImportError(null);
     try {
       const imported = await readSettingsFile(file);
-      applyImportedSettings(imported);
+      applyImportedSettings(imported, workspaceTabsLayout);
 
       // Apply DOM side-effects so imported settings take effect immediately.
       // Note: web-theme is stored as plain string by next-themes, not JSON.

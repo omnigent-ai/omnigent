@@ -109,11 +109,17 @@ export function readPinnedWorkspaceTabs(
   return unsetPinnedWorkspaceTabs(layout);
 }
 
-/** Store the choice even when it matches a default, so it never reads as unset. */
-export function writePinnedWorkspaceTabs(tabs: readonly DefaultWorkspaceTab[]): void {
+/**
+ * Store the choice even when it matches a default, so it never reads as unset. Sessions
+ * lose only the pages that were pinned in `layout`, the layout the user changed it from.
+ */
+export function writePinnedWorkspaceTabs(
+  tabs: readonly DefaultWorkspaceTab[],
+  layout: WorkspaceTabsLayout = "classic",
+): void {
   try {
     const next = defaultWorkspaceTabs.filter((tab) => tabs.includes(tab));
-    const previous = readPinnedWorkspaceTabs();
+    const previous = readPinnedWorkspaceTabs(layout);
     window.localStorage.setItem(PINNED_WORKSPACE_TABS_STORAGE_KEY, JSON.stringify(next));
     unpinSessionWorkspaceTabs(previous.filter((tab) => !next.includes(tab)));
     notifyWorkspaceTabPreferencesChanged();
@@ -122,12 +128,12 @@ export function writePinnedWorkspaceTabs(tabs: readonly DefaultWorkspaceTab[]): 
   }
 }
 
-/** Forget the choice, so each layout shows its default pins again. */
-export function resetPinnedWorkspaceTabs(): void {
+/** Forget the choice, so each layout shows its default pins again, as seen in `layout`. */
+export function resetPinnedWorkspaceTabs(layout: WorkspaceTabsLayout = "classic"): void {
   try {
-    const previous = readPinnedWorkspaceTabs();
+    const previous = readPinnedWorkspaceTabs(layout);
     window.localStorage.removeItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
-    const next = readPinnedWorkspaceTabs();
+    const next = readPinnedWorkspaceTabs(layout);
     unpinSessionWorkspaceTabs(previous.filter((tab) => !next.includes(tab)));
     notifyWorkspaceTabPreferencesChanged();
   } catch {
