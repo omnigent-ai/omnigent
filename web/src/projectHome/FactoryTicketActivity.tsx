@@ -28,6 +28,7 @@ import { useSearchParams } from "@/lib/routing";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { ActivityMediaProject } from "./FactoryTicketMedia";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
 import {
   useLoadedTicketPullRequests,
@@ -448,20 +449,22 @@ function ActivityEntry({
             <SessionUpdatedLabel updatedAt={event.created_at} />
           </span>
         </div>
-        {event.kind === "output" && (
-          <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
-        )}
-        {body !== null && (
-          <FoldedTicketMarkdown
-            sessionId={fileSessionId}
-            projectId={projectId}
-            linkedPullRequests={linkedPullRequests}
-            personMentions={personMentions}
-            roleMentions={body.includes("@") ? roleMentions : undefined}
-          >
-            {body}
-          </FoldedTicketMarkdown>
-        )}
+        <ActivityMediaProject.Provider value={projectId}>
+          {event.kind === "output" && (
+            <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
+          )}
+          {body !== null && (
+            <FoldedTicketMarkdown
+              sessionId={fileSessionId}
+              projectId={projectId}
+              linkedPullRequests={linkedPullRequests}
+              personMentions={personMentions}
+              roleMentions={body.includes("@") ? roleMentions : undefined}
+            >
+              {body}
+            </FoldedTicketMarkdown>
+          )}
+        </ActivityMediaProject.Provider>
       </div>
     </li>
   );
