@@ -385,4 +385,32 @@ describe("useResizableInlinePanel drag overlay", () => {
     unmount();
     expect(overlaySelector()).toBeNull();
   });
+
+  it("ends a drag on window blur and allows another resize", () => {
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    const start = () =>
+      act(() =>
+        result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+      );
+
+    start();
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 }));
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(result.current.isDragging).toBe(false);
+    expect(overlaySelector()).toBeNull();
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(800);
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1100 }));
+      window.dispatchEvent(new MouseEvent("mouseup"));
+    });
+    expect(overlaySelector()).toBeNull();
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(900);
+  });
 });

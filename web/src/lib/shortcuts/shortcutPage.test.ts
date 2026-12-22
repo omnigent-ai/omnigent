@@ -190,9 +190,20 @@ describe("shortcutPageGroups", () => {
     );
   });
 
-  it("hides send and desktop-only rows where Enter inserts a newline", () => {
-    const touch = labelsIn({ ...BROWSER_TAB, preventsKeyboardSubmit: true }, "In chats");
-    expect(touch).not.toContain("Send message");
+  it("lists ⌘↵ sending but hides desktop-only rows where Enter inserts a newline", () => {
+    const context = { ...BROWSER_TAB, preventsKeyboardSubmit: true };
+    const touch = labelsIn(context, "In chats");
+    // An attached keyboard's Mod+Enter sends there, so the page shows the ⌘↵ mapping.
+    expect(touch.slice(0, 1)).toEqual(["Send message"]);
+    expect(
+      shortcutPageGroups(context)
+        .find((group) => group.title === "In chats")
+        ?.items.find((item) => item.label === "Send message")?.keys,
+    ).toEqual(
+      shortcutPageGroups({ ...BROWSER_TAB, submitWithModEnter: true })
+        .find((group) => group.title === "In chats")
+        ?.items.find((item) => item.label === "Send message")?.keys,
+    );
     expect(touch).not.toContain("Pick a question option by number");
     expect(touch).toContain("Stop response");
     expect(labelsIn(BROWSER_TAB, "In chats").slice(0, 1)).toEqual(["Send message"]);

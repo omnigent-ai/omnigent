@@ -108,11 +108,23 @@ describe("templates shared with the viewer", () => {
     expect(await screen.findByRole("button", { name: "Onboarding course" })).toBeInTheDocument();
   });
 
-  it("isn't shown where the server has no template links, or nothing is shared", async () => {
+  it("keeps the owner's own templates with space sharing off", async () => {
+    vi.mocked(listSpaceTemplateShares).mockResolvedValue([
+      { id: "mine", name: "My course", owner_email: "bob@example.com", shared_via: "owner" },
+    ]);
+    renderWithSpaces(<SharedSpaceTemplates onCreated={vi.fn()} />, {
+      info: { ...SPACES_INFO, space_sharing: false, space_template_links: false },
+    });
+    expect(await screen.findByRole("region", { name: "Your templates" })).toHaveTextContent(
+      "My course",
+    );
+  });
+
+  it("isn't shown where the server lists no templates, or nothing is shared", async () => {
     vi.mocked(listSpaceTemplateShares).mockResolvedValue([COURSE]);
     for (const info of [
-      { ...SPACES_INFO, space_template_links: false },
-      { ...SPACES_INFO, space_template_links: undefined },
+      { ...SPACES_INFO, space_templates: false },
+      { ...SPACES_INFO, space_templates: undefined },
     ]) {
       const { unmount } = renderWithSpaces(<SharedSpaceTemplates onCreated={vi.fn()} />, {
         info,

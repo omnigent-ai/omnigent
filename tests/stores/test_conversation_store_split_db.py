@@ -155,14 +155,28 @@ def test_list_conversations_kind_filter_crosses_dbs(store: SqlAlchemyConversatio
     assert all(c.kind == "sub_agent" for c in subs.data)
 
 
-def test_list_conversations_archived_filter(store: SqlAlchemyConversationStore) -> None:
-    conv = store.create_conversation(title="to-archive")
-    store.update_conversation(conv.id, archived=True)
+@pytest.mark.parametrize("conditional", [False, True])
+def test_list_conversations_archived_filter(
+    store: SqlAlchemyConversationStore, conditional: bool
+) -> None:
+    # Both archive paths preserve visibility and clear the same monitor labels.
+    store.stuck_tool_call_cleanup_enabled = lambda: True
+    conv = store.create_conversation(
+        title="to-archive", labels={"omnigent.stuck": "waiting", "omnigent.stuck.notified": "sent"}
+    )
+    if conditional:
+        assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+    else:
+        store.update_conversation(conv.id, archived=True)
 
     active = store.list_conversations(include_archived=False)
     all_ = store.list_conversations(include_archived=True)
     assert all(not c.archived for c in active.data)
     assert any(c.archived for c in all_.data)
+    assert (
+        not {"omnigent.stuck", "omnigent.stuck.notified"}
+        & store.get_conversation(conv.id).labels.keys()
+    )
 
 
 def test_kind_derived_from_parent_nullness_not_metadata(
@@ -346,11 +360,7 @@ def test_list_conversations_project_name_filter_crosses_dbs(
     store: SqlAlchemyConversationStore,
     omnigent_db: Path,
 ) -> None:
-    """The dual-read ``project`` (by name) filter resolves the first-class
-    member ids from the Omnigent DB (``projects`` JOIN ``conversation_metadata``,
-    both colocated there) and ORs them with the ``omni_project`` label on the AP
-    DB — the cross-DB path a single-DB test can't exercise.
-    """
+    """Project-name membership crosses databases without consulting AP labels."""
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     # projects lives on the Omnigent DB, so create it against that URI.
@@ -364,14 +374,13 @@ def test_list_conversations_project_name_filter_crosses_dbs(
     store.set_labels(labelled.id, {"omni_project": "Work"})
 
     members = store.list_conversations(project="Work", owned_by=None)
-    assert {c.id for c in members.data} == {first_class.id, labelled.id}
+    assert {c.id for c in members.data} == {first_class.id}
 
-    # Empty string means "unfiled" — the loose session, excluding both members,
-    # even though first-class membership lives in the other physical DB.
+    # Unfiled includes stale labels even when membership lives in another DB.
     unfiled_ids = {c.id for c in store.list_conversations(project="", owned_by=None).data}
     assert unfiled.id in unfiled_ids
     assert first_class.id not in unfiled_ids
-    assert labelled.id not in unfiled_ids
+    assert labelled.id in unfiled_ids
 
 
 # ── conversation items ─────────────────────────────────
@@ -444,6 +453,67 @@ def test_delete_conversation_subtree_cleans_both_dbs(
     asyncio.run(store.delete_conversation(parent.id))
     assert _count(conv_db, "conversations") == 0
     assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+
+
+def test_delete_conversation_error_leaves_everything_for_a_retry(
+    omnigent_db: Path, conv_db: Path, store: SqlAlchemyConversationStore
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    conv = store.create_conversation(title="to-delete", runner_id="r1")
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels RENAME TO conversation_labels_unavailable")
+
+    with pytest.raises(OperationalError):
+        asyncio.run(store.delete_conversation(conv.id))
+    assert _count(conv_db, "conversations") == 1
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
+
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels_unavailable RENAME TO conversation_labels")
+    assert asyncio.run(store.delete_conversation(conv.id)) is True
+    assert _count(conv_db, "conversations") == 0
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+
+
+def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
+    omnigent_db: Path,
+    conv_db: Path,
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 1)
+    parent = store.create_conversation(
+        title="parent", labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    )
+    child = store.create_conversation(
+        kind="sub_agent", title="child", parent_conversation_id=parent.id
+    )
+    notified = []
+    store.on_delete(notified.extend)
+    comment_deletes = []
+
+    def fail_second_cleanup_batch(_connection, _cursor, statement, *_args):
+        if statement.startswith("DELETE FROM comments"):
+            comment_deletes.append(statement)
+            if len(comment_deletes) == 2:
+                raise OperationalError(statement, None, Exception("database unavailable"))
+
+    event.listen(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    try:
+        assert asyncio.run(store.delete_conversation(parent.id)) is True
+    finally:
+        event.remove(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    assert _count(conv_db, "conversations") == 0
+    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [child.id]
+    assert [deleted.id for deleted in notified] == [parent.id]
+    assert f"Deleted conversation {parent.id} but failed to clean up" in caplog.text
 
 
 # ── get_runner_ids / get_session_connectivity ──────────
@@ -519,26 +589,111 @@ def test_runner_session_status_pages_do_not_read_conversation_db(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
-def test_intentional_stop_settlement_uses_only_metadata(
-    store: SqlAlchemyConversationStore,
+@pytest.mark.parametrize(
+    ("operation", "disabled_callback"),
+    [
+        ("status", False),
+        ("intentional", False),
+        ("orphan", False),
+        ("archive", False),
+        ("conditional", False),
+        ("status", True),
+    ],
+)
+def test_factory_off_stop_paths_skip_monitor_cleanup(
+    store: SqlAlchemyConversationStore, operation: str, disabled_callback: bool
 ) -> None:
-    from sqlalchemy import event
+    # Disabled Factory must not add AP work to ordinary core lifecycle writes.
+    from tests._helpers.statements import recorded_statements
 
+    if disabled_callback:
+        store.stuck_tool_call_cleanup_enabled = lambda: False
+    conv = store.create_conversation(runner_id="stopped-runner")
+    store.set_session_live_status(conv.id, "running")
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        if operation == "status":
+            store.set_session_live_status(conv.id, "idle")
+        elif operation == "intentional":
+            assert store.settle_intentionally_stopped_session(conv.id, "stopped-runner")
+        elif operation == "orphan":
+            assert store.settle_orphaned_live_status(conv.id, 2**31)
+        elif operation == "conditional":
+            assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+        else:
+            store.update_conversation(conv.id, archived=True)
+    if operation in {"archive", "conditional"}:
+        # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
+        assert not any("SAVEPOINT" in sql.upper() for sql in statements)
+        assert not any(
+            sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+            for sql in statements
+        )
+        assert store.get_conversation(conv.id).archived
+    else:
+        assert statements == []
+        assert store.get_conversation(conv.id).live_status == "idle"
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_intentional_stop_commits_before_bounded_label_cleanup(
+    store: SqlAlchemyConversationStore, omnigent_db: Path, cleanup_fails: bool
+) -> None:
+    # AP cleanup must neither hold the metadata transaction nor undo a settled stop.
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from tests._helpers.statements import recorded_statements
+
+    store.stuck_tool_call_cleanup_enabled = lambda: True
     conv = store.create_conversation(runner_id="runner-stopped")
     store.set_session_live_status(conv.id, "running")
-    store.set_labels(conv.id, {"omnigent.last_task_error_code": "preserved"})
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.stuck": "waiting on cat",
+            "omnigent.stuck.notified": "receipt",
+            "omnigent.last_task_error_code": "preserved",
+        },
+    )
 
-    def unavailable(*_args):
-        pytest.fail("Stop settlement must not read or write the conversation database")
+    def inspect_cleanup(_conn, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith(("PRAGMA", "BEGIN")):
+            return
+        assert statement.lstrip().upper().startswith("DELETE FROM conversation_labels".upper())
+        assert "workspace_id" in statement and "conversation_id" in statement
+        assert " IN (" in statement
+        assert len(parameters) == 4
+        assert "omnigent.stuck" in parameters and "omnigent.stuck.notified" in parameters
+        # An independent connection must see idle and be able to write immediately.
+        with sqlite3.connect(str(omnigent_db), timeout=0) as metadata:
+            status = metadata.execute(
+                "SELECT live_status FROM omnigent_conversation_metadata WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            ).fetchone()[0]
+            assert status == encode_session_live_status("idle")
+            metadata.execute(
+                "UPDATE omnigent_conversation_metadata SET sub_agent_name = 'cleanup-observed' "
+                "WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            )
+        if cleanup_fails:
+            raise OperationalError(statement, parameters, TimeoutError("AP cleanup timed out"))
 
-    event.listen(store._conv_engine, "before_cursor_execute", unavailable)
-    try:
-        assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
-    finally:
-        event.remove(store._conv_engine, "before_cursor_execute", unavailable)
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        event.listen(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+        try:
+            assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+    work = [sql for sql in statements if not sql.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
+    assert len(work) == 1
     after = store.get_conversation(conv.id)
     assert after.live_status == "idle"
+    assert after.sub_agent_name == "cleanup-observed"
     assert after.labels["omnigent.last_task_error_code"] == "preserved"
+    assert ("omnigent.stuck" in after.labels) is cleanup_fails
+    assert ("omnigent.stuck.notified" in after.labels) is cleanup_fails
 
 
 # ── fork_conversation ──────────────────────────────────
@@ -595,6 +750,7 @@ def test_agent_store_resolves_session_id_across_dbs(
         agent_bundle_location="112c4ebea353b873df12de9d02f539ab/bundle",
         agent_description=None,
         title="split session",
+        inference_snapshot={"runtime_config": {}},
     )
     # Agent row lands in the Omnigent DB; the binding on the AP DB's
     # conversations.agent_id column.
@@ -608,6 +764,10 @@ def test_agent_store_resolves_session_id_across_dbs(
     agent = agent_store.get("112c4ebea353b873df12de9d02f539ab")
     assert agent is not None
     assert agent.session_id == created.conversation.id
+
+    parent, bound_agent = store.get_parent_launch_context(created.conversation)
+    assert parent.inference_snapshot == {"runtime_config": {}}
+    assert bound_agent == agent
 
     updated = agent_store.update(
         "112c4ebea353b873df12de9d02f539ab", "112c4ebea353b873df12de9d02f539ab/bundle2"
@@ -804,31 +964,6 @@ def test_split_db_acl_filters_over_one_grant_graph(
     ]
     assert prefetch, "expected a standalone session_permissions prefetch"
     assert not any("session_permissions" in s for s in captured["conv"])
-
-
-def test_list_projects_acl_split_db_prefetch_fallback(
-    omnigent_db: Path, store: SqlAlchemyConversationStore
-) -> None:
-    """Split binds: list_projects keeps the id-prefetch ACL and scopes
-    projects to the caller's grants."""
-    mine = store.create_conversation(title="mine")
-    other = store.create_conversation(title="other")
-    read_only = store.create_conversation(title="read-only")
-    store.set_labels(mine.id, {"omni_project": "Mine"})
-    store.set_labels(other.id, {"omni_project": "Other"})
-    store.set_labels(read_only.id, {"omni_project": "ReadOnly"})
-    perms = _perms(omnigent_db)
-    perms.grant("alice@example.com", mine.id, 4)
-    perms.grant("bob@example.com", other.id, 4)
-    # Alice can read this project's session but does not own it.
-    perms.grant("alice@example.com", read_only.id, 1)
-
-    assert store.list_projects(accessible_by="alice@example.com") == ["Mine", "ReadOnly"]
-    assert store.list_projects(owned_by="bob@example.com") == ["Other"]
-    # owned_by must require owner level, not merely a grant: lowering the
-    # threshold here would add "ReadOnly".
-    assert store.list_projects(owned_by="alice@example.com") == ["Mine"]
-    assert store.list_projects(accessible_by="nobody@example.com") == []
 
 
 # ── Connection-checkout budget ─────────────────────────
@@ -1092,19 +1227,30 @@ def test_session_interruption_time_uses_error_label_timestamp_and_workspace_scop
     assert store.get_session_interruption_time("0" * 32) is None
 
 
-def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
+@pytest.mark.asyncio
+async def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
     store: SqlAlchemyConversationStore, conv_db: Path
 ) -> None:
+    import time
+    import uuid
     from dataclasses import replace
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
 
     from omnigent.errors import OmnigentError
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
     from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX, receipt_bucket
 
-    conv = store.create_conversation(labels={"team": "platform"})
+    conv = store.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id="receipt-runner", labels={"team": "platform"}
+    )
     intent = SessionRecovery(
         "a" * 64, "b" * 64, 100, attempt_id="c" * 64, attempts=3, launch_runner_id="replacement"
     )
-    assert store.replace_session_recovery(conv.id, None, intent)
     with sqlite3.connect(conv_db) as connection:
         connection.execute(
             "INSERT INTO conversation_labels "
@@ -1112,9 +1258,115 @@ def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
             "VALUES (0, ?, ?, 'private', 100)",
             (bytes.fromhex(conv.id), RECOVERY_LABEL_PREFIX + "future"),
         )
+    other = store.create_conversation(
+        agent_id=uuid.uuid4().hex, runner_id="receipt-runner", labels={"team": "delivery"}
+    )
+    store.touch_runner_liveness(["receipt-runner"], int(time.time()))
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            host_sharded=True,
+            tunnel_registry={},
+            feature_flags=FeatureFlags(
+                frozenset({Feature.FACTORY, Feature.FACTORY_DIGEST_WRITES})
+            ),
+        )
+    )
+    input_ids = [f"{index:032x}" for index in range(4)]
+    assert len({receipt_bucket(input_id) for input_id in input_ids}) == 4
+    try:
+        for destination in (conv, other):
+            for input_id in input_ids:
+                assert await deliver_turn(
+                    app,
+                    inputs,
+                    destination,
+                    "Saved turn",
+                    user_id=None,
+                    stable_id=input_id,
+                    factory_delivery=True,
+                )
+                assert store.transition_pending_input(
+                    destination.id, input_id, expected="in_progress", status=None
+                )
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+        assert await deliver_turn(
+            app,
+            inputs,
+            other,
+            "Writer off",
+            user_id=None,
+            stable_id="f" * 32,
+            factory_delivery=True,
+        )
+        [ordinary] = store.list_pending_inputs(other.id)
+        assert not ordinary.data.startup_options.factory_delivery
+    finally:
+        await inputs.shutdown()
+    for destination in (conv, other):
+        store.delete_label(destination.id, "omnigent.startup")
+    assert store.replace_session_recovery(conv.id, None, intent)
     assert store.get_session_recovery(conv.id) == intent
-    assert store.get_conversation(conv.id).labels == {"team": "platform"}
-    assert store.list_conversations().data[0].labels == {"team": "platform"}
+    with sqlite3.connect(conv_db) as connection:
+        labels = connection.execute(
+            "SELECT conversation_id, key FROM conversation_labels"
+        ).fetchall()
+    assert sum(key.startswith(RECEIPT_LABEL_PREFIX) for _, key in labels) == 8
+    counts = {
+        "single": sum(
+            owner == bytes.fromhex(conv.id) and not key.startswith(RECEIPT_LABEL_PREFIX)
+            for owner, key in labels
+        ),
+        "list": sum(not key.startswith(RECEIPT_LABEL_PREFIX) for _, key in labels),
+    }
+    reads = []
+    read_kind = "single"
+
+    def record_rows(_connection, cursor, statement, parameters, _context, _many):
+        if (
+            not statement.lstrip().upper().startswith("SELECT")
+            or "conversation_labels" not in statement
+        ):
+            return
+        # A separate DBAPI cursor observes results without consuming the caller's cursor.
+        observer = cursor.connection.cursor()
+        try:
+            rows = observer.execute(statement, parameters).fetchall()
+            plan = observer.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+        finally:
+            observer.close()
+        reads.append((read_kind, statement, parameters, rows, plan))
+
+    event.listen(store._conv_engine, "after_cursor_execute", record_rows)
+    try:
+        assert store.get_conversation(conv.id).labels == {"team": "platform"}
+        read_kind = "list"
+        assert {row.id: row.labels for row in store.list_conversations().data} == {
+            conv.id: {"team": "platform"},
+            other.id: {"team": "delivery"},
+        }
+        read_kind = "explicit"
+        assert (
+            store.get_conversation(conv.id, label_keys=(receipt_bucket(input_ids[0]),)).labels
+            == {}
+        )
+    finally:
+        event.remove(store._conv_engine, "after_cursor_execute", record_rows)
+    assert [kind for kind, *_ in reads] == ["single", "list", "explicit"]
+    for kind, sql, parameters, rows, plan in reads:
+        if kind == "explicit":
+            assert len(rows) == 1 and rows[0][0] == receipt_bucket(input_ids[0])
+            continue
+        assert len(rows) == counts[kind]
+        assert not any(row[-2].startswith(RECEIPT_LABEL_PREFIX) for row in rows)
+        assert RECEIPT_LABEL_PREFIX in parameters
+        assert RECEIPT_LABEL_PREFIX[:-1] + chr(ord(RECEIPT_LABEL_PREFIX[-1]) + 1) in parameters
+        assert "NOT LIKE" not in sql.upper()
+        shape = str(plan)
+        assert "sqlite_autoindex_conversation_labels_1" in shape
+        assert "workspace_id=? AND conversation_id=? AND key<?" in shape, shape
+        assert "workspace_id=? AND conversation_id=? AND key>?" in shape, shape
+    assert all(store.factory_delivery_saved(conv.id, input_id) for input_id in input_ids)
     fork = store.fork_conversation(conv.id)
     assert store.get_session_recovery(fork.id) is None
 
@@ -1337,3 +1589,79 @@ def test_interruption_notice_preserves_stop_fence(
         ],
     )
     assert store.get_session_recovery(conv.id) == (None if user_authored else state)
+
+
+# ── Project text-refresh pages: bounded reads, each on its own database ──
+
+
+def _project_session(
+    store: SqlAlchemyConversationStore,
+    project_id: str,
+    *,
+    runner: bool = True,
+    agent: bool = True,
+    archived: bool = False,
+    persona: str | None = None,
+) -> str:
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    conv = store.create_conversation(
+        title="session",
+        agent_id=generate_agent_id() if agent else None,
+        runner_id="runner-1" if runner else None,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: persona} if persona else None,
+    )
+    if archived:
+        store.update_conversation(conv.id, archived=True)
+    return conv.id
+
+
+def test_project_text_refresh_page_filters_across_both_databases(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from uuid import uuid4
+
+    project = uuid4().hex
+    keep = _project_session(store, project, persona="role-a")
+    _project_session(store, project, persona="role-b")
+    _project_session(store, project, runner=False, persona="role-a")
+    _project_session(store, project, agent=False, persona="role-a")
+    _project_session(store, project, archived=True, persona="role-a")
+
+    page = store.project_text_refresh_page(
+        project, identity_id="role-a", after=None, examined_budget=500
+    )
+
+    assert page.candidates == [keep]
+    assert page.examined == 5
+    assert page.next_after is None
+
+
+def test_project_text_refresh_page_bounds_rows_examined_when_matches_are_sparse(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from uuid import uuid4
+
+    project = uuid4().hex
+    for _ in range(60):
+        _project_session(store, project, archived=True)
+    matches = {_project_session(store, project) for _ in range(3)}
+
+    found: set[str] = set()
+    examined_per_page: list[int] = []
+    after: str | None = None
+    while True:
+        page = store.project_text_refresh_page(
+            project, identity_id=None, after=after, examined_budget=20
+        )
+        examined_per_page.append(page.examined)
+        found.update(page.candidates)
+        if page.next_after is None:
+            break
+        after = page.next_after
+
+    assert found == matches
+    assert max(examined_per_page) <= 20
+    assert sum(examined_per_page) == 63

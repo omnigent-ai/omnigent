@@ -15,6 +15,7 @@ import {
   ComparisonKind,
   FileSearchMode,
   FileSearchSource,
+  NestedRepositoryHandling,
   SearchOrder,
   ListBranchCommitsRequestSchema,
   ListBranchCommitsResponseSchema,
@@ -24,6 +25,8 @@ import {
   ListWorkingCopyChangesResponseSchema,
   ReadBaseFileRequestSchema,
   ReadBaseFileResponseSchema,
+  ReadComparisonPatchRequestSchema,
+  ReadComparisonPatchResponseSchema,
   ResolveWorkingCopyBaseRequestSchema,
   ResolveWorkingCopyBaseResponseSchema,
   GetPullRequestResponseSchema,
@@ -46,10 +49,13 @@ import {
   listWorkingCopyChangesViaWorkspaceApi,
   rankFilesViaWorkspaceApi,
   readBaseFileViaWorkspaceApi,
+  readComparisonPatchViaWorkspaceApi,
   resolveRepositoryContextViaWorkspaceApi,
   resolveWorkingCopyBaseViaWorkspaceApi,
   searchFilesViaWorkspaceApi,
   searchTextViaWorkspaceApi,
+  servesWorkingCopySnapshotsViaWorkspaceApi,
+  WORKING_COPY_SNAPSHOT_FEATURE,
 } from "./workspaceApi";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -1479,13 +1485,18 @@ describe("Git comparisons through the workspace API", () => {
   it("lists a comparison's changes and reads a base file in the REST payload's shape", async () => {
     enable("workspace_api_server_access");
     const comparisons: unknown[] = [];
+    const fromSnapshot: boolean[] = [];
+    const nestedRepositories: NestedRepositoryHandling[] = [];
     serveMethods({
       GetCapabilities: () =>
         new Response(capabilitiesBody("ListWorkingCopyChanges", "ReadBaseFile"), {
           headers: PROTO_HEADERS,
         }),
       ListWorkingCopyChanges: (body) => {
-        comparisons.push(fromBinary(ListWorkingCopyChangesRequestSchema, body).comparison);
+        const request = fromBinary(ListWorkingCopyChangesRequestSchema, body);
+        comparisons.push(request.comparison);
+        fromSnapshot.push(request.fromSnapshot);
+        nestedRepositories.push(request.nestedRepositories);
         const changes = create(ListWorkingCopyChangesResponseSchema, {
           base: { kind: ComparisonKind.BRANCH_POINT, base: "b".repeat(40) },
           files: [{ path: "src/a.ts", baseObject: "c".repeat(40) }],
@@ -1517,22 +1528,67 @@ describe("Git comparisons through the workspace API", () => {
       path: changes!.files[0]!.path,
       object: changes!.files[0]!.baseObject,
     });
+    // A caller that can list a nested repository another way asks to be told of one.
+    await listWorkingCopyChangesViaWorkspaceApi(
+      "s-git",
+      { kind: ComparisonKind.BRANCH_POINT },
+      undefined,
+      "",
+      NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
+    );
 
-    expect(comparisons).toEqual([expect.objectContaining({ kind: ComparisonKind.BRANCH_POINT })]);
+    expect(comparisons).toEqual([
+      expect.objectContaining({ kind: ComparisonKind.BRANCH_POINT }),
+      expect.objectContaining({ kind: ComparisonKind.BRANCH_POINT }),
+    ]);
+    // This client reads a snapshot's head side from the snapshot, so it asks for one.
+    expect(fromSnapshot).toEqual([true, true]);
+    // By default a listing asks for a nested repository as one entry; a caller can ask for
+    // several repositories instead.
+    expect(nestedRepositories).toEqual([
+      NestedRepositoryHandling.AS_GITLINK,
+      NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
+    ]);
     expect(base).toMatchObject({ path: "src/a.ts", encoding: "utf-8", content: "hi", bytes: 2 });
   });
 
+  it.each([
+    ["advertises", [WORKING_COPY_SNAPSHOT_FEATURE], true],
+    ["doesn't advertise", [], false],
+  ])(
+    "says whether a host keeps snapshots when it %s them, without listing anything",
+    async (_case, features, keeps) => {
+      enable("workspace_api_server_access");
+      serveMethods({
+        GetCapabilities: () =>
+          new Response(capabilitiesBody("ListWorkingCopyChanges", ...features), {
+            headers: PROTO_HEADERS,
+          }),
+      });
+
+      await expect(
+        servesWorkingCopySnapshotsViaWorkspaceApi(`s-snapshots-${String(keeps)}`),
+      ).resolves.toBe(keeps);
+      // Only the capability check: the probe never asks the host to list the working copy.
+      expect(methodCalls("ListWorkingCopyChanges")).toHaveLength(0);
+    },
+  );
+
   it("asks for a named head's commits only of a host that lists one", async () => {
     enable("workspace_api_server_access");
-    const requests: { baseRevision: string; headRevision: string }[] = [];
+    const requests: { baseRevision: string; headRevision: string; includeWorkingCopy: boolean }[] =
+      [];
     serveMethods({
       GetCapabilities: () =>
         new Response(capabilitiesBody("ListBranchCommits", "branch_commits"), {
           headers: PROTO_HEADERS,
         }),
       ListBranchCommits: (body) => {
-        const { baseRevision, headRevision } = fromBinary(ListBranchCommitsRequestSchema, body);
-        requests.push({ baseRevision, headRevision });
+        const { baseRevision, headRevision, includeWorkingCopy } = fromBinary(
+          ListBranchCommitsRequestSchema,
+          body,
+        );
+        requests.push({ baseRevision, headRevision, includeWorkingCopy });
         return new Response(
           toBinary(ListBranchCommitsResponseSchema, create(ListBranchCommitsResponseSchema, {})),
           { headers: PROTO_HEADERS },
@@ -1547,7 +1603,9 @@ describe("Git comparisons through the workspace API", () => {
     expect(
       await listBranchCommitsViaWorkspaceApi("s-git-head", { base: "main", head: "" }),
     ).not.toBeNull();
-    expect(requests).toEqual([{ baseRevision: "main", headRevision: "" }]);
+    expect(requests).toEqual([
+      { baseRevision: "main", headRevision: "", includeWorkingCopy: true },
+    ]);
   });
 
   it("sends a named head to a host that lists one", async () => {
@@ -1857,6 +1915,157 @@ const unaryFromSocket = (body: Uint8Array<ArrayBuffer>): WorkspaceSocketResponse
   status: 200,
   headers: PROTO_HEADERS,
   body,
+});
+
+describe("readComparisonPatchViaWorkspaceApi", () => {
+  const request = {
+    base: "b".repeat(40),
+    head: "h".repeat(40),
+    startAfter: "",
+    ignoreWhitespace: true,
+  };
+  const patchStream = (
+    parts: MessageInitShape<typeof ReadComparisonPatchResponseSchema>[],
+    end: object = {},
+  ) =>
+    new Response(
+      frames(
+        parts.map((part) =>
+          toBinary(
+            ReadComparisonPatchResponseSchema,
+            create(ReadComparisonPatchResponseSchema, part),
+          ),
+        ),
+        end,
+      ),
+      { headers: CONNECT_HEADERS },
+    );
+  const capabilities =
+    (...methods: string[]) =>
+    () =>
+      new Response(capabilitiesBody(...methods), { headers: PROTO_HEADERS });
+
+  it("reads a page's files as text, and leaves a file it can't decode or wasn't sent without one", async () => {
+    enable("workspace_api_server_access");
+    const asked: unknown[] = [];
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch", "comparison.repository"),
+      ReadComparisonPatch: (body) => {
+        asked.push(fromBinary(ReadComparisonPatchRequestSchema, envelopePayload(body)));
+        return patchStream([
+          {
+            part: {
+              case: "file",
+              value: { path: "a.ts", patch: new TextEncoder().encode("diff é\n") },
+            },
+          },
+          {
+            part: {
+              case: "file",
+              value: { path: "latin.ts", patch: new Uint8Array([0xe9, 0x0a]) },
+            },
+          },
+          { part: { case: "file", value: { path: "big.ts", tooLarge: true } } },
+          { part: { case: "page", value: { nextStartAfter: "big.ts" } } },
+        ]);
+      },
+    });
+
+    const page = await readComparisonPatchViaWorkspaceApi("s-patch", request, undefined, "sub");
+
+    expect(page).toEqual({
+      files: [
+        { path: "a.ts", patch: "diff é\n" },
+        { path: "latin.ts", patch: null },
+        { path: "big.ts", patch: null },
+      ],
+      nextStartAfter: "big.ts",
+    });
+    expect(asked).toEqual([expect.objectContaining({ ...request, repository: "sub" })]);
+  });
+
+  it("answers null on a host without the method, and for a refused comparison", async () => {
+    enable("workspace_api_server_access");
+    serveMethods({ GetCapabilities: capabilities("ReadBaseFile") });
+    await expect(readComparisonPatchViaWorkspaceApi("s-patch-old", request)).resolves.toBeNull();
+    expect(methodCalls("ReadComparisonPatch")).toHaveLength(0);
+
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch"),
+      ReadComparisonPatch: () =>
+        patchStream([], {
+          error: { code: "failed_precondition", message: "That snapshot has been replaced" },
+        }),
+    });
+    await expect(
+      readComparisonPatchViaWorkspaceApi("s-patch-refused", request),
+    ).resolves.toBeNull();
+  });
+
+  const filePart = (path: string) => ({
+    part: { case: "file" as const, value: { path, patch: new TextEncoder().encode("diff\n") } },
+  });
+  const pagePart = (nextStartAfter: string) => ({
+    part: { case: "page" as const, value: { nextStartAfter } },
+  });
+  it.each([
+    ["a cursor that isn't the page's last file", [filePart("b.ts"), pagePart("a.ts")]],
+    ["a cursor with no file on its page", [pagePart("a.ts")]],
+    ["a file after the page's end", [filePart("a.ts"), pagePart(""), filePart("b.ts")]],
+    ["two page ends", [filePart("a.ts"), pagePart("a.ts"), pagePart("")]],
+  ])("refuses a page with %s, which could be read without end", async (name, parts) => {
+    enable("workspace_api_server_access");
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch"),
+      ReadComparisonPatch: () => patchStream(parts),
+    });
+
+    await expect(
+      readComparisonPatchViaWorkspaceApi(`s-patch-${name}`, request),
+    ).resolves.toBeNull();
+  });
+
+  it.each([
+    ["a stream that ends without its page", () => patchStream([filePart("a.ts")])],
+    [
+      "a patch past the host's deadline",
+      () => patchStream([], { error: { code: "deadline_exceeded", message: "Git took too long" } }),
+    ],
+    [
+      "a patch the host failed",
+      () => patchStream([], { error: { code: "internal", message: "Git failed" } }),
+    ],
+  ])("gives up %s, and keeps the route for other reads", async (name, readPatch) => {
+    enable("workspace_api_server_access");
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch", "ReadBaseFile"),
+      ReadComparisonPatch: readPatch,
+      ReadBaseFile: () =>
+        new Response(
+          frames([
+            toBinary(
+              ReadBaseFileResponseSchema,
+              create(ReadBaseFileResponseSchema, {
+                metadata: { size: 2n, encoding: ContentEncoding.UTF8 },
+                data: new TextEncoder().encode("hi"),
+              }),
+            ),
+          ]),
+          { headers: CONNECT_HEADERS },
+        ),
+    });
+
+    await expect(
+      readComparisonPatchViaWorkspaceApi(`s-patch-${name}`, request),
+    ).resolves.toBeNull();
+    // Only this method is set aside on the route; the session's other reads still use it.
+    const base = await readBaseFileViaWorkspaceApi(`s-patch-${name}`, {
+      commit: "b".repeat(40),
+      path: "a.ts",
+      object: "c".repeat(40),
+    });
+    expect(base?.content).toBe("hi");
+  });
 });
 
 describe("callPullRequestMethod", () => {

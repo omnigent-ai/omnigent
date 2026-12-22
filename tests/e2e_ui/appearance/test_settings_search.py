@@ -45,6 +45,29 @@ def test_settings_search_reveals_the_picked_row(page: Page, live_server: str) ->
     expect(nav_link).to_be_visible()
 
 
+def test_settings_search_says_which_harness_each_plugin_result_is_on(
+    page: Page, live_server: str
+) -> None:
+    """Rows alike on each harness's page, such as its Plugin page, name their harness."""
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.goto(f"{live_server}/settings/general")
+    field = settings_search_field(page)
+    expect(field).to_be_visible(timeout=30_000)
+    # The Plugin rows rank first for their own name, well inside the results shown.
+    field.fill("plugin")
+    # One Plugin row per harness with plugins, each placed on that harness's page; the rows'
+    # parts, such as "Plugin view", are placed under "Plugin" and don't match.
+    plugins = page.get_by_role("option", name=re.compile(r"^Plugin [^·]+ · Harnesses$"))
+    expect(plugins).to_have_count(4)
+    for harness in ("Claude Code", "Codex", "Cursor", "Pi"):
+        expect(page.get_by_role("option", name=f"Plugin {harness} · Harnesses")).to_have_count(1)
+
+    page.get_by_role("option", name="Plugin Claude Code · Harnesses").click()
+    expect(page).to_have_url(
+        re.compile(r"/settings/harnesses/claude-native#harness-claude-native-plugin$")
+    )
+
+
 # Whether the results scroll: the listbox, something in it, or the sidebar holding it.
 _SCROLLS = """(list) => {
   const around = [];

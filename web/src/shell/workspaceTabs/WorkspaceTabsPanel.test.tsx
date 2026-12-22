@@ -28,6 +28,7 @@ import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecor
 import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
 import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
+import type * as UseTabsSidebarModule from "../useTabsSidebar";
 import {
   appPaneTabActions,
   useAppPaneTitles,
@@ -48,6 +49,7 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -155,7 +157,8 @@ vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequest
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<typeof PullRequestPageRouteModule>()),
   // As the real hook, a view with no session asks for no route.
-  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
+  usePullRequestNewPage: (sessionId: string) =>
+    pullRequestPage.route === "loading" ? "loading" : !!sessionId && pullRequestPage.route !== null,
 }));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
@@ -192,6 +195,26 @@ vi.mock("@/components/blocks/TerminalView", () => ({
   ),
 }));
 
+// A side chat's pane has its own suite; this stub only sends a draft's first message.
+vi.mock("@/components/chat/SideChatPane", () => ({
+  SideChatPane: ({
+    childId,
+    onStart,
+  }: {
+    childId: string;
+    onStart?: (text: string) => Promise<void>;
+  }) => (
+    <div data-testid="side-chat-pane-stub">
+      {childId}
+      {childId.startsWith("pending:") && onStart && (
+        <button type="button" onClick={() => void onStart("question")}>
+          Start side chat
+        </button>
+      )}
+    </div>
+  ),
+}));
+
 // Whether the session's main area shows the panes view; off unless a case turns it on.
 const panesGate = vi.hoisted(() => ({ shown: false }));
 vi.mock("../panesViewGate", async (importOriginal) => ({
@@ -200,10 +223,11 @@ vi.mock("../panesViewGate", async (importOriginal) => ({
   usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
 }));
 
-const floatingPanes = vi.hoisted(() => ({ on: false, wide: true }));
-vi.mock("../useFloatingPanes", () => ({
-  useFloatingPanes: () => floatingPanes.on,
-  useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
+// `layout`: the tabs sidebar's wide strip; `wide`: the window is 48rem or wider.
+const wideStrip = vi.hoisted(() => ({ wide: true, layout: true }));
+vi.mock("../useTabsSidebar", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseTabsSidebarModule>()),
+  useWideTabsSidebar: () => wideStrip.layout && wideStrip.wide,
 }));
 
 // How many strip entries the strip shares its width among, as the panel last said.
@@ -304,8 +328,8 @@ beforeEach(() => {
   placeViews.bySession.clear();
   placeViews.ran.length = 0;
   placeViews.owns.clear();
-  floatingPanes.on = false;
-  floatingPanes.wide = true;
+  wideStrip.wide = true;
+  wideStrip.layout = true;
 });
 
 afterEach(() => {
@@ -478,53 +502,27 @@ describe("the panel's placement", () => {
   });
 });
 
-describe("the gutter beside floating panes", () => {
-  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
-  const rail = () => document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
+describe("the strip's Close right panel button", () => {
+  const close = () => screen.getByRole("button", { name: "Close right panel", hidden: true });
 
-  it("drags the docked rail from a band beside it, placed by the rail's width", () => {
-    floatingPanes.on = true;
-    const onMouseDown = vi.fn();
-    renderPanels([
-      { conversationId: "conv_a", open: true, handleProps: { tabIndex: 0, onMouseDown } },
-    ]);
-    expect(rail().nextElementSibling).toBe(gutter());
-    expect(gutter()!.style.right).toBe("355px");
-    fireEvent.mouseDown(gutter()!);
-    expect(onMouseDown).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ["without floating panes", { floating: false }],
-    ["full screen", { floating: true, maximized: true }],
-    ["in a grid cell", { floating: true, contained: true }],
-  ])("has no band %s", (_case, { floating, ...overrides }) => {
-    floatingPanes.on = floating;
-    renderPanels([{ conversationId: "conv_a", open: true, ...overrides }]);
-    expect(gutter()).toBeNull();
-  });
-});
-
-describe("the strip's Collapse right panel button", () => {
-  const collapse = () => screen.getByRole("button", { name: "Collapse right panel", hidden: true });
-
-  it("with floating panes, shows the collapse-right icon, stays in a narrow strip and hides the sidebar", () => {
-    floatingPanes.on = true;
+  // The header's toggle beside Share collapses the panel; the corner holds a distinct X.
+  it("closes the sidebar from an X after Full screen, not a Collapse", () => {
     const onHide = vi.fn();
     renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
-    expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-x")).toBeNull();
-    // The header hides its own toggle while this sidebar is open, so this one never folds away.
-    expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
-    fireEvent.click(collapse());
+    expect(close().querySelector(".lucide-x")).not.toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
+    ).not.toBeInTheDocument();
+    // The X's tooltip wrapper sits in the strip's trailing controls, which end Full screen, X.
+    const controls = within(close().parentElement!.parentElement!).getAllByRole("button", {
+      hidden: true,
+    });
+    expect(controls.slice(-2)).toEqual([
+      screen.getByRole("button", { name: "Full screen", hidden: true }),
+      close(),
+    ]);
+    fireEvent.click(close());
     expect(onHide).toHaveBeenCalledTimes(1);
-  });
-
-  it("without floating panes, keeps its X and leaves a narrow strip to the header's toggle", () => {
-    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
-    expect(collapse().querySelector(".lucide-x")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-panel-right-close")).toBeNull();
-    expect(collapse().className).toContain("@max-[240px]/rail:hidden");
   });
 });
 
@@ -554,6 +552,7 @@ describe("All tabs' place in the strip", () => {
     document.querySelectorAll('aside[aria-label="Workspace"] [data-slot="separator"]');
 
   it("leads the strip as layers before the tabs, with the divider after New tab", () => {
+    wideStrip.layout = false;
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -563,8 +562,7 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, button("Full screen"))).toBe(true);
   });
 
-  it("with floating panes, opens from a chevron beside Full screen, after the divider", () => {
-    floatingPanes.on = true;
+  it("opens from a chevron beside Full screen, after the divider", () => {
     renderPanels([{ conversationId: "conv_a", open: true }]);
     const allTabs = button("All tabs");
     expect(precedes(firstTab(), allTabs)).toBe(true);
@@ -577,8 +575,7 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(stripDividers()[0]!, allTabs)).toBe(true);
   });
 
-  it("keeps the classic place in a grid cell, which floating panes leave as it is", () => {
-    floatingPanes.on = true;
+  it("keeps the classic place in a grid cell", () => {
     renderPanels([{ conversationId: "conv_a", open: true, contained: true }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -586,13 +583,12 @@ describe("All tabs' place in the strip", () => {
     expect(precedes(button("New tab"), stripDividers()[0]!)).toBe(true);
   });
 
-  // The drawer holds the tabs below the desktop breakpoint, past 48rem too, where the panes float.
+  // The drawer holds the tabs below the desktop breakpoint, past 48rem too.
   it.each([
     ["a narrow window's", false],
     ["a wider window's", true],
   ])("in %s drawer, stays before the tabs as layers with the flag on", async (_, wide) => {
-    floatingPanes.on = true;
-    floatingPanes.wide = wide;
+    wideStrip.wide = wide;
     renderPanels([{ conversationId: "conv_a", open: true, placement: "drawer" }]);
     const allTabs = button("All tabs");
     expect(precedes(allTabs, firstTab())).toBe(true);
@@ -607,8 +603,7 @@ describe("All tabs' place in the strip", () => {
     );
   });
 
-  it("with floating panes, lines its list up with the button's end", async () => {
-    floatingPanes.on = true;
+  it("lines its list up with the button's end", async () => {
     renderPanels([{ conversationId: "conv_a", open: true }]);
     await userEvent.click(button("All tabs"));
     const list = await screen.findByRole("dialog", { hidden: true });
@@ -721,6 +716,42 @@ describe("a changed file's own Diffs tab", () => {
 });
 
 describe("WorkspaceTabsPanel diff links", () => {
+  it("opens a review's comment selection in the file tab, at its lines", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const request = {
+      id: "selection-1",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
+    );
+    expect(placeViews.latest.get("files:src/app.ts")?.position).toEqual({ line: 1 });
+  });
+
+  it("does not offer review comments to a read-only viewer", async () => {
+    const sessionId = "s-review-comment-read-only";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_READ }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")).toBeDefined());
+    expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeUndefined();
+  });
+
   it("opens a diff link's cited lines in the review, replacing an earlier citation", async () => {
     const sessionId = "s-diff-link";
     renderPanels([{ conversationId: sessionId }]);
@@ -1305,67 +1336,6 @@ describe("a shell's tab", () => {
     );
     await waitFor(() => expect(stubOf("term_0")).not.toBeNull());
     expect(shownTerminals()).toHaveLength(MOUNTED_SHELL_TAB_LIMIT);
-  });
-
-  it.each([
-    {
-      name: "floats its body while a shown split's panes are cards",
-      floating: true,
-      contained: false,
-      cards: true,
-    },
-    {
-      name: "keeps its body's card without floating panes",
-      floating: false,
-      contained: false,
-      cards: false,
-    },
-    {
-      // A grid's sidebar keeps flush panes even with floating panes on.
-      name: "keeps its body's card in a contained grid with floating panes",
-      floating: true,
-      contained: true,
-      cards: false,
-    },
-  ])("$name", async ({ floating, contained, cards }) => {
-    panesGate.shown = true;
-    floatingPanes.on = floating;
-    const { select } = await openShells("s-split-cards", ["term_a", "term_b", "term_c"], {
-      permissionLevel: LEVEL_OWNER,
-      contained,
-    });
-    select("term_c");
-    const host = screen
-      .getAllByTestId("terminal-view-stub")[0]
-      .closest<HTMLElement>("[data-workspace-terminal-host]")!;
-    const body = host.closest<HTMLElement>("[data-workspace-panel-content]")!;
-    // A lone shell stays flush in the body's card.
-    expect(body).not.toHaveAttribute("data-panes-float");
-    expect(host).toHaveClass("bg-card");
-
-    act(() =>
-      updateTerminalGroups("s-split-cards", () => [
-        {
-          id: "g_ab",
-          split: {
-            layout: {
-              axis: "columns",
-              ratio: 0.5,
-              children: ["terminal:term_a", "terminal:term_b"],
-            },
-            focusedKey: "terminal:term_a",
-          },
-        },
-      ]),
-    );
-    select("term_a");
-    await waitFor(() => expect(body.hasAttribute("data-panes-float")).toBe(cards));
-    expect(host.classList.contains("bg-card")).toBe(!cards);
-
-    // Another tab shows: the body is a card again, though the split stays mounted behind it.
-    act(() => void openWorkspaceNewTab("s-split-cards"));
-    await waitFor(() => expect(body).not.toHaveAttribute("data-panes-float"));
-    expect(host).toHaveClass("bg-card");
   });
 
   it("keeps only the selected split's shells attached while the sidebar is closed", async () => {
@@ -2396,8 +2366,6 @@ describe("dragging a tab onto the session's panes", () => {
 
   beforeEach(() => {
     panesGate.shown = true;
-    // With floating panes only the main view's panes take a dropped tab, not the sidebar's split.
-    floatingPanes.on = true;
     // jsdom has no layout: the strip's entries sit in a row for the drag's collisions.
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
       this: Element,
@@ -2685,9 +2653,8 @@ describe("dragging a tab onto the session's panes", () => {
     expect(store.tabs().map((tab) => tab.id)).toEqual([before[1], before[0]]);
   });
 
-  it("measures and previews a dropped tab in the main view's split only, without floating panes", async () => {
+  it("measures and previews a dropped tab in the main view's split only", async () => {
     const conversationId = "s-drag-one-drop-target";
-    floatingPanes.on = false;
     const store = await openWithSplit(conversationId);
     // The sidebar shows its split of shells a and b.
     act(() => void store.select(store.tabs()[2]!.id));
@@ -3594,5 +3561,60 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+});
+
+describe("a draft side chat on a native fork", () => {
+  let restore: Pick<
+    ReturnType<typeof useChatStore.getState>,
+    "sessionHarness" | "boundAgentId" | "send"
+  >;
+  beforeEach(() => {
+    const { sessionHarness, boundAgentId, send } = useChatStore.getState();
+    restore = { sessionHarness, boundAgentId, send };
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send: vi.fn(() => Promise.resolve()),
+      awaitingSideChatDrafts: [],
+    });
+  });
+  afterEach(() => {
+    useChatStore.setState({ ...restore, sideChatToOpen: null, awaitingSideChatDrafts: [] });
+  });
+
+  /** Open a draft side chat and send its first message, which then waits for Codex's fork. */
+  async function sendFromDraft(sessionId: string) {
+    renderPanels([{ conversationId: sessionId }]);
+    act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", sessionId));
+    fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
+    await waitFor(() => expect(useChatStore.getState().send).toHaveBeenCalled());
+  }
+
+  it("still takes its fork when the sidebar remounts during the fork", async () => {
+    await sendFromDraft("s-side-chat");
+    cleanup();
+    renderPanels([{ conversationId: "s-side-chat" }]);
+
+    act(() => {
+      useChatStore.setState({
+        sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
+      });
+    });
+
+    const chats = workspaceTabsSession("s-side-chat")
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chat");
+    expect(chats).toHaveLength(1);
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+  });
+
+  it("stops waiting for its fork once its tab closes", async () => {
+    await sendFromDraft("s-side-chat-closed");
+    expect(useChatStore.getState().awaitingSideChatDrafts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close .*side chat$/i }));
+
+    await waitFor(() => expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]));
   });
 });
