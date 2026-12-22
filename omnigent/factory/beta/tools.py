@@ -33,9 +33,6 @@ from omnigent.factory.beta.kpi_values import (
 from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
-    PROJECT_MEMORY_ENTRY_CONVENTIONS,
-    PROJECT_MEMORY_FOLDERS,
-    PROJECT_MEMORY_LAYOUT_HELP,
     MemoryList,
     MemoryRead,
     MemorySearch,
@@ -60,6 +57,11 @@ from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaSt
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS,
+    PROJECT_MEMORY_FOLDERS,
+    PROJECT_MEMORY_LAYOUT_HELP,
+)
 from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY

@@ -29,6 +29,19 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.identity_store import api_identity_id
+from omnigent.factory.instructions import fenced_data
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS as PROJECT_MEMORY_ENTRY_CONVENTIONS,
+)
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_FOLDERS as PROJECT_MEMORY_FOLDERS,
+)
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_LAYOUT as PROJECT_MEMORY_LAYOUT,
+)
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_LAYOUT_HELP as PROJECT_MEMORY_LAYOUT_HELP,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -54,39 +67,11 @@ _TOKEN = re.compile(r"([0-9a-f]{16})((?:[0-9a-f]{2}){32})")
 _ROLE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _TOKEN_HELP = "The next_page_token from the previous page. Use the same filters as that page."
 
-#: Suggested shared-memory paths, not a write restriction.
-PROJECT_MEMORY_LAYOUT = (
-    ("key_design_docs/<slug>", "link, 2-3 line summary, status and date; never the document"),
-    ("team_architecture_principles/<topic>", "shared architecture principles"),
-    ("code_preferences/<language-or-area>", "coding conventions and preferences"),
-    ("product_priorities", "one dated entry: goals in order and non-goals"),
-    ("human_area_experts/<area>", "people to ask and their expertise"),
-    ("decisions/<yyyy-mm-dd>-<slug>", "what, why, by whom and what was rejected"),
-    ("gotchas/<area>", "pitfalls and workarounds"),
-    ("workflows/<name>", "repeatable procedures"),
-    ("resources", "useful links and references"),
-    ("glossary", "project terms and meanings"),
-)
-PROJECT_MEMORY_FOLDERS = tuple(folder.partition("/")[0] for folder, _ in PROJECT_MEMORY_LAYOUT)
-PROJECT_MEMORY_LAYOUT_HELP = (
-    "Suggested layout under /project/: "
-    + "; ".join(f"{folder}: {purpose}" for folder, purpose in PROJECT_MEMORY_LAYOUT)
-    + "."
-)
-PROJECT_MEMORY_ENTRY_CONVENTIONS = (
-    "One topic per entry; the first line says what it is. "
-    "Record the source (person or ticket and date). Save a document's link and summary, "
-    "not a copy. Use memory_list or memory_search first; update an existing entry instead "
-    "of adding a near-duplicate. Use kebab-case slugs, no .md."
-)
-
 
 def working_state_guidance(
     runtime: FactoryRuntime, project: Project, identity: ProjectIdentity
 ) -> str | None:
     """Read one role's checkpoint and frame a bounded excerpt for its next launch."""
-    from omnigent.factory.instructions import fenced_data
-
     path = f"/identities/{api_identity_id(identity.id)}/working-state"
     entry = ProjectMemory(runtime.beta, project.id).read(path)
     if entry is None:

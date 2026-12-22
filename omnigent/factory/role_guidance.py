@@ -16,8 +16,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from omnigent.factory.beta.memory import PROJECT_MEMORY_FOLDERS
 from omnigent.factory.helper_limit import max_concurrent_helpers
+from omnigent.factory.memory_layout import PROJECT_MEMORY_FOLDERS
 from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
 from omnigent.factory.work_rules import project_work_rules
 
