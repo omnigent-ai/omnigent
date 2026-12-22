@@ -363,9 +363,9 @@ describe("scopeCss highlight selectors", () => {
     const isThemeRoot = (selector: string) =>
       /^(?::root|html|\.dark)(?![\w-])/.test(selector) &&
       !/[\s>+~]/.test(selector.replace(/\([^)]*\)|\[[^\]]*\]/g, ""));
-    const sources = readdirSync("src", { recursive: true, encoding: "utf8" }).filter(
-      (file) => !/\.(?:test|stories)\./.test(file),
-    );
+    const sources = readdirSync("src", { recursive: true, encoding: "utf8" })
+      .map((file) => file.replaceAll("\\", "/"))
+      .filter((file) => !/\.(?:test|stories)\./.test(file));
     const misplaced: string[] = [];
     for (const file of sources.filter((source) => source.endsWith(".css"))) {
       parse(readFileSync(`src/${file}`, "utf8")).walkDecls((declaration) => {
@@ -382,6 +382,7 @@ describe("scopeCss highlight selectors", () => {
     }
     // Script may set them only as an inline style through terminalSurfaceProps(), which also marks
     // the block [data-highlight-root]; every rule reading a token set that way must match the mark.
+    // Only literal names are seen; the setters that build a name at runtime set layout properties.
     const names = tokens.join("|");
     const stylesheetText = new RegExp(`(?<!["'\`\\w-])(?:${names})\\s*:`);
     const inlineStyle = new RegExp(
@@ -404,7 +405,7 @@ describe("scopeCss highlight selectors", () => {
     expect(misplaced).toEqual([]);
     expect([...inlineTokens].sort()).toEqual(["--selection-background", "--selection-foreground"]);
     const unmarked = [...inlineTokens].flatMap((token) =>
-      [...read.get(token)!]
+      [...(read.get(token) ?? [])]
         .filter((selector) => !marked.has(selector))
         .map((selector) => `${selector}: ${token}`),
     );
@@ -426,10 +427,11 @@ describe("scopeCss highlight selectors", () => {
         <div data-testid="surface" {...terminalSurfaceProps(colors, true)} />
       </div>,
     );
-    const markedRoot = highlightSelectors("::selection")
-      .find((selector) => selector.includes("[data-highlight-root]"))!
-      .replace("::selection", "");
-    expect(getByTestId("surface").matches(markedRoot)).toBe(true);
+    const markedRule = highlightSelectors("::selection").find((selector) =>
+      selector.includes("[data-highlight-root]"),
+    );
+    expect(markedRule).toBeDefined();
+    expect(getByTestId("surface").matches(markedRule!.replace("::selection", ""))).toBe(true);
     expect(getByTestId("surface").style.getPropertyValue("--selection-background")).toBe("#3366ff");
   });
 
