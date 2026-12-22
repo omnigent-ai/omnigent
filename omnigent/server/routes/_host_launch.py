@@ -21,6 +21,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -195,7 +196,28 @@ def routed_slice_key(request: Request) -> str | None:
     )
 
 
-def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentError:
+# Freshness window the deployment configured for host liveness
+# (``create_app(host_liveness_ttl_s=...)``). Registered process-wide because the
+# classifier below runs deep in route helpers with no request to read app.state
+# from; ``None`` means the module default.
+_host_liveness_ttl_resolver: Callable[[], float] | None = None
+
+
+def configure_host_liveness_ttl(resolver: Callable[[], float] | None) -> None:
+    """Register the deployment's host-liveness window (``None`` resets it)."""
+    global _host_liveness_ttl_resolver
+    _host_liveness_ttl_resolver = resolver
+
+
+def host_liveness_ttl_s() -> int | None:
+    """The configured host-liveness window in seconds, or ``None`` for the default."""
+    resolver = _host_liveness_ttl_resolver
+    return int(resolver()) if resolver is not None else None
+
+
+def host_absent_error(
+    host: Host, *, sharded: bool | None = None, ttl_s: int | None = None
+) -> OmnigentError:
     """Classify a "host not on this replica" miss for a host-scoped route.
 
     Every route that reaches a host over its live tunnel looks it up in the
@@ -220,13 +242,18 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     :param sharded: Whether this deployment shards by host_id. Defaults to the
         deployment's setting (:func:`configure_host_sharding`); overridable for
         tests.
+    :param ttl_s: Liveness window; defaults to the deployment's configured one
+        (:func:`host_liveness_ttl_s`) so this agrees with the host list, which
+        uses the same window.
     :returns: The ``OmnigentError`` to raise; the global handler maps its code
         to the HTTP status and the ``{"error": {"code": ...}}`` body the
         client's re-address matches on.
     """
     if sharded is None:
         sharded = _deployment_is_sharded()
-    if sharded and host_is_live(host):
+    if ttl_s is None:
+        ttl_s = host_liveness_ttl_s()
+    if sharded and host_is_live(host, ttl_s=ttl_s):
         return WrongReplicaError("host is on another replica", host_id=host.host_id)
     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
 

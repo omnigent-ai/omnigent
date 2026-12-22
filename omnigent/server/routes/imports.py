@@ -47,7 +47,11 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
-from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
+from omnigent.server.routes._host_launch import (
+    host_absent_error,
+    host_liveness_ttl_s,
+    resolve_host_owner,
+)
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
@@ -585,7 +589,12 @@ def _host_offline_error(host: Host) -> LocalImportError:
         seen = ""
     status = getattr(host, "status", None)
     command = _host_command()
-    if isinstance(status, str) and isinstance(updated_at, int) and host_is_live(host):
+    # The deployment's liveness window, as the host list uses.
+    if (
+        isinstance(status, str)
+        and isinstance(updated_at, int)
+        and host_is_live(host, ttl_s=host_liveness_ttl_s())
+    ):
         message = (
             f"{label} isn't connected right now{seen}. It usually reconnects within a "
             f"minute — try again shortly, or restart `{command}` on that machine."

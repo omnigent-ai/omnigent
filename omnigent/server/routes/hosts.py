@@ -1062,6 +1062,11 @@ def create_hosts_router(
         # One clock for the whole batch so every host is classified
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
+        # Liveness freshness window: a deployment can configure it
+        # (create_app(host_liveness_ttl_s=...)), for example to match a slower
+        # host ping cadence; falls back to the module default when unset.
+        _ttl_fn = getattr(request.app.state, "host_liveness_ttl_s", None)
+        ttl_s = int(_ttl_fn()) if _ttl_fn is not None else None
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:
@@ -1080,7 +1085,7 @@ def create_hosts_router(
                 "host_id": host.host_id,
                 "name": host.name,
                 "owner": host.user_id,
-                "status": "online" if host_is_live(host, now=now) else "offline",
+                "status": "online" if host_is_live(host, now=now, ttl_s=ttl_s) else "offline",
                 # Non-None marks a server-managed sandbox host (e.g.
                 # "modal"). Clients use it to hide sandbox-backed
                 # hosts from manual host pickers — they are launch
@@ -1144,7 +1149,10 @@ def create_hosts_router(
 
         # Status comes from the DB so the answer is consistent across
         # replicas, gated on the liveness freshness window — see
-        # list_hosts above for the full rationale.
+        # list_hosts above for the full rationale (incl. the deployment-
+        # configurable window).
+        _ttl_fn = getattr(request.app.state, "host_liveness_ttl_s", None)
+        ttl_s = int(_ttl_fn()) if _ttl_fn is not None else None
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {
@@ -1152,7 +1160,7 @@ def create_hosts_router(
             "host_id": host.host_id,
             "name": host.name,
             "owner": host.user_id,
-            "status": "online" if host_is_live(host) else "offline",
+            "status": "online" if host_is_live(host, ttl_s=ttl_s) else "offline",
             # Same semantics as list_hosts: non-None marks a
             # server-managed sandbox host (e.g. "modal").
             "sandbox_provider": host.sandbox_provider,

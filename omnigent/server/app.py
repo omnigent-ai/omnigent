@@ -166,7 +166,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
-from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -2621,6 +2621,7 @@ def create_app(
     sharing_mode: SharingMode | Callable[[], SharingMode] | None = None,
     public_sharing: bool | Callable[[], bool] | None = None,
     public_sharing_max_level: str | Callable[[], str] | None = None,
+    host_liveness_ttl_s: float | Callable[[], float] | None = None,
     default_public_sessions: str | Callable[[], str] | None = None,
     filesystem_attachment_allowed_extensions: (
         str | list[str] | Callable[[], str | list[str] | None] | None
@@ -2899,6 +2900,18 @@ def create_app(
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
+    :param host_liveness_ttl_s: Freshness window (seconds) within which a stored
+        ``online`` host counts as live: the host list and detail routes, the
+        offline-versus-wrong-replica answer for host-scoped routes, and the
+        session-import offline message use it. A float freezes it at boot; a
+        zero-arg ``Callable`` is evaluated on each use. ``None`` (default) keeps
+        the module default
+        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`). A deployment
+        that slows the host ping cadence (``app.state.host_ping_interval_s``)
+        should widen this with it, to the cadence times the ping miss
+        threshold, so a healthy host on the slower cadence is not shown
+        offline. The host tunnel's heartbeat writer reads the same window and
+        persists on its own whenever pings are further apart than half of it.
     :param base_path: Public URL prefix the server is served under by a
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
@@ -4351,6 +4364,21 @@ def create_app(
     app.state.managed_launches = ManagedLaunchTracker()
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
+    # Optional deployment-configured host liveness window. A zero-arg callable is
+    # evaluated on each use, so a change applies without a restart; a scalar
+    # freezes it at boot. Left unset when None so readers fall back to the module
+    # default.
+    if host_liveness_ttl_s is not None:
+        app.state.host_liveness_ttl_s = (
+            host_liveness_ttl_s
+            if callable(host_liveness_ttl_s)
+            else (lambda _v=float(host_liveness_ttl_s): _v)
+        )
+    # The "host not on this replica" classifier has no request to read app.state
+    # from, so register the same window there; reset when unset so an app built
+    # without it doesn't inherit a previous app's TTL.
+    configure_host_liveness_ttl(getattr(app.state, "host_liveness_ttl_s", None))
+
     from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
 
     app.add_middleware(

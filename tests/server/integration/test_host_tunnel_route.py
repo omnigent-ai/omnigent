@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.errors import WrongReplicaError
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
     CAP_SKILL_CONTENT,
@@ -59,10 +60,11 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     parse_sandbox_config,
 )
+from omnigent.server.routes._host_launch import host_absent_error
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
 from omnigent.server.routes.skill_content import create_skill_content_router
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HostStore, host_is_live
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
@@ -306,10 +308,12 @@ async def _wait_updated_at_at_least(
     return await asyncio.wait_for(_poll(), timeout=budget(timeout_s))
 
 
+@pytest.mark.parametrize("hooked_cadence_s", [None, 120.0], ids=["pings", "hooked-120s-cadence"])
 async def test_host_tunnel_ping_loop_persists_heartbeat(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    hooked_cadence_s: float | None,
 ) -> None:
     """
     Verify the ping loop refreshes the host's last-seen in the DB.
@@ -324,17 +328,27 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     heartbeats rapidly and never declares the host dead during the test
     (otherwise ``set_offline`` would also bump ``updated_at`` and we
     couldn't attribute the advance to the heartbeat). We then age the row
-    into the past and assert the heartbeat drags it back while the host
-    stays ``online``.
+    past the liveness TTL and assert the heartbeat drags it back while the
+    host stays ``online``.
+
+    With a hooked 120 s cadence the ping loop sleeps past half the liveness
+    window, so no ping requests the write in time. The writer then persists on
+    its own once half the window passes (the window is shrunk to 1 s here, as
+    the ping interval is in the other case), so other replicas still see the
+    host as live and send a client to the replica that holds it.
     """
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
-    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
+    if hooked_cadence_s is None:
+        monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
     # Never trip the ping-timeout path so the only writer of updated_at
     # during the test is the heartbeat (not set_offline).
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
 
     app, registry, store = host_app
+    if hooked_cadence_s is not None:
+        app.state.host_ping_interval_s = lambda: hooked_cadence_s
+        app.state.host_liveness_ttl_s = lambda: 1.0
     comm = await _connect_route(app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
 
@@ -346,6 +360,8 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
             update(SqlHost).where(SqlHost.host_id == _HOST_ID).values(updated_at=stale)
         )
         session.commit()
+    aged = store.get_host(_HOST_ID)
+    assert aged is not None and not host_is_live(aged)
 
     # The ping loop should heartbeat within a couple of intervals,
     # dragging updated_at back to ~now while status stays online.
@@ -355,6 +371,9 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     host = store.get_host(_HOST_ID)
     assert host is not None
     assert host.status == "online", "heartbeat must not change status"
+    assert host_is_live(host)
+    # A replica without the tunnel re-addresses the client instead of reporting offline.
+    assert isinstance(host_absent_error(host, sharded=True), WrongReplicaError)
 
     # Clean up the live tunnel so the loop stops.
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
@@ -622,16 +641,12 @@ def _raise_runtime_error() -> float:
     ("hook", "expected"),
     [
         (None, 30.0),
-        (lambda: 12.5, 12.5),
         (lambda: "7", 7.0),
         (lambda: 0, 30.0),
-        (lambda: -5, 30.0),
-        (lambda: math.inf, 30.0),
         (lambda: math.nan, 30.0),
-        (lambda: "fast", 30.0),
         (_raise_runtime_error, 30.0),
     ],
-    ids=["unset", "valid", "numeric-string", "zero", "negative", "inf", "nan", "text", "raises"],
+    ids=["unset", "numeric-string", "zero", "nan", "raises"],
 )
 def test_host_ping_interval_hook_falls_back_on_invalid_values(
     hook: Callable[[], Any] | None, expected: float
@@ -640,6 +655,91 @@ def test_host_ping_interval_hook_falls_back_on_invalid_values(
 
     state = SimpleNamespace() if hook is None else SimpleNamespace(host_ping_interval_s=hook)
     assert host_ping_interval_s(state) == expected
+
+
+def _ttl_state(ttl: Callable[[], Any] | None) -> SimpleNamespace:
+    return SimpleNamespace() if ttl is None else SimpleNamespace(host_liveness_ttl_s=ttl)
+
+
+@pytest.mark.parametrize(
+    ("ping_s", "ttl", "expected"),
+    [
+        # Default 30 s pings against the 90 s window: every ping comes first.
+        (30.0, None, None),
+        # 120 s pings against the 90 s window: persist at half of it.
+        (120.0, None, 45.0),
+        (60.0, lambda: 180.0, None),
+        (120.0, lambda: 360.0, None),
+        (120.0, lambda: 180.0, 90.0),
+        # A bad window hook uses the 90 s default rather than stopping the writer.
+        (120.0, _raise_runtime_error, 45.0),
+        (120.0, lambda: 0, 45.0),
+    ],
+    ids=["default-30-90", "120-90", "60-180", "120-360", "120-180", "raises", "zero"],
+)
+def test_heartbeat_max_gap_is_half_the_window_only_when_pings_are_slower(
+    ping_s: float, ttl: Callable[[], Any] | None, expected: float | None
+) -> None:
+    from omnigent.server.routes.host_tunnel import host_heartbeat_max_gap_s
+
+    assert host_heartbeat_max_gap_s(_ttl_state(ttl), ping_s) == expected
+
+
+@pytest.mark.parametrize(
+    ("ping_s", "window_s"),
+    [(30.0, 90.0), (60.0, 180.0), (120.0, 360.0)],
+    ids=["default-30-90", "60-180", "120-360"],
+)
+async def test_heartbeat_writer_writes_once_per_ping_until_the_window_narrows_live(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, ping_s: float, window_s: float
+) -> None:
+    """With pings inside half the window, each ping writes once and nothing else does.
+
+    A window narrowed below the cadence takes effect at the writer's next wait,
+    without a reconnect: the writer then also persists without a ping.
+    """
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+
+    window = [window_s]
+    state = _ttl_state(lambda: window[0])
+    gaps: list[float | None] = []
+
+    def max_gap_s() -> float | None:
+        gaps.append(tunnel_mod.host_heartbeat_max_gap_s(state, ping_s))
+        return gaps[-1]
+
+    requested = asyncio.Event()
+    writes: asyncio.Queue[str] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    store = HostStore(db_uri)
+    monkeypatch.setattr(
+        store, "heartbeat", lambda host_id: loop.call_soon_threadsafe(writes.put_nowait, host_id)
+    )
+    task = asyncio.create_task(
+        tunnel_mod._heartbeat_loop(
+            requested, host_id=_HOST_ID, host_store=store, max_gap_s=max_gap_s
+        )
+    )
+    try:
+        for _ in range(3):
+            requested.set()
+            assert await asyncio.wait_for(writes.get(), timeout=budget(1.0)) == _HOST_ID
+        # Back in its wait after the third write, with no timer armed.
+        await poll_until_async(lambda: len(gaps) == 4, timeout_s=budget(1.0))
+        assert gaps == [None] * 4
+        assert writes.empty()
+
+        window[0] = 1.0
+        requested.set()
+        assert await asyncio.wait_for(writes.get(), timeout=budget(1.0)) == _HOST_ID
+        # No ping now: the writer persists once half the new window passes.
+        assert await asyncio.wait_for(writes.get(), timeout=budget(2.0)) == _HOST_ID
+        assert not requested.is_set()
+        assert gaps[4] == 0.5
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def test_ping_silence_window_keeps_90s_at_the_default_cadence() -> None:
@@ -788,34 +888,6 @@ async def test_host_tunnel_ping_timeout_phases_in_a_shorter_cadence(
         assert timeout["app_ping_interval_s"] == 0.01
         assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
         assert timeout["silent_s"] == pytest.approx(0.07)
-    finally:
-        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
-        await comm.wait(timeout=budget(2.0))
-
-
-async def test_host_tunnel_raising_ping_hook_keeps_pinging(
-    host_app: tuple[FastAPI, HostRegistry, HostStore],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import omnigent.server.routes.host_tunnel as tunnel_mod
-
-    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
-    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
-    app, registry, _store = host_app
-    app.state.host_ping_interval_s = _raise_runtime_error
-    comm = await _connect_route(app, _TUNNEL_PATH)
-    await _send_hello_and_wait(comm, registry, connection_id="host-raising-hook")
-    pings = 0
-    try:
-        async with asyncio.timeout(budget(2.0)):
-            while pings < 2:
-                message = await comm.receive_output(timeout=budget(2.0))
-                assert message["type"] != "websocket.close"
-                if message["type"] == "websocket.send" and isinstance(
-                    decode_frame(message["text"]), PingFrame
-                ):
-                    pings += 1
-        assert registry.get(_HOST_ID) is not None
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(2.0))

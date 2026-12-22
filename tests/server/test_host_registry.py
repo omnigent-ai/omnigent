@@ -415,15 +415,26 @@ def test_register_replaces_stale_connection() -> None:
 
 
 @pytest.mark.parametrize(
-    ("registered_version", "connecting_version", "connecting_owner", "silent_s", "refused"),
+    (
+        "registered_version",
+        "connecting_version",
+        "connecting_owner",
+        "liveness_window_s",
+        "silent_s",
+        "refused",
+    ),
     [
-        ("0.24.0", "0.3.0", "dave", 0.0, True),
-        ("0.24.0", "0.24.0.dev20261123", "dave", 0.0, True),
-        ("0.24.0", "0.24.0", "dave", 0.0, False),
-        ("0.3.0", "0.24.0", "dave", 0.0, False),
-        ("0.24.0", "0.3.0", "dave", 91.0, False),
-        ("0.24.0", "0.3.0", "erin", 0.0, False),
-        ("0.24.0", "not-a-version", "dave", 0.0, False),
+        ("0.24.0", "0.3.0", "dave", None, 0.0, True),
+        ("0.24.0", "0.24.0.dev20261123", "dave", None, 0.0, True),
+        ("0.24.0", "0.24.0", "dave", None, 0.0, False),
+        ("0.3.0", "0.24.0", "dave", None, 0.0, False),
+        ("0.24.0", "0.3.0", "dave", None, 91.0, False),
+        ("0.24.0", "0.3.0", "erin", None, 0.0, False),
+        ("0.24.0", "not-a-version", "dave", None, 0.0, False),
+        # The connection's own ping window, not the caller's current cadence, decides.
+        ("0.24.0", "0.3.0", "dave", 360.0, 100.0, True),
+        ("0.24.0", "0.3.0", "dave", 360.0, 361.0, False),
+        ("0.24.0", "0.3.0", "dave", 30.0, 60.0, False),
     ],
     ids=[
         "older-refused",
@@ -433,12 +444,16 @@ def test_register_replaces_stale_connection() -> None:
         "silent-incumbent-replaced",
         "other-owner-not-matched",
         "unparsable-version-replaces",
+        "own-window-outlasts-a-cadence-cut",
+        "own-window-past",
+        "own-narrower-window-decides",
     ],
 )
 def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     registered_version: str,
     connecting_version: str,
     connecting_owner: str,
+    liveness_window_s: float | None,
     silent_s: float,
     refused: bool,
 ) -> None:
@@ -447,6 +462,7 @@ def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     registered = registry.register(
         "host_ddd", FakeWebSocket(), _make_hello(version=registered_version), owner="dave"
     )
+    registered.liveness_window_s = liveness_window_s
     registered.last_frame_monotonic -= silent_s
 
     newer = registry.live_newer_duplicate(
@@ -454,41 +470,6 @@ def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
         _make_hello(version=connecting_version),
         connecting_owner,
         max_silence_s=90.0,
-    )
-
-    assert newer is (registered if refused else None)
-
-
-@pytest.mark.parametrize(
-    ("liveness_window_s", "silent_s", "refused"),
-    [
-        (None, 89.0, True),
-        (None, 91.0, False),
-        (360.0, 100.0, True),
-        (360.0, 361.0, False),
-        (30.0, 60.0, False),
-    ],
-    ids=[
-        "no-own-window-inside-max-silence",
-        "no-own-window-past-max-silence",
-        "own-window-outlasts-a-cadence-cut",
-        "own-window-past",
-        "own-narrower-window-decides",
-    ],
-)
-def test_live_newer_duplicate_judges_silence_by_the_connection_window(
-    liveness_window_s: float | None, silent_s: float, refused: bool
-) -> None:
-    """A connection's own ping window, not the caller's current cadence, decides it is live."""
-    registry = HostRegistry()
-    registered = registry.register(
-        "host_ddd", FakeWebSocket(), _make_hello(version="0.24.0"), owner="dave"
-    )
-    registered.liveness_window_s = liveness_window_s
-    registered.last_frame_monotonic -= silent_s
-
-    newer = registry.live_newer_duplicate(
-        "host_ddd", _make_hello(version="0.3.0"), "dave", max_silence_s=90.0
     )
 
     assert newer is (registered if refused else None)

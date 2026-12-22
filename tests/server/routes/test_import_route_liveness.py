@@ -13,6 +13,7 @@ from unittest import mock
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostHelloFrame
 from omnigent.server.host_registry import HostRegistry, WebSocketLike
+from omnigent.server.routes import _host_launch
 from omnigent.server.routes import imports as imports_module
 from omnigent.session_import.errors import ImportErrorCode, LocalImportError
 from tests._helpers.import_host_harness import (
@@ -46,15 +47,50 @@ def _error_event(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class HostLivenessTest(ImportPatchTestCase):
+    # ── one liveness window ─────────────────────────────────────────────────────
+
+    def test_absent_host_uses_the_configured_liveness_window(self) -> None:
+        # Heartbeat 120 s ago: stale under the 90 s module default, live under a
+        # configured 180 s window, so a sharded deployment must re-address, not 409.
+        host = host_record(age_s=120)
+        assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.CONFLICT
+        self.setattr(_host_launch, "_host_liveness_ttl_resolver", None)
+        _host_launch.configure_host_liveness_ttl(lambda: 180.0)
+        assert _host_launch.host_liveness_ttl_s() == 180
+        assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.WRONG_REPLICA
+        _host_launch.configure_host_liveness_ttl(None)
+        assert _host_launch.host_liveness_ttl_s() is None
+        assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.CONFLICT
+
+    def test_live_host_on_another_replica_still_wrong_replica(self) -> None:
+        self.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
+        self.setattr(_host_launch, "_host_liveness_ttl_resolver", lambda: 180.0)
+
+        async def scenario() -> None:
+            app = imports_app(
+                self.new_store(), host_registry=HostRegistry(), host=host_record(age_s=120)
+            )
+            async with client(app) as http:
+                response = await http.post("/v1/imports/local/stream", json=_stream_body())
+            assert response.status_code == 400
+            assert response.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
+
+        asyncio.run(scenario())
+
     # ── host_offline names the machine ───────────────────────────────────────────
 
     def test_offline_host_409_names_machine_and_last_seen(self) -> None:
-        for age_s, expected in [
-            (600, "is offline (last seen 10 min ago)"),
-            (20, "isn't connected right now"),
+        for age_s, window_s, expected in [
+            (600, None, "is offline (last seen 10 min ago)"),
+            (20, None, "isn't connected right now"),
+            (120, None, "is offline (last seen 2 min ago)"),
+            # A configured window decides, as the host list's does.
+            (120, 180.0, "isn't connected right now"),
         ]:
-            with self.subTest(age_s=age_s):
-                asyncio.run(self._offline_scenario(age_s, expected))
+            with self.subTest(age_s=age_s, window_s=window_s):
+                resolver = None if window_s is None else (lambda w=window_s: w)
+                with mock.patch.object(_host_launch, "_host_liveness_ttl_resolver", resolver):
+                    asyncio.run(self._offline_scenario(age_s, expected))
 
     async def _offline_scenario(self, age_s: int, expected: str) -> None:
         app = imports_app(

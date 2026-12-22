@@ -124,7 +124,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostNameConflictError, HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -149,8 +149,11 @@ def host_ping_interval_s(app_state: object) -> float:
     once it has answered none of its last ``PING_MISS_THRESHOLD`` pings, so the ping
     timeout and the duplicate-host check allow the sum of those pings' intervals: at
     a steady cadence that is ``PING_MISS_THRESHOLD`` intervals, and a change phases
-    in over that many pings. A deployment that raises the interval must also widen
-    whatever other host-liveness window it applies, or hosts that are still
+    in over that many pings. When the interval is longer than half the host-liveness
+    window (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on
+    its own, so the stored row stays fresh. A deployment that raises the interval
+    should still widen that window with it (``create_app(host_liveness_ttl_s=...)``);
+    any host-liveness window of its own must be widened too, or hosts that are still
     connected can look offline.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
@@ -168,6 +171,49 @@ def host_ping_interval_s(app_state: object) -> float:
         _logger.warning("host_ping_interval_s returned %r; using the default", interval_s)
         return PING_INTERVAL_S
     return interval_s
+
+
+def host_liveness_window_s(app_state: object) -> int:
+    """The host-liveness window, from the optional ``host_liveness_ttl_s`` hook.
+
+    The same window the host list and the offline check apply
+    (``create_app(host_liveness_ttl_s=...)``), read live. A hook that raises, or
+    returns a value that is not positive after ``int()``, falls back to
+    ``HOST_LIVENESS_TTL_S`` here, so a bad hook can't stop the heartbeat writer.
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :returns: The window in seconds, e.g. ``90``.
+    """
+    ttl_fn = getattr(app_state, "host_liveness_ttl_s", None)
+    if ttl_fn is None:
+        return HOST_LIVENESS_TTL_S
+    try:
+        ttl_s = int(ttl_fn())
+    except Exception:  # A deployment hook must not stop the heartbeat writer.
+        _logger.warning("host_liveness_ttl_s raised; using the default", exc_info=True)
+        return HOST_LIVENESS_TTL_S
+    if ttl_s <= 0:
+        _logger.warning("host_liveness_ttl_s returned %r; using the default", ttl_s)
+        return HOST_LIVENESS_TTL_S
+    return ttl_s
+
+
+def host_heartbeat_max_gap_s(app_state: object, ping_interval_s: float) -> float | None:
+    """How long the heartbeat writer may wait for a ping before persisting on its own.
+
+    Each ping requests a heartbeat. When pings are further apart than half the
+    liveness window, a connected host's row could age past that window between
+    them, and other replicas would read the host as offline. Then the writer also
+    persists once half the window passes without a request. Otherwise every ping
+    comes first and the writer waits for it, so writes stay one per ping.
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :param ping_interval_s: The cadence the ping loop is using, e.g. ``30.0``.
+    :returns: Half the liveness window in seconds when the ping cadence is longer
+        than that, else ``None``.
+    """
+    gap_s = host_liveness_window_s(app_state) / 2
+    return gap_s if ping_interval_s > gap_s else None
 
 
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
@@ -652,6 +698,10 @@ def create_host_tunnel_router(
                         connection_id=frame.connection_id,
                         managed_token=managed_token,
                         token_ttl_s=managed_token_ttl_s,
+                        # The ping loop's own cadence, so the hook is still read once a tick.
+                        max_gap_s=lambda: host_heartbeat_max_gap_s(
+                            ws.app.state, ping_window.interval_s
+                        ),
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
@@ -1708,14 +1758,26 @@ async def _heartbeat_loop(
     connection_id: str | None = None,
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
+    max_gap_s: Callable[[], float | None] | None = None,
 ) -> None:
-    """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
+    """Persist liveness off the ping loop; renew tokens halfway through their TTL.
+
+    Writes when a ping requests it. ``max_gap_s`` is read before each wait; when it
+    returns a number, the writer also persists once that long passes without a
+    request (see :func:`host_heartbeat_max_gap_s`), so the row stays fresh while
+    the tunnel is up. ``None`` waits for the next request.
+    """
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
     heartbeat_cancelled = threading.Event()
     while True:
-        await requested.wait()
+        gap_s = max_gap_s() if max_gap_s is not None else None
+        if gap_s is None:
+            await requested.wait()
+        else:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(requested.wait(), timeout=gap_s)
         requested.clear()
         started_at = time.monotonic()
         renewal_started_at = monotonic()
@@ -1801,6 +1863,11 @@ class _PingSilenceWindow:
         self._intervals_s: deque[float] = deque(
             [ping_interval_s] * PING_MISS_THRESHOLD, maxlen=PING_MISS_THRESHOLD
         )
+
+    @property
+    def interval_s(self) -> float:
+        """The latest tick's cadence, or the connect cadence before one, e.g. ``30.0``."""
+        return self._intervals_s[-1]
 
     @property
     def window_s(self) -> float:
