@@ -296,6 +296,8 @@ export function harnessDisplayName(
   if (!value) return null;
   if (isAutoHarness(value)) return SMART_ROUTING_LABEL;
   if (Object.hasOwn(BRAIN_HARNESS_LABELS, value)) return BRAIN_HARNESS_LABELS[value];
-  if (!harness && !/[-_:]/.test(value)) return capitalizeAgentName(value);
-  return value.replace(/[-_:]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  if (!harness?.trim() && !/[-_:]/.test(value)) return capitalizeAgentName(value);
+  if (value === "openai-agents") return "OpenAI Agents";
+  const slug = value.startsWith("acp:") ? value.slice(4) : value;
+  return slug.replace(/[-_:]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }

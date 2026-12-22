@@ -207,9 +207,8 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
 }
 
 /**
- * A role session's status. A loaded session list's row is used when one holds it, with
- * no request; otherwise the session's own row, read and kept current as ticket cards
- * do. Empty until that read settles; "Unknown" when a read fails or finds no session.
+ * Reuses a listed role session or reads its row as ticket cards do.
+ * Undefined means not read yet; null means the read failed or found no session.
  */
 function useTeamSessionRow(sessionId: string | null, listed: Conversation | null | undefined) {
   const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
@@ -218,6 +217,7 @@ function useTeamSessionRow(sessionId: string | null, listed: Conversation | null
   return query.data;
 }
 
+/** Empty before a read settles; "Unknown" when no readable row is available. */
 function teamSessionStatus(row: Conversation | null | undefined): string {
   if (row === null) return "Unknown";
   if (!row) return "";
@@ -340,14 +340,16 @@ function TeamMemberRow({
   const sessionId = identity.active_session_id;
   const row = useTeamSessionRow(sessionId, listed);
   const status = teamSessionStatus(row);
+  const harness = factorySessionHarness(row);
   const statusId = useId();
+  const harnessId = useId();
   const name = (
     <>
       <FactoryAvatar name={identity.name} colorKey={identity.id} />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="truncate">{identity.name}</span>
-        <span className="text-xs text-muted-foreground">
-          <FactoryHarnessLabel agent={factorySessionHarness(row)} />
+        <span id={harnessId} className="text-xs text-muted-foreground">
+          <FactoryHarnessLabel agent={harness} />
         </span>
       </span>
     </>
@@ -376,7 +378,7 @@ function TeamMemberRow({
       to={`/c/${encodeURIComponent(sessionId)}`}
       className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
       aria-label={identity.name}
-      aria-describedby={statusId}
+      aria-describedby={harness ? `${statusId} ${harnessId}` : statusId}
       title="Open session"
       onClick={openBesideBoard}
     >

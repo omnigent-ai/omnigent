@@ -5,10 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
-import { ApiError } from "@/lib/apiError";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
-import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
+import {
+  CardStatusProvider,
+  TicketCardStatusLine,
+  TicketCardAgents,
+} from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
 import type { ComponentProps } from "react";
 
@@ -376,6 +380,7 @@ it("shows a working session's loaded harness and icon without fetching its detai
   });
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
   expect(screen.getByRole("tooltip")).not.toHaveTextContent("claude-native-ui");
+  expect(screen.getByRole("tooltip").textContent?.match(/Claude Code/g)).toHaveLength(1);
   fireEvent.keyDown(document, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
   act(() =>
@@ -383,11 +388,6 @@ it("shows a working session's loaded harness and icon without fetching its detai
   );
   expect(screen.getByTitle("Future Harness")).toHaveTextContent("Future Harness");
   expect(reads).toEqual([]);
-  const cached = client.getQueryCache().find({ queryKey: ["session", "worker"], exact: true })!;
-  act(() => cached.setState({ error: new ApiError("Access denied", 403, null), status: "error" }));
-  expect(screen.queryByTitle("Future Harness")).toBeNull();
-  act(() => cached.setState({ error: null, status: "success" }));
-  expect(screen.getByTitle("Future Harness")).toBeInTheDocument();
   view.rerender(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -413,39 +413,82 @@ it("shows a working session's loaded harness and icon without fetching its detai
   expect(screen.queryByTitle("Future Harness")).toBeNull();
 });
 
-it("hides cached harnesses after a session detail read is refused", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  client.setQueryData(["session", "worker"], { id: "worker", harness: "claude-native" });
-  client.setQueryData(["conversation-backfill", "worker"], {
-    id: "worker",
-    harness: "codex-native",
-  });
-  const reads: string[] = [];
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-    reads.push(String(input));
-    return Response.json({ detail: "Access denied" }, { status: 403 });
-  });
-  render(
-    <QueryClientProvider client={client}>
-      <FactoryCachedHarnessLabel sessionId="worker" />
-    </QueryClientProvider>,
-  );
-  expect(screen.getByTitle("Codex")).toBeInTheDocument();
-  expect(reads).toEqual([]);
-  await act(async () => {
-    await expect(
-      client.fetchQuery({
-        queryKey: ["conversation-backfill", "worker"],
-        queryFn: () => fetchConversationById("worker", client),
-      }),
-    ).rejects.toThrow("403");
-  });
-  expect(screen.queryByTitle("Codex")).toBeNull();
-  expect(screen.queryByTitle("Claude Code")).toBeNull();
-  expect(reads).toEqual([
-    expect.stringContaining("/v1/sessions/worker?include_items=false&include_usage=false"),
-  ]);
-});
+it.each(["session", "conversation-backfill"])(
+  "hides cached harnesses through refused and failed %s reads until recovery",
+  async (source) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["session", "worker"], { id: "worker", harness: "claude-native" });
+    client.setQueryData(["conversation-backfill", "worker"], {
+      id: "worker",
+      harness: "codex-native",
+    });
+    const reads: string[] = [];
+    let code = 403;
+    let proceed = Promise.resolve();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      reads.push(String(input));
+      await proceed;
+      return code === 200
+        ? Response.json({ id: "worker", labels: {}, harness: "codex-native", status: "running" })
+        : Response.json({ detail: "Read failed" }, { status: code });
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <FactoryCachedHarnessLabel sessionId="worker" />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTitle("Codex")).toBeInTheDocument();
+    expect(reads).toEqual([]);
+    const refresh = async (status: number) => {
+      code = status;
+      let release = () => {};
+      proceed = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let outcome: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        const read =
+          source === "session"
+            ? client.fetchQuery({ ...sessionQueryOptions("worker"), staleTime: 0 })
+            : client.fetchQuery({
+                queryKey: [source, "worker"],
+                queryFn: () => fetchConversationById("worker", client),
+                staleTime: 0,
+              });
+        outcome = read.then(
+          () => null,
+          (error: unknown) => error,
+        );
+      });
+      if (code === 200) {
+        expect(screen.queryByTitle("Codex")).toBeNull();
+        expect(screen.queryByTitle("Claude Code")).toBeNull();
+      }
+      await act(async () => {
+        release();
+        if (code === 200) expect(await outcome).toBeNull();
+        else expect(await outcome).toBeInstanceOf(Error);
+      });
+      if (code === 200) expect(screen.getByTitle("Codex")).toBeInTheDocument();
+      else {
+        expect(screen.queryByTitle("Codex")).toBeNull();
+        expect(screen.queryByTitle("Claude Code")).toBeNull();
+        act(() =>
+          client.setQueryData(["session", "worker"], { id: "worker", harness: "claude-native" }),
+        );
+        expect(screen.queryByTitle("Codex")).toBeNull();
+        expect(screen.queryByTitle("Claude Code")).toBeNull();
+      }
+    };
+    await refresh(403);
+    await refresh(500);
+    await refresh(200);
+    expect(reads).toHaveLength(3);
+    expect(reads.every((url) => url.includes("/v1/sessions/worker?include_items=false"))).toBe(
+      true,
+    );
+  },
+);
 
 it("does not reread a label's snapshot for unrelated cache updates", () => {
   const client = new QueryClient();
@@ -463,6 +506,13 @@ it("does not reread a label's snapshot for unrelated cache updates", () => {
   expect(before).toBeGreaterThan(0);
   act(() => {
     client.setQueryData(["unrelated"], "updated");
+    client.setQueryData(["conversations", "", false], {
+      pages: [{ data: [{ id: "another-worker", harness: "codex-native" }] }],
+      pageParams: [],
+    });
+    client.setQueryData(["pinned-conversations"], {
+      conversations: [{ id: "another-worker", harness: "codex-native" }],
+    });
     client.setQueryData(["session", "another-worker"], { harness: "codex-native" });
     client.setQueryData(["conversation-backfill", "another-worker"], { harness: "codex-native" });
   });
@@ -475,3 +525,51 @@ it("does not reread a label's snapshot for unrelated cache updates", () => {
   expect(screen.getByTitle("Codex")).toBeInTheDocument();
   snapshotReads.mockRestore();
 });
+
+it.each([false, true])(
+  "bounds working labels and keeps stalled agents and accessible names consistent (stalled: %s)",
+  (stalled) => {
+    const client = new QueryClient();
+    const status = {
+      ...cardWith(null).card_status!,
+      agents_total: 3,
+      agents: ["first", "second", "third"].map((id) => ({
+        session_id: id,
+        name: id,
+        identity_id: id,
+        redacted: false,
+        state: "running" as const,
+        last_update: nowSeconds() - (stalled ? 31 * 60 : 0),
+        raised_ask: false,
+        can_respond: false,
+      })),
+    };
+    for (const agent of status.agents)
+      client.setQueryData(["session", agent.session_id], {
+        id: agent.session_id,
+        harness: "claude-native",
+      });
+    const tree = () => (
+      <QueryClientProvider client={client}>
+        <CardStatusProvider projectId="project" enabled visible={false}>
+          <TicketCardAgents ticketId="ticket" status={status} activityMark={false} />
+        </CardStatusProvider>
+      </QueryClientProvider>
+    );
+    const view = render(tree());
+    expect(screen.queryAllByText("working")).toHaveLength(stalled ? 0 : 1);
+    if (stalled) return;
+    expect(screen.getByText("working").closest('[aria-hidden="true"]')).not.toBeNull();
+    // jsdom has no layout: preserve the avatar stack's non-shrinking wrapper explicitly.
+    expect(screen.getByTestId("factory-card-agents").parentElement).toHaveClass("shrink-0");
+    expect(view.container.querySelector(".sr-only")).toHaveTextContent("first: running");
+    expect(view.container.querySelector(".sr-only")).toHaveTextContent("Claude Code");
+    status.agents[0].last_update = nowSeconds() - 31 * 60;
+    view.rerender(tree());
+    expect(screen.getAllByText("working")).toHaveLength(1);
+    status.agents[1].last_update = nowSeconds() - 31 * 60;
+    status.agents[2].last_update = nowSeconds() - 31 * 60;
+    view.rerender(tree());
+    expect(screen.queryByText("working")).toBeNull();
+  },
+);

@@ -21,9 +21,18 @@ function useCachedFactorySession(sessionId: string | null) {
         ? () => undefined
         : client.getQueryCache().subscribe((event) => {
             const [root, id] = event.query.queryKey;
-            if (
+            const listEvent =
               LIST_ROW_QUERY_ROOTS.some((listRoot) => listRoot === root) ||
-              root === "pinned-conversations" ||
+              root === "pinned-conversations";
+            // List changes cannot affect a label supplied by a direct row.
+            if (
+              listEvent &&
+              (client.getQueryData(["conversation-backfill", sessionId]) ||
+                client.getQueryData(["session", sessionId]))
+            )
+              return;
+            if (
+              listEvent ||
               ((root === "conversation-backfill" || root === "session") && id === sessionId)
             )
               onChange();
@@ -40,7 +49,10 @@ function useCachedFactorySession(sessionId: string | null) {
       detail === null ||
       session?.data === null ||
       isLastingRefusal(detailQuery?.state.error) ||
-      isLastingRefusal(session?.error)
+      // Optimistic writes and transient failures cannot establish read access.
+      session?.status === "error" ||
+      session?.fetchFailureReason ||
+      (session?.fetchStatus !== "idle" && (session?.errorUpdateCount ?? 0) > 0)
     )
       return undefined;
     return (
@@ -88,13 +100,20 @@ export function FactoryHarnessLabel({
 export function FactoryCachedHarnessLabel({
   sessionId,
   working = false,
+  hideIfName,
+  textOnly = false,
 }: {
   sessionId: string | null;
   working?: boolean;
+  hideIfName?: string;
+  textOnly?: boolean;
 }) {
   const session = useCachedFactorySession(sessionId);
   const agent = factorySessionHarness(session);
   if (!agent) return null;
+  const label = harnessDisplayName(agent.harness, agent.name);
+  if (label === hideIfName) return null;
+  if (textOnly) return label;
   return (
     <span className="inline-flex min-w-0 items-center gap-1">
       <FactoryHarnessLabel agent={agent} />
