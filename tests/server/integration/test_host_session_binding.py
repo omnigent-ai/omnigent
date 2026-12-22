@@ -4651,16 +4651,19 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
 @pytest.mark.parametrize(
     ("connect_s", "ticks_s", "silent_s", "woken"),
     [
-        # 60 s into a 120 s ping cycle the host has nothing to answer yet.
-        (120.0, [120.0], 60.0, False),
-        (120.0, [120.0], 119.0, False),
+        # 30 s into a 60 s ping cycle the host has nothing to answer yet.
+        (60.0, [60.0], 30.0, False),
+        (60.0, [60.0], 59.0, False),
         # Just past one interval, the tunnel counts as stale. A healthy host's next
         # pong may come a little later than that, by its round-trip jitter and the
         # ping loop's lateness: the same slack 30 s pings have against the flat 30 s.
-        (120.0, [120.0], 120.01, True),
-        # After a cut to 30 s, the pong to the last 120 s-paced ping may still come.
-        (120.0, [120.0, 30.0], 119.0, False),
-        (120.0, [120.0, 30.0, 30.0], 30.01, True),
+        (60.0, [60.0], 60.01, True),
+        # After a cut to 30 s, the pong to the last 60 s-paced ping may still come.
+        (60.0, [60.0, 30.0], 59.0, False),
+        (60.0, [60.0, 30.0, 30.0], 30.01, True),
+        # A 120 s hook pings every 60 s (half the window), so the wait is 60 s too.
+        (120.0, [120.0], 59.0, False),
+        (120.0, [120.0], 60.01, True),
         # The default cadence keeps the flat 30 s.
         (30.0, [30.0], 29.0, False),
         (30.0, [30.0], 30.01, True),
@@ -4668,11 +4671,13 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         (10.0, [10.0], 29.0, False),
     ],
     ids=[
-        "60s-into-120s-pings",
-        "just-under-one-120s-interval",
-        "one-120s-interval-plus-epsilon",
-        "cut-to-30s-awaiting-the-last-120s-pong",
+        "30s-into-60s-pings",
+        "just-under-one-60s-interval",
+        "one-60s-interval-plus-epsilon",
+        "cut-to-30s-awaiting-the-last-60s-pong",
         "cut-to-30s-one-interval-plus-epsilon-after-a-30s-ping",
+        "120s-hook-just-under-its-60s-ceiling",
+        "120s-hook-one-60s-interval-plus-epsilon",
         "default-just-under-30s",
         "default-one-30s-interval-plus-epsilon",
         "10s-hook-keeps-the-30s-wait",
@@ -4739,9 +4744,12 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
     )
 
     def interval_s(hook_s: float) -> float:
-        return host_ping_interval_s(SimpleNamespace(host_ping_interval_s=lambda: hook_s))
+        return host_ping_interval_s(
+            SimpleNamespace(host_ping_interval_s=lambda: hook_s, host_liveness_ttl_s=lambda: 120)
+        )
 
-    # The gap the ping loop publishes after these ticks, reading each through the hook.
+    # The gap the ping loop publishes after these ticks, reading each through the hook
+    # with a 120 s liveness window, which allows pings up to 60 s apart.
     window = _PingSilenceWindow(interval_s(connect_s))
     for tick_s in ticks_s:
         window.next_tick(interval_s(tick_s))

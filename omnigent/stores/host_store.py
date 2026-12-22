@@ -49,10 +49,9 @@ from omnigent.harness_availability import HarnessAvailability, is_harness_availa
 
 # A host is considered live only if its row was touched (connect or
 # heartbeat) within this window. The host tunnel writes a heartbeat with
-# every ping (every PING_INTERVAL_S, 30s, by default); when pings are further
-# apart than the writer's gap (host_heartbeat_max_gap_s, at most this window
-# minus PING_INTERVAL_S), it also writes once that gap passes without one, so a
-# connected host's row stays inside this window at any cadence. This freshness
+# every ping (every PING_INTERVAL_S, 30s, by default). A deployment's slower
+# cadence is capped at this window minus PING_INTERVAL_S (host_ping_interval_s),
+# so a connected host's row stays inside this window at any cadence. This freshness
 # gate is the safety net for every path that never runs set_offline — hard
 # crash, OOM, deploy/replica restart, silent network drop, or a connect that
 # died after the online upsert. It must stay >= the tunnel's ping-miss window
@@ -828,10 +827,8 @@ class HostStore:
         Bumps ``updated_at`` to now so the liveness freshness gate
         (see :data:`HOST_LIVENESS_TTL_S`) keeps treating the host as
         online. Called from the host tunnel's heartbeat writer with every
-        ping, and, when pings are further apart than the writer's gap
-        (``host_heartbeat_max_gap_s``), once that gap passes without one.
-        Does not change ``status`` — a host whose ping loop is running is,
-        by construction, still ``"online"``.
+        ping. Does not change ``status`` — a host whose ping loop is running
+        is, by construction, still ``"online"``.
 
         A managed tunnel also renews its current launch token. Only an already
         authenticated connection may request renewal, including after expiry;

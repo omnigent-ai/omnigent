@@ -432,8 +432,8 @@ def test_register_replaces_stale_connection() -> None:
         ("0.24.0", "0.3.0", "erin", None, 0.0, False),
         ("0.24.0", "not-a-version", "dave", None, 0.0, False),
         # The connection's own ping window, not the caller's current cadence, decides.
-        ("0.24.0", "0.3.0", "dave", 360.0, 100.0, True),
-        ("0.24.0", "0.3.0", "dave", 360.0, 361.0, False),
+        ("0.24.0", "0.3.0", "dave", 180.0, 100.0, True),
+        ("0.24.0", "0.3.0", "dave", 180.0, 181.0, False),
         ("0.24.0", "0.3.0", "dave", 30.0, 60.0, False),
     ],
     ids=[

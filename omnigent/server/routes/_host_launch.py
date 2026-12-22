@@ -215,7 +215,7 @@ def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int 
     Every reader of ``create_app(host_liveness_ttl_s=...)`` goes through here, so
     they agree on one window. A hook that raises, or returns a value that is not
     positive after ``int()``, logs a warning and counts as unset, so a bad hook
-    can't fail a request or stop the heartbeat writer.
+    can't fail a request or stop the ping loop.
 
     :param resolver: The deployment's hook, e.g. ``app.state.host_liveness_ttl_s``,
         or ``None`` when unset.
@@ -226,7 +226,7 @@ def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int 
         return None
     try:
         ttl_s = int(resolver())
-    except Exception:  # A deployment hook must not fail a request or the writer.
+    except Exception:  # A deployment hook must not fail a request or the ping loop.
         _logger.warning("host_liveness_ttl_s raised; using the default", exc_info=True)
         return None
     if ttl_s <= 0:

@@ -287,6 +287,8 @@ class HostLivenessTest(ImportPatchTestCase):
                 host=host_record(),
                 ping_interval_s=60.0,
             )
+            # Pings go out at most half the liveness window apart, so 60 s needs 120 s.
+            app.state.host_liveness_ttl_s = lambda: 120.0
             events = await _stream(app)
             error = _error_event(events)
             assert error["code"] == ImportErrorCode.HOST_UNREACHABLE
@@ -307,6 +309,8 @@ class HostLivenessTest(ImportPatchTestCase):
                 host=host_record(),
                 ping_interval_s=60.0,
             )
+            # Pings go out at most half the liveness window apart, so 60 s needs 120 s.
+            app.state.host_liveness_ttl_s = lambda: 120.0
             with patch_local_sessions({"s0": local_session("s0")}):
                 async with pair:
                     events = await _stream(app)
@@ -315,14 +319,14 @@ class HostLivenessTest(ImportPatchTestCase):
         asyncio.run(scenario())
 
     def test_a_cadence_cut_applies_once_the_tunnel_pings_at_it(self) -> None:
-        # The hook is cut from 120 s to 30 s while the tunnel sleeps out a 120 s ping.
+        # The hook is cut from 60 s to 30 s while the tunnel sleeps out a 60 s ping.
         # The import judges the host by the pings it is actually sent: within 1.5 x
-        # 120 s it is reached, as while the pong to the last 120 s-paced ping is on its
-        # way. Once 30 s pings have gone out unanswered, 100 s of silence is a dead host.
+        # 60 s it is reached, as while the pong to the last 60 s-paced ping is on its
+        # way. Once 30 s pings have gone out unanswered, 50 s of silence is a dead host.
         for name, ticks_s, silent_s, reached in (
-            ("120s-sleep-in-flight", [120.0], 100, True),
-            ("first-30s-sleep", [120.0, 30.0], 125, True),
-            ("30s-pings-unanswered", [120.0, 30.0, 30.0], 100, False),
+            ("60s-sleep-in-flight", [60.0], 50, True),
+            ("first-30s-sleep", [60.0, 30.0], 85, True),
+            ("30s-pings-unanswered", [60.0, 30.0, 30.0], 50, False),
         ):
             with self.subTest(name):
                 asyncio.run(self._cadence_cut_scenario(name, ticks_s, silent_s, reached=reached))
@@ -333,7 +337,7 @@ class HostLivenessTest(ImportPatchTestCase):
         from omnigent.server.routes.host_tunnel import _PingSilenceWindow
 
         # The gap the ping loop publishes after these ticks.
-        window = _PingSilenceWindow(120.0)
+        window = _PingSilenceWindow(60.0)
         for tick_s in ticks_s:
             window.next_tick(tick_s)
         pair = TunnelPair()

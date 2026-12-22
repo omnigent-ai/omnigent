@@ -2994,10 +2994,11 @@ def create_app(
         callable that raises or returns a value that isn't positive after
         ``int()``: each reader logs a warning and uses the default. Every other
         host liveness check, managed-host recovery included, keeps the fixed
-        ``HOST_LIVENESS_TTL_S``. The host tunnel's heartbeat writer keeps a
-        connected host's row younger than that fixed window
-        (:func:`~omnigent.server.routes.host_tunnel.host_heartbeat_max_gap_s`),
-        so those checks stay correct at any ping cadence and any value here.
+        ``HOST_LIVENESS_TTL_S``. The host tunnel writes a connected host's
+        heartbeat with every ping, and pings at most half this window and at most
+        that fixed window less one default interval apart
+        (:func:`~omnigent.server.routes.host_tunnel.host_ping_interval_s`), so
+        those checks stay correct at any ping cadence and any value here.
     :param base_path: Public URL prefix the server is served under by a
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal

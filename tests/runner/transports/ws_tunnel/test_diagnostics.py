@@ -338,7 +338,7 @@ async def test_concurrent_send_sampling_is_bounded(monkeypatch: pytest.MonkeyPat
         (105.0, None, None, "peer"),
         # The allowance follows a configured cadence, shorter or longer.
         (30.001, 0.0, 10.0, "peer"),
-        (370.0, 250.0, 120.0, "local_event_loop"),
+        (180.0, 120.0, 60.0, "local_event_loop"),
     ],
 )
 def test_silence_source_blames_a_local_stall_only_when_it_covers_the_silence(

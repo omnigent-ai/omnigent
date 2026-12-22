@@ -145,16 +145,28 @@ def host_ping_interval_s(app_state: object) -> float:
 
     A deployment may set ``app.state.host_ping_interval_s`` to a callable returning
     seconds. It is read before every ping to every host, so it must be cheap and must
-    not block, and a change applies without a restart. The hook can only slow pings:
-    a value below ``PING_INTERVAL_S`` pings every ``PING_INTERVAL_S``, so no setting
-    pings more often than the default. A hook that raises, or returns a value that is
-    not positive or whose ``PING_MISS_THRESHOLD`` multiple is not finite, logs a
-    warning and uses ``PING_INTERVAL_S``. The ping timeout allows the intervals of the
-    last ``PING_MISS_THRESHOLD`` pings (:class:`_PingSilenceWindow`), and the heartbeat
-    writer keeps the durable row fresh at any cadence (:func:`host_heartbeat_max_gap_s`).
+    not block, and a change applies without a restart. A hook that raises, or returns
+    a value that is not positive or whose ``PING_MISS_THRESHOLD`` multiple is not
+    finite, logs a warning and uses ``PING_INTERVAL_S``.
+
+    Each ping also writes the host's durable heartbeat, so the cadence stays inside
+    two bounds:
+
+    - The hook can only slow pings. A value below ``PING_INTERVAL_S`` pings every
+      ``PING_INTERVAL_S``, so no setting pings, or writes, more often than the default.
+    - Pings are at most half the liveness window apart (:func:`host_liveness_window_s`,
+      read on each call), so a connected host's row is rewritten at least twice per
+      window. They are also at most ``HOST_LIVENESS_TTL_S`` minus ``PING_INTERVAL_S``
+      apart, because every other liveness check keeps that fixed window.
+
+    The floor applies last. A window shorter than twice ``PING_INTERVAL_S`` still pings
+    every ``PING_INTERVAL_S``, so it can't be kept within half the window; configure
+    at least twice the interval. The ping timeout allows the intervals of the last
+    ``PING_MISS_THRESHOLD`` pings (:class:`_PingSilenceWindow`).
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
-    :returns: The interval in seconds, e.g. ``30.0``.
+    :returns: The interval in seconds, e.g. ``30.0``, or ``45.0`` for a 120 s hook
+        with the default 90 s window.
     """
     interval_fn = getattr(app_state, "host_ping_interval_s", None)
     if interval_fn is None:
@@ -164,12 +176,17 @@ def host_ping_interval_s(app_state: object) -> float:
     except Exception:  # A deployment hook must not stop the ping loop.
         _logger.warning("host_ping_interval_s raised; using the default", exc_info=True)
         return PING_INTERVAL_S
-    # The ping timeout sums PING_MISS_THRESHOLD intervals, so that sum must be finite too.
+    # Not a slow cadence but a broken hook: no number, or one too large to sum.
     if not math.isfinite(interval_s * PING_MISS_THRESHOLD) or interval_s <= 0:
         _logger.warning("host_ping_interval_s returned %r; using the default", interval_s)
         return PING_INTERVAL_S
     # The hook can only slow pings, so no setting sends more of them than the default.
-    return max(interval_s, PING_INTERVAL_S)
+    if interval_s <= PING_INTERVAL_S:
+        return PING_INTERVAL_S
+    # Each ping writes the heartbeat: two per window keep the row fresh, and the
+    # fixed window bounds it for every liveness check that doesn't take the setting.
+    ceiling_s = min(host_liveness_window_s(app_state) / 2, HOST_LIVENESS_TTL_S - PING_INTERVAL_S)
+    return max(min(interval_s, ceiling_s), PING_INTERVAL_S)
 
 
 def host_liveness_window_s(app_state: object) -> int:
@@ -179,8 +196,7 @@ def host_liveness_window_s(app_state: object) -> int:
     (``create_app(host_liveness_ttl_s=...)``), read live through the same
     validation (:func:`~omnigent.server.routes._host_launch.resolve_host_liveness_window_s`):
     a hook that raises, or returns a value that is not positive after ``int()``,
-    falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook can't stop the heartbeat
-    writer.
+    falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook can't stop the ping loop.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The window in seconds, e.g. ``90``.
@@ -189,85 +205,7 @@ def host_liveness_window_s(app_state: object) -> int:
     return HOST_LIVENESS_TTL_S if ttl_s is None else ttl_s
 
 
-def host_heartbeat_max_gap_s(app_state: object, ping_interval_s: float) -> float | None:
-    """How long the heartbeat writer may wait for a ping before persisting on its own.
-
-    Each ping requests a heartbeat. The gap is half the configured liveness window
-    (:func:`host_liveness_window_s`), capped at ``HOST_LIVENESS_TTL_S`` minus one
-    default ping interval. The configured window covers only the routes that take
-    it; every other liveness check, managed-host recovery included, keeps the fixed
-    ``HOST_LIVENESS_TTL_S``. The cap keeps a connected host's row younger than that
-    fixed window, with one default interval left for the write itself, however wide
-    the configured window is. When pings are further apart than the gap, the writer
-    also persists once the gap passes without a request. Otherwise every ping comes
-    first and the writer waits for it, so writes stay one per ping, or one per
-    ``PING_INTERVAL_S`` when pings are closer together (:class:`_HeartbeatWriteCap`).
-    That cap also holds the writes the gap triggers, so a row can go up to
-    ``PING_INTERVAL_S`` unwritten. A configured window shorter than twice that
-    can't be kept within half the window, and one no longer than it reads a
-    connected host as offline between writes; configure at least twice the interval.
-
-    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
-    :param ping_interval_s: The cadence the ping loop is using, e.g. ``30.0``.
-    :returns: The gap in seconds when the ping cadence is longer than it, e.g.
-        ``45.0`` for 120 s pings with the default window, else ``None``.
-    """
-    gap_s = min(host_liveness_window_s(app_state) / 2, HOST_LIVENESS_TTL_S - PING_INTERVAL_S)
-    return gap_s if ping_interval_s > gap_s else None
-
-
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
-# How far ahead of its slot a heartbeat write may start, as a share of
-# PING_INTERVAL_S: 5 s at the default 30 s, so a ping that comes a little early
-# still writes at once.
-_HEARTBEAT_WRITE_EARLY_SHARE = 1 / 6
-
-
-class _HeartbeatWriteCap:
-    """Hold a connection's heartbeat writes to one per ``PING_INTERVAL_S``.
-
-    Each write books the next slot one ``PING_INTERVAL_S`` after its own slot, or
-    after its start when it ran late. A write may start up to
-    ``_HEARTBEAT_WRITE_EARLY_SHARE`` of the interval before its slot, so pings that
-    arrive alternately a little early and a little late each write as they come.
-    A request that comes earlier waits for that point, and requests made while it
-    waits share its write. At the default 30 s, writes are therefore at least 25 s
-    apart, any n intervals hold at most n + 1 of them, and the long-run rate is at
-    most one per interval. No request is dropped: a held write runs within one
-    interval of the previous write's start. A write that starts late, because the
-    one before it was still running, moves the slots with it: later pings at the
-    same cadence may then each wait, up to the interval less the early share, but
-    still write once each.
-
-    ``PING_INTERVAL_S`` is read on each call. Times come from the event loop's
-    clock, the one ``asyncio.sleep`` uses.
-    """
-
-    def __init__(self) -> None:
-        """Start with no write booked, so the first write runs at once."""
-        self._next_slot: float | None = None
-
-    def hold_s(self, now: float) -> float:
-        """How long a write requested at ``now`` must wait.
-
-        :param now: The event loop's time, e.g. ``1000.0``.
-        :returns: Seconds to wait, e.g. ``0.0`` when the write may run now.
-        """
-        if self._next_slot is None:
-            return 0.0
-        early_s = PING_INTERVAL_S * _HEARTBEAT_WRITE_EARLY_SHARE
-        return max(0.0, self._next_slot - early_s - now)
-
-    def book(self, started_at: float) -> None:
-        """Book the slot of a write starting now.
-
-        :param started_at: The event loop's time as the write starts, e.g.
-            ``1029.5``.
-        """
-        slot = started_at if self._next_slot is None else max(self._next_slot, started_at)
-        self._next_slot = slot + PING_INTERVAL_S
-
-
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
 _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
@@ -759,10 +697,6 @@ def create_host_tunnel_router(
                         connection_id=frame.connection_id,
                         managed_token=managed_token,
                         token_ttl_s=managed_token_ttl_s,
-                        # The ping loop's own cadence, so the hook is still read once a tick.
-                        max_gap_s=lambda: host_heartbeat_max_gap_s(
-                            ws.app.state, ping_window.interval_s
-                        ),
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
@@ -1823,38 +1757,15 @@ async def _heartbeat_loop(
     connection_id: str | None = None,
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
-    max_gap_s: Callable[[], float | None] | None = None,
 ) -> None:
-    """Persist liveness off the ping loop; renew tokens halfway through their TTL.
-
-    Writes when a ping requests it. ``max_gap_s`` is read before each wait; when it
-    returns a number, the writer also persists once that long passes without a
-    request (see :func:`host_heartbeat_max_gap_s`), so the row stays fresh while
-    the tunnel is up. ``None`` waits for the next request. Whatever the cadence,
-    the connection writes at most once per ``PING_INTERVAL_S``
-    (:class:`_HeartbeatWriteCap`). At the default 30 s pings, no write waits unless
-    a slow write ran more than 5 s past the next ping; later writes then run up to
-    25 s after their pings, still once per ping and 30 s apart.
-    """
+    """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
     heartbeat_cancelled = threading.Event()
-    write_cap = _HeartbeatWriteCap()
-    loop = asyncio.get_running_loop()
     while True:
-        gap_s = max_gap_s() if max_gap_s is not None else None
-        if gap_s is None:
-            await requested.wait()
-        else:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(requested.wait(), timeout=gap_s)
-        if (hold_s := write_cap.hold_s(loop.time())) > 0:
-            await asyncio.sleep(hold_s)
-        # Cleared after the hold, so requests made during it share this write.
+        await requested.wait()
         requested.clear()
-        # A failed write keeps its slot too, so retries stay under the cap.
-        write_cap.book(loop.time())
         started_at = time.monotonic()
         renewal_started_at = monotonic()
         renewal_ttl_s = token_ttl_s if renewal_started_at >= next_token_renewal_at else None
