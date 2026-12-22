@@ -219,8 +219,6 @@
               "react-19/*",
               "react-dom-19",
               "react-dom-19/*",
-              "react-is-19",
-              "react-is-19/*",
               "react-19-loader",
               "**/react19-internal.cjs",
               "**/react19-dom-internal.cjs"
@@ -317,8 +315,6 @@
                   "react-19/*",
                   "react-dom-19",
                   "react-dom-19/*",
-                  "react-is-19",
-                  "react-is-19/*",
                   "react-19-loader",
                   "**/react19-internal.cjs",
                   "**/react19-dom-internal.cjs"

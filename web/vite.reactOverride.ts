@@ -32,9 +32,8 @@ function resolveReactPaths(webDir: string) {
     srcDir: normalizeModuleId(path.join(webDir, "src")),
     overrideDir: normalizeModuleId(path.join(webDir, "src/reactOverride")),
     react18Entry: resolvePackage("react"),
-    roots18: [packageRoot("react"), packageRoot("react-dom"), packageRoot("react-is-18")],
+    roots18: [packageRoot("react"), packageRoot("react-dom")],
     roots19Internal,
-    roots19: [...roots19Internal, packageRoot("react-is-19")],
     proxies: ["react19-internal.cjs", "react19-dom-internal.cjs"].map((name) =>
       normalizeModuleId(path.join(shimDir, name)),
     ),
@@ -59,8 +58,7 @@ function findEntryChunks(bundle: IndexHtmlTransformContext["bundle"]) {
 }
 
 function createReactChunkCheck(paths: ReactPaths): Plugin {
-  const { shimDir, srcDir, overrideDir, react18Entry, roots18, roots19Internal, roots19, proxies } =
-    paths;
+  const { shimDir, srcDir, overrideDir, react18Entry, roots18, roots19Internal, proxies } = paths;
   return {
     name: "check-react-chunks",
     generateBundle(_, bundle) {
@@ -104,7 +102,7 @@ function createReactChunkCheck(paths: ReactPaths): Plugin {
         for (const moduleId of Object.keys(chunk.modules)) {
           const id = normalizeModuleId(moduleId);
           if (
-            roots19.some((root) => isWithinPath(id, root)) &&
+            roots19Internal.some((root) => isWithinPath(id, root)) &&
             (!react19Graph.has(chunk.fileName) || appGraph.has(chunk.fileName))
           )
             errors.push(`19 outside isolated loader graph: ${id} in ${chunk.fileName}`);
@@ -213,8 +211,6 @@ function reactOverrideConfig(webDir: string, command: "build" | "serve") {
     { find: /^react\/jsx-dev-runtime$/, replacement: shim("jsx-dev-runtime") },
     { find: /^react-dom$/, replacement: shim("react-dom") },
     { find: /^react-dom\/client$/, replacement: shim("react-dom-client") },
-    { find: /^react-is$/, replacement: shim("react-is") },
-    { find: /^react-is-18$/, replacement: paths.resolvePackage("react-is-18") },
     { find: /^react-18$/, replacement: paths.resolvePackage("react") },
     { find: /^react-18\/jsx-runtime$/, replacement: paths.resolvePackage("react/jsx-runtime") },
     {
@@ -239,7 +235,6 @@ function reactOverrideConfig(webDir: string, command: "build" | "serve") {
         "react/jsx-dev-runtime",
         "react-dom",
         "react-dom/client",
-        "react-is",
       ],
       rolldownOptions: { plugins: [react19InternalAliases(paths)] },
     },

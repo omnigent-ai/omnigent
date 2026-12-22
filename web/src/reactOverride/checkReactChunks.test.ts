@@ -88,11 +88,6 @@ function createFixture(directory: string) {
       "dir",
     );
   }
-  for (const name of ["react-is-18", "react-is-19"]) {
-    const packageDir = path.join(modules, name);
-    mkdirSync(packageDir);
-    writeFileSync(path.join(packageDir, "index.js"), "module.exports = {};\n");
-  }
   writeFileSync(
     path.join(directory, "index.html"),
     '<script type="module" src="/src/app.js"></script>',

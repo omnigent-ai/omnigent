@@ -21,7 +21,6 @@ export async function runInlineLoader(
         "__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE",
         "__OMNIGENT_REACT_DOM_OVERRIDE",
         "__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE",
-        "__OMNIGENT_REACT_IS_OVERRIDE",
       ].some((name) => globals[name] != null);
     try {
       if (reactAlreadyLoaded()) throw new Error("React loaded before the override");

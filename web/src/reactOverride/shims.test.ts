@@ -28,7 +28,6 @@ describe("React shims without window", () => {
     ["jsx-dev-runtime", "__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE", "react-18/jsx-dev-runtime"],
     ["react-dom", "__OMNIGENT_REACT_DOM_OVERRIDE", "react-dom-18"],
     ["react-dom-client", "__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE", "react-dom-18/client"],
-    ["react-is", "__OMNIGENT_REACT_IS_OVERRIDE", "react-is-18"],
   ])("loads and caches %s", (file, key, specifier) => {
     const code = shims[`./shims/${file}.cjs`];
     const value = { specifier };

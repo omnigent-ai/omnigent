@@ -28,7 +28,7 @@ Each decision is final unless a later PR revises this doc.
 | D14 | **Hold the app back in `index.html`, not in a lazily loaded `main`.** `main.tsx` stays the Vite entry. React 19 is its own build input (`react19Entry.ts`). A post-build `transformIndexHtml` step replaces the entry `<script>` with a small inline loader. On 18 it imports the entry at once; on 19 it imports the React 19 entry first. | An async entry (`await setup(); await import("./main")`) re-split the app: +44 startup JS files, and +328 ms p50 to transcript visible at 50 ms latency (F9). The HTML hold keeps today's 365 startup files and shows no measurable change. |
 | D15 | **The React 19 entry exports its setup promise; no top-level `await`.** Build with `preserveEntrySignatures: "allow-extension"`. | A second entry with top-level `await` re-splits the app to 408 startup files (F9). |
 | D16 | **Two 19-internal proxies are accepted.** `react19-internal.cjs` / `react19-dom-internal.cjs` read only the 19 global and have no 18 fallback. A `resolveId` hook uses them only for importers inside the `react-19`/`react-dom-19` packages, and the build check enforces that. | In dev, Vite's optimizer evaluates the regular `react` shim as soon as the 19 loader is imported, which pins 18 too early. The proxies run only after the loader has committed and checked React 19. |
-| D17 | **`react-is` is shimmed too.** Aliases `react-is-18` = `npm:react-is@18.3.1` and `react-is-19` = `npm:react-is@19.3.0` (the version Recharts already bundles). | `isFragment` must match the running React (F6). |
+| D17 | **`react-is` is not shimmed.** Every production use is version-safe or unreachable (F6). | The markers it checks are the same in 18 and 19, rc-util returns early on 19 elements, and the one `isFragment` path needs `<Bar>` children this app never passes. |
 | D18 | **Tests need Node ≥ 22.15** (`module.registerHooks`, still experimental). | The PR 6 test redirect depends on it (F10). |
 
 ## Current state
@@ -117,8 +117,16 @@ React swapped at the pnpm level. 8 workers, `CI=true`, Node 22.
 
 ### F6: `react-is`
 
-- Recharts 3.10.1 bundles `react-is@19.3.0` next to React 18 today. `isFragment(<React 18 Fragment>)` returns `false`, a pre-existing mismatch.
-- On 19 it matches. Decided in step 0: shim it (D17). With the shim, each version recognizes its own fragments in prod and dev. Recharts' React 18 inspector stays lazy.
+- Recharts 3.10.1 bundles `react-is@19.3.0` next to React 18. `isFragment(<React 18 Fragment>)` returns `false`, a pre-existing mismatch that main keeps.
+- Production users, from the lockfile and their source:
+  - `rc-util` 5.44.4 (`react-is` 18.3.1) uses `ForwardRef` and `isMemo`. `supportRef` returns early for React 19 elements, before `isMemo(element)` runs.
+  - `@rc-component/util` 1.13.0 (`react-is` 19.3.0) uses the same code. On 18 its `isMemo(element)` misses memo elements, as on main.
+  - `hoist-non-react-statics` 3.3.2 (`react-is` 16.13.1) uses `ForwardRef`, `Memo` and `isMemo`.
+  - `prop-types` 15.8.1 (`react-is` 16.13.1) uses `isElement` in development only. React 19 runs no propTypes checks.
+  - Recharts uses `isFragment` only in `toArray`, reached only from `findAllByType(props.children, Cell)` in Bar, Funnel, RadialBar, Scatter and Pie. The app's four `<Bar … />` elements are self-closing and it never renders `Cell`, so `isFragment` never runs.
+- `ForwardRef` and `Memo` markers (`react.forward_ref`, `react.memo`) are the same in 18 and 19. Element checks differ: react-is 18 doesn't recognize React 19 elements.
+- Test-only: `pretty-format` 27.5.1 (`react-is` 17) via `@testing-library/dom`.
+- The app never imports `react-is`, and the unit-test hook leaves it unredirected. Dropping the shim returns the 18 path to main's behavior.
 
 ### F7: Vitest dependency externalization
 
@@ -195,7 +203,7 @@ React swapped at the pnpm level. 8 workers, `CI=true`, Node 22.
 | `import()` of the 19 chunk rejects (network, 404, stale deploy) | Nothing from 19 evaluated → 18 |
 | React was imported before the loader, or while the 19 chunk was being fetched (a shim already pinned 18) | Stay on 18, `console.warn`; throw in dev and tests. Checked both before and after the fetch |
 | `react` version mismatch while loading 19 | Not committed → 18 |
-| React DOM, client or `react-is` mismatch (checked after `react` is committed) | Marker + reload (as below) |
+| React DOM or client mismatch (checked after `react` is committed) | Marker + reload (as below) |
 | Evaluation throws after the first 19 global is set | `sessionStorage["omnigent:react19-failed"]=1` + reload → 18 for the browser session. If writing the marker throws: `location.replace` with `?react=18`. Never reload without one of the two |
 | App crashes on 19 | Error-boundary action or `?react=18` → 18, stored as `"18"` |
 | React 19 code leaks into an eager chunk | Build fails (PR 7 build check) |
@@ -221,7 +229,7 @@ Passed on 2026-12-15. Evidence is in F9 and F10. Every item below was demonstrat
   - one `import()` fetches everything; a fetch failure evaluates nothing;
   - CJS-wrapped modules evaluate lazily and in order (react → runtimes/dom → client).
 - [x] **Build check:** the seven rules in PR 7 each fail on a deliberately broken config.
-- [x] `react-is` handling decided (F6, D17).
+- [x] `react-is` handling decided: no shim (F6, D17).
 - [x] Sizes compared with baseline: React 18 startup is unchanged at 365 files (+203 B gzip); today's lazy chunks stay lazy (F4, F9).
 - [x] Workers: the shim works with `window` undefined, and no worker bundle contains React or a shim.
 - [x] Headless smoke (Node + jsdom, as B did): render with hooks, context, `forwardRef` and `flushSync` on each version, including one real built app chunk.
@@ -302,7 +310,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
 
 ### PR 7: shims + HTML-held loader (runtime still always 18)
 
-- Aliases: the `react-19`/`react-dom-19` aliases (as in PR 6) if PR 6 hasn't landed, plus `react-is-18` = `npm:react-is@18.3.1` and `react-is-19` = `npm:react-is@19.3.0` (D17).
+- Aliases: the `react-19`/`react-dom-19` aliases (as in PR 6) if PR 6 hasn't landed. No `react-is` alias (D17).
 - Shims in `web/src/reactOverride/shims/` as source `.cjs` files, one global per specifier, using `globalThis` only, never `window` (F8):
 
   | Shim | Contents |
@@ -312,22 +320,21 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   | `jsx-dev-runtime.cjs` | `… __OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE ??= require("react-18/jsx-dev-runtime")` |
   | `react-dom.cjs` | `… __OMNIGENT_REACT_DOM_OVERRIDE ??= require("react-dom-18")` |
   | `react-dom-client.cjs` | `… __OMNIGENT_REACT_DOM_CLIENT_OVERRIDE ??= require("react-dom-18/client")` |
-  | `react-is.cjs` | `… __OMNIGENT_REACT_IS_OVERRIDE ??= require("react-is-18")` |
   | `react19-internal.cjs` (D16) | `module.exports = globalThis.__OMNIGENT_REACT_OVERRIDE` |
   | `react19-dom-internal.cjs` (D16) | `module.exports = globalThis.__OMNIGENT_REACT_DOM_OVERRIDE` |
 
 - `web/src/reactOverride/react19.cjs`: lazy loader functions, so nothing evaluates until it's called:
-  - `react: () => require("react-19")`, plus `jsx`, `jsxDev`, `dom`, `client` (`react-dom-19/client`) and `reactIs` (`react-is-19`).
+  - `react: () => require("react-19")`, plus `jsx`, `jsxDev`, `dom` and `client` (`react-dom-19/client`).
   - Aliased as `react-19-loader`.
 - `web/src/reactOverride/react19Entry.ts`: `export default setupReactOverride(loaders)`. No top-level `await` (D15).
 - `web/vite.config.ts`, for `build` and `serve` only, **never** `test`. `vite.reactOverride.ts` merges the override into the unchanged app config; test mode or `VITEST` returns that config without resolving unavailable aliases:
   - `resolve.alias`, as ordered exact regexes:
-    - `^react$`, `^react/jsx-runtime$`, `^react/jsx-dev-runtime$`, `^react-dom$`, `^react-dom/client$` and `^react-is$` → the shims;
-    - `^react-18…$`, `^react-dom-18…$` and `^react-is-18$` → `require.resolve` of the installed packages;
+    - `^react$`, `^react/jsx-runtime$`, `^react/jsx-dev-runtime$`, `^react-dom$` and `^react-dom/client$` → the shims;
+    - `^react-18…$` and `^react-dom-18…$` → `require.resolve` of the installed packages;
     - `^react-19-loader$` → `react19.cjs`.
     - Don't catch `react-router*`. `react-dom/server` is test-only, so it gets no shim.
   - A `resolveId` plugin (`enforce: "pre"`), also added to `optimizeDeps.rolldownOptions.plugins`. For importers inside the realpath of `react-19`/`react-dom-19`, it maps `react` → `react19-internal.cjs` and `react-dom` → `react19-dom-internal.cjs` (D16).
-  - `optimizeDeps.include`: `react-19-loader`, `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client`, `react-is`.
+  - `optimizeDeps.include`: `react-19-loader`, `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client`.
   - `build.rollupOptions.input`: `{ index: "index.html", react19: "src/reactOverride/react19Entry.ts" }`, with `preserveEntrySignatures: "allow-extension"`.
 - `transformIndexHtml` (`order: "post"`, build and dev) replaces exactly one canonical Vite entry `<script>` and fails closed on other markup or repeated entry URLs. It serializes the testable `inlineLoader.ts` and `reloadOnReact18.ts` functions into the HTML so the tested logic is the shipped logic. The replacement contains:
   - `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="<entry>">`;
@@ -345,21 +352,20 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - **Loading `react`:** call `loaders.react()`, check `version.startsWith("19.")`, and commit its global.
   - **Loading the rest:** `jsx` must export `jsx`. `jsxDev` must export `jsxDEV` in dev; production React 19 has none. Both runtimes must share React's `Fragment`.
   - **Version checks after commit:** `dom.version` and `client.version` must equal `react.version`.
-  - **`react-is` check:** `reactIs.isFragment(react.createElement(react.Fragment))` must be true.
   - **Failure handling:** any throw before `react` is committed → return (18). After commit → the marker + reload path.
 - Build check: a `generateBundle` plugin that fails the build if:
-  1. a module under the realpath of `react-19`/`react-dom-19`/`react-is-19` lands outside the React 19 entry's graph;
+  1. a module under the realpath of `react-19`/`react-dom-19` lands outside the React 19 entry's graph;
   2. installed React 18 isn't in the app entry's static closure;
-  3. a module of the installed `react`/`react-dom`/`react-is-18` is imported by anything other than a shim or a module of the same package. This catches any `react*` specifier without a shim;
+  3. a module of the installed `react`/`react-dom` is imported by anything other than a shim or a module of the same package. This catches any `react*` specifier without a shim;
   4. a 19-internal proxy is imported from outside the `react-19`/`react-dom-19` packages;
   5. the React 19 entry's graph contains React 18 code or a non-proxy shim;
   6. the React 19 entry's graph contains app modules;
   7. the React 19 entry is missing its `default` (setup promise) export.
-- Lint: imports of `react-19*`, `react-is-19` and the proxies are allowed only in `web/src/reactOverride/**`.
+- Lint: imports of `react-19*` and the proxies are allowed only in `web/src/reactOverride/**`.
 - Unchanged: `web/src/main.tsx`, the embed (externals, D8), and the Electron overlay and server-selector builds (installed 18).
 - Production code in PR 7 has no `REACT_PROBE_BREAK`-style diagnostic switches; the broken-config demos become test fixtures.
 - Tests:
-  - unit tests for `setupReactOverride` with injected loaders: fetch rejection, `react` mismatch, early import before and during the fetch, evaluation throw, DOM/client/`react-is` mismatch, and a throwing `sessionStorage` (→ `?react=18`);
+  - unit tests for `setupReactOverride` with injected loaders: fetch rejection, `react` mismatch, early import before and during the fetch, evaluation throw, DOM/client mismatch, and a throwing `sessionStorage` (→ `?react=18`);
   - a unit test of the inline loader (missing meta, missing export, app-entry failure before and after commit);
   - shims with `window` undefined;
   - the build check runs on every `vite build`, with a fixture test per rule.
@@ -423,7 +429,7 @@ PR 1, PR 2, PR 3 (any order); PR 5 dropped
 
 - Q1 (answered): `test.execArgv: ["--import", <absolute hook path>]`, default pool `forks` (F10).
 - Q2 (answered): source `.cjs` files listed in `optimizeDeps.include`; no workspace package (F9).
-- Q3 (answered): shim `react-is` (D17).
+- Q3 (answered): no `react-is` shim (D17, F6).
 - Q4: Whether the four timing failures in PR 1 hide a product behaviour change.
 - Q5: Whether the server default in PR 8 lands in PR 8 or PR 9.
 - Q6: The removal version for D12.

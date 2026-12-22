@@ -1,12 +1,11 @@
 import { reloadOnReact18 } from "./reloadOnReact18";
 
 export interface ReactLoaders {
-  react: () => { version: string; Fragment: symbol; createElement: (type: symbol) => unknown };
+  react: () => { version: string; Fragment: symbol };
   jsx: () => { jsx: unknown; Fragment: symbol };
   jsxDev: () => { jsxDEV?: unknown; Fragment: symbol };
   dom: () => { version: string };
   client: () => { version: string };
-  reactIs: () => { isFragment: (element: unknown) => boolean };
 }
 
 declare global {
@@ -22,7 +21,6 @@ export const overrideNames = [
   "__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE",
   "__OMNIGENT_REACT_DOM_OVERRIDE",
   "__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE",
-  "__OMNIGENT_REACT_IS_OVERRIDE",
 ] as const;
 
 export async function setupReactOverride(
@@ -69,10 +67,6 @@ export async function setupReactOverride(
     const client = loaded.client();
     if (client.version !== react.version) throw new Error("Wrong React DOM client version");
     globals.__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE = client;
-    const reactIs = loaded.reactIs();
-    if (!reactIs.isFragment(react.createElement(react.Fragment)))
-      throw new Error("Wrong React type-inspection version");
-    globals.__OMNIGENT_REACT_IS_OVERRIDE = reactIs;
   } catch (error) {
     console.warn("React 19 setup failed; falling back to React 18", error);
     if (!committed) return;

@@ -4,5 +4,4 @@ module.exports = {
   jsxDev: () => require("react-19/jsx-dev-runtime"),
   dom: () => require("react-dom-19"),
   client: () => require("react-dom-19/client"),
-  reactIs: () => require("react-is-19"),
 };

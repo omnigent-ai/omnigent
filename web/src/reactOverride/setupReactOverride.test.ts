@@ -10,7 +10,6 @@ const names = [
   "__OMNIGENT_JSX_DEV_RUNTIME_OVERRIDE",
   "__OMNIGENT_REACT_DOM_OVERRIDE",
   "__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE",
-  "__OMNIGENT_REACT_IS_OVERRIDE",
 ];
 const globals = globalThis as unknown as Record<string, unknown>;
 const fragment = Symbol("fragment");
@@ -18,12 +17,11 @@ let reload: ReturnType<typeof vi.fn>;
 let replace: ReturnType<typeof vi.fn>;
 function loaders(): ReactLoaders {
   return {
-    react: () => ({ version: "19.3.1", Fragment: fragment, createElement: (type) => ({ type }) }),
+    react: () => ({ version: "19.3.1", Fragment: fragment }),
     jsx: () => ({ jsx: () => {}, Fragment: fragment }),
     jsxDev: () => ({ jsxDEV: () => {}, Fragment: fragment }),
     dom: () => ({ version: "19.3.1" }),
     client: () => ({ version: "19.3.1" }),
-    reactIs: () => ({ isFragment: () => true }),
   };
 }
 
@@ -59,7 +57,7 @@ describe("setupReactOverride", () => {
   });
   it("stays on 18 without throwing in production when React loaded first", async () => {
     vi.stubEnv("DEV", false);
-    globals.__OMNIGENT_REACT_IS_OVERRIDE = {};
+    globals.__OMNIGENT_REACT_DOM_CLIENT_OVERRIDE = {};
     const react = vi.fn();
     await expect(setupReactOverride({ ...loaders(), react })).resolves.toBeUndefined();
     expect(react).not.toHaveBeenCalled();
@@ -75,7 +73,7 @@ describe("setupReactOverride", () => {
     async (failure) => {
       const bad = loaders();
       if (failure === "React mismatch") {
-        bad.react = () => ({ version: "18.3.1", Fragment: fragment, createElement: () => null });
+        bad.react = () => ({ version: "18.3.1", Fragment: fragment });
       }
       await setupReactOverride(
         failure === "fetch rejection" ? Promise.reject(new Error("network")) : bad,
@@ -109,33 +107,26 @@ describe("setupReactOverride", () => {
     reject(new Error("network"));
     await expect(result).rejects.toThrow("React loaded before the override");
   });
-  it.each([
-    "evaluation",
-    "dom",
-    "dom-prefix",
-    "client",
-    "client-prefix",
-    "reactIs",
-    "jsx",
-    "jsxDev",
-  ] as const)("reloads after a committed %s failure", async (failure) => {
-    const bad = loaders();
-    if (failure === "evaluation")
-      bad.jsx = () => {
-        throw new Error("evaluation");
-      };
-    if (failure === "dom") bad.dom = () => ({ version: "18.3.1" });
-    if (failure === "dom-prefix") bad.dom = () => ({ version: "19.3.10" });
-    if (failure === "client") bad.client = () => ({ version: "18.3.1" });
-    if (failure === "client-prefix") bad.client = () => ({ version: "19.3.10" });
-    if (failure === "reactIs") bad.reactIs = () => ({ isFragment: () => false });
-    if (failure === "jsx") bad.jsx = () => ({ jsx: null, Fragment: fragment });
-    if (failure === "jsxDev") bad.jsxDev = () => ({ Fragment: fragment });
-    void setupReactOverride(bad);
-    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
-    expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
-    expect(globals.__OMNIGENT_REACT_OVERRIDE).toMatchObject({ version: "19.3.1" });
-  });
+  it.each(["evaluation", "dom", "dom-prefix", "client", "client-prefix", "jsx", "jsxDev"] as const)(
+    "reloads after a committed %s failure",
+    async (failure) => {
+      const bad = loaders();
+      if (failure === "evaluation")
+        bad.jsx = () => {
+          throw new Error("evaluation");
+        };
+      if (failure === "dom") bad.dom = () => ({ version: "18.3.1" });
+      if (failure === "dom-prefix") bad.dom = () => ({ version: "19.3.10" });
+      if (failure === "client") bad.client = () => ({ version: "18.3.1" });
+      if (failure === "client-prefix") bad.client = () => ({ version: "19.3.10" });
+      if (failure === "jsx") bad.jsx = () => ({ jsx: null, Fragment: fragment });
+      if (failure === "jsxDev") bad.jsxDev = () => ({ Fragment: fragment });
+      void setupReactOverride(bad);
+      await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+      expect(sessionStorage.getItem("omnigent:react19-failed")).toBe("1");
+      expect(globals.__OMNIGENT_REACT_OVERRIDE).toMatchObject({ version: "19.3.1" });
+    },
+  );
   it("uses the URL escape hatch when recovery storage throws", async () => {
     vi.stubGlobal("sessionStorage", {
       setItem: () => {
