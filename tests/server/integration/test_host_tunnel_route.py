@@ -1052,7 +1052,7 @@ async def test_heartbeat_writer_writes_once_per_ping_until_the_window_narrows_li
         while not writes.empty():
             writes.get_nowait()
         # Several of the narrowed window's gaps pass with no write.
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(1.5)  # custom-lint: disable=sleep-then-assert -- no write in a window
         assert writes.empty()
         await ping_writes_the_row()
     finally:
