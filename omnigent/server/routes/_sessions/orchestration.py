@@ -11886,6 +11886,9 @@ async def _relay_runner_stream_once(
     _activity_turn_started_s: float | None = None
     _activity_first_token_s: float | None = None
     _activity_tool_call_count = 0
+    # The turn's counted call ids: a call's transient item and its completed
+    # one both arrive as output_item.done with the same call_id.
+    _activity_tool_call_ids: set[str] = set()
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -12251,7 +12254,12 @@ async def _relay_runner_stream_once(
                             and isinstance(event.get("item"), dict)
                             and event["item"].get("type") == "function_call"
                         ):
-                            _activity_tool_call_count += 1
+                            _call_id = event["item"].get("call_id")
+                            if not isinstance(_call_id, str):
+                                _activity_tool_call_count += 1
+                            elif _call_id not in _activity_tool_call_ids:
+                                _activity_tool_call_ids.add(_call_id)
+                                _activity_tool_call_count += 1
 
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id.
@@ -12702,6 +12710,7 @@ async def _relay_runner_stream_once(
                         _activity_turn_started_s = None
                         _activity_first_token_s = None
                         _activity_tool_call_count = 0
+                        _activity_tool_call_ids.clear()
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

@@ -141,8 +141,14 @@ def register_permissions_routes(
             401 if unauthenticated.
         """
         user_id = _require_user(request, auth_provider)
-        await _require_access(
-            user_id, session_id, LEVEL_MANAGE, permission_store, conversation_store
+        # The row the check reads, kept for the activity record when one is logged.
+        _grant_conv = await _require_access(
+            user_id,
+            session_id,
+            LEVEL_MANAGE,
+            permission_store,
+            conversation_store,
+            read_conversation=get_activity_observer() is not None,
         )
         # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
         # the event loop in every mode: the mode callable can read a file, and
@@ -195,11 +201,6 @@ def register_permissions_routes(
         # appears in their sidebar without a list poll.
         _announce_session_added(grantee, session_id)
         try:
-            _grant_conv = (
-                conversation_store.get_conversation(session_id)
-                if get_activity_observer() is not None
-                else None
-            )
             stash_activity(
                 SetSessionPermissionActivity(
                     session_id=session_id,
@@ -263,12 +264,15 @@ def register_permissions_routes(
         user_id = _require_user(request, auth_provider)
         # Leaving needs only read access; revoking someone else needs manage.
         leaving_self = target_user_id == user_id
-        await _require_access(
+        # The row the check reads, kept for the activity record when one is logged.
+        # Leaving reads it below instead.
+        _revoke_conv = await _require_access(
             user_id,
             session_id,
             LEVEL_READ if leaving_self else LEVEL_MANAGE,
             permission_store,
             conversation_store,
+            read_conversation=get_activity_observer() is not None and not leaving_self,
         )
         if permission_store is None:
             raise OmnigentError(
@@ -288,6 +292,7 @@ def register_permissions_routes(
         # manager path is unchanged.
         if leaving_self:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            _revoke_conv = conv
             if conv is not None and conv.parent_conversation_id is not None:
                 raise OmnigentError(
                     "This is a sub-agent session; its access comes from its parent. "
@@ -304,11 +309,6 @@ def register_permissions_routes(
             )
         await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)
         try:
-            _revoke_conv = (
-                conversation_store.get_conversation(session_id)
-                if get_activity_observer() is not None
-                else None
-            )
             stash_activity(
                 SetSessionPermissionActivity(
                     session_id=session_id,

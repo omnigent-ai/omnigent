@@ -2694,8 +2694,30 @@ def _resolve_harness_impl(
 
 
 def _activity_http_status(exc: BaseException) -> int:
-    """HTTP status for a failed operation: ``OmnigentError.http_status``, else 500."""
-    return getattr(exc, "http_status", 500)
+    """HTTP status for a failed operation: ``OmnigentError.http_status``, else an
+    ``HTTPException``'s ``status_code``, else 500."""
+    http_status = getattr(exc, "http_status", None)
+    if isinstance(http_status, int):
+        return http_status
+    status_code = getattr(exc, "status_code", None)
+    return status_code if isinstance(status_code, int) else 500
+
+
+def _read_session_for_activity(
+    conversation_store: ConversationStore, session_id: str
+) -> tuple[Conversation | None, str | None]:
+    """Read *session_id*'s row and its harness for a CreateSession activity record.
+
+    Both read the stores, so call this off the event loop. A harness that cannot
+    be resolved is ``None`` rather than an error.
+    """
+    conv = conversation_store.get_conversation(session_id)
+    try:
+        harness = _resolve_harness(conv)
+    except Exception:  # noqa: BLE001 - activity logging must never break the request
+        _logger.debug("activity: session harness lookup failed", exc_info=True)
+        harness = None
+    return conv, harness
 
 
 def _emit_create_session(
@@ -2705,6 +2727,7 @@ def _emit_create_session(
     is_fork: bool,
     agent_source: str | None,
     http_status: int,
+    harness: str | None = None,
     host_type: str | None = None,
     has_git_workspace: bool = False,
     num_initial_items: int = 0,
@@ -2713,8 +2736,9 @@ def _emit_create_session(
 ) -> None:
     """Best-effort CreateSession activity emit for the json, multipart and fork
     create paths. Never raises. Conversation-derived fields come from ``conv``;
-    request-derived fields are passed by the caller. On the failure path ``conv``
-    is ``None`` and ``session_id`` is empty."""
+    request-derived fields, and ``harness`` (which reads the stores), are passed
+    by the caller. On the failure path ``conv`` is ``None`` and ``session_id`` is
+    empty."""
     if get_activity_observer() is None:
         return
     try:
@@ -2724,7 +2748,7 @@ def _emit_create_session(
                 agent_id=conv.agent_id if conv is not None else None,
                 is_fork=is_fork,
                 agent_source=agent_source,
-                harness=_resolve_harness(conv) if conv is not None else None,
+                harness=harness,
                 is_sub_agent=conv is not None and conv.kind == "sub_agent",
                 parent_session_id=conv.parent_conversation_id if conv is not None else None,
                 root_conversation_id=conv.root_conversation_id if conv is not None else None,
@@ -2741,13 +2765,18 @@ def _emit_create_session(
 
 
 def _emit_rewound_session(
-    *, session_id: str, conv: Conversation | None, host_registry: Any
+    *,
+    session_id: str,
+    conv: Conversation | None,
+    harness: str | None = None,
+    host_registry: Any,
 ) -> None:
     """CreateSession activity for a ``/rewind`` fork, which skips the fork route's emit.
 
     The rewound session keeps its source's placement, so ``host_type`` reflects
     that host: "managed" while a server-provisioned host holds it, otherwise "external".
-    ``conv`` is ``None`` when the rewound session could not be read. Never raises.
+    ``conv`` is ``None`` when the rewound session could not be read; ``harness``
+    is read with it, off the event loop. Never raises.
     """
     if get_activity_observer() is None:
         return
@@ -2764,6 +2793,7 @@ def _emit_rewound_session(
         conv=conv,
         is_fork=True,
         agent_source=None,
+        harness=harness,
         host_type="managed" if managed else "external",
         has_host=host_id is not None,
         http_status=200,
@@ -14564,6 +14594,7 @@ __all__ = [
     "_publish_status",
     "_publish_terminal_pending",
     "_query_host_runner_status",
+    "_read_session_for_activity",
     "_read_state_entry",
     "_read_upload_capped",
     "_record_daily_cost",

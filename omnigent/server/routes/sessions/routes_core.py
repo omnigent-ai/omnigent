@@ -244,6 +244,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_sandbox_status,
     _publish_session_superseded,
     _publish_terminal_pending,
+    _read_session_for_activity,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -2172,16 +2173,19 @@ def register_core_routes(
             # Emitted only after the create and its owner-grant, announce and launch
             # tail succeed. A top-level bundled create is "external"; a bundled
             # sub-agent inherits its parent's host, which is not resolved here.
-            _bundled_conv = (
-                await asyncio.to_thread(conversation_store.get_conversation, result.session_id)
+            _bundled_conv, _bundled_harness = (
+                await asyncio.to_thread(
+                    _read_session_for_activity, conversation_store, result.session_id
+                )
                 if get_activity_observer() is not None
-                else None
+                else (None, None)
             )
             _emit_create_session(
                 session_id=result.session_id,
                 conv=_bundled_conv,
                 is_fork=False,
                 agent_source="bundled",
+                harness=_bundled_harness,
                 host_type=(
                     "external"
                     if _bundled_conv is not None and _bundled_conv.kind != "sub_agent"
@@ -2874,6 +2878,7 @@ def register_core_routes(
                 conv=conv,
                 is_fork=False,
                 agent_source="existing",
+                harness=resp.harness,
                 host_type=None if body.parent_session_id is not None else body.host_type,
                 has_git_workspace=body.git is not None,
                 num_initial_items=len(body.initial_items or []),
@@ -8307,17 +8312,18 @@ def register_core_routes(
             < sum(part.get("type") in ("input_file", "input_image") for part in prompt.content),
         )
         # A rewind forks without the fork route's emit, so record the new session here.
-        rewound = None
+        rewound, rewound_harness = None, None
         if get_activity_observer() is not None:
             try:
-                rewound = await asyncio.to_thread(
-                    conversation_store.get_conversation, new_session_id
+                rewound, rewound_harness = await asyncio.to_thread(
+                    _read_session_for_activity, conversation_store, new_session_id
                 )
             except Exception:
                 _logger.debug("activity: rewound session lookup failed", exc_info=True)
         _emit_rewound_session(
             session_id=new_session_id,
             conv=rewound,
+            harness=rewound_harness,
             host_registry=getattr(request.app.state, "host_registry", None),
         )
         return response

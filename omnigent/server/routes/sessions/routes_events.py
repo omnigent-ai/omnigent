@@ -106,7 +106,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_observer import CreateEventActivity, stash_activity
+from omnigent.server.activity_observer import (
+    CreateEventActivity,
+    get_activity_observer,
+    stash_activity,
+)
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_events,
@@ -2241,16 +2245,15 @@ def register_events_routes(
             mark_request_audit_suppressed()
         # Activity log of a user-driven input. Gated to user actions (a user message,
         # or the interrupt/stop/approval/slash controls), so the runner-relayed
-        # external_* events are excluded. Emitted at the accepted outcome, never
-        # up-front, so a request that raises cannot write a success row.
+        # external_* events are excluded, and skipped outright with no observer
+        # installed. Emitted at the accepted outcome, never up-front, so a request
+        # that raises cannot write a success row.
         _msg_role = body.data.get("role") if isinstance(body.data, dict) else None
-        _log_create_event = body.type in (
-            "interrupt",
-            "stop_session",
-            "approval",
-            "slash_command",
-        ) or (body.type == "message" and _msg_role == "user")
-        _ce_size = 0
+        _log_create_event = get_activity_observer() is not None and (
+            body.type in ("interrupt", "stop_session", "approval", "slash_command")
+            or (body.type == "message" and _msg_role == "user")
+        )
+        _ce_size: int | None = None
         _ce_attachments = 0
         _ce_has_image = False
         _ce_is_sub_agent = conv.kind == "sub_agent"
@@ -2259,7 +2262,10 @@ def register_events_routes(
         if _log_create_event:
             _ce_content = body.data.get("content") if isinstance(body.data, dict) else None
             _ce_blocks = _ce_content if isinstance(_ce_content, list) else []
-            _ce_size = len(json.dumps(body.data)) if isinstance(body.data, dict) else 0
+            # The size the client sent, read off the request rather than by
+            # re-encoding the body on the loop. A replayed input has no headers.
+            _ce_length = request.headers.get("content-length", "")
+            _ce_size = int(_ce_length) if _ce_length.isascii() and _ce_length.isdigit() else None
             _ce_attachments = sum(
                 1
                 for b in _ce_blocks

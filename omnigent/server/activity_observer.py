@@ -85,7 +85,8 @@ class CreateEventActivity:
     policy_verdict: str | None = None
     model_override_present: bool = False
     client_tool_count: int = 0
-    input_byte_size: int = 0
+    # The request's Content-Length; None when it had none, as a replayed input doesn't
+    input_byte_size: int | None = None
     attachment_count: int = 0
     has_image: bool = False
     is_sub_agent: bool = False

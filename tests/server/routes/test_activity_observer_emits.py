@@ -3,6 +3,8 @@
 Each test installs a recording observer, drives a real route, and asserts the
 arm fired with the expected fields. The emit sites covered here (comment create,
 file upload, shell run, permission grant and revoke) had no route test before.
+Where an emit needs a session's row or harness, the tests also check it was not
+read on the event loop.
 """
 
 from __future__ import annotations
@@ -10,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterator
+from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -27,9 +31,16 @@ from omnigent.server.activity_observer import (
     set_activity_observer,
 )
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.routes import sessions as sessions_module
+from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.helpers import create_test_agent
+from tests.server.integration._session_continuation import LiveRunner, create_placed_session
+from tests.server.integration._session_continuation import (
+    live_runner as live_runner,
+)
 from tests.server.routes.test_sessions_upload_limits import (
     _upload,
     upload_client,  # noqa: F401
@@ -83,6 +94,38 @@ def recorder() -> Iterator[_RecordingObserver]:
         yield observer
     finally:
         set_activity_observer(None)
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+@pytest.fixture()
+def loop_reads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Ids of the sessions whose row or harness was read on the event loop."""
+    read_on_loop: set[str] = set()
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+    resolve_harness = sessions_module._resolve_harness
+
+    def tracked_get_conversation(
+        self: SqlAlchemyConversationStore, session_id: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if _on_event_loop():
+            read_on_loop.add(session_id)
+        return get_conversation(self, session_id, *args, **kwargs)
+
+    def tracked_resolve_harness(conv: Any, *args: Any, **kwargs: Any) -> str | None:
+        if conv is not None and _on_event_loop():
+            read_on_loop.add(conv.id)
+        return resolve_harness(conv, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", tracked_get_conversation)
+    monkeypatch.setattr(sessions_module, "_resolve_harness", tracked_resolve_harness)
+    return read_on_loop
 
 
 @pytest_asyncio.fixture()
@@ -166,7 +209,10 @@ def test_no_observer_leaves_upload_unchanged(upload_client) -> None:  # noqa: F8
 
 
 async def test_permission_grant_emits_set_session_permission(
-    auth_client: httpx.AsyncClient, owned_session_id: str, recorder: _RecordingObserver
+    auth_client: httpx.AsyncClient,
+    owned_session_id: str,
+    recorder: _RecordingObserver,
+    loop_reads: set[str],
 ) -> None:
     resp = await auth_client.put(
         f"/v1/sessions/{owned_session_id}/permissions",
@@ -177,13 +223,22 @@ async def test_permission_grant_emits_set_session_permission(
     assert resp.status_code == 200, resp.text
     (event,) = recorder.of_type(SetSessionPermissionActivity)
     assert event.session_id == owned_session_id
+    # A top-level session is its own root.
+    assert event.root_conversation_id == owned_session_id
     assert event.level == "edit"
     assert event.http_status == 200
+    assert owned_session_id not in loop_reads
 
 
+@pytest.mark.parametrize("revoker", [OWNER, GRANTEE], ids=["manager", "leave"])
 async def test_permission_revoke_emits_none_level(
-    auth_client: httpx.AsyncClient, owned_session_id: str, recorder: _RecordingObserver
+    auth_client: httpx.AsyncClient,
+    owned_session_id: str,
+    recorder: _RecordingObserver,
+    loop_reads: set[str],
+    revoker: str,
 ) -> None:
+    """A manager's revoke and a grantee leaving both record the "none" level."""
     await auth_client.put(
         f"/v1/sessions/{owned_session_id}/permissions",
         json={"user_id": GRANTEE, "level": 1},
@@ -193,50 +248,93 @@ async def test_permission_revoke_emits_none_level(
 
     resp = await auth_client.delete(
         f"/v1/sessions/{owned_session_id}/permissions/{GRANTEE}",
-        headers={"X-Forwarded-Email": OWNER},
+        headers={"X-Forwarded-Email": revoker},
     )
 
     assert resp.status_code == 204, resp.text
     (event,) = recorder.of_type(SetSessionPermissionActivity)
+    assert event.root_conversation_id == owned_session_id
     assert event.level == "none"
     assert event.http_status == 204
+    assert owned_session_id not in loop_reads
 
 
 async def test_session_create_emits_create_session(
-    client: httpx.AsyncClient,
-    comment_session_id: str,
-    recorder: _RecordingObserver,
-    db_uri: str,
+    client: httpx.AsyncClient, recorder: _RecordingObserver, loop_reads: set[str]
 ) -> None:
-    agent_id = SqlAlchemyConversationStore(db_uri).get_conversation(comment_session_id).agent_id
-    resp = await client.post("/v1/sessions", json={"agent_id": agent_id})
+    """A bundled create and a create from its agent both record the session's harness."""
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "codex"}}
+    )
+    resp = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
 
     assert resp.status_code == 201, resp.text
-    (event,) = recorder.of_type(CreateSessionActivity)
+    bundled, event = recorder.of_type(CreateSessionActivity)
+    assert (bundled.agent_id, bundled.agent_source, bundled.harness) == (
+        agent["id"],
+        "bundled",
+        "codex",
+    )
+    assert bundled.http_status == 201
     assert event.session_id == resp.json()["id"]
-    assert event.agent_id == agent_id
+    assert event.agent_id == agent["id"]
     assert event.is_fork is False
     assert event.agent_source == "existing"
+    assert event.harness == resp.json()["harness"] == "codex"
     assert event.http_status == 201
+    assert {bundled.session_id, event.session_id}.isdisjoint(loop_reads)
+
+
+async def test_rewind_emits_create_session_for_the_fork(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    recorder: _RecordingObserver,
+    loop_reads: set[str],
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(
+        client, store, executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
+    )
+    second_prompt = store.list_items(source_id).data[2].id
+    recorder.events.clear()
+
+    resp = await client.post(f"/v1/sessions/{source_id}/rewind", json={"item_id": second_prompt})
+
+    assert resp.status_code == 200, resp.text
+    (event,) = recorder.of_type(CreateSessionActivity)
+    assert event.session_id == resp.json()["session_id"]
+    assert (event.is_fork, event.harness, event.http_status) == (True, "claude-sdk", 200)
+    assert event.session_id not in loop_reads
 
 
 async def test_shell_failure_emits_run_shell_with_status(
-    client: httpx.AsyncClient, comment_session_id: str, recorder: _RecordingObserver
+    client: httpx.AsyncClient,
+    comment_session_id: str,
+    recorder: _RecordingObserver,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    resp = await client.post(
-        f"/v1/sessions/{comment_session_id}/resources/environments/env_probe/shell",
-        json={"command": "echo hi"},
-    )
+    """A runner's refusal is recorded with the status the runner answered."""
+    refusal = httpx.Response(409, json={"error": {"message": "terminal busy"}})
+    transport = httpx.MockTransport(lambda _request: refusal)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as runner:
+        monkeypatch.setattr(
+            sessions_module,
+            "_get_runner_client_for_resource_access",
+            AsyncMock(return_value=runner),
+        )
+        resp = await client.post(
+            f"/v1/sessions/{comment_session_id}/resources/environments/env_probe/shell",
+            json={"command": "echo hi"},
+        )
 
-    assert resp.status_code >= 400
+    assert resp.status_code == 409, resp.text
     (event,) = recorder.of_type(RunShellActivity)
     assert event.session_id == comment_session_id
     assert event.environment_id == "env_probe"
     assert event.command_byte_size == len("echo hi")
     assert event.succeeded is False
-    # The recorded status is the raised error's http_status (500 when absent), which can
-    # differ from the status the client sees after the error handler maps it.
-    assert event.http_status is not None and event.http_status >= 400
+    assert event.http_status == 409
 
 
 async def test_interrupt_emits_create_event(
@@ -251,7 +349,35 @@ async def test_interrupt_emits_create_event(
     (event,) = recorder.of_type(CreateEventActivity)
     assert event.session_id == comment_session_id
     assert event.event_kind == "interrupt"
+    # The size the client sent.
+    assert event.input_byte_size == len(resp.request.content)
     assert event.http_status == 202
+
+
+async def test_no_observer_does_not_encode_a_user_message(
+    client: httpx.AsyncClient, comment_session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no observer installed, an input is not re-encoded to size an activity record."""
+    set_activity_observer(None)
+    encoded: list[object] = []
+
+    class _RecordingJson:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(json, name)
+
+        def dumps(self, obj: object, *args: Any, **kwargs: Any) -> str:
+            encoded.append(obj)
+            return json.dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "json", _RecordingJson())
+    data = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+
+    resp = await client.post(
+        f"/v1/sessions/{comment_session_id}/events", json={"type": "message", "data": data}
+    )
+
+    assert resp.status_code == 202, resp.text
+    assert data not in encoded
 
 
 @pytest.mark.asyncio
@@ -367,8 +493,10 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
 
     The timer arms on the first response.in_progress and is not re-armed by the
     second, so duration and first token are measured from the first in_progress
-    and both tool calls are counted. The scripted pause sits before the second
-    in_progress, so a re-armed timer would report a much shorter duration.
+    and every tool call is counted once, though a call awaiting approval or
+    still running is reported again when it completes. The scripted pause sits
+    before the second in_progress, so a re-armed timer would report a much
+    shorter duration.
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
@@ -377,7 +505,7 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
         _ScriptedStreamResponse,
     )
 
-    pause_before = 3  # the second response.in_progress
+    pause_before = 4  # the second response.in_progress
     pause_s = 0.3
 
     class _PacedStreamResponse(_ScriptedStreamResponse):
@@ -404,12 +532,24 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
         {"type": "response.output_text.delta", "delta": "hi", "response_id": "r1"},
         {
             "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c1", "status": "action_required"},
+        },
+        {
+            "type": "response.output_item.done",
             "item": {"type": "function_call", "call_id": "c1", "status": "completed"},
         },
         {"type": "response.in_progress", "response": {"id": "r2", "model": "test"}},
         {
             "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c2", "status": "in_progress"},
+        },
+        {
+            "type": "response.output_item.done",
             "item": {"type": "function_call", "call_id": "c2", "status": "completed"},
+        },
+        {
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": "c3", "status": "completed"},
         },
         {"type": "response.completed", "response": {"id": "r2", "status": "completed"}},
         {"type": "session.status", "status": "idle"},
@@ -424,7 +564,7 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
         session_stream.close(session.id)
 
     timing = recorder.turn_kwargs
-    assert timing["tool_call_count"] == 2
+    assert timing["tool_call_count"] == 3
     assert timing["duration_ms"] >= int(pause_s * 1000)
     assert timing["time_to_first_token_ms"] is not None
     assert timing["time_to_first_token_ms"] < timing["duration_ms"]
