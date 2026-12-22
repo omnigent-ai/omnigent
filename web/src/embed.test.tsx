@@ -5,11 +5,12 @@ import { useTheme } from "next-themes";
 import { useResolvedThemeMode } from "./components/theme/useResolvedThemeMode";
 import { MemoryRouter } from "react-router-dom";
 import { transform } from "lightningcss";
-import { parse, type Rule } from "postcss";
+import { parse, type AtRule, type Rule } from "postcss";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scopeCss } from "../vite.embed.config";
 import { OmnigentApp } from "./embed";
 import { getEmbedRoot } from "./lib/host";
+import { terminalSurfaceStyle } from "./lib/terminalPalette";
 import { authenticatedFetch } from "./lib/identity";
 
 // Exercise the embed's real providers and native detection without loading
@@ -308,16 +309,18 @@ describe("scopeCss highlight selectors", () => {
     return [...found].sort();
   }
 
-  // The theme roots plus the per-element rule for engines without highlight inheritance.
-  function themeRootForms(pseudo: string): string[] {
+  // The theme roots, the per-element rule for pages where highlight inheritance can't be relied
+  // on, and for ::selection the elements whose inline style sets its tokens (terminal surfaces).
+  function highlightRootForms(pseudo: string, inlineToken?: string): string[] {
     return [
       `.omnigent-app${pseudo}`,
       `.omnigent-app .dark${pseudo}`,
-      `.omnigent-app[data-no-highlight-inheritance] ${pseudo}`,
+      ...(inlineToken ? [`.omnigent-app [style*=${inlineToken}]${pseudo}`] : []),
+      `.omnigent-app:where([data-no-highlight-inheritance]) ${pseudo}`,
     ];
   }
 
-  it("styles the app's highlights and ::selection on the theme roots", () => {
+  it("styles the app's highlights and ::selection on the highlight roots", () => {
     const names = [
       "diff-review-find-current",
       "md-preview-comment",
@@ -327,48 +330,109 @@ describe("scopeCss highlight selectors", () => {
       "md-preview-search-current",
     ];
     expect(highlightSelectors("::highlight(")).toEqual(
-      names.flatMap((name) => themeRootForms(`::highlight(${name})`)).sort(),
+      names.flatMap((name) => highlightRootForms(`::highlight(${name})`)).sort(),
     );
-    expect(highlightSelectors("::selection")).toEqual(themeRootForms("::selection").sort());
+    expect(highlightSelectors("::selection")).toEqual(
+      highlightRootForms("::selection", "--selection-").sort(),
+    );
   });
 
-  it("declares the tokens those rules read only on the theme roots", () => {
-    // Descendants inherit highlight styles resolved on the theme roots, so a token
-    // redeclared anywhere else would paint that subtree with the root's value.
-    const tokens = new Set<string>();
+  it("makes every element that sets a token those rules read a highlight root", () => {
+    // Descendants inherit highlight styles from the nearest element these rules match, so an
+    // element that sets one of their tokens must match them itself.
+    const read = new Map<string, Set<string>>();
+    const inlinePrefixes = new Map<string, string[]>();
     css.walkRules((rule) => {
-      if (
-        !rule.selectors.some((selector) =>
-          /^\.omnigent-app(?: \.dark)?::(?:highlight|selection)/.test(selector),
-        )
-      )
-        return;
+      if (!rule.selectors.some((selector) => /::(?:highlight\(|selection)/.test(selector))) return;
+      inlinePrefixes.set(
+        rule.selector,
+        rule.selectors.flatMap((selector) =>
+          [...selector.matchAll(/\[style\*=([\w-]+)\]/g)].map(([, prefix]) => prefix),
+        ),
+      );
       rule.walkDecls((declaration) => {
-        for (const [, token] of declaration.value.matchAll(/var\((--[\w-]+)/g)) tokens.add(token);
+        for (const [, token] of declaration.value.matchAll(/var\((--[\w-]+)/g))
+          read.set(token, (read.get(token) ?? new Set()).add(rule.selector));
       });
     });
-    expect([...tokens].sort()).toEqual([
+    const tokens = [...read.keys()].sort();
+    expect(tokens).toEqual([
       "--primary",
       "--selection-background",
       "--selection-foreground",
       "--warning",
     ]);
 
+    // Stylesheets may set them only on the theme roots (Tailwind emits `@theme` on :root).
     const isThemeRoot = (selector: string) =>
       /^(?::root|html|\.dark)(?![\w-])/.test(selector) &&
       !/[\s>+~]/.test(selector.replace(/\([^)]*\)|\[[^\]]*\]/g, ""));
+    const sources = readdirSync("src", { recursive: true, encoding: "utf8" }).filter(
+      (file) => !/\.(?:test|stories)\./.test(file),
+    );
     const misplaced: string[] = [];
-    for (const file of readdirSync("src", { recursive: true, encoding: "utf8" })) {
-      if (!file.endsWith(".css")) continue;
+    for (const file of sources.filter((source) => source.endsWith(".css"))) {
       parse(readFileSync(`src/${file}`, "utf8")).walkDecls((declaration) => {
-        if (!tokens.has(declaration.prop)) return;
-        const rule = declaration.parent as Rule;
-        for (const selector of rule.selectors ?? [])
+        if (!read.has(declaration.prop)) return;
+        const parent = declaration.parent;
+        const selectors =
+          parent?.type === "rule"
+            ? (parent as Rule).selectors
+            : [(parent as AtRule).name === "theme" ? ":root" : `@${(parent as AtRule).name}`];
+        for (const selector of selectors)
           if (!isThemeRoot(selector))
             misplaced.push(`${file}: ${selector} { ${declaration.prop} }`);
       });
     }
+    // Script may set them only as an inline style (a style object key or style.setProperty);
+    // every rule that reads a token set that way must match it with a `[style*=]` form.
+    const names = tokens.join("|");
+    const stylesheetText = new RegExp(`(?<!["'\`\\w-])(?:${names})\\s*:`);
+    const inlineStyle = new RegExp(
+      `(?:setProperty\\(\\s*["'\`](${names})["'\`]|["'\`](${names})["'\`]\\s*:)`,
+      "g",
+    );
+    const inlineTokens = new Set<string>();
+    for (const file of sources.filter((source) => /\.[cm]?[jt]sx?$/.test(source))) {
+      readFileSync(`src/${file}`, "utf8")
+        .split("\n")
+        .forEach((line, index) => {
+          if (stylesheetText.test(line)) misplaced.push(`${file}:${index + 1}: ${line.trim()}`);
+          for (const [, property, key] of line.matchAll(inlineStyle))
+            inlineTokens.add(property ?? key);
+        });
+    }
     expect(misplaced).toEqual([]);
+    expect([...inlineTokens].sort()).toEqual(["--selection-background", "--selection-foreground"]);
+    const uncovered = [...inlineTokens].flatMap((token) =>
+      [...read.get(token)!]
+        .filter(
+          (selector) => !inlinePrefixes.get(selector)!.some((prefix) => token.startsWith(prefix)),
+        )
+        .map((selector) => `${selector}: ${token}`),
+    );
+    expect(uncovered).toEqual([]);
+  });
+
+  it("makes a terminal surface, which sets its own selection colors, a highlight root", () => {
+    const colors = {
+      background: "#000000",
+      foreground: "#ffffff",
+      muted: "#111111",
+      mutedForeground: "#cccccc",
+      border: "#222222",
+      destructive: "#ff0000",
+      selection: "#3366ff",
+    };
+    const { container } = render(
+      <div className="omnigent-app">
+        <div data-testid="surface" style={terminalSurfaceStyle(colors, true)} />
+      </div>,
+    );
+    const inlineRoot = highlightSelectors("::selection")
+      .find((selector) => selector.includes("[style*="))!
+      .replace("::selection", "");
+    expect(container.querySelector('[data-testid="surface"]')!.matches(inlineRoot)).toBe(true);
   });
 
   it("marks the scope root where highlight inheritance is missing", () => {

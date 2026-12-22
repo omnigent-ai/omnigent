@@ -1927,13 +1927,13 @@ html[data-electron-mac] .breadcrumb-folder {
   .xterm {
     font-family: var(--font-mono);
   }
-  /* Highlight pseudo-elements inherit from the parent element's highlight, so the
-   * theme roots, where the tokens are declared, style every element without a
-   * per-element highlight style. Engines that lack highlight inheritance get the
-   * per-element rule (see lib/highlightInheritance.ts). */
+  /* Highlights inherit from the parent's, so only elements that set the tokens (theme roots,
+   * inline overrides) need these rules; lib/highlightInheritance.ts turns the per-element
+   * rule on where inheritance can't be relied on. */
   :root::selection,
   .dark::selection,
-  :root[data-no-highlight-inheritance] ::selection {
+  [style*="--selection-"]::selection,
+  :root:where([data-no-highlight-inheritance]) ::selection {
     background: var(--selection-background);
     color: var(--selection-foreground);
   }
@@ -2699,35 +2699,34 @@ body {
 
 /* Find-in-file matches in the rendered markdown / notebook preview. The preview
    is React-owned DOM, so matches are painted with the CSS Custom Highlight API
-   (Range-based, no node mutation) rather than wrapper spans. Like ::selection,
-   these style the theme roots and rely on highlight inheritance. */
+   (Range-based, no node mutation) rather than wrapper spans. */
 :root::highlight(md-preview-search),
 .dark::highlight(md-preview-search),
-:root[data-no-highlight-inheritance] ::highlight(md-preview-search) {
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-search) {
   background-color: color-mix(in oklch, var(--warning) 30%, transparent);
 }
 :root::highlight(md-preview-search-current),
 .dark::highlight(md-preview-search-current),
-:root[data-no-highlight-inheritance] ::highlight(md-preview-search-current) {
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-search-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
 }
 
 /* Review comments in the rendered markdown preview, matching .md-comment*. */
 :root::highlight(md-preview-comment),
 .dark::highlight(md-preview-comment),
-:root[data-no-highlight-inheritance] ::highlight(md-preview-comment) {
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-comment) {
   background-color: color-mix(in oklch, var(--warning) 30%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--warning) 60%, transparent);
 }
 :root::highlight(md-preview-comment-active),
 .dark::highlight(md-preview-comment-active),
-:root[data-no-highlight-inheritance] ::highlight(md-preview-comment-active) {
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-comment-active) {
   background-color: color-mix(in oklch, var(--warning) 50%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--warning) 90%, transparent);
 }
 :root::highlight(md-preview-comment-pending),
 .dark::highlight(md-preview-comment-pending),
-:root[data-no-highlight-inheritance] ::highlight(md-preview-comment-pending) {
+:root:where([data-no-highlight-inheritance]) ::highlight(md-preview-comment-pending) {
   background-color: color-mix(in oklch, var(--primary) 20%, transparent);
   text-decoration: underline 2px color-mix(in oklch, var(--primary) 50%, transparent);
 }
@@ -3410,6 +3409,6 @@ main[data-shell-header="hidden"] .extension-view-status {
 /* The rich diff renders outside CodeView's shadow roots, so find's current match is painted here too. */
 :root::highlight(diff-review-find-current),
 .dark::highlight(diff-review-find-current),
-:root[data-no-highlight-inheritance] ::highlight(diff-review-find-current) {
+:root:where([data-no-highlight-inheritance]) ::highlight(diff-review-find-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
 }
