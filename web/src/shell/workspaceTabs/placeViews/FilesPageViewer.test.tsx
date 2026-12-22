@@ -560,15 +560,26 @@ describe("FilesPageViewer", () => {
     };
     outsideWrite("// x\nconst a = 1;\n");
     expect(box).toHaveValue("Draft");
-    expect(captured.editor!.commentOptions!.activeSelection).toEqual({
-      start_index: 5,
-      end_index: 10,
-      anchor_content: "const",
+    const moved = { start_index: 5, end_index: 10, anchor_content: "const" };
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(moved);
+    // It's posted where its words are now.
+    commentMutations.add.mockReset();
+    commentMutations.add.mockRejectedValueOnce(new Error("offline"));
+    await userEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+    expect(commentMutations.add).toHaveBeenCalledWith({
+      path: "src/app.ts",
+      body: "Draft",
+      ...moved,
     });
-    // With its words gone, nothing is highlighted, and the comment is still the user's to post.
+    // With its words gone, nothing is highlighted, and posting is refused but keeps the text.
+    vi.mocked(toast.error).mockClear();
     outsideWrite("let a = 1;\n");
-    expect(box).toHaveValue("Draft");
     expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    await waitFor(() => expect(box).toHaveValue("Draft"));
+    await userEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+    expect(commentMutations.add).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/selected text has changed/));
+    expect(box).toHaveValue("Draft");
   });
 
   it("marks the comments read while they're on screen in a shown tab", async () => {

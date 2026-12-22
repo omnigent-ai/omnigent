@@ -49,6 +49,7 @@ import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
 import {
+  COMMENT_SELECTION_MOVED,
   type CommentSelectionRequest,
   FINISH_COMMENT_FIRST,
   resolveCommentSelection,
@@ -521,6 +522,7 @@ function TextFile({
             addressedComments={fileComments.addressed}
             commentsLoaded={fileComments.loaded}
             selection={selection}
+            postedSelection={shownSelection}
             onCommentAdded={(submitted) =>
               setSelection((current) => (current === submitted ? null : current))
             }
@@ -549,6 +551,8 @@ interface TextFileCommentsProps {
   addressedComments: Comment[];
   commentsLoaded: boolean;
   selection: ActiveSelection | null;
+  /** Where the selection's words are now, which is what's posted; null once they're gone. */
+  postedSelection: ActiveSelection | null;
   /** The comment on `submitted` was saved. */
   onCommentAdded: (submitted: ActiveSelection) => void;
   pendingBodyRef: RefObject<string>;
@@ -575,6 +579,7 @@ function TextFileCommentsPanel({
   addressedComments,
   commentsLoaded,
   selection,
+  postedSelection,
   onCommentAdded,
   pendingBodyRef,
   onOpenComment,
@@ -596,7 +601,11 @@ function TextFileCommentsPanel({
       onAddComment={(body) => {
         if (!selection) return undefined;
         const submitted = selection;
-        const { start_index, end_index, anchor_content } = submitted;
+        if (!postedSelection) {
+          toast.error(COMMENT_SELECTION_MOVED);
+          return Promise.resolve(false);
+        }
+        const { start_index, end_index, anchor_content } = postedSelection;
         return addComment.mutateAsync({ path, body, start_index, end_index, anchor_content }).then(
           () => {
             onCommentAdded(submitted);
