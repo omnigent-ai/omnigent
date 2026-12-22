@@ -33,6 +33,7 @@ import {
   useState,
 } from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
@@ -61,7 +62,6 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -75,6 +75,7 @@ import {
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
 import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
@@ -182,7 +183,7 @@ function applyItemsToCache(
     queryKey: ["conversations"],
   });
   for (const [key, data] of entries) {
-    const filters = filtersFromConversationQueryKey(key);
+    const filters = filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"]));
     const snapshot =
       queryClient.getQueryCache().find({ queryKey: key, exact: true })?.meta?.snapshot === true;
     const {
@@ -219,7 +220,7 @@ function applyItemsToCache(
       viewerId,
     );
     for (const row of inserted) {
-      if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
+      if (row.project_id == null) foundAnywhere.add(row.id);
       // Keep the new row in the list-fetch until the search index catches up,
       // so the create-path refetch (or any reconcile) can't drop it before it's
       // queryable — otherwise it flashes in and out. Mirrors the delete tombstone.
@@ -506,7 +507,12 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     } else {
       summaryOnlyIdsRef.current.clear();
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    const prioritized = [
+      ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
+    ];
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    );
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -589,6 +595,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             predicate: (query) => scope.has(query.queryHash) && query.meta?.snapshot !== true,
           }),
     );
+    // Unlike query intervals, stream frames keep arriving in background tabs.
+    const syncActivityPause = () =>
+      reconciler.setActivityPaused(
+        reducedUiPollingEnabled() && document.visibilityState === "hidden",
+      );
+    syncActivityPause();
+    document.addEventListener("visibilitychange", syncActivityPause);
+    const unsubscribePolling = subscribeServerInfo(syncActivityPause);
 
     // See commentsFingerprintsRef: invalidate `["comments", id]` (prefix —
     // covers the per-file variants too) when a session's fingerprint moves.
@@ -834,6 +848,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       unsubscribeMutations();
       unsubscribeMuteRecheck();
       unsubscribeCache();
+      unsubscribePolling();
+      document.removeEventListener("visibilitychange", syncActivityPause);
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
       sessionUpdatesSocket.stop();

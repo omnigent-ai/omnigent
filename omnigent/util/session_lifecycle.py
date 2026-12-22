@@ -28,7 +28,7 @@ def closed_title(title: str, session_id: str, max_chars: int) -> str:
     :param max_chars: Longest stored title the server accepts, e.g. ``200``.
     :returns: e.g. ``"researcher:auth:closed:conv_abc123"``.
     """
-    if has_closed_title_marker(title):
+    if has_closed_title_marker(title, conversation_id=session_id):
         return title
     suffix = f"{CLOSED_TITLE_INFIX}{session_id}"
     return title[: max(max_chars - len(suffix), 0)] + suffix

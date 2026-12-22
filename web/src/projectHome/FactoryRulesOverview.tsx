@@ -2,6 +2,8 @@ import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FACTORY_SHARE_LEVEL_LABELS, sharingUnsupported } from "./FactoryShareDialog";
 import { Button } from "@/components/ui/button";
+import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { MANDATE_PREVIEW_CLASS } from "./mandateText";
 import {
   factoryKeys,
   factorySharesKey,
@@ -185,11 +187,24 @@ export function FactoryRulesOverview({
             <FileTextIcon aria-hidden className="size-5 text-brand-accent" />
             Agent instructions
           </h4>
-          <p className="whitespace-pre-wrap break-words">
-            {typeof settings.mandate !== "string"
-              ? "Not available yet"
-              : settings.mandate || "No mandate configured."}
-          </p>
+          <div className="max-h-[55dvh] overflow-y-auto break-words">
+            {typeof settings.mandate === "string" && settings.mandate.trim() ? (
+              <FilePathAwareMessageResponse
+                mode="static"
+                breaks
+                literalHtml
+                className={MANDATE_PREVIEW_CLASS}
+              >
+                {settings.mandate}
+              </FilePathAwareMessageResponse>
+            ) : (
+              <p>
+                {typeof settings.mandate !== "string"
+                  ? "Not available yet"
+                  : "No mandate configured."}
+              </p>
+            )}
+          </div>
         </Section>
       </div>
       <div hidden={selected !== "stages"}>
@@ -250,29 +265,51 @@ export function FactoryRulesOverview({
               rules={work}
               canEdit={(owner || manage) && !!settings.work_rules_fingerprint}
               limitReached={settings.kind_limit_reached}
+              slots={settings.kind_slots_available}
+              fingerprint={settings.work_rules_fingerprint}
             />
           )}
         </Section>
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Approvals</h3>
-        {work && approvals ? (
-          <Section title="Approval rules">
+        <Section title="Approvals">
+          {work && approvals ? (
             <FactoryApprovalRules
-              key={projectId}
+              key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
+              people={{
+                supported: settings.approval_delegation === true,
+                members:
+                  refused || sharesRefusal.data || shares.isError
+                    ? []
+                    : sharedPeople
+                        .filter((person) => person.level === "editor" || person.level === "manager")
+                        .map((person) => person.user_id),
+                unavailable: !!(refused || sharesRefusal.data || shares.isError),
+                loading: shares.isFetching,
+                loadMore:
+                  active &&
+                  shares.hasNextPage &&
+                  !shares.isFetching &&
+                  !refused &&
+                  !sharesRefusal.data &&
+                  !shares.isError
+                    ? () => void shares.fetchNextPage()
+                    : undefined,
+              }}
               template={settings.software_template}
               limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
             />
-          </Section>
-        ) : (
-          <p className="text-muted-foreground">
-            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
-          </p>
-        )}
+          ) : (
+            <p className="text-muted-foreground">
+              Effective sign-off policy: Not available yet. Check the ticket for current
+              requirements.
+            </p>
+          )}
+        </Section>
       </div>
       <div hidden={selected !== "people"} className="space-y-4">
         <Section

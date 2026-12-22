@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -358,6 +359,48 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             )
                         assert "requested" in result.pop("note").lower()
                     else:
+                        if remote:
+                            fences = set(_interrupt_fenced_sessions)
+                            pending = pending_inputs.snapshot_for(target)
+                            with (
+                                recorded_statements(db_uri, own_work_only=True) as statements,
+                                patch.object(
+                                    session_stream, "publish", wraps=session_stream.publish
+                                ) as publish,
+                                patch.object(
+                                    app.state.session_inputs,
+                                    "cancel",
+                                    wraps=app.state.session_inputs.cancel,
+                                ) as cancel,
+                            ):
+                                refused = await client.post(
+                                    f"/v1/sessions/{target}/events",
+                                    headers=HEADERS,
+                                    json={"type": "interrupt"},
+                                )
+                            assert refused.status_code == 400, refused.text
+                            error = refused.json()["error"]
+                            assert error["code"] == "wrong_replica"
+                            assert error["slice_key"] == host_id
+                            assert error["slice_key_header"] == OMNIGENT_SLICE_KEY_HEADER
+                            host_reads = [
+                                sql
+                                for sql in statements
+                                if sql.lstrip().upper().startswith("SELECT")
+                                and "from hosts" in sql.lower()
+                            ]
+                            assert len(host_reads) == 1, host_reads
+                            assert not any(
+                                call.args[0] == target
+                                and call.args[1]["type"] == "session.interrupted"
+                                for call in publish.call_args_list
+                            )
+                            cancel.assert_not_awaited()
+                            assert set(_interrupt_fenced_sessions) == fences
+                            assert pending_inputs.snapshot_for(target) == pending
+                            assert store.get_item(target, saved.id) == saved
+                            assert receiver.state.active_turns[target] is turn
+                            assert not turn.done()
                         response = await target_client.post(
                             f"/v1/sessions/{target}/events",
                             headers=HEADERS,

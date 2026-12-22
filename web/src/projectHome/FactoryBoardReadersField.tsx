@@ -66,7 +66,11 @@ export function FactoryBoardReadersField({
   const { original, ids } = draft;
   const changedElsewhere = original.join() !== readers.join();
   const atLimit = ids.length >= MAX_BOARD_READERS;
-  const choices = projects.filter(({ id }) => id && id !== projectId && !ids.includes(id));
+  // A server that doesn't report Factory status leaves every project offered, as before.
+  const choices = projects.filter(
+    ({ id, factory_enabled }) =>
+      factory_enabled !== false && id && id !== projectId && !ids.includes(id),
+  );
   const pickerLabel = atLimit
     ? "Remove a reader to add another"
     : choices.length
@@ -88,6 +92,11 @@ export function FactoryBoardReadersField({
             <span className="min-w-0 flex-1 truncate" title={name(id)}>
               {name(id)}
             </span>
+            {projects.find((project) => project.id === id)?.factory_enabled === false && (
+              <span className="shrink-0 text-muted-foreground">
+                Not a Factory project, has no Lead
+              </span>
+            )}
             <Button
               size="sm"
               variant="ghost"

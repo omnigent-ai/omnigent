@@ -3182,8 +3182,11 @@ class TerminalHost:
         # never reopens, and a partial delta that omits labels must not flip it
         # back to open. Derive it from the same labels/title the server uses so
         # the selector knows the child is view-only (a ``message`` to a closed
-        # session 409s).
-        if not node.closed and is_session_closed(child.get("labels"), child.get("title")):
+        # session 409s). Uses the client helper so this UI SDK stays importable
+        # without the ``omnigent`` server package on the path.
+        if not node.closed and is_session_closed(
+            child.get("labels"), child.get("title"), conversation_id=session_id
+        ):
             node.closed = True
         # ``done_at`` stamps a TERMINAL task OUTCOME (completed / failed /
         # cancelled, or a durable failure detail) — NOT a merely-not-busy loop.

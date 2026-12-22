@@ -519,6 +519,9 @@ function serve({
     // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
     if (path === `${PROJECT}/factory/mandate-proposals` && method === "GET")
       return json({ items: [], next_cursor: null });
+    // Project settings' repository picker lists GitHub repos; none are connected here.
+    if (path === "/v1/connections/github/repos" && method === "GET")
+      return json({ connected: false, repos: [] });
     unhandled.push(`${method} ${path}`);
     return json(
       { error: { code: "not_found", message: `Unexpected request: ${method} ${path}` } },

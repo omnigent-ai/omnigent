@@ -426,7 +426,7 @@ class InProcessTurnDelivery:
             return False
         if conv.project_id != request.project_id:
             return False
-        if conv.archived or is_session_closed(conv.labels, conv.title):
+        if conv.archived or is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
             return await asyncio.to_thread(
                 factory_input_saved, self._inputs.conversations, session_id, request.stable_id
             )
@@ -801,7 +801,9 @@ class InProcessRoleSessions:
                 reusable = (
                     existing is not None
                     and not existing.archived
-                    and not is_session_closed(existing.labels, existing.title)
+                    and not is_session_closed(
+                        existing.labels, existing.title, conversation_id=existing.id
+                    )
                     and existing.project_id == request.project_id
                     and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == request.identity_id
                 )

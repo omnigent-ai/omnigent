@@ -1,6 +1,7 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
+import { refreshApprovalDecisions } from "./useTicketActivityPush";
 import { type FormEvent, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   replaceEqualDeep,
@@ -142,8 +143,10 @@ export function FactoryShareDialog({
     if (viewerId === null) return current === undefined || current === "manager";
     return fromForm ? userId.toLowerCase() === viewerId.toLowerCase() : userId === viewerId;
   };
-  const refreshShares = () =>
+  const refreshShares = () => {
     void queryClient.invalidateQueries({ queryKey: factorySharesKey(projectId) });
+    refreshApprovalDecisions(queryClient, projectId);
+  };
   // Writes share one project-wide key, so a write that outlives a closed dialog still
   // holds back the next one, and its refreshes still run.
   const writeKey = [...factorySharesKey(projectId), "write"];

@@ -88,6 +88,16 @@ _CONFIRMATION_MARKERS = (
     "Permissions updated to ",
     "Permission selection requested: ",
 )
+# Codex word-wraps a long echo onto the next row without indenting it.
+_WRAPPED_SPACE = r"(?:[ \t]+|[ \t]*\n[ \t]*)"
+
+
+def _wrapped_phrase(text: str) -> str:
+    """:returns: A pattern for *text* whose words may wrap onto the next row."""
+    return _WRAPPED_SPACE.join(re.escape(word) for word in text.split())
+
+
+_CONFIRMATION_RE = re.compile("|".join(_wrapped_phrase(m) for m in _CONFIRMATION_MARKERS))
 
 
 def codex_permissions_menu(pane_text: str) -> dict[str, str]:
@@ -107,13 +117,11 @@ def codex_permissions_menu(pane_text: str) -> dict[str, str]:
 
 def codex_permission_switch_confirmed(pane_text: str, label: str) -> bool:
     """Return whether Codex acknowledged the latest permission selection."""
-    confirmations = [
-        line.split(marker, 1)[1].strip()
-        for line in pane_text.splitlines()
-        for marker in _CONFIRMATION_MARKERS
-        if marker in line
-    ]
-    return bool(confirmations) and confirmations[-1] == label
+    echoes = list(_CONFIRMATION_RE.finditer(pane_text))
+    if not echoes:
+        return False
+    selection = re.compile(_WRAPPED_SPACE + _wrapped_phrase(label) + r"[ \t]*(?:\n|\Z)")
+    return selection.match(pane_text, echoes[-1].end()) is not None
 
 
 # Sandbox ``type`` spellings Codex uses (the app-server ``thread/settings/updated``
