@@ -61,10 +61,11 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 
 import httpx
 
@@ -126,6 +127,8 @@ _TURN_COMPLETION_TIMEOUT_S = 3000.0
 _IDLE_WATCHDOG_MARGIN_S = 60.0
 # A short watchdog keeps this share of itself as its margin, leaving the turn a window.
 _IDLE_WATCHDOG_MARGIN_FRACTION = 0.25
+# The least time one read of agy gets, even with the wait budget spent.
+_TURN_READ_GRACE_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -139,6 +142,37 @@ class _AgyRunStatus:
 
     running: bool
     user_input_at: datetime | None
+
+
+_T = TypeVar("_T")
+
+
+class _ReadOutlastedBudget(Exception):
+    """A read of agy was still outstanding when the turn's wait budget ran out."""
+
+
+async def _read_within(deadline: float, read: Callable[..., _T], *args: object) -> _T:
+    """
+    Run a blocking read of agy in a thread, giving up on it at *deadline*.
+
+    The read still gets :data:`_TURN_READ_GRACE_S` once the deadline has passed, so a
+    spent budget can still see agy's state once. An abandoned read finishes in its
+    thread and its result is dropped.
+
+    :param deadline: When to give up, on :func:`time.monotonic`.
+    :param read: Blocking function, e.g. ``agy_terminal_alive``.
+    :param args: Its positional arguments.
+    :returns: What *read* returned.
+    :raises _ReadOutlastedBudget: When *read* is still running at the deadline.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(read, *args))
+    done, _ = await asyncio.wait(
+        {task}, timeout=max(deadline - time.monotonic(), _TURN_READ_GRACE_S)
+    )
+    if not done:
+        task.cancel()
+        raise _ReadOutlastedBudget
+    return task.result()
 
 
 def _turn_wait_budget_s() -> float:
@@ -347,7 +381,8 @@ class AntigravityNativeExecutor(Executor):
         agy then reports the cascade idle on consecutive reads, like the reader's
         idle backstop. If the terminal exits after an idle reading, that observed
         completion is retained; an exit while the cascade is still running fails.
-        A turn still running when the wait budget ends is unconfirmed and fails.
+        A turn still running when the wait budget ends is unconfirmed and fails,
+        including while a read of agy is still outstanding.
         A permission prompt keeps the cascade running, and a steer being typed holds
         the turn open. While the status cannot be read, the reader's completion
         record confirms the turn only for its own input: not while a steer is being
@@ -371,73 +406,84 @@ class AntigravityNativeExecutor(Executor):
         expected_input_at: datetime | None = None
         idle_reads = 0
         quiet_reads = 0
-        while True:
-            status = await asyncio.to_thread(self._read_agy_run_status)
-            now = time.monotonic()
-            if status is None:
-                completed_turn = await asyncio.to_thread(read_completed_agy_turn, self._bridge_dir)
-                # Checked after the read, so a steer that began meanwhile still counts.
-                steered_at = (
-                    self._last_delivery_typed_at if self._deliveries != deliveries else None
-                )
-                if completed_turn is not None and not self._send_lock.locked():
-                    completed_input_at = _parse_activity_timestamp(completed_turn[1])
-                    if completed_input_at is None:
-                        matches_expected_input = False
-                    elif steered_at is not None:
-                        # The steer's own turn, or a later one, closed; not the input before it.
-                        matches_expected_input = completed_input_at >= steered_at
-                    elif expected_input_at is not None:
-                        matches_expected_input = completed_input_at == expected_input_at
-                    else:
-                        matches_expected_input = completed_input_at >= typed_at
-                    if matches_expected_input:
-                        return None
-                if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
-                    if started and idle_reads:
-                        return None
-                    return "the agy terminal exited before agy finished the turn"
-                if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
-                    unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
-                    return f"agy's turn status could not be read for {unreadable_s:.0f}s"
-            else:
-                last_read = now
-                if (
-                    expected_input_at is None
-                    and status.user_input_at is not None
-                    and status.user_input_at >= typed_at
-                ):
-                    expected_input_at = status.user_input_at
-                if self._send_lock.locked():
-                    idle_reads = 0
-                elif status.running:
-                    started, idle_reads = True, 0
-                else:
-                    started = started or (
-                        status.user_input_at is not None and status.user_input_at >= typed_at
+
+        def budget_spent() -> str:
+            if not started:
+                return f"agy did not start a turn within {budget_s:.0f}s"
+            _logger.warning(
+                "antigravity native turn still running after %.0fs; completion is unconfirmed",
+                budget_s,
+            )
+            return f"agy's turn was still running after {budget_s:.0f}s"
+
+        # A read of agy that outlasts the budget ends the wait before the watchdog can.
+        deadline = turn_began + budget_s
+        try:
+            while True:
+                status = await _read_within(deadline, self._read_agy_run_status)
+                now = time.monotonic()
+                if status is None:
+                    completed_turn = await _read_within(
+                        deadline, read_completed_agy_turn, self._bridge_dir
                     )
-                    idle_reads = idle_reads + 1 if started else 0
-                    if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
+                    # Checked after the read, so a steer that began meanwhile still counts.
+                    steered_at = (
+                        self._last_delivery_typed_at if self._deliveries != deliveries else None
+                    )
+                    if completed_turn is not None and not self._send_lock.locked():
+                        completed_input_at = _parse_activity_timestamp(completed_turn[1])
+                        if completed_input_at is None:
+                            matches_expected_input = False
+                        elif steered_at is not None:
+                            # The steer's turn, or a later one, closed; not the input before it.
+                            matches_expected_input = completed_input_at >= steered_at
+                        elif expected_input_at is not None:
+                            matches_expected_input = completed_input_at == expected_input_at
+                        else:
+                            matches_expected_input = completed_input_at >= typed_at
+                        if matches_expected_input:
+                            return None
+                    if not await _read_within(deadline, agy_terminal_alive, self._bridge_dir):
+                        if started and idle_reads:
+                            return None
+                        return "the agy terminal exited before agy finished the turn"
+                    if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
+                        unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
+                        return f"agy's turn status could not be read for {unreadable_s:.0f}s"
+                else:
+                    last_read = now
+                    if (
+                        expected_input_at is None
+                        and status.user_input_at is not None
+                        and status.user_input_at >= typed_at
+                    ):
+                        expected_input_at = status.user_input_at
+                    if self._send_lock.locked():
+                        idle_reads = 0
+                    elif status.running:
+                        started, idle_reads = True, 0
+                    else:
+                        started = started or (
+                            status.user_input_at is not None and status.user_input_at >= typed_at
+                        )
+                        idle_reads = idle_reads + 1 if started else 0
+                        if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
+                            return None
+                if started or not agy_command or self._send_lock.locked():
+                    quiet_reads = 0
+                elif await _read_within(deadline, agy_turn_on_screen, self._bridge_dir) is False:
+                    quiet_reads += 1
+                    if quiet_reads >= _NO_TURN_QUIET_READS:
                         return None
-            if started or not agy_command or self._send_lock.locked():
-                quiet_reads = 0
-            elif await asyncio.to_thread(agy_turn_on_screen, self._bridge_dir) is False:
-                quiet_reads += 1
-                if quiet_reads >= _NO_TURN_QUIET_READS:
-                    return None
-            else:
-                quiet_reads = 0
-            if not started and now - began >= _TURN_START_TIMEOUT_S:
-                return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
-            if now - turn_began >= budget_s:
-                if not started:
-                    return f"agy did not start a turn within {budget_s:.0f}s"
-                _logger.warning(
-                    "antigravity native turn still running after %.0fs; completion is unconfirmed",
-                    budget_s,
-                )
-                return f"agy's turn was still running after {budget_s:.0f}s"
-            await asyncio.sleep(_TURN_POLL_INTERVAL_S)
+                else:
+                    quiet_reads = 0
+                if not started and now - began >= _TURN_START_TIMEOUT_S:
+                    return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
+                if now - turn_began >= budget_s:
+                    return budget_spent()
+                await asyncio.sleep(_TURN_POLL_INTERVAL_S)
+        except _ReadOutlastedBudget:
+            return budget_spent()
 
     def _read_agy_run_status(self) -> _AgyRunStatus | None:
         """

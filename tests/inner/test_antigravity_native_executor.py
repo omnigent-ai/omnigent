@@ -1163,21 +1163,45 @@ def test_turn_wait_budget_stays_under_the_harness_idle_watchdog(
     assert executor_mod._turn_wait_budget_s() == budget_s
 
 
-def test_run_turn_completes_a_fast_turn_under_a_short_watchdog(
+def test_run_turn_fails_before_the_watchdog_when_a_status_read_stalls(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A watchdog shorter than the full margin still leaves a fast turn time to finish."""
+    """
+    A status read agy never answers ends the turn inside its budget.
+
+    Waiting the read out would run past the harness idle watchdog, which replays the
+    turn and types the prompt into agy a second time.
+    """
     _seed_state(tmp_path)
-    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 30.0)
+    watchdog_s = 4.0
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", watchdog_s)
+    agy_status.entries = [_summary("RUNNING")]
+    unstall = threading.Event()
 
-    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+    def _stall(index: int) -> None:
+        if index == 1:
+            assert unstall.wait(timeout=10)
 
+    agy_status.before_read = _stall
+
+    async def _drive() -> tuple[list[ExecutorEvent], float]:
+        began = time.monotonic()
+        try:
+            events = await _run(_executor(tmp_path), "run the tests")
+        finally:
+            unstall.set()
+        return events, time.monotonic() - began
+
+    events, elapsed_s = asyncio.run(_drive())
+    assert elapsed_s < watchdog_s
     assert len(_injected(injected)) == 1
     assert len(events) == 1
-    assert isinstance(events[0], TurnComplete)
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].preserve_session is True
+    assert "still running" in events[0].message
 
 
 # ---------------------------------------------------------------------------
