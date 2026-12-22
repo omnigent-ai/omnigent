@@ -47,7 +47,7 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.server.mcp_identity import session_turn_user
-from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+from omnigent.server.routes._sessions.common import _INTERRUPT_LABEL_KEYS, _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import (
     ManagedStartupInputs,
@@ -435,7 +435,11 @@ class InProcessTurnDelivery:
         if request.workspace_id != current_workspace_id():
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
         conversation = await asyncio.to_thread(
-            session_in_project, self._inputs.conversations, request.session_id, request.project_id
+            session_in_project,
+            self._inputs.conversations,
+            request.session_id,
+            request.project_id,
+            target_label_keys=_INTERRUPT_LABEL_KEYS,
         )
         if conversation is None:
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
@@ -452,7 +456,9 @@ class InProcessTurnDelivery:
                 )
             owner_id = owner.user_id
         context = StartupInputContext(self._app, Headers(), owner_id, "")
-        await handler(context, request.session_id, require_confirmed_stop=True)
+        await handler(
+            context, request.session_id, require_confirmed_stop=True, interrupt_target=conversation
+        )
         return SessionInterruptReply(result="stopped")
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:

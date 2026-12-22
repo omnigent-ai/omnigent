@@ -2,11 +2,13 @@
 
 import asyncio
 import contextlib
+import contextvars
 import json
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -39,7 +41,10 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.runner.test_routing import _FakeWebSocket
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, register_test_runner
+from tests.server.integration.test_session_conversation_read_budget import (
+    _conversation_point_reads,
+)
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     _agent_in,
@@ -155,6 +160,7 @@ def _assert_bounded_label_reads(statements: list[str]) -> None:
         "configured-router",
         "inherited",
         "remote",
+        "remote-rebind",
         "remote-inherited",
         "remote-default",
         "remote-unreachable",
@@ -232,6 +238,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     if remote or state == "ask-moved":
         HostStore(db_uri).upsert_on_connect(host_id, "target-host", HEADERS["X-Forwarded-Email"])
     runner_id = "interrupt-test"
+    old_runner_id = "previous-runner"
     manager = HarnessProcessManager(tmp_parent=tmp_path / "harnesses")
     await manager.start()
     receiver = create_runner_app(server_client=target_client, process_manager=manager)
@@ -317,6 +324,27 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         capabilities=[],
                     ),
                 )
+            if state == "remote-rebind":
+                register_test_runner(target_app, old_runner_id, harnesses=["claude-sdk"])
+                old_post = AsyncMock(return_value=httpx.Response(204))
+                clients = target_app.state.runner_router._clients
+                clients[old_runner_id] = SimpleNamespace(post=old_post)
+                conversations = target_app.state.session_inputs.conversations
+                settle = conversations.settle_pending_inputs
+                # Keep the owner's independent write out of the receiver's SQL capture.
+                owner_context = contextvars.copy_context()
+
+                def settle_and_rebind(session_id, *, cancel=False):
+                    interrupted = settle(session_id, cancel=cancel)
+                    if cancel:
+                        owner_context.run(
+                            store.replace_runner_id,
+                            session_id,
+                            runner_id,
+                            expected_runner_id=old_runner_id,
+                        )
+                    return interrupted
+
             for as_tool in (True,) if no_stop else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
@@ -325,7 +353,11 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     assert store.replace_runner_id(target, runner_id)
                     target = store.create_conversation(parent_conversation_id=target).id
                 set_session_host(target, None)
-                assert store.replace_runner_id(target, runner_id)
+                if state == "remote-rebind" and as_tool:
+                    assert store.replace_runner_id(target, old_runner_id)
+                    monkeypatch.setattr(conversations, "settle_pending_inputs", settle_and_rebind)
+                else:
+                    assert store.replace_runner_id(target, runner_id)
                 original = store.append(
                     target,
                     [
@@ -491,8 +523,17 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             )
                         assert "requested" in result.pop("note").lower()
                         assert len(plane_calls) == (1 if remote else 0)
+                        if state == "remote-rebind":
+                            old_post.assert_not_called()
                         if remote:
                             _assert_bounded_label_reads(receiver_statements)
+                            # Snapshot and dispatch, plus project and access walks for a child.
+                            reads = [
+                                sql
+                                for sql in _conversation_point_reads(receiver_statements)
+                                if "FOR UPDATE" not in sql
+                            ]
+                            assert len(reads) == (4 if state == "remote-inherited" else 2), reads
                     else:
                         response = await target_client.post(
                             f"/v1/sessions/{target}/events",
@@ -520,6 +561,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     _interrupt_fenced_sessions.discard(target)
                     set_session_host(target, None)
     finally:
+        if state == "remote-rebind":
+            target_app.state.tunnel_registry.deregister(old_runner_id)
+            target_app.state.runner_router._clients.pop(old_runner_id, None)
         if remote or state.startswith("ask-"):
             app.state.tunnel_registry.deregister(source_runner)
             app.state.runner_router._clients.pop(source_runner, None)

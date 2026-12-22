@@ -25,7 +25,11 @@ _CROSS_REPLICA_INTERRUPT_TIMEOUT_S = 10.0
 
 
 def session_in_project(
-    sessions: ConversationStore, session_id: str, project_id: str
+    sessions: ConversationStore,
+    session_id: str,
+    project_id: str,
+    *,
+    target_label_keys: tuple[str, ...] = (),
 ) -> Conversation | None:
     """Return the target if its bounded parent and side-chat ancestry confirms the project."""
     target: Conversation | None = None
@@ -34,7 +38,10 @@ def session_in_project(
     effective_project: str | None = None
     while current_id and current_id not in seen and len(seen) < 32:
         seen.add(current_id)
-        current = sessions.get_conversation(current_id, label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY,))
+        keys = (SIDE_CHAT_SOURCE_LABEL_KEY,)
+        if target is None and target_label_keys:
+            keys = tuple(sorted({SIDE_CHAT_SOURCE_LABEL_KEY, *target_label_keys}))
+        current = sessions.get_conversation(current_id, label_keys=keys)
         if current is None:
             return None
         target = target or current

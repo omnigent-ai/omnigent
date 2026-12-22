@@ -107,7 +107,11 @@ class TurnDelivery(Protocol):
 
 
 class CrossReplicaInterrupt(Protocol):
-    """A delivery that can reach the replica holding the session's runner implements this."""
+    """A delivery that can reach the replica holding the session's runner implements this.
+
+    A delivery advertising this capability must authenticate the router,
+    because the receiver acts as the session owner.
+    """
 
     interrupt_reaches_other_replicas: bool
 

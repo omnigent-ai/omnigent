@@ -164,7 +164,6 @@ from omnigent.server.routes._sessions.common import (
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _ALLOWED_EVENT_TYPES,
     _APPROVAL_TYPE,
-    _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
     _CLEAR_TYPE,
     _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     _COMPACT_TYPE,
@@ -201,6 +200,7 @@ from omnigent.server.routes._sessions.common import (
     _EXTERNAL_SUBAGENT_START_TYPE,
     _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
+    _INTERRUPT_LABEL_KEYS,
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
@@ -1327,6 +1327,7 @@ def register_events_routes(
         session_id: str,
         *,
         external_transcript: bool = False,
+        loaded: Conversation | None = None,
         label_keys: tuple[str, ...] | None = None,
         acting_user_id: str | None = None,
     ) -> tuple[str | None, Any]:
@@ -1381,7 +1382,7 @@ def register_events_routes(
                 if cap is not None:
                     request.factory_level_cap = min(cap, request.factory_level_cap or cap)
                 authority_id = caller.principal_id
-        conv = None
+        conv = loaded
         if external_transcript:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
@@ -1399,6 +1400,7 @@ def register_events_routes(
             permission_store,
             conversation_store,
             label_keys=label_keys,
+            loaded=loaded,
         )
         conv = access.conversation or conv
         if conv is None:
@@ -1811,6 +1813,7 @@ def register_events_routes(
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
+        interrupt_target: Conversation | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1924,11 +1927,7 @@ def register_events_routes(
             if body.type in _STREAM_DELTA_EVENT_TYPES:
                 label_keys = ()
             elif internal_interrupt:
-                label_keys = (
-                    *ROUTING_LABEL_KEYS,
-                    _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
-                    _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
-                )
+                label_keys = _INTERRUPT_LABEL_KEYS
             user_id, conv = await _authorized_conversation(
                 request,
                 session_id,
@@ -1938,6 +1937,7 @@ def register_events_routes(
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
                 ),
                 label_keys=label_keys,
+                loaded=interrupt_target,
                 acting_user_id=acting_user_id,
             )
         if not scope_checked:
@@ -2909,10 +2909,10 @@ def register_events_routes(
             forward_completed = False
             try:
                 if internal_interrupt:
+                    # Read the binding again because the runner can change during cancellation.
                     runner_client = await _get_runner_client(
                         target_session_id,
                         runner_router,
-                        conversation=None if codex_child else conv,
                         for_control=True,
                         label_keys=ROUTING_LABEL_KEYS,
                     )
@@ -5188,10 +5188,11 @@ def register_events_routes(
             *,
             route_only: bool = False,
             require_confirmed_stop: bool = False,
+            interrupt_target: Conversation | None = None,
         ) -> Any:
             if runner_router is None:
                 raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
-            conversation = await asyncio.to_thread(
+            conversation = interrupt_target or await asyncio.to_thread(
                 conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
             )
             if conversation is not None and not conversation.runner_id:
@@ -5213,6 +5214,7 @@ def register_events_routes(
                     session_id,
                     SessionEventInput(type=_INTERRUPT_TYPE, data={}),
                     require_confirmed_stop=True,
+                    interrupt_target=interrupt_target,
                 )
             return await post_event(
                 request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
