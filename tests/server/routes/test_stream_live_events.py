@@ -208,7 +208,7 @@ async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
     """Oldest entries go first past either bound; an over-size event is encoded but not kept."""
     from omnigent.server.routes._sessions import helpers
 
-    cache = helpers._SharedSseEncodings(max_entries=2, max_chars=400)
+    cache = helpers._SharedSseEncodings(max_entries=2, max_chars=500)
     events = [{"type": "response.output_text.delta", "delta": f"d{i}"} for i in range(3)]
     for event in events:
         cache.encode(event, "response.output_text.delta")
@@ -218,4 +218,4 @@ async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
     wire = cache.encode(big, "response.output_text.delta")
     assert "x" * 1000 in wire
     assert all(entry[0] is not big for entry in cache._entries.values())
-    assert cache._chars == sum(len(entry[1]) for entry in cache._entries.values()) <= 400
+    assert cache._chars == sum(len(entry[1]) for entry in cache._entries.values()) <= 500
