@@ -21,7 +21,7 @@ from omnigent.onboarding.sandboxes.profiles import (
     SandboxProfileAccessDenied,
     SandboxProfileContext,
 )
-from omnigent.server.managed_hosts import is_move_claim
+from omnigent.server.managed_hosts import ManagedLaunch, is_move_claim
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError
@@ -246,6 +246,16 @@ async def _attach(env: _Env, session_id: str, **body: Any) -> Response:
     )
 
 
+async def _attach_and_join(
+    env: _Env, session_id: str, **body: Any
+) -> tuple[Response, ManagedLaunch | None]:
+    # A successful launch leaves the tracker as it settles, so only a watch
+    # opened before the request is sure to see it.
+    with env.app.state.managed_launches.watch(session_id) as watch:
+        response = await _attach(env, session_id, **body)
+    return response, watch.seen
+
+
 async def test_hostless_session_attaches_a_profile_provider_with_its_default_profile(env):
     _with_default_profile(env, "build")
     session_id = await _hostless_session(env)
@@ -430,7 +440,7 @@ async def test_hostless_session_attaches_with_a_chosen_profile(env):
         )
     )
 
-    response = await _attach(
+    response, launch = await _attach_and_join(
         env,
         session_id,
         sandbox_profile_id="build",
@@ -438,7 +448,6 @@ async def test_hostless_session_attaches_with_a_chosen_profile(env):
     )
 
     assert response.status_code == 202, response.text
-    launch = env.app.state.managed_launches.get(session_id)
     assert launch is not None
     await asyncio.wait_for(launch.settled.wait(), timeout=10)
     assert launch.error is None, launch.error
@@ -474,10 +483,9 @@ async def test_attach_that_fails_to_start_leaves_the_profile_unchosen(env, monke
     assert refused is not None and (refused.host_id, refused.runner_id) == (None, None)
     assert env.recording.allocations == []
 
-    retry = await _attach(env, session_id, sandbox_profile_id="build")
+    retry, launch = await _attach_and_join(env, session_id, sandbox_profile_id="build")
 
     assert retry.status_code == 202, retry.text
-    launch = env.app.state.managed_launches.get(session_id)
     assert launch is not None
     await asyncio.wait_for(launch.settled.wait(), timeout=10)
     assert launch.error is None, launch.error
