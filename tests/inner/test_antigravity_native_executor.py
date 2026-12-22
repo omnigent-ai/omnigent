@@ -193,7 +193,7 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
     monkeypatch.setattr(
         executor_mod,
         "resolve_language_server_port",
-        lambda conversation_id: _PORT if conversation_id == _CONVERSATION_ID else None,
+        lambda conversation_id, **_kwargs: _PORT if conversation_id == _CONVERSATION_ID else None,
     )
     monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summaries)
     monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: script.alive)
@@ -1460,22 +1460,89 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
     executor = _executor(tmp_path)
 
-    async def _drive() -> tuple[bool, list[ExecutorEvent]]:
+    async def _drive() -> tuple[bool, list[ExecutorEvent], float]:
         turn = asyncio.create_task(_run(executor, "count to a million"))
         await poll_until_async(lambda: agy_status.reads > 0, timeout_s=5)
+        began = time.monotonic()
         stopped = await executor.interrupt_session("main")
-        return stopped, await asyncio.wait_for(turn, timeout=5)
+        elapsed = time.monotonic() - began
+        return stopped, await asyncio.wait_for(turn, timeout=5), elapsed
 
-    stopped, events = asyncio.run(_drive())
+    stopped, events, elapsed = asyncio.run(_drive())
     assert stopped is True
     assert len(cancel_key) == 1
     assert isinstance(events[0], TurnCancelled)
-    timeouts = agy_status.read_timeouts
-    short = executor_mod._STOP_STATUS_READ_TIMEOUT_S
-    # Reads before the stop keep the RPC's default; every read after it is short.
-    assert timeouts[0] is None
-    assert short in timeouts
-    assert set(timeouts[timeouts.index(short) :]) == {short}
+    # The only executor status read used the normal timeout. Stop wakes the wait and
+    # sends its own cancellation/status RPCs under the interrupt deadline.
+    assert agy_status.read_timeouts == [None]
+    assert elapsed < executor_mod._INTERRUPT_CONFIRM_TIMEOUT_S
+
+
+def test_interrupt_abandons_in_flight_status_read_and_ignores_its_late_result(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop dispatches during a held read; its late failure cannot evict a newer target."""
+    del agy_status
+    _seed_state(tmp_path)
+    old_read_started = threading.Event()
+    release_old_read = threading.Event()
+    old_read_finished = threading.Event()
+
+    def _status_read(port: int, *, timeout_s: float | None = None) -> dict[str, object]:
+        if port == _PORT:
+            old_read_started.set()
+            try:
+                assert release_old_read.wait(timeout=5)
+                raise httpx.ConnectError("late failure from the abandoned read")
+            finally:
+                old_read_finished.set()
+        assert port == _PORT + 1
+        return {"trajectorySummaries": {_NEXT_CASCADE_ID: _summary("IDLE", _FRESH_INPUT_AT)}}
+
+    def _resolve(conversation_id: str, *, timeout_s: float | None = None) -> int | None:
+        del timeout_s
+        if conversation_id == _CONVERSATION_ID:
+            return _PORT
+        if conversation_id == _NEXT_CASCADE_ID:
+            return _PORT + 1
+        return None
+
+    monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _status_read)
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[bool, list[ExecutorEvent], float]:
+        turn = asyncio.create_task(_run(executor, "count to a million"))
+        assert await asyncio.to_thread(old_read_started.wait, 5)
+        began = time.monotonic()
+        stopped = await executor.interrupt_session("main")
+        elapsed = time.monotonic() - began
+        assert len(cancel_key) == 1, "Stop did not dispatch agy's cancel RPC"
+        assert elapsed < executor_mod._INTERRUPT_CONFIRM_TIMEOUT_S
+
+        write_bridge_state(
+            tmp_path,
+            AntigravityNativeBridgeState(session_id="conv_test", conversation_id=_NEXT_CASCADE_ID),
+        )
+        latest = await asyncio.to_thread(executor._read_agy_run_status, stopping=True)
+        assert latest is not None
+        assert latest.cascade_id == _NEXT_CASCADE_ID
+        release_old_read.set()
+        assert await asyncio.to_thread(old_read_finished.wait, 5)
+        assert executor._status_target == (_NEXT_CASCADE_ID, _PORT + 1)
+        return stopped, await asyncio.wait_for(turn, timeout=5), elapsed
+
+    try:
+        stopped, events, elapsed = asyncio.run(_drive())
+    finally:
+        release_old_read.set()
+    assert stopped is True
+    assert elapsed < executor_mod._INTERRUPT_CONFIRM_TIMEOUT_S
+    assert isinstance(events[0], TurnCancelled)
 
 
 def test_cancelled_turn_stops_typing_its_message_before_it_unwinds(

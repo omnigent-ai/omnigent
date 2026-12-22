@@ -215,6 +215,8 @@ class AntigravityNativeExecutor(Executor):
         self._send_lock = asyncio.Lock()
         # Conversation id used to discover the agy connect-RPC port.
         self._status_target: tuple[str, int] | None = None
+        self._status_target_lock = threading.Lock()
+        self._status_read_generation = 0
         # The latest running turn's interrupt; None while no turn runs.
         self._turn_interrupt: _TurnInterrupt | None = None
 
@@ -307,9 +309,12 @@ class AntigravityNativeExecutor(Executor):
         self, turn_interrupt: _TurnInterrupt | None
     ) -> InterruptOutcome:
         """Confirm an ended turn is still idle without stopping a newer turn."""
+        deadline = time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S
         try:
-            async with asyncio.timeout(_STOP_STATUS_READ_TIMEOUT_S):
-                status = await asyncio.to_thread(self._read_agy_run_status, stopping=True)
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                status = await asyncio.to_thread(
+                    self._read_agy_run_status, stopping=True, deadline=deadline
+                )
         except TimeoutError:
             return InterruptOutcome.FAILED
         if self._turn_interrupt is not None and self._turn_interrupt is not turn_interrupt:
@@ -486,11 +491,34 @@ class AntigravityNativeExecutor(Executor):
         idle_reads = 0
         quiet_reads = 0
         while True:
-            status = await asyncio.to_thread(
-                self._read_agy_run_status, stopping=turn_interrupt.requested.is_set()
-            )
+            status: _AgyRunStatus | None = None
+            if not turn_interrupt.requested.is_set():
+                read_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        self._read_agy_run_status,
+                        stopping=False,
+                        deadline=turn_interrupt.deadline,
+                    )
+                )
+                stop_task = asyncio.create_task(turn_interrupt.requested.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        (read_task, stop_task), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if stop_task in done or turn_interrupt.requested.is_set():
+                        # Cancelling the await abandons the thread read; the generation guard
+                        # prevents its late result from replacing a newer cached target.
+                        read_task.cancel()
+                    else:
+                        status = await read_task
+                finally:
+                    for task in (read_task, stop_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(read_task, stop_task, return_exceptions=True)
+
             now = time.monotonic()
-            if status is None:
+            if not turn_interrupt.requested.is_set() and status is None:
                 completed_turn = await asyncio.to_thread(read_completed_agy_turn, self._bridge_dir)
                 if completed_turn is not None:
                     completed_input_at = _parse_activity_timestamp(completed_turn[1])
@@ -508,7 +536,7 @@ class AntigravityNativeExecutor(Executor):
                 if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
                     unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
                     return f"agy's turn status could not be read for {unreadable_s:.0f}s"
-            else:
+            elif not turn_interrupt.requested.is_set() and status is not None:
                 last_read = now
                 if (
                     expected_input_at is None
@@ -542,6 +570,28 @@ class AntigravityNativeExecutor(Executor):
                             return None
                     elif idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
                         return None
+            if not turn_interrupt.requested.is_set():
+                if started or not agy_command or self._send_lock.locked():
+                    quiet_reads = 0
+                elif await asyncio.to_thread(agy_turn_on_screen, self._bridge_dir) is False:
+                    quiet_reads += 1
+                    if quiet_reads >= _NO_TURN_QUIET_READS:
+                        return None
+                else:
+                    quiet_reads = 0
+                if not started and now - began >= _TURN_START_TIMEOUT_S:
+                    return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
+                if now - turn_began >= budget_s:
+                    if not started:
+                        return f"agy did not start a turn within {budget_s:.0f}s"
+                    _logger.warning(
+                        "antigravity native turn still running after %.0fs; "
+                        "completion is unconfirmed",
+                        budget_s,
+                    )
+                    return f"agy's turn was still running after {budget_s:.0f}s"
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(turn_interrupt.requested.wait(), _TURN_POLL_INTERVAL_S)
             if turn_interrupt.requested.is_set():
                 stopped = await self._stop_agy_turn(turn_interrupt)
                 if not turn_interrupt.outcome.done():
@@ -549,53 +599,61 @@ class AntigravityNativeExecutor(Executor):
                         InterruptOutcome.INTERRUPTED if stopped else InterruptOutcome.FAILED
                     )
                 return None if stopped else "agy did not confirm the interrupted turn IDLE"
-            if started or not agy_command or self._send_lock.locked():
-                quiet_reads = 0
-            elif await asyncio.to_thread(agy_turn_on_screen, self._bridge_dir) is False:
-                quiet_reads += 1
-                if quiet_reads >= _NO_TURN_QUIET_READS:
-                    return None
-            else:
-                quiet_reads = 0
-            if not started and now - began >= _TURN_START_TIMEOUT_S:
-                return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
-            if now - turn_began >= budget_s:
-                if not started:
-                    return f"agy did not start a turn within {budget_s:.0f}s"
-                _logger.warning(
-                    "antigravity native turn still running after %.0fs; completion is unconfirmed",
-                    budget_s,
-                )
-                return f"agy's turn was still running after {budget_s:.0f}s"
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(turn_interrupt.requested.wait(), _TURN_POLL_INTERVAL_S)
 
-    def _read_agy_run_status(self, *, stopping: bool = False) -> _AgyRunStatus | None:
+    def _read_agy_run_status(
+        self, *, stopping: bool = False, deadline: float | None = None
+    ) -> _AgyRunStatus | None:
         """
         Read agy's run status for the session's cascade over connect-RPC.
 
-        :param stopping: Whether the turn is being stopped, which shortens the read's
-            timeout to :data:`_STOP_STATUS_READ_TIMEOUT_S`.
+        :param stopping: Whether the turn is being stopped, which shortens each RPC read.
+        :param deadline: Optional monotonic deadline shared by discovery and the status read.
         :returns: The status, or ``None`` before agy has minted the cascade or
             when its port or summary cannot be read.
         """
+        with self._status_target_lock:
+            self._status_read_generation += 1
+            read_generation = self._status_read_generation
+            status_target = self._status_target
         state = read_bridge_state(self._bridge_dir)
         if state is None or is_placeholder_conversation_id(state.conversation_id):
             return None
         conversation_id = state.conversation_id
-        if self._status_target is None or self._status_target[0] != conversation_id:
-            port = resolve_language_server_port(conversation_id)
+        if status_target is None or status_target[0] != conversation_id:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if stopping:
+                remaining = (
+                    _STOP_STATUS_READ_TIMEOUT_S
+                    if remaining is None
+                    else min(_STOP_STATUS_READ_TIMEOUT_S, remaining)
+                )
+            if remaining is not None and remaining <= 0:
+                return None
+            port = resolve_language_server_port(conversation_id, timeout_s=remaining)
             if port is None:
                 return None
-            self._status_target = (conversation_id, port)
+            status_target = (conversation_id, port)
+            with self._status_target_lock:
+                if read_generation == self._status_read_generation:
+                    self._status_target = status_target
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        timeout_s = _STOP_STATUS_READ_TIMEOUT_S if stopping else None
+        if remaining is not None:
+            timeout_s = remaining if timeout_s is None else min(timeout_s, remaining)
+        if timeout_s is not None and timeout_s <= 0:
+            return None
         try:
-            summaries = get_all_cascade_trajectories(
-                self._status_target[1],
-                timeout_s=_STOP_STATUS_READ_TIMEOUT_S if stopping else None,
-            ).get("trajectorySummaries")
+            summaries = get_all_cascade_trajectories(status_target[1], timeout_s=timeout_s).get(
+                "trajectorySummaries"
+            )
         except (httpx.HTTPError, ValueError):
-            # agy may have restarted on another port; rediscover it next read.
-            self._status_target = None
+            # A late read cannot evict a target discovered by a newer status request.
+            with self._status_target_lock:
+                if (
+                    read_generation == self._status_read_generation
+                    and self._status_target == status_target
+                ):
+                    self._status_target = None
             return None
         if not isinstance(summaries, dict):
             return None
