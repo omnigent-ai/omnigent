@@ -190,7 +190,10 @@ export function FactoryHomeSpaceDialog({
               variant="ghost"
               className="text-destructive hover:text-destructive"
               disabled={save.isPending}
-              onClick={() => setRemoving(true)}
+              onClick={() => {
+                save.reset();
+                setRemoving(true);
+              }}
             >
               Remove Home space
             </Button>

@@ -128,6 +128,7 @@ function stubServer({
     homeSpaceId,
     spaceStatusOverride: null as number | null,
     saveGate: null as Promise<void> | null,
+    nextSaveError: null as string | null,
     requests: [] as { method: string; path: string; body: unknown }[],
   };
   const settings = () => ({
@@ -170,6 +171,11 @@ function stubServer({
       }
       if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
         if (state.saveGate) await state.saveGate;
+        if (state.nextSaveError !== null) {
+          const message = state.nextSaveError;
+          state.nextSaveError = null;
+          return Response.json({ error: { code: "UNAVAILABLE", message } }, { status: 503 });
+        }
         const patch = body as { home_space_id?: string | null };
         if ("home_space_id" in patch) state.homeSpaceId = patch.home_space_id ?? null;
         return Response.json(settings());
@@ -594,10 +600,46 @@ describe("Factory Home Space", () => {
         onSaved={onSaved}
       />,
     );
-    const removeButton = await screen.findByRole("button", { name: "Remove Home space" });
-    fireEvent.click(removeButton);
-    const confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
-    expect(server.requests.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    fireEvent.click(await screen.findByRole("radio", { name: "Project Overview" }));
+    server.nextSaveError = "Link save failed";
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t update the Home space: Link save failed",
+    );
+    const patchRequests = () => server.requests.filter((request) => request.method === "PATCH");
+    expect(patchRequests()).toHaveLength(2);
+    expect(patchRequests()[1]).toEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: "overview_1" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove Home space" }));
+    let confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    expect(confirmation.queryByText(/Couldn’t remove Home space/)).not.toBeInTheDocument();
+    expect(patchRequests()).toHaveLength(2);
+    fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+    const picker = within(await screen.findByRole("dialog", { name: "Home space" }));
+    expect(picker.getByRole("radiogroup", { name: "Your spaces" })).toBeInTheDocument();
+    expect(picker.getAllByRole("radio").map((radio) => radio.textContent)).toEqual([
+      "Ops Board",
+      "Project Overview",
+    ]);
+    expect(patchRequests()).toHaveLength(2);
+
+    fireEvent.click(picker.getByRole("button", { name: "Remove Home space" }));
+    confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    server.nextSaveError = "Removal failed";
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    expect(await confirmation.findByRole("alert")).toHaveTextContent(
+      "Couldn’t remove Home space: Removal failed",
+    );
+    expect(patchRequests()).toHaveLength(3);
+    expect(patchRequests()[2]).toEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: null },
+    });
     fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
     await waitFor(() => {
       expect(onSaved).toHaveBeenCalledWith(null);
