@@ -86,14 +86,14 @@ export function groupTicketEvents(
 }
 
 /**
- * Each fold's key by entry id. Growing runs keep a previous entry's key so they stay
- * mounted as pages and live updates arrive.
+ * Each row's key by entry id, including lone entries that can later join a fold.
+ * Growing groups keep an existing entry's key so their rows stay mounted.
  */
 export function ticketEventFoldKeys(
   groups: readonly (TicketEvent | TicketEvent[])[],
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
-  const folds = groups.filter((group): group is TicketEvent[] => Array.isArray(group));
+  const folds = groups.map((group) => (Array.isArray(group) ? group : [group]));
   const keys = new Map<string, string>();
   const claimed = new Set<string>();
   const selected = new Map<TicketEvent[], string>();

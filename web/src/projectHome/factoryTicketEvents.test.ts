@@ -111,11 +111,16 @@ describe("groupTicketEvents", () => {
     expect(groupTicketEvents([edit(1), edit(2)], 2)).toEqual([edit(1), edit(2)]);
   });
 
-  it("preserves fold keys as earlier pages and newer edits extend and move a fold", () => {
+  it("keeps a lone edit's key as earlier pages and newer edits form and extend its fold", () => {
     const events = [edit(1), edit(2), edit(3), event(4, "comment", { text: "Reviewing" }), edit(5)];
-    const previous = ticketEventFoldKeys(groupTicketEvents(events.slice(1, 3)), new Map());
-    const keys = ticketEventFoldKeys(groupTicketEvents(events), previous);
-    expect([...keys.values()]).toEqual(Array(4).fill(events[1].id));
+    const lone = ticketEventFoldKeys(groupTicketEvents([events[2]]), new Map());
+    expect(lone.get(events[2].id)).toBe(events[2].id);
+    const folded = ticketEventFoldKeys(groupTicketEvents(events.slice(0, 3)), lone);
+    const keys = ticketEventFoldKeys(groupTicketEvents(events), folded);
+    for (const entry of [events[0], events[1], events[2], events[4]]) {
+      expect(keys.get(entry.id)).toBe(events[2].id);
+    }
+    expect(keys.get(events[3].id)).toBe(events[3].id);
   });
 });
 

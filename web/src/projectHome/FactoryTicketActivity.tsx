@@ -145,7 +145,7 @@ export function FactoryTicketActivity({
   );
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
-  const lastScrolled = useRef<number | null>(null);
+  const lastScrolled = useRef<{ position: number; group: string | null } | null>(null);
   const handledScrollRequest = useRef(scrollRequest?.count ?? 0);
   const entries = query.events;
   // A question shows once: its comment, worded as the ask it raised.
@@ -191,20 +191,36 @@ export function FactoryTicketActivity({
       return next;
     });
   }, []);
-  // Following a link opens its fold once; the reader can still close it afterward.
-  const [followed, setFollowed] = useState({ ticketId, target, opened: false });
-  const targetFold =
+  // Following an entry opens its group once each time that group changes.
+  const targetGroup =
     shownTarget === null
       ? undefined
-      : grouped.find(
-          (group): group is TicketEvent[] =>
-            Array.isArray(group) && group.some((note) => note.position === shownTarget),
+      : grouped.find((group) =>
+          Array.isArray(group)
+            ? group.some((entry) => entry.position === shownTarget)
+            : group.position === shownTarget,
         );
-  if (followed.ticketId !== ticketId || followed.target !== target) {
-    setFollowed({ ticketId, target, opened: false });
-  } else if (targetFold && !followed.opened) {
-    setFollowed({ ticketId, target, opened: true });
-    setFoldOpen(targetFold, true);
+  const targetGroupKey = targetGroup
+    ? JSON.stringify(
+        (Array.isArray(targetGroup) ? targetGroup : [targetGroup]).map((entry) => entry.id),
+      )
+    : null;
+  const [followed, setFollowed] = useState<{
+    ticketId: string;
+    target: number | null;
+    group: string | null;
+  }>({
+    ticketId,
+    target,
+    group: null,
+  });
+  if (
+    followed.ticketId !== ticketId ||
+    followed.target !== target ||
+    followed.group !== targetGroupKey
+  ) {
+    setFollowed({ ticketId, target, group: targetGroupKey });
+    if (Array.isArray(targetGroup)) setFoldOpen(targetGroup, true);
   }
   const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
@@ -266,10 +282,15 @@ export function FactoryTicketActivity({
       scrollRequest !== null &&
       handledScrollRequest.current !== scrollRequest.count &&
       scrollRequest.position === target;
-    if (lastScrolled.current === shownTarget && !requested) return;
+    if (
+      lastScrolled.current?.position === shownTarget &&
+      lastScrolled.current.group === targetGroupKey &&
+      !requested
+    )
+      return;
     const item = listRef.current?.querySelector(`[data-ticket-event-position="${shownTarget}"]`);
     if (!item) return;
-    lastScrolled.current = shownTarget;
+    lastScrolled.current = { position: shownTarget, group: targetGroupKey };
     if (requested) handledScrollRequest.current = scrollRequest.count;
     // scrollIntoView would also move every scrollable ancestor, so only the nearest one moves.
     const scroller = nearestScrollParent(item) ?? window;
@@ -279,7 +300,7 @@ export function FactoryTicketActivity({
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
-  }, [shownTarget, target, entries, scrollRequest]);
+  }, [shownTarget, target, targetGroupKey, entries, scrollRequest]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
@@ -329,11 +350,12 @@ export function FactoryTicketActivity({
         {grouped.map((group) => {
           const renderEntry = (
             entry: TicketEvent,
-            overrides?: { summary: string; updatedAt: number; children: ReactNode },
+            overrides?: { summary: string; updatedAt: number; since: number; children: ReactNode },
+            rowKey = entry.id,
           ) => (
             <ActivityEntry
               projectId={projectId}
-              key={entry.id}
+              key={rowKey}
               event={entry}
               labelsBefore={labelsBefore.get(entry.id)}
               ask={askFor.get(entry.id)}
@@ -348,16 +370,10 @@ export function FactoryTicketActivity({
           );
           const firstEvent = Array.isArray(group) ? group[0] : group;
           const timelineEvent = groupTimelineEvent(group);
-          const groupKey = Array.isArray(group)
-            ? (nextFoldKeys.get(firstEvent.id) ?? firstEvent.id)
-            : firstEvent.id;
-          // A merged fold keeps its retained anchor's explicit choice.
-          const chosenEntry = Array.isArray(group)
-            ? group.find((entry) => openFolds.has(entry.id))
-            : undefined;
-          const savedOpen =
-            openFolds.get(groupKey) ?? (chosenEntry ? openFolds.get(chosenEntry.id) : undefined);
-          const open = Array.isArray(group) && (savedOpen ?? isAgentNote(firstEvent));
+          const groupKey = nextFoldKeys.get(firstEvent.id) ?? firstEvent.id;
+          const open =
+            Array.isArray(group) &&
+            group.some((entry) => openFolds.get(entry.id) ?? isAgentNote(entry));
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider
@@ -373,32 +389,37 @@ export function FactoryTicketActivity({
                     renderEntry={renderEntry}
                   />
                 ) : (
-                  renderEntry(timelineEvent, {
-                    summary: `edited the description ${group.length} times`,
-                    updatedAt: timelineEvent.created_at,
-                    children: (
-                      <>
-                        <Button
-                          type="button"
-                          variant="link"
-                          size="sm"
-                          className="h-auto self-start px-0 text-sm text-muted-foreground"
-                          aria-expanded={open}
-                          onClick={() => setFoldOpen(group, !open)}
-                        >
-                          {open ? "Hide description edits" : "Show description edits"}
-                        </Button>
-                        {open && (
-                          <ol className="flex flex-col gap-3">
-                            {group.map((entry) => renderEntry(entry))}
-                          </ol>
-                        )}
-                      </>
-                    ),
-                  })
+                  renderEntry(
+                    timelineEvent,
+                    {
+                      summary: `edited the description ${group.length} times`,
+                      updatedAt: timelineEvent.created_at,
+                      since: firstEvent.created_at,
+                      children: (
+                        <>
+                          <Button
+                            type="button"
+                            variant="link"
+                            size="sm"
+                            className="h-auto self-start px-0 text-sm text-muted-foreground"
+                            aria-expanded={open}
+                            onClick={() => setFoldOpen(group, !open)}
+                          >
+                            {open ? "Hide description edits" : "Show description edits"}
+                          </Button>
+                          {open && (
+                            <ol className="flex flex-col gap-3">
+                              {group.slice(0, -1).map((entry) => renderEntry(entry))}
+                            </ol>
+                          )}
+                        </>
+                      ),
+                    },
+                    groupKey,
+                  )
                 )
               ) : (
-                renderEntry(group)
+                renderEntry(group, undefined, groupKey)
               )}
             </Fragment>
           );
@@ -437,6 +458,7 @@ function ActivityEntry({
   current,
   summary,
   updatedAt,
+  since,
   children,
 }: {
   projectId: string;
@@ -452,11 +474,14 @@ function ActivityEntry({
   current: boolean;
   summary?: string;
   updatedAt?: number;
+  since?: number;
   children?: ReactNode;
 }) {
   const body = eventBody(event);
   const tag = eventTag(event);
   const actor = entryActor(event, roles, viewerId);
+  const onBehalfOf =
+    event.session_id && event.user_id ? personLabel(event.user_id, viewerId) : null;
   const personMentions = useMemo(() => payloadPersonMentions(event.payload), [event.payload]);
   return (
     <li
@@ -482,13 +507,10 @@ function ActivityEntry({
           <span className="min-w-0 wrap-anywhere">
             <span
               className="text-foreground"
-              title={
-                event.session_id && event.user_id
-                  ? `${actor.name}, on behalf of ${event.user_id}`
-                  : actor.title
-              }
+              title={onBehalfOf ? `${actor.name}, on behalf of ${onBehalfOf}` : actor.title}
             >
               {actor.name}
+              {onBehalfOf && <span className="sr-only">, on behalf of {onBehalfOf}</span>}
             </span>{" "}
             {summary ?? (ask ? eventSummary(ask) : eventSummary(event, labelsBefore))}
             {tag && (
@@ -502,6 +524,11 @@ function ActivityEntry({
           </span>
           <span className="shrink-0 whitespace-nowrap text-right text-xs">
             <SessionUpdatedLabel updatedAt={updatedAt ?? event.created_at} />
+            {since !== undefined && (
+              <span className="ml-1 text-muted-foreground">
+                since <SessionUpdatedLabel updatedAt={since} />
+              </span>
+            )}
           </span>
         </div>
         {children}
