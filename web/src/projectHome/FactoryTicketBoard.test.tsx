@@ -17,6 +17,7 @@ import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { InitialNavigationProvider } from "@/lib/routing";
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
@@ -476,24 +477,26 @@ function renderHome(
       >
         <TooltipProvider>
           <MemoryRouter basename={options.basename} initialEntries={options.entries ?? [entry]}>
-            <Routes>
-              <Route
-                path="/projects/:projectName"
-                element={
-                  options.sidebar ? (
-                    <SidebarDataProvider identityReady={false}>{page}</SidebarDataProvider>
-                  ) : (
-                    page
-                  )
-                }
-              />
-              <Route path="/elsewhere" element={<p>Elsewhere</p>} />
-              <Route
-                path="/c/:sessionId"
-                element={options.fullSession ?? <p>Full session page</p>}
-              />
-            </Routes>
-            <LocationProbe sideChat={options.sideChat} />
+            <InitialNavigationProvider>
+              <Routes>
+                <Route
+                  path="/projects/:projectName"
+                  element={
+                    options.sidebar ? (
+                      <SidebarDataProvider identityReady={false}>{page}</SidebarDataProvider>
+                    ) : (
+                      page
+                    )
+                  }
+                />
+                <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+                <Route
+                  path="/c/:sessionId"
+                  element={options.fullSession ?? <p>Full session page</p>}
+                />
+              </Routes>
+              <LocationProbe sideChat={options.sideChat} />
+            </InitialNavigationProvider>
           </MemoryRouter>
         </TooltipProvider>
       </CapabilitiesProvider>
@@ -5506,20 +5509,30 @@ describe("Factory team session panel", () => {
       expect(await screen.findByText("Elsewhere")).toBeVisible();
     });
 
-    it("keeps the panel closed after closing it and returning", async () => {
-      serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
-      renderHome(true, "/projects/Payments?session=lead-1");
-      const panel = await screen.findByRole("complementary", { name: "Lead chat" });
-      fireEvent.click(within(panel).getByRole("button", { name: "Close panel" }));
-      expect(localStorage.getItem(storageKey)).toBeNull();
-      fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
-      await screen.findByText("Elsewhere");
-      fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    it.each(["close button", "Lead toggle", "Files tool"])(
+      "keeps the panel closed after its %s closes it",
+      async (action) => {
+        serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+        renderHome(true, "/projects/Payments?session=lead-1");
+        const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+        fireEvent.click(
+          action === "Files tool"
+            ? screen.getByRole("tab", { name: "Files" })
+            : action === "Lead toggle"
+              ? screen.getByRole("button", { name: "Lead chat" })
+              : within(panel).getByRole("button", { name: "Close panel" }),
+        );
+        await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+        expect(localStorage.getItem(storageKey)).toBeNull();
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+        await screen.findByText("Elsewhere");
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
 
-      await screen.findByRole("button", { name: "Lead chat" });
-      expect(screen.queryByTestId("project-session-panel")).toBeNull();
-      expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
-    });
+        await screen.findByRole("button", { name: "Lead chat" });
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+      },
+    );
 
     it.each(["ticket", "session"])("lets an explicit %s URL win", async (surface) => {
       localStorage.setItem(storageKey, "lead-1");
@@ -5563,15 +5576,21 @@ describe("Factory team session panel", () => {
       else expect(restored).toBeVisible();
     });
 
-    it.each(["close button", "Escape"])(
+    it.each(["close button", "Escape", "phone Back to board", "expanded Board"])(
       "forgets the ticket after its %s closes it",
       async (action) => {
         localStorage.setItem(storageKey, "lead-1");
+        viewport.phone = action === "phone Back to board";
         serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
         renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
         const panel = await screen.findByTestId("factory-ticket-panel");
         await within(panel).findByText("It loops after sign-in.");
-        if (action === "Escape") fireEvent.keyDown(panel, { key: "Escape" });
+        if (action === "expanded Board") {
+          fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+          fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
+        } else if (action === "phone Back to board") {
+          fireEvent.click(within(panel).getByRole("link", { name: "Back to board" }));
+        } else if (action === "Escape") fireEvent.keyDown(panel, { key: "Escape" });
         else fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
         await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
         expect(localStorage.getItem(ticketStorageKey)).toBeNull();
@@ -5579,10 +5598,62 @@ describe("Factory team session panel", () => {
         await screen.findByText("Elsewhere");
         fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
 
+        await screen.findByRole("button", {
+          name: viewport.phone ? "Open Lead chat" : "Lead chat",
+        });
+        expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+      },
+    );
+
+    it.each(["ticket", "session"])(
+      "restores a remembered %s on initial arrival",
+      async (surface) => {
+        localStorage.setItem(
+          surface === "ticket" ? ticketStorageKey : storageKey,
+          surface === "ticket" ? `ticket=${TICKET_ID}` : "lead-1",
+        );
+        serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+        renderHome(true);
+
+        if (surface === "ticket") {
+          const panel = await screen.findByTestId("factory-ticket-panel");
+          expect(await within(panel).findByText("It loops after sign-in.")).toBeVisible();
+        } else {
+          expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+        }
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          surface === "ticket" ? `?ticket=${TICKET_ID}` : "?session=lead-1",
+        );
+      },
+    );
+
+    it.each(["ticket", "session"])(
+      "keeps Back to a bare board from restoring a remembered %s",
+      async (surface) => {
+        const key = surface === "ticket" ? ticketStorageKey : storageKey;
+        const choice = surface === "ticket" ? `ticket=${TICKET_ID}` : "lead-1";
+        localStorage.setItem(key, choice);
+        serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+        renderHome(true, undefined, { entries: ["/projects/Payments", "/elsewhere"] });
+        fireEvent.click(
+          within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+        );
         await screen.findByRole("button", { name: "Lead chat" });
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
         expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+        expect(localStorage.getItem(key)).toBe(choice);
+
+        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+        await screen.findByText("Elsewhere");
+        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+        if (surface === "ticket") await screen.findByTestId("factory-ticket-panel");
+        else await screen.findByRole("complementary", { name: "Lead chat" });
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          surface === "ticket" ? `?ticket=${TICKET_ID}` : "?session=lead-1",
+        );
       },
     );
 
@@ -5992,7 +6063,7 @@ describe("Factory team session panel", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
   });
 
-  it("restores the Lead panel when returning from another project view", async () => {
+  it("forgets the Lead panel when another project view removes its parameter", async () => {
     identity.owner = "viewer@example.test";
     serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
     renderHome(true);
@@ -6009,11 +6080,11 @@ describe("Factory team session panel", () => {
 
     fireEvent.click(views.getByRole("link", { name: "Board" }));
     expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
-    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
     expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
       "aria-pressed",
-      "true",
+      "false",
     );
   });
 
@@ -6637,8 +6708,8 @@ describe("Factory ticket filters across navigation", () => {
     fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
     await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
     expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
-    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent("session=lead-1");
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
   it("keeps the saved choice when a filtered link names an owner the viewer can't use", async () => {

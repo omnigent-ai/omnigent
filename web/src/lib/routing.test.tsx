@@ -13,17 +13,52 @@ import { MemoryRouter, Route, Routes, type To, useLocation, useNavigate } from "
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   basenamedRouting,
+  InitialNavigationProvider,
   Link as RoutingLink,
   reactRouterRouting,
   RoutingProvider,
   ScopedStableNavigation,
   useNavigate as useAppNavigate,
   useReplaceSearchParams,
+  useIsInitialNavigation,
 } from "./routing";
 import { setOmnigentHostConfig } from "@/lib/host";
 
 describe("scoped event navigation", () => {
   afterEach(cleanup);
+
+  it("distinguishes an initial arrival from Back to the first history entry", () => {
+    function Arrival() {
+      const location = useLocation();
+      const initial = useIsInitialNavigation();
+      const navigate = useNavigate();
+      return (
+        <>
+          <output data-testid="arrival" data-initial={initial}>
+            {location.pathname}
+          </output>
+          <RoutingLink to="/other">Leave</RoutingLink>
+          <button type="button" onClick={() => navigate(-1)}>
+            Back
+          </button>
+        </>
+      );
+    }
+    render(
+      <MemoryRouter>
+        <InitialNavigationProvider>
+          <Arrival />
+        </InitialNavigationProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+    fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+    expect(screen.getByTestId("arrival")).toHaveTextContent("/other");
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByTestId("arrival")).toHaveTextContent(/^\/$/);
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+  });
 
   it.each(["", "/mount"])("keeps consumers idle and navigation current under '%s'", (basename) => {
     const renders = vi.fn();

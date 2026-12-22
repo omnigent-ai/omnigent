@@ -34,6 +34,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import {
   Link as RRLink,
@@ -227,6 +228,25 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
 
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
 export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
+
+const InitialNavigationContext = createContext(false);
+
+/** Keep initial page arrival distinct from Back to the router's first history entry. */
+export function InitialNavigationProvider({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  const [initialKey, setInitialKey] = useState<string | null>(location.key);
+  const initial = initialKey === location.key;
+  if (initialKey !== null && !initial) setInitialKey(null);
+  return (
+    <InitialNavigationContext.Provider value={initial}>
+      {children}
+    </InitialNavigationContext.Provider>
+  );
+}
+
+export function useIsInitialNavigation(): boolean {
+  return useContext(InitialNavigationContext);
+}
 
 /**
  * Replace this page's query, and its history state if given, without host navigation, which

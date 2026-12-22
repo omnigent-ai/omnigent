@@ -6,7 +6,14 @@ import { useOmnigentPageView } from "@/lib/analytics";
 import { PageLoading, PaneLoading } from "@/components/PageLoading";
 import { ChunkLoadErrorBoundary } from "@/components/ChunkLoadErrorBoundary";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
-import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
+import {
+  InitialNavigationProvider,
+  Outlet,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "@/lib/routing";
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -475,10 +482,12 @@ export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
   useFallbackDocumentTitle();
   return (
-    <ChunkLoadErrorBoundary>
-      <RenderErrorBoundary name="this page" resetKey={pathname}>
-        <AppRoutes {...props} />
-      </RenderErrorBoundary>
-    </ChunkLoadErrorBoundary>
+    <InitialNavigationProvider>
+      <ChunkLoadErrorBoundary>
+        <RenderErrorBoundary name="this page" resetKey={pathname}>
+          <AppRoutes {...props} />
+        </RenderErrorBoundary>
+      </ChunkLoadErrorBoundary>
+    </InitialNavigationProvider>
   );
 }

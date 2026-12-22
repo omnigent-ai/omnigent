@@ -56,6 +56,7 @@ import {
   useLocation,
   useNavigate,
   useNavigationType,
+  useIsInitialNavigation,
   useReplaceSearchParams,
   useSearchParams,
 } from "@/lib/routing";
@@ -306,6 +307,8 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationType = useNavigationType();
+  const initialNavigation = useIsInitialNavigation();
   const replaceSearchParams = useReplaceSearchParams();
   // @deprecated Old Summary links open the Board without their Summary-only parameters.
   // Remove this redirect in 0.29.0.
@@ -394,6 +397,44 @@ function FactoryProjectHome({
     restoredTicket: null as string | null,
     unavailableTicket: null as string | null,
   });
+  const panelLocation = useRef({
+    preference: sessionPreference,
+    key: location.key,
+    ticketId,
+    requestedSessionId,
+    canRestore: navigationType === "PUSH" || initialNavigation,
+  });
+  useLayoutEffect(() => {
+    const previous = panelLocation.current;
+    const sameScope = previous.preference === sessionPreference;
+    const newArrival = previous.key !== location.key && navigationType !== "REPLACE";
+    panelLocation.current = {
+      preference: sessionPreference,
+      key: location.key,
+      ticketId,
+      requestedSessionId,
+      canRestore: newArrival ? navigationType === "PUSH" : previous.canRestore,
+    };
+    if (!sameScope) return;
+    if (newArrival) panelRestore.current.handled = false;
+    // A removed parameter closes that panel; leaving the project never runs this effect.
+    if (previous.ticketId !== null && ticketId === null) {
+      ticketPreference?.write("");
+      panelRestore.current.restoredTicket = null;
+      panelRestore.current.handled = true;
+    }
+    if (previous.requestedSessionId !== null && requestedSessionId === null) {
+      sessionPreference?.write("");
+      panelRestore.current.handled = true;
+    }
+  }, [
+    sessionPreference,
+    ticketPreference,
+    location.key,
+    navigationType,
+    ticketId,
+    requestedSessionId,
+  ]);
   const restorePanels = useCallback(() => {
     if (panelRestore.current.preference !== sessionPreference) {
       panelRestore.current = {
@@ -440,6 +481,10 @@ function FactoryProjectHome({
       return;
     }
     if (panelRestore.current.handled) return;
+    if (!panelLocation.current.canRestore) {
+      panelRestore.current.handled = true;
+      return;
+    }
     const rememberedTicket = new URLSearchParams(ticketPreference.read());
     const rememberedTicketId = rememberedTicket.get(PROJECT_PANEL_TICKET_PARAM);
     if (rememberedTicketId && rememberedTicketId !== FACTORY_NEW_TICKET) {
@@ -769,14 +814,12 @@ function FactoryProjectHome({
     }
   }, [ticketId]);
   const closePanel = useCallback(() => {
-    ticketPreference?.write("");
-    panelRestore.current.restoredTicket = null;
     if (ticketId === FACTORY_NEW_TICKET) returnToNewTicket.current = true;
     const next = new URLSearchParams(searchParams);
     next.delete(PROJECT_PANEL_TICKET_PARAM);
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams, ticketId, ticketPreference]);
+  }, [searchParams, replaceSearchParams, ticketId]);
   const ticketAvailabilityChanged = useCallback(
     (available: boolean) => {
       if (ticketPreference === null || !ticketPanelChoice || ticketId === null) return;
@@ -793,7 +836,6 @@ function FactoryProjectHome({
   );
   const closeSessionPanel = useCallback(() => {
     if (sessionPanelId === null || sessionPanelIdentity === null) return;
-    sessionPreference?.write("");
     const returnTo = sessionPanelReturnTarget(sessionPanelId, sessionPanelIdentity.is_lead);
     teamOpenedSession.current = null;
     returnTo?.focus();
@@ -806,7 +848,6 @@ function FactoryProjectHome({
     sessionPanelId,
     sessionPanelIdentity,
     sessionPanelReturnTarget,
-    sessionPreference,
   ]);
   // Closing a chat returns focus to the role card that opened it.
   const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
