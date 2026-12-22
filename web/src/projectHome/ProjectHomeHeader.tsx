@@ -359,7 +359,7 @@ function ProjectHomeName({
     if (await onRename(savedName, newName)) setSavedName(newName);
   };
   return (
-    <div className={cn("min-w-0 flex-1", factory && "@3xl/project-header:min-w-24")}>
+    <div className={cn("min-w-0 flex-1", factory && "min-w-16 @3xl/project-header:min-w-24")}>
       <h1 title={savedName} className="min-w-0 truncate text-xl font-medium text-foreground">
         {canRename && editing ? (
           <InlineRenameInput
