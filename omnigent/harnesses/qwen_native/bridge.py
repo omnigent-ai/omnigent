@@ -71,6 +71,11 @@ _POLL_INTERVAL_S = 0.2
 #: caller fails the turn rather than append a line qwen's watcher would skip.
 READY_TIMEOUT_S = 30.0
 
+
+class QwenInputNotReady(RuntimeError):
+    """qwen's input watcher was not up in time, so nothing was written to its input file."""
+
+
 #: Token config the shared Omnigent MCP relay (``serve-mcp``) reads from the
 #: bridge dir. Mirrors cursor-/claude-native (``cursor_native_bridge.py``).
 _BRIDGE_CONFIG_FILE = "bridge.json"

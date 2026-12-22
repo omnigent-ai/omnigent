@@ -25,6 +25,7 @@ from pathlib import Path
 from omnigent.harnesses.qwen_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     READY_TIMEOUT_S,
+    QwenInputNotReady,
     submit_user_message,
     wait_for_ready,
 )
@@ -78,7 +79,7 @@ class QwenNativeExecutor(Executor):
         never re-blocks; on timeout the turn fails instead of appending a line
         qwen's watcher would skip, and the next turn re-checks readiness.
 
-        :raises RuntimeError: If qwen's boot signal is not seen within
+        :raises QwenInputNotReady: If qwen's boot signal is not seen within
             :data:`READY_TIMEOUT_S`.
         """
         if self._ready:
@@ -94,7 +95,7 @@ class QwenNativeExecutor(Executor):
             "appending a line qwen's input watcher would skip (will re-check next turn)",
             self._bridge_dir,
         )
-        raise RuntimeError(
+        raise QwenInputNotReady(
             f"qwen did not become ready within {READY_TIMEOUT_S:.0f}s; the message was not sent"
         )
 
@@ -137,6 +138,20 @@ class QwenNativeExecutor(Executor):
             await self._ensure_ready()
             async with self._inject_lock:
                 await asyncio.to_thread(submit_user_message, self._bridge_dir, content=text)
+        except QwenInputNotReady as exc:
+            # Nothing was written, so the server keeps the message as not delivered
+            # for a resend, and qwen, still booting, is left running.
+            yield ExecutorError(
+                message=describe_exception(exc),
+                code="qwen_input_not_ready",
+                title="qwen is still starting",
+                remediation=(
+                    "Wait for the native terminal to finish starting, then send the message again."
+                ),
+                preserve_session=True,
+                undelivered=True,
+            )
+            return
         except RuntimeError as exc:
             yield ExecutorError(message=describe_exception(exc))
             return

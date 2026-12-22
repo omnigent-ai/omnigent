@@ -169,11 +169,15 @@ async def test_run_turn_readiness_timeout_fails_without_submitting(
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert "the message was not sent" in events[0].message
+    # Nothing reached qwen, so the server keeps the message for a resend, and qwen,
+    # still booting, keeps running.
+    assert events[0].undelivered is True
+    assert events[0].preserve_session is True
+    assert events[0].code == "qwen_input_not_ready"
     # The wait and the error text use the same bound.
     assert waits == [qne.READY_TIMEOUT_S]
     assert f"within {qne.READY_TIMEOUT_S:.0f}s" in events[0].message
-    in_file = input_file_path(tmp_path)
-    assert not in_file.exists() or "submit" not in in_file.read_text(encoding="utf-8")
+    assert not input_file_path(tmp_path).exists()
     assert ex._ready is False
 
 
@@ -183,8 +187,24 @@ async def test_enqueue_session_message_readiness_timeout_appends_nothing(
     monkeypatch.setattr(qne, "wait_for_ready", lambda *a, **k: False)
     ex = qne.QwenNativeExecutor(bridge_dir=tmp_path)
     assert await ex.enqueue_session_message("main", "steer") is False
-    in_file = input_file_path(tmp_path)
-    assert not in_file.exists() or "submit" not in in_file.read_text(encoding="utf-8")
+    assert not input_file_path(tmp_path).exists()
+
+
+async def test_run_turn_write_failure_is_not_reported_undelivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed append may have written the line, so it must not be offered for a resend."""
+    monkeypatch.setattr(qne, "wait_for_ready", lambda *a, **k: True)
+
+    def _write_fails(*_a: object, **_k: object) -> None:
+        raise RuntimeError("input file write failed")
+
+    monkeypatch.setattr(qne, "submit_user_message", _write_fails)
+    ex = qne.QwenNativeExecutor(bridge_dir=tmp_path)
+    events = [e async for e in ex.run_turn([{"role": "user", "content": "hello"}], [], "")]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].undelivered is False
 
 
 async def test_run_turn_submits_after_earlier_readiness_timeout(
