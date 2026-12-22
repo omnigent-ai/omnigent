@@ -1577,7 +1577,10 @@ def register_events_routes(
             for event in (body if isinstance(body, list) else [body])
         ):
             # A transcript forwarder reads the flag once per connection; this keeps it live.
-            from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
+            from omnigent.native.image_content import (
+                CLAUDE_NATIVE_IMAGES_HEADER,
+                is_image_labels_only,
+            )
 
             flags = getattr(request.app.state, "feature_flags", None)
             images_on = flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
@@ -1586,6 +1589,10 @@ def register_events_routes(
                 not images_on
                 and not isinstance(body, list)
                 and body.data.get("native_images_only") is True
+                and body.data.get("item_type") == "message"
+                and isinstance(item_data := body.data.get("item_data"), dict)
+                and item_data.get("role") == "user"
+                and is_image_labels_only(item_data.get("content"))
             ):
                 # Off, a message of images alone is not recorded, as before hosts read them.
                 return {"queued": False}

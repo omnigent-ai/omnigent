@@ -277,12 +277,21 @@ async def test_mirrored_item_replies_carry_the_live_image_flag(
         assert resp.headers[CLAUDE_NATIVE_IMAGES_HEADER] == ("1" if value else "0")
 
 
-@pytest.mark.parametrize("flag", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize(
+    ("flag", "text", "recorded"),
+    [
+        (True, "[Image #1]", True),
+        (False, "[Image #1]", False),
+        # The mark skips only a user message of image labels, never other text.
+        (False, "[Image #1] not only labels", True),
+    ],
+    ids=["on", "off", "off-with-text"],
+)
 async def test_an_image_alone_echo_is_recorded_only_while_the_flag_is_on(
-    app: FastAPI, client: httpx.AsyncClient, flag: bool
+    app: FastAPI, client: httpx.AsyncClient, flag: bool, text: str, recorded: bool
 ) -> None:
     """Off, a host's labels-only echo of an image alone is acknowledged and not recorded."""
-    session_id = await _create_session(client, f"image-alone-{flag}")
+    session_id = await _create_session(client, f"image-alone-{flag}-{recorded}")
     app.state.feature_flags = FeatureFlags(
         frozenset({Feature.CLAUDE_NATIVE_IMAGES}) if flag else frozenset()
     )
@@ -294,7 +303,7 @@ async def test_an_image_alone_echo_is_recorded_only_while_the_flag_is_on(
                 "item_type": "message",
                 "item_data": {
                     "role": "user",
-                    "content": [{"type": "input_text", "text": "[Image #1]"}],
+                    "content": [{"type": "input_text", "text": text}],
                 },
                 "response_id": "resp_claude_echo",
                 "source_id": "rec-image-alone:0:message",
@@ -305,4 +314,4 @@ async def test_an_image_alone_echo_is_recorded_only_while_the_flag_is_on(
     )
     assert resp.status_code in (200, 201, 202), resp.text
     assert resp.headers[CLAUDE_NATIVE_IMAGES_HEADER] == ("1" if flag else "0")
-    assert len(await _message_texts(client, session_id)) == (1 if flag else 0)
+    assert len(await _message_texts(client, session_id)) == (1 if recorded else 0)

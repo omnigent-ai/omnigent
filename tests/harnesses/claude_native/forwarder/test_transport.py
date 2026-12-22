@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import logging
-import os
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
@@ -305,9 +304,8 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
 
     requests: list[tuple[str, str]] = []
     delivered: list[dict[str, Any]] = []
-    # An earlier run's paste, older than this client's first read, doesn't mean on.
+    # An earlier run's paste, recorded before this client's first image message, doesn't mean on.
     record_native_images_delivered(tmp_path)
-    os.utime(tmp_path / "native_images_delivered", (1.0, 1.0))
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))
@@ -345,6 +343,48 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
         {"type": "input_image", "file_id": "stored-image", "filename": "image.png"}
     ]
     assert "native_images_only" not in delivered[-1]["data"]
+
+
+@pytest.mark.asyncio
+async def test_an_unstamped_reply_stops_image_only_echoes_until_a_stamp_returns(
+    tmp_path: Path,
+) -> None:
+    """After a rollback or a reply from an older replica, no image-only echo goes out."""
+    text = ClaudeTranscriptItem(
+        source_id="text",
+        item_type="message",
+        response_id="turn",
+        data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    )
+    image_alone = ClaudeTranscriptItem(
+        source_id="image",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}],
+        },
+    )
+    stamps = iter([{CLAUDE_NATIVE_IMAGES_HEADER: "0"}, {}])
+    requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(False)
+        return httpx.Response(202, headers=next(stamps))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        post = forwarder._post_external_conversation_item
+        # A stamped reply, then an unstamped one from an older server.
+        await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
+        await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
+        requests.clear()
+        await post(client, session_id="parent", item=image_alone, bridge_dir=tmp_path)
+
+    assert requests == [("GET", "/v1/info")]
 
 
 def _two_image_item() -> ClaudeTranscriptItem:

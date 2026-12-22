@@ -27,24 +27,30 @@ class NativeUserInput:
         return bool(self.text or self.image_paths)
 
 
-# Touched in a Claude bridge directory whenever images recorded for native delivery are
-# pasted, which the server records only while ``claude_native_images`` is on.
+# Rewritten in a Claude bridge directory with a fresh token whenever images recorded for
+# native delivery are pasted, which the server records only while ``claude_native_images``
+# is on. A token, not a time, so a paste is never read as older than one before it.
 _NATIVE_IMAGES_DELIVERED = "native_images_delivered"
 
 
 def record_native_images_delivered(bridge_dir: Path) -> None:
     """Note that images recorded for native delivery were just pasted into Claude Code."""
+    marker = bridge_dir / _NATIVE_IMAGES_DELIVERED
+    staged = marker.with_name(f".{marker.name}.{uuid.uuid4().hex}")
     # Only a hint to the transcript forwarder; its next stamped reply also says on.
     with contextlib.suppress(OSError):
-        (bridge_dir / _NATIVE_IMAGES_DELIVERED).touch()
+        staged.write_text(uuid.uuid4().hex, encoding="utf-8")
+        staged.replace(marker)
+    with contextlib.suppress(OSError):
+        staged.unlink(missing_ok=True)
 
 
-def native_images_delivered_at(bridge_dir: Path) -> float | None:
-    """When images recorded for native delivery were last pasted, or ``None``."""
+def native_images_delivery_token(bridge_dir: Path) -> str:
+    """The token of the last native-image paste, or ``""`` when none was recorded."""
     try:
-        return (bridge_dir / _NATIVE_IMAGES_DELIVERED).stat().st_mtime
-    except OSError:
-        return None
+        return (bridge_dir / _NATIVE_IMAGES_DELIVERED).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 def image_file_id(session_id: str, content: bytes) -> str:
@@ -68,6 +74,22 @@ def input_image_from_base64(media_type: object, data: object) -> JsonObject | No
 # Claude Code's composer label for an attached image, e.g. ``[Image #2]``.
 IMAGE_LABEL_PREFIX = "[Image #"
 _IMAGE_LABEL_RE = re.compile(rf"{re.escape(IMAGE_LABEL_PREFIX)}\d+\]\s*")
+_IMAGE_LABELS_ONLY_RE = re.compile(rf"\s*(?:{re.escape(IMAGE_LABEL_PREFIX)}\d+\]\s*)+")
+
+
+def is_image_labels_only(content: object) -> bool:
+    """Whether *content* is text blocks holding only image labels, e.g. ``"[Image #1]"``."""
+    return (
+        isinstance(content, list)
+        and bool(content)
+        and all(
+            isinstance(block, dict)
+            and block.get("type") == "input_text"
+            and isinstance(text := block.get("text"), str)
+            and _IMAGE_LABELS_ONLY_RE.fullmatch(text) is not None
+            for block in content
+        )
+    )
 
 
 def strip_leading_image_labels(text: str, count: int) -> str:
