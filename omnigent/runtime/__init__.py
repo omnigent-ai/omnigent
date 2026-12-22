@@ -401,6 +401,19 @@ def set_remote_routing_available(available: bool) -> None:
     get_caps().remote_routing_available = available
 
 
+def set_remote_child_questions_available(available: object) -> None:
+    """Record the authoritative server stamp; absent values disable the tool."""
+    get_caps().remote_child_questions_available = available is True
+
+
+def child_questions_stamp() -> bool:
+    """Read the live server answer in process, or its latest runner stamp."""
+    from omnigent.server.feature_flags import child_questions_to_parent_stamp
+
+    stamp = child_questions_to_parent_stamp()
+    return get_caps().remote_child_questions_available if stamp is None else stamp
+
+
 def routing_stamp() -> bool:
     """Whether this process can route, read the same way by every tool surface.
 

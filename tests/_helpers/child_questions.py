@@ -16,6 +16,10 @@ from fastapi import APIRouter, FastAPI
 from omnigent.runtime import _globals, pending_elicitations, session_stream
 from omnigent.server import child_questions, feature_flags
 from omnigent.server._elicitation_registry import reset_for_tests
+from omnigent.server.routes._sessions.common import (
+    get_server_runner_router,
+    set_server_runner_router,
+)
 from omnigent.server.routes.sessions.routes_elicitations import register_elicitations_routes
 from omnigent.server.routes.sessions.routes_hooks import register_hooks_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -51,6 +55,8 @@ class QuestionFamily:
     deliveries: list[dict[str, Any]]
     delivered: asyncio.Event
     flags: list[bool]
+    answer_started: asyncio.Event
+    answer_deliveries: list[dict[str, Any]]
 
     async def offer(self, event: dict[str, Any], source: str) -> None:
         session_stream.publish(self.child_id, event)
@@ -87,6 +93,9 @@ async def question_family(
     *,
     child_app: FastAPI | None = None,
     delivery_gate: asyncio.Event | None = None,
+    answer_statuses: list[int] | None = None,
+    answer_gate: asyncio.Event | None = None,
+    parent_answerable_questions: bool = True,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -110,11 +119,14 @@ async def question_family(
     app.include_router(router)
     deliveries: list[dict[str, Any]] = []
     delivered = asyncio.Event()
+    answer_started = asyncio.Event()
+    answer_deliveries: list[dict[str, Any]] = []
     flags = [True]
     saved = (
         _globals._runner_client,
         _globals._conversation_store,
         feature_flags._serving_feature_flags,
+        get_server_runner_router(),
     )
     child_client = (
         httpx.AsyncClient(
@@ -131,8 +143,25 @@ async def question_family(
             delivered.set()
             if delivery_gate is not None:
                 await delivery_gate.wait()
-            return httpx.Response(200, json={"child_question": payload["generation"]})
+            return httpx.Response(
+                200,
+                json={
+                    "child_question": payload["generation"],
+                    **(
+                        {"parent_answerable_questions": True}
+                        if parent_answerable_questions
+                        else {}
+                    ),
+                },
+            )
+        answer_deliveries.append(payload)
+        answer_started.set()
+        if answer_gate is not None:
+            await answer_gate.wait()
         if child_client is not None:
+            status = answer_statuses.pop(0) if answer_statuses else 200
+            if status != 200:
+                return httpx.Response(status)
             return await child_client.post(
                 request.url.path, json={"type": "approval", **payload["data"]}
             )
@@ -143,6 +172,7 @@ async def question_family(
     ) as runner:
         _globals._runner_client = runner
         _globals._conversation_store = store
+        set_server_runner_router(None)
         feature_flags.serve_feature_flags(
             lambda: feature_flags.FeatureFlags(
                 enabled_features=frozenset({feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT})
@@ -157,14 +187,24 @@ async def question_family(
         ) as client:
             try:
                 yield QuestionFamily(
-                    store, parent.id, child.id, client, deliveries, delivered, flags
+                    store,
+                    parent.id,
+                    child.id,
+                    client,
+                    deliveries,
+                    delivered,
+                    flags,
+                    answer_started,
+                    answer_deliveries,
                 )
             finally:
+                prior_router = saved[3]
                 (
                     _globals._runner_client,
                     _globals._conversation_store,
                     feature_flags._serving_feature_flags,
-                ) = saved
+                ) = saved[:3]
+                set_server_runner_router(prior_router)
                 child_questions._handoffs.clear()
                 pending_elicitations.reset_for_tests()
                 reset_for_tests()

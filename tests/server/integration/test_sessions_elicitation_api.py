@@ -22,9 +22,11 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
@@ -32,6 +34,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.child_questions import _handoffs
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.child_questions import question_event, question_family
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_attribution import _bind_runner
 
@@ -48,15 +51,35 @@ from tests.server.integration.test_sessions_permissions import auth_app as auth_
 pytestmark = pytest.mark.asyncio
 
 
-@pytest.mark.parametrize("source", ["claude-native", "claude-sdk"])
+@pytest.mark.parametrize(
+    "source,ending",
+    [
+        ("claude-native", "human"),
+        ("claude-sdk", "human"),
+        ("claude-native", "disconnect"),
+        ("claude-sdk", "relay_end"),
+        ("claude-sdk", "runner_resolved"),
+    ],
+)
 async def test_hanging_question_delivery_keeps_human_card_and_ingress_live(
-    db_uri: str, source: str
+    db_uri: str, source: str, ending: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.child_questions import _registration_tasks
+    from omnigent.server.routes._sessions import common
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
+    prior_router = RunnerRouter(
+        registry=TunnelRegistry(), conversation_store=SqlAlchemyConversationStore(db_uri)
+    )
+    monkeypatch.setattr(common, "_server_runner_router", prior_router)
     gate = asyncio.Event()
+    stream_finish = asyncio.Event()
     async with question_family(db_uri, source, delivery_gate=gate) as family:
         ingress: asyncio.Task[httpx.Response] | asyncio.Task[None] | None = None
+        runner: httpx.AsyncClient | None = None
         registration: list[asyncio.Task[None]] = []
         try:
             if source == "claude-native":
@@ -72,52 +95,109 @@ async def test_hanging_question_delivery_keeps_human_card_and_ingress_live(
                 class QuestionStream(httpx.AsyncByteStream):
                     async def __aiter__(self) -> AsyncIterator[bytes]:
                         yield f"data: {json.dumps(event)}\n\n".encode()
-                        await family.delivered.wait()
+                        await stream_finish.wait()
+                        if ending == "runner_resolved":
+                            yield (
+                                b'data: {"type":"response.elicitation_resolved",'
+                                b'"elicitation_id":"question"}\n\n'
+                            )
+                            assert registration[0].cancelled()
                         yield b"data: [DONE]\n\n"
 
-                async with httpx.AsyncClient(
+                runner = httpx.AsyncClient(
                     transport=httpx.MockTransport(
                         lambda request: httpx.Response(200, stream=QuestionStream())
                     ),
                     base_url="http://example.com",
-                ) as runner:
-                    ingress = asyncio.create_task(
-                        _relay_runner_stream_once(family.child_id, runner, family.store)
-                    )
-                    async with asyncio.timeout(5):
-                        await family.delivered.wait()
-                        await asyncio.shield(ingress)
+                )
+                ingress = asyncio.create_task(
+                    _relay_runner_stream_once(family.child_id, runner, family.store)
+                )
             async with asyncio.timeout(5):
                 await family.delivered.wait()
-            registration = [
-                task
-                for task in asyncio.all_tasks()
-                if task.get_name() == f"child-question-{family.child_id}"
-            ]
+            registration = list(_registration_tasks[(family.child_id, event["elicitation_id"])])
             assert len(registration) == 1 and not registration[0].done()
             elicitation_id = event["elicitation_id"]
             assert pending_elicitations.lookup(elicitation_id, conversation_id=family.child_id)
             assert pending_elicitations.lookup(elicitation_id, conversation_id=family.parent_id)
-            response = await family.client.post(
-                f"/v1/sessions/{family.child_id}/elicitations/{elicitation_id}/resolve",
-                json={"action": "decline"},
-            )
-            assert response.status_code == 202, response.text
             async with asyncio.timeout(5):
-                await asyncio.shield(ingress)
-            assert not gate.is_set() and not registration[0].done()
+                if ending == "human":
+                    response = await family.client.post(
+                        f"/v1/sessions/{family.child_id}/elicitations/{elicitation_id}/resolve",
+                        json={"action": "decline"},
+                    )
+                    assert response.status_code == 202, response.text
+                    # Resolution joins delivery even while the SDK relay stays open.
+                    assert registration[0].cancelled()
+                elif ending == "disconnect":
+                    ingress.cancel()
+                stream_finish.set()
+                await asyncio.gather(ingress, return_exceptions=ending == "disconnect")
+            assert not gate.is_set() and registration[0].cancelled()
+            assert (family.child_id, elicitation_id) not in _registration_tasks
         finally:
-            registration = [
-                task
-                for task in asyncio.all_tasks()
-                if task.get_name() == f"child-question-{family.child_id}"
-            ]
             gate.set()
+            stream_finish.set()
             if ingress is not None and not ingress.done():
                 ingress.cancel()
             await asyncio.gather(
                 *registration, *([ingress] if ingress else []), return_exceptions=True
             )
+            if runner is not None:
+                await runner.aclose()
+    assert common.get_server_runner_router() is prior_router
+
+
+async def test_server_shutdown_joins_question_registration(app: FastAPI, db_uri: str) -> None:
+    from omnigent.runtime import session_stream
+    from omnigent.server.child_questions import _registration_tasks, schedule_child_question
+
+    gate = asyncio.Event()
+    async with AsyncExitStack() as lifecycle:
+        await lifecycle.enter_async_context(app.router.lifespan_context(app))
+        async with question_family(db_uri, "claude-sdk", delivery_gate=gate) as family:
+            event = question_event("claude-sdk", "Color?", ["Blue"])
+            session_stream.publish(family.child_id, event)
+            task = schedule_child_question(
+                family.child_id, event, "claude-sdk", family.store, None
+            )
+            assert task is not None
+            async with asyncio.timeout(5):
+                await family.delivered.wait()
+            assert not task.done()
+            await lifecycle.aclose()
+            assert task.cancelled() and not gate.is_set()
+            assert _registration_tasks.all_values() == []
+            assert (
+                schedule_child_question(family.child_id, event, "claude-sdk", family.store, None)
+                is None
+            )
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["content_length", "chunked"])
+async def test_child_question_answer_bounds_body_before_decoding(
+    db_uri: str, chunked: bool
+) -> None:
+    from omnigent.server.routes.sessions.routes_elicitations import CHILD_QUESTION_ANSWER_MAX_BYTES
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        oversized_invalid_json = b'{"content":"' + b"x" * CHILD_QUESTION_ANSWER_MAX_BYTES
+
+        async def upload() -> AsyncIterator[bytes]:
+            yield oversized_invalid_json[:16000]
+            yield oversized_invalid_json[16000:]
+            raise AssertionError("The body guard must stop reading when the budget is exhausted")
+
+        response = await family.client.post(
+            f"/v1/sessions/{family.parent_id}/child-question-answer",
+            content=upload() if chunked else oversized_invalid_json,
+            headers={"Content-Type": "application/json"},
+        )
+        # Invalid JSON would be 422 if FastAPI decoded it before the byte guard.
+        assert response.status_code == 413, response.text
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id)
+        assert await family.answer() == {"status": "answered"}
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
@@ -149,17 +229,28 @@ async def test_child_question_answer_requires_authenticated_direct_parent(
         elif caller == "token_only":
             headers.pop(ORCHESTRATION_SOURCE_HEADER)
         family.flags[0] = enabled
-        response = await auth_client.post(
-            f"/v1/sessions/{caller_id}/child-question-answer",
-            headers=headers,
-            json={
-                "conversation_id": family.child_id,
-                "elicitation_id": "question",
-                "generation": delivery["generation"],
-                "action": "answer",
-                "content": {"Color?": "Blue"},
-            },
-        )
+        if caller == "parent":
+            for session_id in (family.parent_id, family.child_id):
+                family.store.set_labels(
+                    session_id, {f"extra_{index}": "value" for index in range(128)}
+                )
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            response = await auth_client.post(
+                f"/v1/sessions/{caller_id}/child-question-answer",
+                headers=headers,
+                json={
+                    "conversation_id": family.child_id,
+                    "elicitation_id": "question",
+                    "generation": delivery["generation"],
+                    "action": "answer",
+                    "content": {"Color?": "Blue"},
+                },
+            )
+        if caller == "parent":
+            conversation_reads = [sql for sql in statements if "FROM conversations" in sql]
+            label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+            assert len(conversation_reads) <= 3, conversation_reads
+            assert label_reads and all('"key" IN' in sql for sql in label_reads), label_reads
         assert response.status_code == status, response.text
         pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
         if status != 200:

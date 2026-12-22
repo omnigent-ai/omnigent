@@ -168,6 +168,7 @@ from omnigent.server.auth import (
     env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
+from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import record_runner_connect_wait
 from omnigent.server.host_registry import (
     HostConnection,
@@ -2304,6 +2305,8 @@ def _publish_elicitation_resolved_to_ancestors(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    ancestor_ids: tuple[str, ...] | None = None,
 ) -> None:
     """
     Mirror an elicitation-resolved event into each ancestor stream.
@@ -2318,11 +2321,13 @@ def _publish_elicitation_resolved_to_ancestors(
     :param reason: Optional no-verdict reason carried through to the
         mirrors; see :func:`_publish_elicitation_resolved`.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+    ancestors = (
+        _ancestor_session_ids(conv_store, session_id) if ancestor_ids is None else ancestor_ids
+    )
     with _ancestor_elicitation_mirror_lock:
         if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
-        for ancestor_id in ancestor_ids:
+        for ancestor_id in ancestors:
             _publish_elicitation_resolved(
                 ancestor_id, elicitation_id, action=action, reason=reason
             )
@@ -4297,6 +4302,7 @@ async def _forward_approval_to_runner(
     runner_router: RunnerRouter | None,
     *,
     resolved_by: str | None = None,
+    conversation: Conversation | None = None,
 ) -> None:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4321,9 +4327,13 @@ async def _forward_approval_to_runner(
         (which the client supplies) rather than inside it.
     """
     if data.get("action") in ("decline", "cancel"):
-        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, for_control=True, conversation=conversation
+        )
     else:
-        runner_client = await _get_runner_client(session_id, runner_router)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, conversation=conversation
+        )
     if runner_client is None:
         return
     try:
@@ -10322,6 +10332,7 @@ async def _dispatch_skill_slash_command_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
         **host_chrome_turn_flag(),
+        **child_questions_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the

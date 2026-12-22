@@ -9,29 +9,36 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import secrets
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakSet
 
 import httpx
 from cachetools import LRUCache
 from pydantic import ValidationError
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import harness_capabilities
 from omnigent.inner.async_utils import track_background_task
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
-from omnigent.server.feature_flags import Feature, _serving_feature_enabled
+from omnigent.server.feature_flags import child_questions_to_parent_stamp
 from omnigent.server.schemas import ElicitationResult
 from omnigent.stores import ConversationStore
 from omnigent.tools._elicitation_schema import validate_content_against_schema
 
 PARENT_QUESTION_WINDOW_S = 60.0
 QUESTION_PAYLOAD_MAX_BYTES = 16000
+QUESTION_COUNT_LIMIT = 32
+QUESTION_OPTION_LIMIT = 32
+QUESTION_FAMILY_READ_TIMEOUT_S = 5.0
 _logger = logging.getLogger(__name__)
 
 
@@ -45,17 +52,58 @@ class _Handoff:
     ancestor_ids: tuple[str, ...]
     state: str = "active"
     reason: str | None = None
+    request_params: dict[str, Any] | None = None
 
 
 _handoffs: WorkspaceScopedCache[tuple[str, str], _Handoff] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=4096)
 )
 _lock = threading.RLock()
+_registration_tasks: WorkspaceScopedCache[tuple[str, str], set[asyncio.Task[None]]] = (
+    WorkspaceScopedCache(dict)
+)
+_stopping_registration_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
+
+
+def start_child_question_registrations() -> None:
+    """Allow a serving lifespan to own new registrations on its event loop."""
+    _stopping_registration_loops.discard(asyncio.get_running_loop())
+
+
+async def cancel_child_question_tasks(tasks: Iterable[asyncio.Task[None]]) -> None:
+    """Cancel and join registrations owned by a hook, relay or server teardown."""
+    owned = tuple(tasks)
+    for task in owned:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*owned, return_exceptions=True)
+
+
+async def stop_child_question_registrations(
+    session_id: str | None = None, elicitation_id: str | None = None
+) -> None:
+    """Join a resolved question's deliveries, or every delivery at server shutdown."""
+    if session_id is None:
+        _stopping_registration_loops.add(asyncio.get_running_loop())
+    with _lock:
+        groups = (
+            _registration_tasks.all_values()
+            if session_id is None
+            else [_registration_tasks.get((session_id, elicitation_id or ""), set())]
+        )
+        tasks = {task for group in groups for task in group}
+    await cancel_child_question_tasks(tasks)
 
 
 def child_questions_enabled() -> bool:
     """Read the live gate without I/O, including when a tool revisits a handoff."""
-    return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+    return child_questions_to_parent_stamp() is True
+
+
+def child_questions_turn_flag() -> dict[str, bool]:
+    """Stamp the server's current answer beside other optional tool features."""
+    stamp = child_questions_to_parent_stamp()
+    return {"child_questions_to_parent": stamp} if stamp is not None else {}
 
 
 def _question_schema(params: dict[str, Any], source: str | None) -> dict[str, Any] | None:
@@ -85,11 +133,14 @@ def _question_schema(params: dict[str, Any], source: str | None) -> dict[str, An
         return None
     payload = params.get("ask_user_question")
     questions = payload.get("questions") if isinstance(payload, dict) else None
-    if not isinstance(questions, list) or not questions:
+    if not isinstance(questions, list) or not 1 <= len(questions) <= QUESTION_COUNT_LIMIT:
         return None
     properties: dict[str, Any] = {}
     for question in questions:
         if not isinstance(question, dict) or question.get("isSecret") is True:
+            return None
+        options = question.get("options", [])
+        if not isinstance(options, list) or len(options) > QUESTION_OPTION_LIMIT:
             return None
         key = question.get("id") if source == "codex-native" else question.get("question")
         if not isinstance(key, str) or not key or key in properties:
@@ -107,16 +158,112 @@ def _question_schema(params: dict[str, Any], source: str | None) -> dict[str, An
     return {"type": "object", "properties": properties, "required": list(properties)}
 
 
-def _fingerprint(params: dict[str, Any]) -> str:
-    return json.dumps(
-        {
-            key: value
-            for key, value in params.items()
+def _within_json_budget(value: object) -> bool:
+    remaining_nodes = 512
+    remaining_chars = QUESTION_PAYLOAD_MAX_BYTES
+    pending = [(value, 0)]
+    while pending:
+        current, depth = pending.pop()
+        remaining_nodes -= 1
+        if remaining_nodes < 0 or depth > 16:
+            return False
+        if isinstance(current, str):
+            if len(current) + 2 > remaining_chars:
+                return False
+            remaining_chars -= 2
+            for character in current:
+                codepoint = ord(character)
+                if character in ('"', "\\", "\b", "\f", "\n", "\r", "\t"):
+                    remaining_chars -= 2
+                elif 32 <= codepoint < 127:
+                    remaining_chars -= 1
+                else:
+                    remaining_chars -= 6 if codepoint <= 65535 else 12
+                if remaining_chars < 0:
+                    return False
+        elif isinstance(current, dict):
+            if len(current) * 2 + len(pending) > remaining_nodes:
+                return False
+            remaining_chars -= 2 + max(0, 2 * len(current) - 1)
+            for key, item in current.items():
+                if not isinstance(key, str):
+                    return False
+                pending.extend(((key, depth + 1), (item, depth + 1)))
+        elif isinstance(current, list):
+            if len(current) + len(pending) > remaining_nodes:
+                return False
+            remaining_chars -= 2 + max(0, len(current) - 1)
+            pending.extend((item, depth + 1) for item in current)
+        elif (
+            (current is not None and not isinstance(current, (bool, int, float)))
+            or (isinstance(current, int) and current.bit_length() > 64)
+            or (isinstance(current, float) and not math.isfinite(current))
+        ):
+            return False
+        else:
+            remaining_chars -= 4 if current is None else len(str(current))
+        if remaining_chars < 0:
+            return False
+    return True
+
+
+def _bounded_json(params: dict[str, Any], *, exclude_assignment: bool = False) -> str | None:
+    if not _within_json_budget(params):
+        return None
+    value = params
+    if exclude_assignment:
+        value = {
+            key: item
+            for key, item in params.items()
             if key not in ("assigned_parent", "parent_deadline", "parent_pass_up_reason")
-        },
+        }
+    canonical = json.dumps(
+        value,
         sort_keys=True,
         separators=(",", ":"),
     )
+    return canonical if len(canonical) <= QUESTION_PAYLOAD_MAX_BYTES else None
+
+
+def _fingerprint(params: dict[str, Any]) -> str | None:
+    return _bounded_json(params, exclude_assignment=True)
+
+
+def _matches_question(session_id: str, elicitation_id: str, handoff: _Handoff) -> bool:
+    expected = handoff.request_params
+
+    def matches(event: dict[str, Any]) -> bool:
+        params = event.get("params")
+        if expected is None or not isinstance(params, dict) or len(params) > len(expected) + 3:
+            return False
+        matched = 0
+        for key, value in params.items():
+            if key in ("assigned_parent", "parent_deadline", "parent_pass_up_reason"):
+                continue
+            if key not in expected:
+                return False
+            comparisons = [(value, expected[key])]
+            while comparisons:
+                current, original = comparisons.pop()
+                if type(current) is not type(original):
+                    return False
+                if isinstance(original, dict):
+                    if len(current) != len(original) or current.keys() != original.keys():
+                        return False
+                    comparisons.extend((current[name], item) for name, item in original.items())
+                elif isinstance(original, list):
+                    if len(current) != len(original):
+                        return False
+                    comparisons.extend(zip(current, original, strict=True))
+                elif isinstance(original, float):
+                    if repr(current) != repr(original):
+                        return False
+                elif current != original:
+                    return False
+            matched += 1
+        return matched == len(expected)
+
+    return pending_elicitations.matches(session_id, elicitation_id, matches)
 
 
 def _transition(handoff: _Handoff, action: str) -> str | None:
@@ -144,10 +291,19 @@ def claim_question_resolution(
     elicitation_id: str,
     claim: str | None = None,
     verdict: dict[str, Any] | None = None,
-) -> bool:
+) -> bool | str:
     """Let the shared resolver accept only the winning human or parent verdict."""
     with _lock:
         handoff = _handoffs.get((session_id, elicitation_id))
+        if (
+            handoff is not None
+            and handoff.state in ("answered", "human")
+            and not pending_elicitations.matches(session_id, elicitation_id, lambda _event: True)
+        ):
+            return False
+        if handoff is not None and not _matches_question(session_id, elicitation_id, handoff):
+            _handoffs.pop((session_id, elicitation_id), None)
+            handoff = None
         if handoff is None:
             return claim is None
         try:
@@ -158,11 +314,13 @@ def claim_question_resolution(
             if handoff.generation != claim or handoff.state != "answering":
                 return False
             handoff.state = "answered"
-            return True
-        return _transition(handoff, "human") is None
+            return handoff.generation
+        return handoff.generation if _transition(handoff, "human") is None else False
 
 
-def finish_child_question(session_id: str, event: dict[str, Any]) -> None:
+def finish_child_question(
+    session_id: str, event: dict[str, Any], *, claim_complete: str | None = None
+) -> None:
     """Invalidate a handoff when a native answer or cancelled wait clears it."""
     if event.get("type") != "response.elicitation_resolved":
         return
@@ -171,8 +329,15 @@ def finish_child_question(session_id: str, event: dict[str, Any]) -> None:
         return
     with _lock:
         handoff = _handoffs.get((session_id, elicitation_id))
-        if handoff is not None and handoff.state not in ("answered", "human"):
-            handoff.state = "unanswered" if event.get("reason") == "unanswered" else "terminal"
+        if handoff is not None:
+            if handoff.state in ("answered", "human") and claim_complete != handoff.generation:
+                return
+            if claim_complete is not None and handoff.generation != claim_complete:
+                return
+            if event.get("reason") == "unanswered":
+                handoff.state = "unanswered"
+            else:
+                _handoffs.pop((session_id, elicitation_id), None)
 
 
 def _publish_assignment(session_id: str, elicitation_id: str, handoff: _Handoff) -> None:
@@ -181,8 +346,10 @@ def _publish_assignment(session_id: str, elicitation_id: str, handoff: _Handoff)
     with _lock:
         if _handoffs.get((session_id, elicitation_id)) is not handoff:
             return
+        if not _matches_question(session_id, elicitation_id, handoff):
+            return
         found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-        if found is None or _fingerprint(found[1]["params"]) != handoff.fingerprint:
+        if found is None:
             return
         event = found[1]
         params = event["params"]
@@ -222,20 +389,39 @@ def schedule_child_question(
     runner_router: RunnerRouter | None,
     *,
     ancestor_ids: list[str] | None = None,
-) -> None:
+) -> asyncio.Task[None] | None:
     """Offer a published question without holding up the human card or relay."""
     if source is None or not child_questions_enabled():
-        return
-    track_background_task(
-        asyncio.create_task(
-            register_child_question(
-                session_id, event, source, store, runner_router, ancestor_ids=ancestor_ids
-            ),
-            name=f"child-question-{session_id}",
+        return None
+    if asyncio.get_running_loop() in _stopping_registration_loops:
+        return None
+    elicitation_id = event.get("elicitation_id")
+    if not isinstance(elicitation_id, str):
+        return None
+    task = asyncio.create_task(
+        register_child_question(
+            session_id, event, source, store, runner_router, ancestor_ids=ancestor_ids
         ),
+        name=f"child-question-{session_id}",
+    )
+    key = (session_id, elicitation_id)
+    with _lock:
+        tasks = _registration_tasks.setdefault(key, set())
+        tasks.add(task)
+
+    def finished(completed: asyncio.Task[None]) -> None:
+        with _lock:
+            tasks.discard(completed)
+            if not tasks and _registration_tasks.get(key) is tasks:
+                _registration_tasks.pop(key, None)
+
+    task.add_done_callback(finished)
+    track_background_task(
+        task,
         logger=_logger,
         failure_message="Child question registration failed",
     )
+    return task
 
 
 async def register_child_question(
@@ -251,11 +437,17 @@ async def register_child_question(
     if source is None or not child_questions_enabled():
         return
     params = event.get("params", {})
+    if not isinstance(params, dict):
+        return
+    if not _within_json_budget(params):
+        return
     schema = _question_schema(params, source)
     elicitation_id = event.get("elicitation_id")
     if schema is None or not isinstance(elicitation_id, str):
         return
     fingerprint = _fingerprint(params)
+    if fingerprint is None:
+        return
     with _lock:
         previous = _handoffs.get((session_id, elicitation_id))
         repark = (
@@ -271,8 +463,6 @@ async def register_child_question(
         _publish_assignment(session_id, elicitation_id, repark)
         return
     questions = params["ask_user_question"]["questions"]
-    if len(json.dumps(questions).encode("utf-8")) > QUESTION_PAYLOAD_MAX_BYTES:
-        return
     from omnigent.server.routes._sessions.helpers import _resolve_harness
     from omnigent.server.routes._sessions.orchestration import _get_runner_client
 
@@ -301,7 +491,8 @@ async def register_child_question(
         return parent
 
     try:
-        parent = await asyncio.to_thread(read_family)
+        async with asyncio.timeout(QUESTION_FAMILY_READ_TIMEOUT_S):
+            parent = await asyncio.to_thread(read_family)
     except Exception:
         _logger.warning("Couldn't read child question family", exc_info=True)
         return
@@ -328,9 +519,6 @@ async def register_child_question(
             and handoff.state not in ("answered", "human", "terminal")
         ):
             return
-        found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-        if found is None or _fingerprint(found[1]["params"]) != fingerprint:
-            return
         handoff = _Handoff(
             parent.id,
             fingerprint,
@@ -338,33 +526,41 @@ async def register_child_question(
             time.time() + PARENT_QUESTION_WINDOW_S,
             schema,
             tuple(ancestor_ids or (parent.id,)),
+            request_params=json.loads(fingerprint),
         )
+        if not _matches_question(session_id, elicitation_id, handoff):
+            return
         _handoffs[(session_id, elicitation_id)] = handoff
     _publish_assignment(session_id, elicitation_id, handoff)
     payload = {
         "type": "child_question",
+        **child_questions_turn_flag(),
         "conversation_id": session_id,
         "elicitation_id": elicitation_id,
         "generation": handoff.generation,
         "parent_deadline": handoff.deadline,
         "questions": questions,
     }
+    delivered = False
     try:
         response = await client.post(f"/v1/sessions/{parent.id}/events", json=payload, timeout=5.0)
         response.raise_for_status()
+        acknowledgement = response.json() if response.status_code == 200 else None
         delivered = (
-            response.status_code == 200
-            and response.json().get("child_question") == handoff.generation
+            isinstance(acknowledgement, dict)
+            and acknowledgement.get("child_question") == handoff.generation
+            and acknowledgement.get("parent_answerable_questions") is True
         )
     except (httpx.HTTPError, ValueError):
-        delivered = False
-    with _lock:
-        if not delivered and handoff.state == "active":
-            handoff.state = "unavailable"
-        elif handoff.state == "active":
-            _transition(handoff, "check")
-    if handoff.state != "active":
-        _publish_assignment(session_id, elicitation_id, handoff)
+        pass
+    finally:
+        with _lock:
+            if not delivered and handoff.state == "active":
+                handoff.state = "unavailable"
+            elif handoff.state == "active":
+                _transition(handoff, "check")
+        if handoff.state != "active":
+            _publish_assignment(session_id, elicitation_id, handoff)
 
 
 async def answer_child_question(
@@ -372,6 +568,8 @@ async def answer_child_question(
     arguments: dict[str, Any],
     store: ConversationStore,
     runner_router: RunnerRouter | None = None,
+    *,
+    family: tuple[Conversation, Conversation] | None = None,
 ) -> dict[str, Any]:
     """Authorize a direct parent's answer or pass-up, then use the shared resolver."""
     child_id = arguments.get("conversation_id")
@@ -394,10 +592,14 @@ async def answer_child_question(
     if failure is not None:
         _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure}
-    child, caller = await asyncio.to_thread(
-        lambda: (
-            store.get_conversation(child_id, label_keys=()),
-            store.get_conversation(caller_id, label_keys=()),
+    child, caller = (
+        family
+        if family is not None
+        else await asyncio.to_thread(
+            lambda: (
+                store.get_conversation(child_id, label_keys=()),
+                store.get_conversation(caller_id, label_keys=()),
+            )
         )
     )
     if (
@@ -408,20 +610,15 @@ async def answer_child_question(
         or handoff.parent_id != caller_id
     ):
         return {"error": "not_direct_child"}
-    found = pending_elicitations.lookup(elicitation_id, conversation_id=child_id)
-    if found is None or found[1].get("params", {}).get("target_session_id") not in (
-        None,
-        child_id,
-    ):
-        return {"error": "stale"}
-    if _fingerprint(found[1]["params"]) != handoff.fingerprint:
+    if not _matches_question(child_id, elicitation_id, handoff):
         return {"error": "stale"}
     if arguments.get("generation") != handoff.generation:
         return {"error": "stale"}
     content = arguments.get("content")
     if action == "answer" and (
         not isinstance(content, dict)
-        or len(json.dumps(content).encode("utf-8")) > QUESTION_PAYLOAD_MAX_BYTES
+        or len(content) > QUESTION_COUNT_LIMIT
+        or _bounded_json(content) is None
         or any(value == [] for value in content.values())
         or validate_content_against_schema(content, handoff.schema) is None
     ):
@@ -443,5 +640,7 @@ async def answer_child_question(
         runner_router,
         store,
         question_claim=handoff.generation,
+        question_ancestor_ids=handoff.ancestor_ids,
+        conversation=child,
     )
     return {"status": "answered"}

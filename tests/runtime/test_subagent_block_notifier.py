@@ -1304,7 +1304,17 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outcome", ["answer", "pass_up", "expired", "disabled", "human", "unanswered"]
+    "outcome",
+    [
+        "answer",
+        "pass_up",
+        "expired",
+        "disabled",
+        "human",
+        "unanswered",
+        "overlapping",
+        "legacy_parent",
+    ],
 )
 async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome: str) -> None:
     import time
@@ -1313,7 +1323,13 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
     from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
     from tests._helpers.child_questions import question_event, question_family
 
-    async with question_family(db_uri, "claude-native") as family:
+    answer_gate = asyncio.Event() if outcome == "overlapping" else None
+    async with question_family(
+        db_uri,
+        "claude-native",
+        answer_gate=answer_gate,
+        parent_answerable_questions=outcome != "legacy_parent",
+    ) as family:
         event = question_event("claude-native", "Color?", ["Blue"])
         await family.offer(event, "claude-native")
         handoff = _handoffs[(family.child_id, "question")]
@@ -1341,18 +1357,32 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             await family.offer(event, "claude-native")
         if outcome == "human":
             await _resolve_elicitation(family.child_id, verdict, None, family.store)
-        result = await family.answer(
-            action="pass_up" if outcome == "pass_up" else "answer",
-            reason="Need the user's preference",
-        )
+        if answer_gate is not None:
+            answering = asyncio.create_task(family.answer())
+            try:
+                await asyncio.wait_for(family.answer_started.wait(), 3)
+                await _resolve_elicitation(family.child_id, verdict, None, family.store)
+                assert len(family.answer_deliveries) == 1
+            finally:
+                answer_gate.set()
+                result = await answering
+        else:
+            result = await family.answer(
+                action="pass_up" if outcome == "pass_up" else "answer",
+                reason="Need the user's preference",
+            )
         assert result == (
             {"status": "answered"}
-            if outcome == "answer"
+            if outcome in ("answer", "overlapping")
             else {"status": "passed_up"}
             if outcome == "pass_up"
-            else {"error": "stale" if outcome in ("human", "unanswered") else outcome}
+            else {
+                "error": "stale"
+                if outcome in ("human", "unanswered", "legacy_parent")
+                else outcome
+            }
         )
-        if outcome not in ("answer", "human"):
+        if outcome not in ("answer", "human", "overlapping"):
             pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
             assert pending is not None and "assigned_parent" not in pending[1]["params"]
             if outcome == "pass_up":
@@ -1391,15 +1421,18 @@ async def test_child_question_flag_off_adds_no_work(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["failure", "deadline"])
 async def test_child_question_store_failure_leaves_human_card(
-    db_uri: str, caplog: pytest.LogCaptureFixture
+    db_uri: str, caplog: pytest.LogCaptureFixture, fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from sqlite3 import OperationalError
+    from threading import Event
 
     from sqlalchemy import event as sqlalchemy_event
 
     from omnigent.db.utils import get_or_create_engine
     from omnigent.runtime import session_stream
+    from omnigent.server import child_questions
     from omnigent.server.child_questions import _handoffs, register_child_question
     from tests._helpers.child_questions import question_event, question_family
 
@@ -1407,16 +1440,33 @@ async def test_child_question_store_failure_leaves_human_card(
         question = question_event("claude-native", "Color?", ["Blue"])
         session_stream.publish(family.child_id, question)
         engine = get_or_create_engine(db_uri)
+        entered, release, finished = Event(), Event(), Event()
+        if fault == "deadline":
+            monkeypatch.setattr(child_questions, "QUESTION_FAMILY_READ_TIMEOUT_S", 0.05)
 
         def unavailable(*args: Any) -> None:
-            raise OperationalError("Store unavailable")
+            entered.set()
+            try:
+                if fault == "deadline":
+                    assert release.wait(5), "The test must release its blocked SQL read"
+                raise OperationalError("Store unavailable")
+            finally:
+                finished.set()
 
         sqlalchemy_event.listen(engine, "before_cursor_execute", unavailable)
         try:
             await register_child_question(
                 family.child_id, question, "claude-native", family.store, None
             )
+            if fault == "deadline":
+                assert not finished.is_set()
+                assert "TimeoutError" in caplog.text
+            else:
+                assert entered.is_set()
         finally:
+            release.set()
+            if entered.is_set():
+                assert await asyncio.to_thread(finished.wait, 5)
             sqlalchemy_event.remove(engine, "before_cursor_execute", unavailable)
         assert family.deliveries == []
         assert (family.child_id, "question") not in _handoffs

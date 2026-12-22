@@ -3331,6 +3331,12 @@ def create_app(
         # Limit FastAPI sync work independently of asyncio's default executor.
         from anyio import to_thread as _to_thread
 
+        from omnigent.server.child_questions import (
+            start_child_question_registrations,
+            stop_child_question_registrations,
+        )
+
+        start_child_question_registrations()
         _to_thread.current_default_thread_limiter().total_tokens = 200
 
         # Warn about dropped framing sources and log the effective policy once at startup.
@@ -3770,6 +3776,7 @@ def create_app(
         finally:
             if remove_ticket_activity_forwarder is not None:
                 await asyncio.to_thread(remove_ticket_activity_forwarder)
+            await stop_child_question_registrations()
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()

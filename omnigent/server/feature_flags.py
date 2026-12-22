@@ -1100,6 +1100,13 @@ def _serving_feature_enabled(feature: Feature) -> bool:
         return False
 
 
+def child_questions_to_parent_stamp() -> bool | None:
+    """The server's live child-question answer; absent outside a serving process."""
+    if _serving_feature_flags is None:
+        return None
+    return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
 def kms_envelope_writes_enabled() -> bool:
     """Whether an oversized credential write may request a new KMS data key."""
     return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)

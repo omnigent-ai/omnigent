@@ -1363,6 +1363,7 @@ async def test_child_question_queues_and_wakes_without_completing_child(
         subagent_work.mark_subagent_work_started(CHILD_SESSION_ID)
         payload = {
             "type": "child_question",
+            "child_questions_to_parent": True,
             "generation": uuid.uuid4().hex,
             "conversation_id": CHILD_SESSION_ID,
             "elicitation_id": "question",
@@ -1372,7 +1373,10 @@ async def test_child_question_queues_and_wakes_without_completing_child(
         for _ in range(2):
             response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=payload)
             assert response.status_code == 200
-            assert response.json() == {"child_question": payload["generation"]}
+            assert response.json() == {
+                "child_question": payload["generation"],
+                "parent_answerable_questions": True,
+            }
         await asyncio.wait_for(posted.wait(), 3)
         assert len(notices) == 1
         inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
@@ -1380,3 +1384,15 @@ async def test_child_question_queues_and_wakes_without_completing_child(
         assert "Blue" in await _drain_inbox(inbox)
         assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
         assert entry.status == "running" and not entry.delivered
+        response = await client.post(
+            f"/v1/sessions/{PARENT_SESSION_ID}/events",
+            json={**payload, "child_questions_to_parent": False},
+        )
+        assert response.status_code == 204
+        response = await client.post(
+            f"/v1/sessions/{PARENT_SESSION_ID}/events",
+            json={
+                key: value for key, value in payload.items() if key != "child_questions_to_parent"
+            },
+        )
+        assert response.status_code == 204

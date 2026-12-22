@@ -534,7 +534,6 @@ class ToolManager:
         (Cancellation uses the unified ``sys_cancel_task``; inspection
         is via inbox auto-delivery.)
         """
-        from omnigent.server.feature_flags import Feature, resolve_feature_flags
         from omnigent.tools.builtins.session_message import (
             SysSessionMessageTool,
             peer_session_messaging_enabled,
@@ -542,8 +541,7 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
-        if resolve_feature_flags().enabled(Feature.CHILD_QUESTIONS_TO_PARENT):
-            self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
+        self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
@@ -1060,7 +1058,7 @@ class ToolManager:
         :returns: Tool names, e.g. ``["sys_session_send",
             "load_skill", "web_search"]``.
         """
-        return list(self._tools.keys())
+        return [name for name in self._tools if self.get_tool(name) is not None]
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """
@@ -1080,6 +1078,8 @@ class ToolManager:
         """
         schemas: list[dict[str, Any]] = []
         for name, tool in self._tools.items():
+            if self.get_tool(name) is None:
+                continue
             try:
                 schemas.append(tool.get_schema())
             except Exception:
@@ -1098,6 +1098,11 @@ class ToolManager:
         :returns: The :class:`Tool` instance, or ``None`` if not
             registered.
         """
+        if name == SysSessionAnswerQuestionTool.name():
+            from omnigent.runtime import child_questions_stamp
+
+            if not child_questions_stamp():
+                return None
         return self._tools.get(name)
 
     def call_tool(
@@ -1118,9 +1123,9 @@ class ToolManager:
         :returns: The tool's string result, or an error
             message if the tool is not registered.
         """
-        tool = self._tools.get(name)
+        tool = self.get_tool(name)
         if tool is None:
-            return f"Error: tool {name!r} not found. Registered tools: {list(self._tools.keys())}"
+            return f"Error: tool {name!r} not found. Registered tools: {self.get_tool_names()}"
         return tool.invoke(arguments, ctx)
 
     def get_client_tool_schemas(self) -> list[dict[str, Any]]:

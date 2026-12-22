@@ -7,6 +7,8 @@ from both — not just from ``ToolManager``.
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 from omnigent.runner.tool_dispatch import (
@@ -52,18 +54,63 @@ def _relay_names(spec: AgentSpec) -> set[str]:
 
 
 @pytest.mark.parametrize("path", ["manager", "native", "spec_less_native"])
-def test_child_question_tool_follows_live_flag(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+@pytest.mark.asyncio
+async def test_child_question_tool_follows_live_flag(
+    monkeypatch: pytest.MonkeyPatch, path: str, db_uri: str
+) -> None:
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.runtime import get_caps
+    from omnigent.server import feature_flags
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
+    from tests.runner.helpers import NullServerClient
+
+    monkeypatch.setattr(get_caps(), "remote_child_questions_available", False)
     spec = _spec(ToolGroupsConfig())
-    for enabled in (False, True, False):
-        monkeypatch.setenv("OMNIGENT_FEATURES", "child_questions_to_parent" if enabled else "")
-        surfaces = {
-            "manager": _registered(spec),
-            "native": _relay_names(spec),
-            "spec_less_native": {
-                schema["name"] for schema in build_native_relay_tool_schemas(None)
-            },
-        }
-        assert ("sys_session_answer_question" in surfaces[path]) is enabled
+    manager = ToolManager(spec)
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(agent_id=uuid.uuid4().hex)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    async with _runner_client(app) as client:
+        for enabled in (False, True, False, None):
+            flags = feature_flags.FeatureFlags(
+                enabled_features=frozenset({feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT})
+                if enabled
+                else frozenset()
+            )
+            feature_flags.serve_feature_flags(lambda flags=flags: flags)
+            payload = build_runner_session_init_payload(session, server_version="0.0.0")
+            if enabled is None:
+                envelope = payload["session_init"]
+                assert isinstance(envelope, dict)
+                envelope.pop("child_questions_to_parent")
+            feature_flags._serving_feature_flags = None
+            monkeypatch.setenv("OMNIGENT_FEATURES", "" if enabled else "child_questions_to_parent")
+            response = await client.post("/v1/sessions", json=payload)
+            assert response.status_code == 201, response.text
+            surfaces = {
+                "manager": {schema["function"]["name"] for schema in manager.get_tool_schemas()},
+                "native": _relay_names(spec),
+                "spec_less_native": {
+                    schema["name"] for schema in build_native_relay_tool_schemas(None)
+                },
+            }
+            assert ("sys_session_answer_question" in surfaces[path]) is bool(enabled)
+            assert (
+                _ungranted_tool_reason(
+                    "sys_session_answer_question", None if path == "spec_less_native" else spec
+                )
+                is None
+            ) is bool(enabled)
+    manager.shutdown()
 
 
 def test_native_relay_carries_every_group_but_files_by_default() -> None:

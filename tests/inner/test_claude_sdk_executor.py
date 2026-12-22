@@ -10075,7 +10075,8 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
         await executor.close()
 
 
-async def test_parent_answer_reaches_sdk_question_hook(db_uri: str) -> None:
+@pytest.mark.parametrize("failed_delivery", [False, True])
+async def test_parent_answer_reaches_sdk_question_hook(db_uri: str, failed_delivery: bool) -> None:
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -10086,7 +10087,9 @@ async def test_parent_answer_reaches_sdk_question_hook(db_uri: str) -> None:
     adapter = ExecutorAdapter(executor_factory=lambda: executor)
     child_app = adapter.build()
     assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
-    async with question_family(db_uri, "claude-sdk", child_app=child_app) as family:
+    async with question_family(
+        db_uri, "claude-sdk", child_app=child_app, answer_statuses=[503] if failed_delivery else []
+    ) as family:
         child_app.state.conversation_id = family.child_id
         queue = asyncio.Queue()
         turn = TurnContext("response", queue, asyncio.Event(), family.child_id)
@@ -10108,8 +10111,20 @@ async def test_parent_answer_reaches_sdk_question_hook(db_uri: str) -> None:
             event = await asyncio.wait_for(queue.get(), 3)
             await family.offer(event.model_dump(), "claude-sdk")
             assert await family.answer() == {"status": "answered"}
+            if failed_delivery:
+                assert not request.done()
+                family.flags[0] = False
+                await family.offer(event.model_dump(), "claude-sdk")
+                response = await family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+                assert response.status_code == 202, response.text
+                assert len(family.deliveries) == 1
             result = await asyncio.wait_for(request, 3)
-            assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {"Color?": "Blue"}
+            assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {
+                "Color?": "Green" if failed_delivery else "Blue"
+            }
         finally:
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)

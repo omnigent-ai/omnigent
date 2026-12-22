@@ -196,6 +196,7 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
     validate_cross_user_agent,
 )
+from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
@@ -714,6 +715,7 @@ async def _publish_and_wait_for_harness_elicitation(
     # MCP verdict when a real web verdict settles the wait, so the
     # finally's resolved fan-out carries it (None = severed / terminal).
     settled_action: str | None = None
+    registration_task: asyncio.Task[None] | None = None
     try:
         tombstone = _consume_pre_resolved_harness_elicitation(
             session_id, elicitation_id, request_fingerprint
@@ -738,7 +740,7 @@ async def _publish_and_wait_for_harness_elicitation(
             )
             from omnigent.server.child_questions import schedule_child_question
 
-            schedule_child_question(
+            registration_task = schedule_child_question(
                 session_id,
                 event_payload,
                 question_source,
@@ -775,6 +777,10 @@ async def _publish_and_wait_for_harness_elicitation(
         settled = parked.resolved_elsewhere.is_set()
         return None
     finally:
+        if registration_task is not None:
+            from omnigent.server.child_questions import cancel_child_question_tasks
+
+            await cancel_child_question_tasks((registration_task,))
         # Pop only our own entries — a hook retry may have re-parked
         # this id with a new future while this wait was unwinding.
         if _harness_elicitation_registry.get(elicitation_id) is future:
@@ -3366,6 +3372,8 @@ async def _resolve_elicitation(
     *,
     resolved_by: str | None = None,
     question_claim: str | None = None,
+    question_ancestor_ids: tuple[str, ...] | None = None,
+    conversation: Conversation | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3421,10 +3429,16 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
-    from omnigent.server.child_questions import claim_question_resolution
+    from omnigent.server.child_questions import (
+        claim_question_resolution,
+        stop_child_question_registrations,
+    )
 
-    if not claim_question_resolution(session_id, elicitation_id, question_claim, data):
+    resolution_claim = claim_question_resolution(session_id, elicitation_id, question_claim, data)
+    if resolution_claim is False:
         return
+    if isinstance(elicitation_id, str):
+        await stop_child_question_registrations(session_id, elicitation_id)
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)
@@ -3576,10 +3590,23 @@ async def _resolve_elicitation(
                 session_id,
                 elicitation_id,
                 data.get("action"),
+                ancestor_ids=question_ancestor_ids,
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router, resolved_by=resolved_by)
+    try:
+        await _forward_approval_to_runner(
+            session_id, data, runner_router, resolved_by=resolved_by, conversation=conversation
+        )
+    finally:
+        from omnigent.server.child_questions import finish_child_question
+
+        if isinstance(resolution_claim, str):
+            finish_child_question(
+                session_id,
+                {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+                claim_complete=resolution_claim,
+            )
 
 
 # tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
@@ -8982,6 +9009,7 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
+    event.update(child_questions_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -9957,6 +9985,7 @@ async def _forward_event_to_runner(
         **browser_agent_tools_turn_flag(conv.labels),
         # So a runner hears host Chrome turned on without asking the server.
         **host_chrome_turn_flag(),
+        **child_questions_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
@@ -12287,6 +12316,7 @@ async def _relay_runner_stream_once(
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
     text_chunks: AsyncGenerator[str, None] | None = None
+    registration_tasks: set[asyncio.Task[None]] = set()
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges and input-only failures are handled below; an older runner
@@ -13094,7 +13124,7 @@ async def _relay_runner_stream_once(
                         )
                         from omnigent.server.child_questions import schedule_child_question
 
-                        schedule_child_question(
+                        registration_task = schedule_child_question(
                             session_id,
                             event,
                             "claude-sdk",
@@ -13102,11 +13132,19 @@ async def _relay_runner_stream_once(
                             get_server_runner_router(),
                             ancestor_ids=ancestor_ids,
                         )
+                        if registration_task is not None:
+                            registration_tasks.add(registration_task)
+                            registration_task.add_done_callback(registration_tasks.discard)
                         continue
                     if evt_type == "response.elicitation_resolved":
                         session_stream.publish(session_id, event)
                         elicitation_id = event.get("elicitation_id")
                         if isinstance(elicitation_id, str) and elicitation_id:
+                            from omnigent.server.child_questions import (
+                                stop_child_question_registrations,
+                            )
+
+                            await stop_child_question_registrations(session_id, elicitation_id)
                             await asyncio.to_thread(
                                 _publish_elicitation_resolved_to_ancestors,
                                 conversation_store,
@@ -13153,6 +13191,9 @@ async def _relay_runner_stream_once(
     except asyncio.CancelledError:
         raise
     finally:
+        from omnigent.server.child_questions import cancel_child_question_tasks
+
+        await cancel_child_question_tasks(registration_tasks)
         # A ``[DONE]`` return leaves the httpx text generator suspended; asyncio
         # would then finalize it from a background aclose task.
         if text_chunks is not None:

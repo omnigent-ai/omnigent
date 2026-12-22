@@ -261,7 +261,12 @@ from omnigent.runner.subagent_work import (
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
 )
-from omnigent.runtime import routing_stamp, set_remote_routing_available
+from omnigent.runtime import (
+    child_questions_stamp,
+    routing_stamp,
+    set_remote_child_questions_available,
+    set_remote_routing_available,
+)
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.host_restart import HostRestartNotices, runner_boot_id
 from omnigent.runtime.prompt import (
@@ -2005,7 +2010,7 @@ def create_runner_app(
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
     _session_tool_schemas: dict[str, list[_JsonObject]] = {}  # session_id → cached tool schemas
     # session_id → the routing availability its built-in schemas were built under.
-    _session_tool_schemas_routing: dict[str, bool] = {}
+    _session_tool_schemas_routing: dict[str, tuple[bool, bool]] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
 
@@ -3494,6 +3499,7 @@ def create_runner_app(
         global _server_accepts_input_only_failures
         _server_version = envelope.server_version
         set_remote_routing_available(envelope.smart_routing_available)
+        set_remote_child_questions_available(envelope.child_questions_to_parent)
         _server_accepts_inferred_status = envelope.accepts_inferred_status
         _server_accepts_input_only_failures = envelope.accepts_input_only_failures
         if _server_accepts_input_only_failures:
@@ -3557,6 +3563,7 @@ def create_runner_app(
     ) -> _SessionInitContext:
         envelope = parse_runner_session_init_envelope(body)
         if envelope is None:
+            set_remote_child_questions_available(None)
             if os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
                 from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -6529,6 +6536,12 @@ def create_runner_app(
         *,
         delivery: _InboxWakeDelivery,
     ) -> None:
+        if delivery.trigger_id.startswith("child_question:") and not child_questions_stamp():
+            if _stranded_wake_kinds.get(parent_id) is delivery:
+                _subagent_wake_pending.discard(parent_id)
+                _stranded_wake_parents.discard(parent_id)
+                _stranded_wake_kinds.pop(parent_id, None)
+            return
         outcome = await _post_subagent_wake(
             server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
         )
@@ -6623,7 +6636,7 @@ def create_runner_app(
     def _schedule_question_wake(
         parent_id: str, question: dict[str, Any], *, is_rewake: bool = False
     ) -> None:
-        if question["parent_deadline"] <= time.time():
+        if not child_questions_stamp() or question["parent_deadline"] <= time.time():
             return
         _schedule_inbox_wake(
             parent_id,
@@ -6707,6 +6720,7 @@ def create_runner_app(
         question = _latest_child_questions.get(session_id)
         if (
             question is not None
+            and child_questions_stamp()
             and question["generation"] in unread
             and question["parent_deadline"] > time.time()
         ):
@@ -6983,6 +6997,7 @@ def create_runner_app(
             if (
                 binding is not None
                 and binding.workflows_enabled == workflows_enabled
+                and binding.child_questions_available == child_questions_stamp()
                 and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
             ):
                 return
@@ -7029,6 +7044,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
+            and current.child_questions_available == child_questions_stamp()
             and current.host_chrome == host_chrome
             and current.memory_suppressed == memory_suppressed
             and known_bridge_dir is None
@@ -7054,6 +7070,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
+            and current.child_questions_available == child_questions_stamp()
             and current.host_chrome == host_chrome
             and current.memory_suppressed == memory_suppressed
             and current.bridge_dir == bridge_dir
@@ -7078,6 +7095,7 @@ def create_runner_app(
             elif relay_spec.memory_opted_out and relay_spec.memory_preference_available:
                 relay_spec = with_authored_memory_tools(relay_spec)
         relay_routing = routing_stamp()
+        relay_child_questions = child_questions_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
             enabled=workflows_enabled,
@@ -7111,6 +7129,7 @@ def create_runner_app(
                 and current.spec_entry is spec_entry
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
+                and current.child_questions_available == child_questions_stamp()
                 and current.host_chrome == host_chrome
                 and current.memory_suppressed == memory_suppressed
                 and current.bridge_dir == bridge_dir
@@ -7267,6 +7286,7 @@ def create_runner_app(
             workflows_enabled=workflows_enabled,
             memory_suppressed=memory_suppressed,
             routing_available=relay_routing,
+            child_questions_available=relay_child_questions,
             host_chrome=host_chrome,
         )
         # Close last: the new advertisement is already written, and
@@ -7722,7 +7742,7 @@ def create_runner_app(
         # when the answer it was built under has moved, keeping its MCP entries and
         # hash so discovery is not repeated. Nothing shared is cleared, so another
         # session's in-flight MCP discovery is never disturbed.
-        routing_now = routing_stamp()
+        routing_now = (routing_stamp(), child_questions_stamp())
         routing_stale = (
             conv in _session_tool_schemas
             and _session_tool_schemas_routing.get(conv) != routing_now
@@ -9409,6 +9429,8 @@ def create_runner_app(
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
+        if isinstance(body, dict) and body_type in ("message", "child_question"):
+            set_remote_child_questions_available(body.get("child_questions_to_parent"))
         if isinstance(body, dict):
             from omnigent.runner.chrome_browser_agent_routing import (
                 apply_host_chrome_answer,
@@ -9440,19 +9462,38 @@ def create_runner_app(
             from omnigent.harness_plugins import harness_capabilities
             from omnigent.runner.subagent_work import enqueue_child_question
 
+            if not child_questions_stamp():
+                return Response(status_code=204)
             harness = _session_harness_name(conversation_id)
             if harness is None:
                 return Response(status_code=204)
             capabilities = harness_capabilities().get(harness)
             if capabilities is None or not capabilities.parent_answerable_questions:
                 return Response(status_code=204)
+            spec_entry = await _resolve_session_spec_entry(conversation_id)
+            from omnigent.runner.tool_dispatch import _ungranted_tool_reason
+
+            if (
+                _ungranted_tool_reason(
+                    "sys_session_answer_question", _unwrap_spec_entry(spec_entry), harness
+                )
+                is not None
+            ):
+                return Response(status_code=204)
+            if harness in ("claude-native", "codex-native"):
+                await _ensure_comment_relay_started(conversation_id, await_notify=True)
+                binding = _session_comment_relays.get(conversation_id)
+                if binding is None or not binding.child_questions_available:
+                    return Response(status_code=204)
             delivery = enqueue_child_question(conversation_id, body)
             if delivery is None:
                 return Response(status_code=409)
             if delivery == "queued":
                 _latest_child_questions[conversation_id] = body
                 _schedule_question_wake(conversation_id, body)
-            return JSONResponse({"child_question": body["generation"]})
+            return JSONResponse(
+                {"child_question": body["generation"], "parent_answerable_questions": True}
+            )
 
         if body_type == "codex_side_chat_resume":
             from websockets.exceptions import WebSocketException

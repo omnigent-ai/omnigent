@@ -739,7 +739,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         without the spec. This mirrors the relay.
     :returns: Flat tool schemas for native bridges.
     """
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from omnigent.runtime import child_questions_stamp
     from omnigent.tools.builtins.agents import (
         SysAgentDownloadTool,
         SysAgentGetTool,
@@ -813,9 +813,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
-            if _cls is SysSessionAnswerQuestionTool and not resolve_feature_flags().enabled(
-                Feature.CHILD_QUESTIONS_TO_PARENT
-            ):
+            if _cls is SysSessionAnswerQuestionTool and not child_questions_stamp():
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
@@ -1259,13 +1257,13 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     return tool_name in _ALL_LOCAL_TOOLS
 
 
-# Granted tool names per live AgentSpec, effective harness, and routing answer,
+# Granted tool names per live AgentSpec, effective harness, and server tool stamps,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer
-# is part of the key because it gates ``sys_advise_models``, so a flip is seen
+# and child-question answers are part of the key, so a flip is seen
 # on the next call without clearing the cache.
 _granted_tool_names_cache: dict[
-    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
+    tuple[int, str | None, bool, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1307,9 +1305,9 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     :raises Exception: Propagates ``ToolManager`` construction failures so
         callers can fail closed instead of guessing at the surface.
     """
-    from omnigent.runtime import routing_stamp
+    from omnigent.runtime import child_questions_stamp, routing_stamp
 
-    cache_key = (id(agent_spec), harness, routing_stamp())
+    cache_key = (id(agent_spec), harness, routing_stamp(), child_questions_stamp())
     cached = _granted_tool_names_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
@@ -1350,6 +1348,11 @@ def _ungranted_tool_reason(
     """
     from omnigent.spec.types import AgentSpec as _AgentSpec
 
+    if tool_name == "sys_session_answer_question":
+        from omnigent.runtime import child_questions_stamp
+
+        if not child_questions_stamp():
+            return "Child question answers are not enabled by the server"
     if agent_spec is None and tool_name in _FILE_TOOLS:
         return (
             f"tool {tool_name!r} is not enabled: the agent spec is unavailable, "
@@ -11436,8 +11439,14 @@ async def _drain_inbox(
                 items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
             continue
         if payload.get("type") == "child_question":
+            from omnigent.runtime import child_questions_stamp
+
             deadline = payload.get("parent_deadline")
-            if isinstance(deadline, (int, float)) and deadline > time.time():
+            if (
+                child_questions_stamp()
+                and isinstance(deadline, (int, float))
+                and deadline > time.time()
+            ):
                 items.append(json.dumps(payload))
             continue
         evaluation = await _evaluate_subagent_inbox_output(

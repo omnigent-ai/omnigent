@@ -487,6 +487,20 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def matches(
+    conversation_id: str,
+    elicitation_id: str,
+    predicate: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """Inspect one pending request without copying potentially oversized input.
+
+    The predicate must perform bounded reads and must not mutate or publish.
+    """
+    with _lock:
+        event = _pending.get(conversation_id, {}).get(elicitation_id)
+        return event is not None and predicate(event)
+
+
 def lookup(
     elicitation_id: str, *, conversation_id: str | None = None
 ) -> tuple[str, dict[str, Any]] | None:
