@@ -1078,6 +1078,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "browser.action_request",
             "description": "Always `\"browser.action_request\"`.",
@@ -1113,6 +1138,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.cancelled",
@@ -1680,6 +1730,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "task_id": {
             "description": "Identifier of the client-side task being cancelled, e.g. `\"resp_async_abc\"`.",
             "title": "Task Id",
@@ -2044,6 +2119,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "summary": {
             "anyOf": [
               {
@@ -2184,6 +2284,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.compaction.failed",
             "description": "Always `\"response.compaction.failed\"`.",
@@ -2227,6 +2352,31 @@
             "description": "Unix epoch timestamp (seconds) when this compaction was first reported in progress. Stable across repeated progress events for the same compaction, so clients can anchor an elapsed counter to the true start \u2014 including after a page reload. `None` when the emitter does not track it.",
             "title": "Started At"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.compaction.in_progress",
             "description": "Always `\"response.compaction.in_progress\"`.",
@@ -2259,6 +2409,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.completed",
@@ -3171,6 +3346,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.created",
             "description": "Always `\"response.created\"`.",
@@ -3303,6 +3503,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.elicitation_request",
@@ -3476,6 +3701,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.elicitation_resolved",
@@ -3675,6 +3925,31 @@
             ],
             "title": "Source",
             "type": "string"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "tool_name": {
             "anyOf": [
@@ -4082,6 +4357,31 @@
             ],
             "title": "Source",
             "type": "string"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.failed",
@@ -4602,6 +4902,31 @@
             "description": "ISO 8601 UTC timestamp at emission, e.g. `\"2026-04-27T15:30:00Z\"`. `None` when the producer chose not to populate it (legacy emitters).",
             "title": "Server Time"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.heartbeat",
             "description": "Always `\"response.heartbeat\"`.",
@@ -4945,6 +5270,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.in_progress",
             "description": "Always `\"response.in_progress\"`.",
@@ -5149,6 +5499,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.incomplete",
@@ -6719,6 +7094,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.output_file.done",
             "description": "Always `\"response.output_file.done\"`.",
@@ -6754,6 +7154,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.output_item.done",
@@ -6829,6 +7254,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.output_text.delta",
@@ -7099,6 +7549,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.policy_denied",
@@ -7890,6 +8365,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.queued",
             "description": "Always `\"response.queued\"`.",
@@ -7999,6 +8499,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.reasoning.started",
             "description": "Always `\"response.reasoning.started\"`.",
@@ -8032,6 +8557,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.reasoning_summary_text.delta",
@@ -8067,6 +8617,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "response.reasoning_text.delta",
@@ -8416,6 +8991,31 @@
             ],
             "title": "Source",
             "type": "string"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "tool_name": {
             "anyOf": [
@@ -9952,6 +10552,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.agent_changed",
             "description": "Always `\"session.agent_changed\"`.",
@@ -10003,6 +10628,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.background_tasks",
             "description": "Always `\"session.background_tasks\"`.",
@@ -10048,6 +10698,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "truncated": {
             "default": false,
@@ -10098,6 +10773,31 @@
             "title": "Session Id",
             "type": "string"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.changed_files.invalidated",
             "description": "Always `\"session.changed_files.invalidated\"`.",
@@ -10144,6 +10844,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.child_session.updated",
             "description": "Always `\"session.child_session.updated\"`.",
@@ -10186,6 +10911,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.codex_approval_mode",
             "description": "Always `\"session.codex_approval_mode\"`.",
@@ -10226,6 +10976,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.collaboration_mode",
@@ -11089,6 +11864,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.created",
             "description": "Always `\"session.created\"`.",
@@ -11761,6 +12561,31 @@
             "description": "ISO 8601 UTC timestamp at emission, e.g. `\"2026-05-25T10:30:00Z\"`. `None` when the producer chose not to populate it.",
             "title": "Server Time"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.heartbeat",
             "description": "Always `\"session.heartbeat\"`.",
@@ -11793,6 +12618,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.input.consumed",
@@ -11881,6 +12731,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.interrupted",
@@ -12117,6 +12992,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.journal.appended",
@@ -12953,6 +13853,31 @@
             "title": "Servers",
             "type": "object"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.mcp_startup",
             "description": "Always `\"session.mcp_startup\"`.",
@@ -13155,6 +14080,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.model",
             "description": "Always `\"session.model\"`.",
@@ -13190,6 +14140,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.model_options",
@@ -13315,6 +14290,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.permission_mode",
             "description": "Always `\"session.permission_mode\"`.",
@@ -13350,6 +14350,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.presence",
@@ -13713,6 +14738,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.reasoning_effort",
             "description": "Always `\"session.reasoning_effort\"`.",
@@ -13897,6 +14947,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.resource.created",
             "description": "Always `\"session.resource.created\"`.",
@@ -13941,6 +15016,31 @@
             "description": "Owning session/conversation id.",
             "title": "Session Id",
             "type": "string"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "session.resource.deleted",
@@ -15172,6 +16272,31 @@
             "title": "Stage",
             "type": "string"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.sandbox_status",
             "description": "Always `\"session.sandbox_status\"`.",
@@ -15473,6 +16598,31 @@
             "title": "Status",
             "type": "string"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.status",
             "description": "Always `\"session.status\"`.",
@@ -15520,6 +16670,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "target_conversation_id": {
             "description": "The conversation to follow to, e.g. `\"conv_new\"`.",
             "title": "Target Conversation Id",
@@ -15560,6 +16735,31 @@
             "description": "Owning session/conversation id.",
             "title": "Session Id",
             "type": "string"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "terminal_id": {
             "description": "Opaque terminal resource id, e.g. `\"terminal_zsh_s1\"`.",
@@ -15711,6 +16911,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "session.terminal_pending",
             "description": "Always `\"session.terminal_pending\"`.",
@@ -15746,6 +16971,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "title": {
             "description": "Title the session is now on, e.g. `\"auth-refactor\"`. Category: **transient** (SSE-only). The server also writes `title` on the conversation, so on reconnect clients restore the name from the session snapshot rather than from a replayed event.",
@@ -15837,6 +17087,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "todos": {
             "description": "Current native Plan/TODO items from a harness. Each entry is a raw dict with `content` (str), `status` (`\"pending\"` | `\"in_progress\"` | `\"completed\"`), and `activeForm` (str, display activity) keys, e.g. `[{\"content\": \"Fix the bug\", \"status\": \"in_progress\", \"activeForm\": \"Fixing the bug\"}]`. Category: **transient** (SSE-only). On reconnect, clients seed the panel from the session snapshot's `todos` field, which is restored from persisted metadata at snapshot build time.",
@@ -16027,6 +17302,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "total_cost_usd": {
             "anyOf": [
@@ -17070,6 +18370,31 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "response.function_call_output.delta",
             "description": "Always `\"response.function_call_output.delta\"`.",
@@ -17106,6 +18431,31 @@
             "title": "Session Id",
             "type": "string"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "turn.cancelled",
             "description": "Fixed literal `\"turn.cancelled\"`.",
@@ -17140,6 +18490,31 @@
             "description": "Session/conversation identifier, e.g. `\"conv_abc123\"`.",
             "title": "Session Id",
             "type": "string"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "turn.completed",
@@ -17182,6 +18557,31 @@
             "title": "Session Id",
             "type": "string"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "turn.failed",
             "description": "Fixed literal `\"turn.failed\"`.",
@@ -17217,6 +18617,31 @@
             "title": "Session Id",
             "type": "string"
           },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
+          },
           "type": {
             "const": "turn.started",
             "description": "Fixed literal `\"turn.started\"`.",
@@ -17250,6 +18675,31 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "stream_epoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Epoch"
+          },
+          "stream_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stream Seq"
           },
           "type": {
             "const": "ui.open_file",

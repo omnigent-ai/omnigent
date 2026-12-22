@@ -837,6 +837,7 @@ _STRANDED_WAKE_RETRY_DELAYS_S = (2.0, 5.0, 10.0, 30.0)
 # the Databricks Apps ingress) can drop the long-lived HTTP connection.
 # Matches the AP-side ``_SESSION_STREAM_HEARTBEAT_INTERVAL_S``.
 _SESSION_STREAM_HEARTBEAT_S = 15.0
+_STREAM_EPOCH = uuid.uuid4().hex
 
 # How long a required-terminal exit waits for the session's in-flight turn
 # stream to converge before releasing the harness subprocess. The harness
@@ -2250,6 +2251,14 @@ def create_runner_app(
     # Input-only reports per session not yet handed to the stream of a server that
     # accepts them. They hold the idle watchdog, as their messages did.
     _undelivered_input_reports: dict[str, list[_JsonObject]] = {}
+    _stream_sequences: dict[str, int] = {}
+
+    def _sequenced_frame(session_id: str, event: _JsonObject) -> bytes:
+        """Encode a streamed event with this runner's epoch and its position in the session."""
+        sequence = _stream_sequences.get(session_id, 0) + 1
+        _stream_sequences[session_id] = sequence
+        body = {**event, "stream_epoch": _STREAM_EPOCH, "stream_seq": sequence}
+        return ("data: " + json.dumps(body) + "\n\n").encode("utf-8")
 
     def _wake_input_report_delivery() -> None:
         """Make each open session stream deliver its held input-only reports."""
@@ -4831,7 +4840,7 @@ def create_runner_app(
                 ):
                     report = reports[0]
                     try:
-                        yield ("data: " + json.dumps(report) + "\n\n").encode("utf-8")
+                        yield _sequenced_frame(session_id, report)
                     except (GeneratorExit, asyncio.CancelledError):
                         return
                     if reports and reports[0] is report:
@@ -4852,9 +4861,8 @@ def create_runner_app(
                 # Drop inferred edges queued before a reconnect until the new server accepts them.
                 if event.get("inferred") is True and not _server_accepts_inferred_status:
                     continue
-                frame = "data: " + json.dumps(event) + "\n\n"
                 try:
-                    yield frame.encode("utf-8")
+                    yield _sequenced_frame(session_id, event)
                 except (GeneratorExit, asyncio.CancelledError):
                     bounded_put(
                         queue,
@@ -5115,6 +5123,7 @@ def create_runner_app(
         _last_server_item_id.pop(session_id, None)
         for pending in pending_elicitations.snapshot_for(session_id):
             pending_elicitations.resolve(session_id, pending["elicitation_id"])
+        _stream_sequences.pop(session_id, None)
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
             # A suspended event stream may still re-put its event on cancellation.
             retire_bounded_queue(torn_down_event_queue)
