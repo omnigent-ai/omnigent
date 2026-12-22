@@ -5,6 +5,7 @@ import {
 } from "@/hooks/useConversations";
 
 vi.mock("@/hooks/useSidebarData", () => ({ useLoadedConversations: () => useTestConversations() }));
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -76,14 +77,20 @@ function RegisterProbe({ sessions }: { sessions: RunnerHealthInput[] }) {
   return null;
 }
 
-// Render inside a router (the provider reads the active conv from the
-// URL via `useLocation`) and the provider itself. `initialEntries`
-// drives which conversation is "active".
+// Render inside a router (the provider reads the active conv from the URL)
+// and the provider itself; `initialEntries` picks the active conversation.
+// The wrapper supplies the provider's query client and survives `rerender`.
 function renderInProvider(ui: ReactNode, initialEntries: string[] = ["/"]) {
+  const client = new QueryClient();
   return render(
     <MemoryRouter initialEntries={initialEntries}>
       <RunnerHealthProvider>{ui}</RunnerHealthProvider>
     </MemoryRouter>,
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
   );
 }
 

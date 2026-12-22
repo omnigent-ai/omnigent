@@ -143,7 +143,8 @@ import { useChatStore } from "@/store/chatStore";
 import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
-import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
+import { useWorkspaceChangedFiles, useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
+import { RunnerAsleepHint } from "./RunnerAsleepHint";
 import { cn } from "@/lib/utils";
 import { SaveStatusChip } from "./SaveStatusChip";
 import {
@@ -643,6 +644,10 @@ function FileViewerBody({
     },
   );
   const sandboxResume = useSandboxResume(project ? null : conversationId);
+  const serveable = useWorkspaceServeable(project ? undefined : conversationId);
+  // A file with no data waits on its host, and the banner says why instead of a stale error.
+  const waitingOnHost =
+    !project && !fileQuery.data && (sandboxResume.status !== "none" || serveable === false);
 
   // Build the navigable file list from all changed files (including deleted),
   // sorted the same way FilesPanel sorts its flat view so the "X/N" index
@@ -2807,9 +2812,11 @@ function FileViewerBody({
       </div>
 
       <BesideSidebarContent beside={besideSidebar}>
-        {!project && !fileQuery.data && sandboxResume.status !== "none" && (
+        {waitingOnHost && sandboxResume.status !== "none" && (
           <SandboxResumeNoticeView view={sandboxResume} layout="banner" purpose="open this file" />
         )}
+        {/* A host that can't be woken from here: the read starts once it is back. */}
+        {waitingOnHost && sandboxResume.status === "none" && <RunnerAsleepHint />}
         {fileQuery.isRefetchError && !isDeletedFile && (
           <div
             role="status"
@@ -2940,7 +2947,8 @@ function FileViewerBody({
                   )
                 )
               ) : (
-                (!isEditorDirty && projectFallback) || (
+                (!isEditorDirty && projectFallback) ||
+                (!waitingOnHost && (
                   <CodeViewer
                     onPdfTextLayerReady={project ? handlePdfTextLayerReady : undefined}
                     position={filePosition}
@@ -2974,7 +2982,7 @@ function FileViewerBody({
                     }
                     attachToAgent={attachToAgent}
                   />
-                )
+                ))
               )}
             </RenderErrorBoundary>
           </div>

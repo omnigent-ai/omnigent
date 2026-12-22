@@ -194,6 +194,7 @@ vi.mock("@/hooks/useFileDiff", () => ({
 }));
 
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+  useWorkspaceServeable: () => undefined,
   useWorkspaceChangedFiles: vi.fn(() => ({
     data: {
       available: true,
