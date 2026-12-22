@@ -639,7 +639,6 @@ describe("Project filtering", () => {
     setProjects([
       { id: "p_a", name: "Project A", icon: "📊" },
       { id: "p_b", name: "Project B" },
-      { id: null, name: "Legacy only" },
     ]);
   });
 
