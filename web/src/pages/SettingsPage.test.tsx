@@ -2640,8 +2640,18 @@ describe("SettingsPage", () => {
   it("searches archived project options and filters rows to a match", () => {
     mocks.projectNames = ["Alpha", "Beta", "Gamma"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
-      conv("conv_b", { archived: true, title: "Beta chat", labels: { omni_project: "Beta" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
+      conv("conv_b", {
+        archived: true,
+        title: "Beta chat",
+        project_id: "project-Beta",
+        labels: {},
+      }),
     ];
     renderPage("/settings/archived");
 
