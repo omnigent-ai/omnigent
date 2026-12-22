@@ -15641,6 +15641,46 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
   });
 
+  it("waits for the server's role modes, then starts a Lead on a harness it declares one for", async () => {
+    mockAgents([testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" })]);
+    let answerCatalog: () => void = () => {};
+    authenticatedFetchMock.mockImplementation(((input: RequestInfo | URL) => {
+      if (String(input) !== "/v1/harnesses") return undefined;
+      return new Promise((resolve) => {
+        answerCatalog = () =>
+          resolve(
+            new Response(
+              JSON.stringify({
+                object: "list",
+                data: [],
+                factory_role_modes: { "pi-native": "ask" },
+              }),
+            ),
+          );
+      });
+    }) as unknown as typeof authenticatedFetch);
+    factoryProject.create.mockResolvedValue(null);
+    await chooseCard();
+    // No refusal while the catalog loads, and Create waits for it.
+    expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    expect(submit).toBeDisabled();
+    fireEvent.pointerDown(submit.parentElement!, { pointerType: "mouse", button: 0 });
+    expect(await screen.findByTestId("new-chat-landing-submit-error-tooltip")).toHaveTextContent(
+      "Loading session configuration…",
+    );
+
+    await act(async () => answerCatalog());
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
+    fireEvent.click(submit);
+    await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
+    expect(factoryProject.create.mock.calls[0][0].launch).toMatchObject({
+      agentId: "a_pi",
+      harness: "pi-native",
+    });
+  });
+
   it("updates the Lead's reason as the agent and mode change", async () => {
     mockAgents([
       testAgent("a1", "claude-native-ui", {
