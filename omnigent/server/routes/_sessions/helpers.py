@@ -1407,6 +1407,10 @@ def _consume_pre_resolved_harness_elicitation(
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
         return None
+    # Parent verdicts remain provisional until runner delivery commits the claim.
+    if tombstone.question_claim is not None:
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
+        return None
     # A Claude hook mints a unique ID for each prompt. Keep its original
     # verdict through multiple lost replies without extending its lifetime.
     if _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):

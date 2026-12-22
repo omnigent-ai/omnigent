@@ -19,7 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -3644,6 +3644,27 @@ async def _resolve_elicitation(
                     elicitation_id,
                 )
             question_resolution_complete = True
+            if (
+                written_tombstone is not None
+                and written_tombstone.result is not None
+                and _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone
+            ):
+                _harness_pre_resolved_elicitations[elicitation_id] = replace(
+                    written_tombstone, question_claim=None
+                )
+                # A hook may have re-parked while its provisional verdict was held.
+                retry_future = _harness_elicitation_registry.get(elicitation_id)
+                retry_parked = _harness_parked_elicitations.get(elicitation_id)
+                if (
+                    retry_future is not None
+                    and not retry_future.done()
+                    and _harness_elicitation_owners.get(elicitation_id) == session_id
+                    and retry_parked is not None
+                    and written_tombstone.request_fingerprint is not None
+                    and retry_parked.request_fingerprint == written_tombstone.request_fingerprint
+                ):
+                    retry_future.set_result(written_tombstone.result)
+                    verdict_delivered_to_hook = True
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
         # Future: setting the Future alone races the sever/re-park cycle and the
         # ASK-gated call hangs. Set the event directly; the signal helper's

@@ -360,13 +360,15 @@ async def test_question_wake_checks_live_server_admission(
 
 
 @pytest.mark.parametrize(
-    "service_enabled,live_waiter,catalog",
+    "service_enabled,live_waiter,catalog,retry_status",
     [
-        (False, True, "registered"),
-        (True, True, "registered"),
-        (False, False, "registered"),
-        (False, True, "spec_only"),
-        (False, True, "none"),
+        (False, True, "registered", None),
+        (True, True, "registered", None),
+        (False, False, "registered", None),
+        (False, True, "spec_only", None),
+        (False, True, "none", None),
+        (False, False, "registered", 503),
+        (False, False, "registered", 200),
     ],
     ids=[
         "disabled_service",
@@ -374,6 +376,8 @@ async def test_question_wake_checks_live_server_admission(
         "tombstone_forward_failed",
         "spec_only_deselected",
         "registry_none",
+        "hook_retry_forward_failed",
+        "hook_retry_forward_committed",
     ],
 )
 async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
@@ -383,6 +387,7 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     service_enabled: bool,
     live_waiter: bool,
     catalog: str,
+    retry_status: int | None,
 ) -> None:
     from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
@@ -391,6 +396,7 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     from omnigent.runtime import get_agent_cache, get_agent_store, get_runner_client
     from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.polling import poll_until_async
     from tests._helpers.session import bundle_files
     from tests.runner.test_routing import _FakeWebSocket, _hello
 
@@ -424,12 +430,18 @@ tools:
         agent_store=get_agent_store(),
         agent_cache=get_agent_cache(),
     )
+    answer_gate = asyncio.Event() if retry_status is not None else None
     async with question_family(
         db_uri,
         "claude-native",
         bound_agent_id=agent_id,
         runner_router=router,
-        answer_statuses=[503] if not live_waiter else [],
+        answer_statuses=[retry_status]
+        if retry_status is not None
+        else [503]
+        if not live_waiter
+        else [],
+        answer_gate=answer_gate,
         mcp_registry=McpRegistry(
             McpRegistryConfig(
                 services=[
@@ -477,15 +489,60 @@ tools:
             family.parent_id,
             payload=hook_payload,
         )
+        answering = None
+        retry_hook = None
         try:
             await asyncio.wait_for(family.delivered.wait(), 5)
             if not live_waiter:
                 hook.cancel()
                 await asyncio.gather(hook, return_exceptions=True)
             with recorded_statements(db_uri, own_work_only=True) as statements:
-                result = await family.answer(
-                    content={"Which database should the worker target?": "sqlite"}
-                )
+                if answer_gate is None:
+                    result = await family.answer(
+                        content={"Which database should the worker target?": "sqlite"}
+                    )
+                else:
+                    from omnigent.server._elicitation_registry import _harness_elicitation_registry
+
+                    answering = asyncio.create_task(
+                        family.answer(
+                            content={"Which database should the worker target?": "sqlite"}
+                        )
+                    )
+                    await asyncio.wait_for(family.answer_started.wait(), 5)
+                    retry_hook = asyncio.create_task(
+                        family.client.post(
+                            f"/v1/sessions/{family.child_id}/hooks/permission-request",
+                            json=hook_payload,
+                        )
+                    )
+                    await poll_until_async(
+                        lambda: (
+                            retry_hook.done()
+                            or _harness_elicitation_registry.get(event["elicitation_id"])
+                            is not None
+                        ),
+                        timeout_s=5,
+                    )
+                    assert not retry_hook.done(), retry_hook.result().json()
+                    answer_gate.set()
+                    result = await asyncio.wait_for(answering, 5)
+            if retry_status == 200:
+                assert result == {"status": "answered"}
+                assert retry_hook is not None
+                response = await asyncio.wait_for(retry_hook, 5)
+                assert response.status_code == 200, response.text
+                assert response.json()["hookSpecificOutput"]["decision"]["updatedInput"][
+                    "answers"
+                ] == {"Which database should the worker target?": "sqlite"}
+                for session_id in (family.child_id, family.parent_id):
+                    assert (
+                        pending_elicitations.lookup(
+                            event["elicitation_id"], conversation_id=session_id
+                        )
+                        is None
+                    )
+                return
             if not live_waiter:
                 assert result == {"error": "delivery_failed"}
                 assert _handoffs[(family.child_id, event["elicitation_id"])].state == "unavailable"
@@ -502,7 +559,9 @@ tools:
                 )
                 assert response.status_code == 202, response.text
                 reparked = await asyncio.wait_for(
-                    family.client.post(
+                    retry_hook
+                    if retry_hook is not None
+                    else family.client.post(
                         f"/v1/sessions/{family.child_id}/hooks/permission-request",
                         json=hook_payload,
                     ),
@@ -516,6 +575,13 @@ tools:
                 assert family.answer_deliveries[-1]["data"]["content"] == {
                     "Which database should the worker target?": "postgres"
                 }
+                for session_id in (family.child_id, family.parent_id):
+                    assert (
+                        pending_elicitations.lookup(
+                            event["elicitation_id"], conversation_id=session_id
+                        )
+                        is None
+                    )
                 return
             assert result == {"status": "answered"}
             response = await asyncio.wait_for(hook, 5)
@@ -544,6 +610,15 @@ tools:
                 "key IN" in sql.translate(str.maketrans("", "", '"`[]')) for sql in label_reads
             ), label_reads
         finally:
+            if answer_gate is not None:
+                answer_gate.set()
+            for task in (answering, retry_hook):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (answering, retry_hook) if task is not None),
+                return_exceptions=True,
+            )
             hook.cancel()
             await asyncio.gather(hook, return_exceptions=True)
             router._clients.clear()
