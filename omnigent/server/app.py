@@ -882,6 +882,43 @@ def _scope_with_base_path(scope: Scope, base_path: str) -> Scope:
     return scope
 
 
+# The desktop sets this on its agent browser views' requests to loopback names
+# (``browserViewRegistry.js``). A single-user server treats a credential-less
+# request as the local user, so a page an agent drives must not reach it, even
+# through another local port such as a dev proxy.
+_AGENT_BROWSER_MARKER_HEADER = b"x-omnigent-agent-browser"
+
+
+class _RejectAgentBrowserMiddleware:
+    """Refuse requests from the desktop's agent browser views on a single-user server.
+
+    A server is single-user when it has no auth provider (every request is the
+    one user) or runs as the explicit single-user local runtime.
+    """
+
+    def __init__(self, app: ASGIApp, *, without_auth_provider: bool) -> None:
+        self.app = app
+        self.without_auth_provider = without_auth_provider
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket") and any(
+            name.lower() == _AGENT_BROWSER_MARKER_HEADER for name, _ in scope.get("headers", ())
+        ):
+            from omnigent.server.auth import local_single_user_enabled
+
+            if self.without_auth_provider or local_single_user_enabled():
+                if scope["type"] == "http":
+                    response = JSONResponse(
+                        {"detail": "Agent browser requests are refused on this server"},
+                        status_code=403,
+                    )
+                    await response(scope, receive, send)
+                else:
+                    await send({"type": "websocket.close", "code": 1008})
+                return
+        await self.app(scope, receive, send)
+
+
 class _RejectInternalPathsMiddleware:
     """Keep the separate service API out of public routing and static fallback."""
 
@@ -7705,6 +7742,8 @@ def create_app(
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
 
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
+    # Outermost: an agent browser request reaches no route or other middleware.
+    app.add_middleware(_RejectAgentBrowserMiddleware, without_auth_provider=auth_provider is None)
 
     if plane != "all":
         from omnigent.planes.routes import (
