@@ -18,6 +18,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type { Conversation } from "@/hooks/useConversations";
 import { writeProjectFolderCollapse } from "@/lib/projectFolderPaginationPreferences";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { DEFAULT_SIDEBAR_VIEW, writeSidebarViewPreferences } from "@/lib/sidebarViewPreferences";
 import { projectByIdKey } from "@/lib/projectsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
@@ -118,8 +119,10 @@ function renderSharedProjects(
   factoryOn = false,
   stream = false,
   teamScope?: "owned" | "shared",
+  showHarness = false,
 ) {
   localStorage.clear();
+  writeSidebarViewPreferences({ ...DEFAULT_SIDEBAR_VIEW, show: showHarness ? ["harness"] : [] });
   if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
   const sharing = {
     requests: [] as string[],
@@ -383,7 +386,8 @@ it.each(["shared", "owned"] as const)(
     };
     let folder = await expandFolder();
     fireEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
-    await within(folder).findByText("Lead session");
+    const leadTitle = await within(folder).findByText("Lead session");
+    expect(within(leadTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
     let team = within(screen.getByRole("list", { name: "Team members" }));
     expect(within(folder).queryByText("Sessions")).toBeNull();
     expect(within(folder).queryByText("Reviewer session")).toBeNull();
@@ -399,7 +403,8 @@ it.each(["shared", "owned"] as const)(
       "aria-pressed",
       "true",
     );
-    await within(folder).findByText("Reviewer session");
+    const reviewerTitle = await within(folder).findByText("Reviewer session");
+    expect(within(reviewerTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
     expect(screen.getByTestId("opened-location")).toHaveTextContent(locationBeforePin!);
     await userEvent.click(within(folder).getByRole("link", { name: /Reviewer session/ }));
     expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
@@ -794,10 +799,20 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
   expect(sharing.identityRequests).toHaveLength(2);
 });
 
-it.each([false, true, "legacy"] as const)(
-  "flattens Factory role families and matches ordinary spacing inside project folders (%s)",
-  async (folder) => {
-    const { namesake, own, mine, sharing } = renderSharedProjects("all", true);
+it.each(
+  ([false, true, "legacy"] as const).flatMap((folder) =>
+    [false, true].map((showHarness) => ({ folder, showHarness })),
+  ),
+)(
+  "flattens Factory role families and aligns titles (folder: $folder, Harness: $showHarness)",
+  async ({ folder, showHarness }) => {
+    const { namesake, own, mine, sharing } = renderSharedProjects(
+      "all",
+      true,
+      false,
+      undefined,
+      showHarness,
+    );
     const projectId = folder ? namesake.id : "f".repeat(32);
     sharing.ownedRoleProjectId = projectId;
     sharing.ownedFactory = true;
@@ -877,8 +892,26 @@ it.each([false, true, "legacy"] as const)(
         expect(link.classList.contains("pl-8")).toBe(otherProjectLink.classList.contains("pl-8"));
         expect(row.parentElement).toHaveClass("pl-6");
         expect(otherProjectLink.closest("ul")).toHaveClass("pl-6");
-        expect(link).toHaveClass("flex-col", "justify-center");
-        expect(within(link).queryByTestId("factory-avatar")).toBeNull();
+        const avatar = within(link).getByTestId("factory-avatar");
+        expect(avatar).toBeVisible();
+        expect(within(ordinaryLink).queryByTestId("session-row-harness") !== null).toBe(
+          showHarness,
+        );
+        expect(within(otherProjectLink).queryByTestId("session-row-harness") !== null).toBe(
+          showHarness,
+        );
+        if (showHarness) {
+          expect(link).toHaveClass("items-center");
+          expect(avatar.parentElement).not.toHaveClass("absolute");
+          expect(avatar.parentElement!.className).toBe(
+            within(ordinaryLink).getByTestId("session-row-harness").parentElement!.className,
+          );
+        } else {
+          expect(link).toHaveClass("flex-col", "justify-center");
+          expect(ordinaryLink).toHaveClass("flex-col", "justify-center");
+          expect(avatar.parentElement).toHaveClass("absolute", "-left-6", "size-4");
+          expect(avatar.parentElement!.parentElement).toHaveClass("relative", "w-full");
+        }
       } else {
         expect(within(link).getByTestId("factory-avatar")).toBeVisible();
       }

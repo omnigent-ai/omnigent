@@ -1439,8 +1439,9 @@ project. Expanding a shared folder loads only the role roster, showing pinned ro
 (the Lead by default) plus roles that need a response or whose session failed without fetching
 session pages. An unpinned Lead follows the same response/failure rule as other roles.
 Role and session rows use the same folder and title indentation as ordinary project sessions,
-with no extra label row. Role avatars inside folders follow the same Harness property visibility
-setting as ordinary session icons. Pins come from the Team panel; pinned roles without an active
+with no extra label row. Role rows inside Factory folders always show a small role avatar;
+with Harness icons shown it replaces the session icon, and with Harness icons hidden it sits
+in the folder gutter so titles still align. Ordinary session icons follow the Harness setting. Pins come from the Team panel; pinned roles without an active
 session and retired or removed roles add no row, and pinned roles that need attention appear once.
 Coverage: `web/src/projectHome/FactoryTeamPanel.test.tsx`,
 `web/src/projectHome/useFactorySessionRole.test.tsx`,
