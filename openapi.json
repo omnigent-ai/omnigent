@@ -1103,6 +1103,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "browser.action_request",
             "description": "Always `\"browser.action_request\"`.",
@@ -1163,6 +1175,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.cancelled",
@@ -1760,6 +1784,18 @@
             "title": "Task Id",
             "type": "string"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.client_task.cancel",
             "description": "Always `\"response.client_task.cancel\"`.",
@@ -2184,6 +2220,18 @@
             "description": "Tiktoken estimate of the post-compaction message context size, e.g. `8421`. Used by clients to update the context-ring immediately without waiting for the next `response.completed` usage report. `None` when token counting is unavailable.",
             "title": "Total Tokens"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.compaction.completed",
             "description": "Always `\"response.compaction.completed\"`.",
@@ -2309,6 +2357,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.compaction.failed",
             "description": "Always `\"response.compaction.failed\"`.",
@@ -2377,6 +2437,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.compaction.in_progress",
             "description": "Always `\"response.compaction.in_progress\"`.",
@@ -2434,6 +2506,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.completed",
@@ -3371,6 +3455,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.created",
             "description": "Always `\"response.created\"`.",
@@ -3528,6 +3624,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.elicitation_request",
@@ -3726,6 +3834,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.elicitation_resolved",
@@ -3963,6 +4083,18 @@
             "default": null,
             "description": "Tool identifier when `source == \"tool\"`; `None` for the other sources.",
             "title": "Tool Name"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.error",
@@ -4382,6 +4514,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.failed",
@@ -4927,6 +5071,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.heartbeat",
             "description": "Always `\"response.heartbeat\"`.",
@@ -5295,6 +5451,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.in_progress",
             "description": "Always `\"response.in_progress\"`.",
@@ -5524,6 +5692,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.incomplete",
@@ -7119,6 +7299,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.output_file.done",
             "description": "Always `\"response.output_file.done\"`.",
@@ -7179,6 +7371,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.output_item.done",
@@ -7279,6 +7483,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.output_text.delta",
@@ -7574,6 +7790,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.policy_denied",
@@ -8390,6 +8618,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.queued",
             "description": "Always `\"response.queued\"`.",
@@ -8524,6 +8764,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.reasoning.started",
             "description": "Always `\"response.reasoning.started\"`.",
@@ -8582,6 +8834,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.reasoning_summary_text.delta",
@@ -8642,6 +8906,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.reasoning_text.delta",
@@ -9029,6 +9305,18 @@
             "default": null,
             "description": "Tool identifier when `source == \"tool\"`, e.g. `\"search.web\"`. `None` for LLM retries.",
             "title": "Tool Name"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "response.retry",
@@ -10577,6 +10865,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.agent_changed",
             "description": "Always `\"session.agent_changed\"`.",
@@ -10652,6 +10952,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.background_tasks",
@@ -10730,6 +11042,18 @@
             "title": "Truncated",
             "type": "boolean"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.btw_sidechat",
             "description": "Always `\"session.btw_sidechat\"`.",
@@ -10797,6 +11121,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.changed_files.invalidated",
@@ -10869,6 +11205,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.child_session.updated",
             "description": "Always `\"session.child_session.updated\"`.",
@@ -10936,6 +11284,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.codex_approval_mode",
             "description": "Always `\"session.codex_approval_mode\"`.",
@@ -11001,6 +11361,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.collaboration_mode",
@@ -11889,6 +12261,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.created",
             "description": "Always `\"session.created\"`.",
@@ -12586,6 +12970,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.heartbeat",
             "description": "Always `\"session.heartbeat\"`.",
@@ -12643,6 +13039,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.input.consumed",
@@ -12756,6 +13164,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.interrupted",
@@ -13017,6 +13437,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.journal.appended",
@@ -13878,6 +14310,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.mcp_startup",
             "description": "Always `\"session.mcp_startup\"`.",
@@ -14105,6 +14549,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.model",
             "description": "Always `\"session.model\"`.",
@@ -14165,6 +14621,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.model_options",
@@ -14315,6 +14783,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.permission_mode",
             "description": "Always `\"session.permission_mode\"`.",
@@ -14375,6 +14855,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.presence",
@@ -14763,6 +15255,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.reasoning_effort",
             "description": "Always `\"session.reasoning_effort\"`.",
@@ -14972,6 +15476,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.resource.created",
             "description": "Always `\"session.resource.created\"`.",
@@ -15041,6 +15557,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.resource.deleted",
@@ -16297,6 +16825,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.sandbox_status",
             "description": "Always `\"session.sandbox_status\"`.",
@@ -16623,6 +17163,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.status",
             "description": "Always `\"session.status\"`.",
@@ -16700,6 +17252,18 @@
             "title": "Target Conversation Id",
             "type": "string"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.superseded",
             "description": "Always `\"session.superseded\"`.",
@@ -16765,6 +17329,18 @@
             "description": "Opaque terminal resource id, e.g. `\"terminal_zsh_s1\"`.",
             "title": "Terminal Id",
             "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.terminal.activity",
@@ -16936,6 +17512,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "session.terminal_pending",
             "description": "Always `\"session.terminal_pending\"`.",
@@ -17001,6 +17589,18 @@
             "description": "Title the session is now on, e.g. `\"auth-refactor\"`. Category: **transient** (SSE-only). The server also writes `title` on the conversation, so on reconnect clients restore the name from the session snapshot rather than from a replayed event.",
             "title": "Title",
             "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.title",
@@ -17121,6 +17721,18 @@
             },
             "title": "Todos",
             "type": "array"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.todos",
@@ -17341,6 +17953,18 @@
             "default": null,
             "description": "Cumulative session spend in USD after this update, e.g. `0.42` \u2014 the server-computed total the cost-budget policy gates on. Present **only when the session is priced**; omitted (`None`, stripped by `exclude_none`) when unpriced or on a broadcast that carries no cost change, so the client keeps its prior value (the snapshot seeds the initial \"\u2014\" for an unpriced session). Once a session is priced the total only grows, so it never reverts to unpriced.",
             "title": "Total Cost Usd"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "session.usage",
@@ -18395,6 +19019,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "response.function_call_output.delta",
             "description": "Always `\"response.function_call_output.delta\"`.",
@@ -18456,6 +19092,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "turn.cancelled",
             "description": "Fixed literal `\"turn.cancelled\"`.",
@@ -18515,6 +19163,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "turn.completed",
@@ -18582,6 +19242,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "turn.failed",
             "description": "Fixed literal `\"turn.failed\"`.",
@@ -18642,6 +19314,18 @@
             "default": null,
             "title": "Stream Seq"
           },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          },
           "type": {
             "const": "turn.started",
             "description": "Fixed literal `\"turn.started\"`.",
@@ -18700,6 +19384,18 @@
             ],
             "default": null,
             "title": "Stream Seq"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
           },
           "type": {
             "const": "ui.open_file",
