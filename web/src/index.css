@@ -2081,6 +2081,17 @@ body {
   display: none;
 }
 
+/* The diff review overlays the chat's scrollbar (TranscriptScrollbar) on its
+ * right edge, shown only while the pointer is over the diff or it scrolls
+ * (DiffReview sets data-scrolling). Like the chat's, its track doesn't page on click. */
+.diff-review-scroll-host > [data-diff-review-scrollbar] {
+  transition: opacity 150ms;
+}
+.diff-review-scroll-host:not(:hover):not(:has(> .diff-review-scroll[data-scrolling]))
+  > [data-diff-review-scrollbar] {
+  opacity: 0;
+}
+
 /* The virtualized transcript holds its own read position across history
  * prepends, row re-measures and changes above the list (Transcript.tsx), so
  * native anchoring would double-count each of them. */
@@ -2183,6 +2194,13 @@ body {
 
 [data-streamdown="inline-code"][role="button"] {
   color: var(--link);
+}
+
+/* A file path clickable before its listing confirms it keeps the text colour, so it
+ * doesn't flash link-coloured while the check runs or the sandbox sleeps. */
+[data-streamdown="link"][data-unverified],
+[data-streamdown="inline-code"][role="button"][data-unverified] {
+  color: inherit;
 }
 
 /* Streamdown renders links with `wrap-anywhere` (overflow-wrap: anywhere),

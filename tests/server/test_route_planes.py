@@ -1,5 +1,6 @@
 """Guard route ownership across optional routers and auth modes a single app cannot expose."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from omnigent.connections.databricks import DatabricksConnectionStore
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.planes.routes import (
+    PROJECT_ROUTE_HANDLERS,
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
     iter_effective_routes,
@@ -167,6 +169,15 @@ def test_project_routes_across_optional_routers(
         factory_mcp = next(entry for entry in recorded if entry.path == "/v1/factory/mcp")
         assert factory_mcp.target == "project"
         assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
+        served = {
+            (method, entry.path): route_identity(entry.route)
+            for entry in recorded
+            if route_identity(entry.route) in PROJECT_SERVED_NOW
+            for method in entry.methods
+        }
+        assert served == PROJECT_ROUTE_HANDLERS
+        web_routes = Path(__file__).resolve().parents[2] / "web/src/lib/projectRoutes.json"
+        assert sorted(json.loads(web_routes.read_text())) == sorted(map(list, served))
         assert {entry.path for entry in recorded if entry.target == "session"} >= SESSION_PATHS
         assert {
             route_identity(entry.route) for entry in recorded if entry.target == "project"

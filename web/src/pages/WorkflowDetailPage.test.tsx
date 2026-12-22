@@ -312,6 +312,51 @@ describe("WorkflowDetailPage", () => {
   });
   afterEach(cleanup);
 
+  it("polls runs only while a saved workflow can show them", async () => {
+    const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+    vi.mocked(useWorkflowRuns).mockImplementation(actual.useWorkflowRuns);
+    const readRuns = vi.fn(async () => Response.json({ data: [] }));
+    vi.mocked(authenticatedFetch).mockImplementation(readRuns);
+    const client = new QueryClient();
+    vi.useFakeTimers();
+    try {
+      mockWorkflow({ data: { ...WORKFLOW, steps: [], is_draft: true } });
+      const { rerender } = renderPage(client);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(readRuns).not.toHaveBeenCalled();
+
+      mockWorkflow({});
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByTestId("workflow-runs-empty")).toBeInTheDocument();
+      expect(readRuns).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(readRuns).toHaveBeenCalledTimes(2);
+
+      // A failed background refresh can leave the last saved plan in the cache.
+      mockWorkflow({ isError: true, error: new Error("Unavailable") });
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(readRuns).toHaveBeenCalledTimes(2);
+
+      mockWorkflow({});
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(readRuns).toHaveBeenCalledTimes(3);
+
+      mockWorkflow({ data: undefined, isError: true, error: new WorkflowNotFoundError() });
+      rerender(<WorkflowDetailPage />);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(readRuns).toHaveBeenCalledTimes(3);
+    } finally {
+      cleanup();
+      client.clear();
+      vi.mocked(useWorkflowRuns).mockReset();
+      vi.mocked(authenticatedFetch).mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])(
     "saves a draft and later edits after closing the planner (mobile=%s)",
     async (mobile) => {

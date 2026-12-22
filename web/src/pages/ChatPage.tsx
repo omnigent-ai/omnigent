@@ -109,6 +109,7 @@ import {
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
+import { SideChatAnchorsProvider } from "@/components/chat/sideChatAnchors";
 import { getProject } from "@/lib/projectsApi";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
@@ -281,6 +282,7 @@ import {
   liveMcpStatusNote,
   useReconnectLiveMcpServer,
   useSessionLiveMcpServers,
+  useSetLiveMcpServerEnabled,
 } from "@/hooks/useSessionLiveMcpServers";
 import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
 import {
@@ -304,6 +306,7 @@ import {
   BUILTIN_SLASH_COMMANDS,
   isSlashCommandText,
   matchSlashCommandInvocation,
+  slashCommandStaysInBrowser,
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
@@ -1139,24 +1142,26 @@ export function ChatPage() {
   );
 
   const onSendSlashCommand = useCallback(
-    (name: string, args: string) => {
-      if (!agentId) return;
+    (name: string, args: string, replyDraft?: StoredReplyDraft) => {
+      if (!agentId) return false;
       // Slash commands aren't replayed (an edge), but still route an unbound
       // coding clone to the directory picker so it isn't a dead end.
       if (effectiveConvId && runnerOnline === false && routesToResumePicker) {
         setResumeDirDialogOpen(true);
-        return;
+        return false;
       }
       if (effectiveConvId && isUnreachable) {
         void reconnect();
-        return;
+        return false;
       }
       void useChatStore.getState().sendSlashCommand(name, args, agentId, {
         pinnedConversationId: effectiveConvId,
+        replyDraft,
         onConversationCreated: (newId) => {
           navigate(`/c/${newId}`, { replace: true });
         },
       });
+      return true;
     },
     [
       agentId,
@@ -1490,7 +1495,7 @@ interface MainAgentSurfaceProps {
    * is sent as plaintext for the vendor TUI to handle. See
    * `ComposerProps.onSendSlashCommand`.
    */
-  onSendSlashCommand?: (name: string, args: string) => void;
+  onSendSlashCommand?: (name: string, args: string, replyDraft?: StoredReplyDraft) => boolean;
   onStop: () => void;
   onShowReconnectHelp: () => void;
   /** Sending reconnects the offline Arca host, so the composer stays enabled. */
@@ -1853,9 +1858,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   const handleSendSlashCommand = useMemo(
     () =>
       onSendSlashCommand && !isNativeWrapper
-        ? (name: string, args: string) => {
+        ? (name: string, args: string, replyDraft?: StoredReplyDraft) => {
             setSendScrollNonce((n) => n + 1);
-            onSendSlashCommand(name, args);
+            return onSendSlashCommand(name, args, replyDraft);
           }
         : undefined,
     [onSendSlashCommand, isNativeWrapper],
@@ -2028,31 +2033,37 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           {/* The scrolling transcript column owns every streaming-hot store
           subscription and the bubble pipeline, so an SSE frame re-renders it
           alone — this surface's composer and chrome below bail out. */}
-          <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
-            <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
-              <Transcript
-                setConversationEl={setConversationEl}
-                containerEl={containerEl}
-                scroller={scroller}
-                setScroller={setScroller}
-                sendScrollNonce={sendScrollNonce}
-                hasMoreHistory={hasMoreHistory}
-                loadingMoreHistory={loadingMoreHistory}
-                isMobileViewport={isMobileViewport}
-                showsWorking={showsWorking}
-                agentsError={agentsError}
-                canGreetOwner={
-                  !disabled &&
-                  !composerReadOnly &&
-                  !permissionPending &&
-                  isOwnerLevel(permissionLevel)
-                }
-                sandboxLaunching={sandboxLaunching}
-                spacerMeasureRef={spacerMeasureRef}
-                readOnly={approvalsReadOnly}
-              />
-            </ApprovalAnswerableContext.Provider>
-          </EditSentMessageContext.Provider>
+          <SideChatAnchorsProvider
+            conversationId={conversationId}
+            harness={selectionSessionHarness}
+            canStartSideChat={canStartSideChat}
+          >
+            <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
+              <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
+                <Transcript
+                  setConversationEl={setConversationEl}
+                  containerEl={containerEl}
+                  scroller={scroller}
+                  setScroller={setScroller}
+                  sendScrollNonce={sendScrollNonce}
+                  hasMoreHistory={hasMoreHistory}
+                  loadingMoreHistory={loadingMoreHistory}
+                  isMobileViewport={isMobileViewport}
+                  showsWorking={showsWorking}
+                  agentsError={agentsError}
+                  canGreetOwner={
+                    !disabled &&
+                    !composerReadOnly &&
+                    !permissionPending &&
+                    isOwnerLevel(permissionLevel)
+                  }
+                  sandboxLaunching={sandboxLaunching}
+                  spacerMeasureRef={spacerMeasureRef}
+                  readOnly={approvalsReadOnly}
+                />
+              </ApprovalAnswerableContext.Provider>
+            </EditSentMessageContext.Provider>
+          </SideChatAnchorsProvider>
           {/* Floating reply button — scoped to the conversation container.
           Withheld when the composer refuses quotes (read-only grant or a
           structurally non-interactive session), as SideChatPane does. */}
@@ -2265,7 +2276,7 @@ interface ComposerProps {
    * native-terminal sessions, which always send `/skill` as plaintext so
    * the vendor TUI loads the skill itself.
    */
-  onSendSlashCommand?: (name: string, args: string) => void;
+  onSendSlashCommand?: (name: string, args: string, replyDraft?: StoredReplyDraft) => boolean;
   onStop: () => void;
   agents: Agent[] | undefined;
   selectedAgentId: string | null;
@@ -2900,7 +2911,6 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
-  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -2990,15 +3000,19 @@ function ComposerImpl(
           : hostMcpQuery.isError
             ? "Couldn’t load MCP servers from this session’s host."
             : sdkAgentStatus;
-  // claude-sdk's CLI reports the connections it holds; other harnesses can't be asked.
+  // claude-sdk's CLI reports the connections it holds, and claude-native the servers it
+  // disabled; other harnesses can't be asked.
+  const liveMcpHarness = sessionHarness === "claude-sdk" || sessionHarness === "claude-native";
   const liveMcpQuery = useSessionLiveMcpServers(
     composerSessionId,
-    mcpPanelRequested && sessionHarness === "claude-sdk",
+    mcpPanelRequested && liveMcpHarness,
   );
   // A failed refetch keeps the last data; showing it would present old state as live.
-  const liveMcp =
-    !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data.servers : undefined;
+  const liveMcpAnswer = !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data : null;
+  const liveMcp = liveMcpAnswer?.servers;
+  const liveMcpPartial = liveMcpAnswer?.partial === true;
   const liveMcpReconnect = useReconnectLiveMcpServer(composerSessionId);
+  const liveMcpToggle = useSetLiveMcpServerEnabled(composerSessionId);
   const mcpSettingsHarness = nativeMcpHarness
     ? sessionHarness
     : hostMcpHarness && INVENTORY_HARNESS_IDS[hostMcpHarness];
@@ -3681,6 +3695,14 @@ function ComposerImpl(
   chipTokensRef.current = ownedChipTokens;
   dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
+  // A draft with quotes, files or mentions is sent as a message, so it always warms.
+  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(
+    composerSessionId,
+    fullText,
+    (typed) =>
+      !carriesMessageContext(draft, files, sendContext) &&
+      slashCommandStaysInBrowser(typed, slashCommandNames, offeredBuiltinCommands),
+  );
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
     () =>
@@ -3827,14 +3849,15 @@ function ComposerImpl(
 
   /**
    * Execute a slash command by name + optional argument string.
-   * Clears the input and error state on success (or sets an error on
-   * bad usage). Returns ``true`` when the command was recognised.
+   * Clears the last text field (where commands are typed, after any reply
+   * quotes) and error state on success (or sets an error on bad usage).
+   * Returns ``true`` when the command was recognised.
    */
   const executeSlashCommand = (cmd: string, arg: string): boolean => {
     switch (cmd) {
       case "/goal": {
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         setGoalDialogOpen(true);
         return true;
@@ -3845,7 +3868,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         onNewSession();
         return true;
@@ -3860,7 +3883,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         void useChatStore
           .getState()
@@ -3880,7 +3903,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         setRewindPickerOpen(true);
         return true;
@@ -3920,7 +3943,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         if (
           sessionHarness === "claude-native" ||
@@ -3951,7 +3974,7 @@ function ComposerImpl(
         }
         const level = arg.toLowerCase() === "default" ? null : arg.toLowerCase();
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         void useChatStore
           .getState()
@@ -3985,7 +4008,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         // Confirmation is a durable `[System: model changed to X]` note the
         // server appends to the transcript (see _persist_model_change_note) —
@@ -4015,7 +4038,7 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         const typed = `${cmd} ${arg}`;
         const commandToken = Symbol();
@@ -4117,6 +4140,8 @@ function ComposerImpl(
           lines.push("No usage data yet — send a message first.");
         }
         lines.push(`Items in context: ${blocks.length}`);
+        dirtyRef.current = true;
+        editText(null, "");
         setCommandError(lines.join("\n"));
         return true;
       }
@@ -4139,13 +4164,15 @@ function ComposerImpl(
           return true;
         }
         dirtyRef.current = true;
-        setValue("");
+        editText(null, "");
         setCommandError(null);
         openPicker("permission");
         return true;
       }
       case "/help": {
         const lines = Object.entries(slashCommands).map(([name, desc]) => `${name} — ${desc}`);
+        dirtyRef.current = true;
+        editText(null, "");
         setCommandError(lines.join("\n"));
         return true;
       }
@@ -4218,18 +4245,24 @@ function ComposerImpl(
       hasRegistryServers && registryCatalog.error
         ? "Couldn’t check MCP service connections."
         : undefined,
-      sessionHarness === "claude-sdk"
-        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError)
+      liveMcpHarness
+        ? liveMcpStatusNote(liveMcpQuery.data, liveMcpQuery.isError, !isReadOnly)
         : undefined,
     ]
       .filter(Boolean)
       .join(" ") || undefined;
   const mcpServers = useMemo(() => {
     const liveByName = new Map((liveMcp ?? []).map((server) => [server.name, server]));
-    const takeLive = (liveName: string) => {
+    const takeLive = (liveName: string, hostEnabled?: boolean | null) => {
       const live = liveByName.get(liveName);
-      // An answer that omits a server means the session did not load it.
-      if (live === undefined) return liveMcp ? { live: { status: "not-loaded" } } : {};
+      if (live === undefined) {
+        if (!liveMcp) return {};
+        // A partial answer omits servers it hasn't seen; those are on unless Settings kept them off.
+        if (liveMcpPartial && hostEnabled !== false)
+          return { live: { status: "enabled" }, liveName };
+        // A full answer that omits a server means the session did not load it.
+        return { live: { status: "not-loaded" } };
+      }
       liveByName.delete(liveName);
       return liveMcpRowFields(live);
     };
@@ -4256,7 +4289,7 @@ function ComposerImpl(
           signIn: HOST_SIGN_IN_URL_RE.test(server.sign_in_url ?? "")
             ? { kind: "url", url: server.sign_in_url! }
             : undefined,
-          ...takeLive(liveMcpNameForHostServer(server)),
+          ...takeLive(liveMcpNameForHostServer(server), server.enabled),
         },
       ]),
     );
@@ -4313,6 +4346,7 @@ function ComposerImpl(
     registryCatalog.services,
     selectedAgent?.mcp_servers,
     liveMcp,
+    liveMcpPartial,
   ]);
 
   const slashCompletionCommands = mcpPanelRequested
@@ -4332,7 +4366,9 @@ function ComposerImpl(
     mobile: isMobile,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
-    allowOpen: inputFocused && draft.quotes.length === 0 && files.length === 0,
+    // The one CodeMirror document holds the quote cards too, so its caret isn't the tail's.
+    allowOpen:
+      inputFocused && files.length === 0 && (draft.quotes.length === 0 || replyDocument === null),
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -4355,10 +4391,17 @@ function ComposerImpl(
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
   const { clearError: clearLiveMcpReconnectError } = liveMcpReconnect;
+  const { clearError: clearLiveMcpToggleError } = liveMcpToggle;
   useEffect(() => {
     clearRegistrySignInError();
     clearLiveMcpReconnectError();
-  }, [showMcpServers, clearRegistrySignInError, clearLiveMcpReconnectError]);
+    clearLiveMcpToggleError();
+  }, [
+    showMcpServers,
+    clearRegistrySignInError,
+    clearLiveMcpReconnectError,
+    clearLiveMcpToggleError,
+  ]);
 
   // Mobile reserves the overlay height in the transcript's trailing padding.
   const composerFormRef = useRef<HTMLFormElement>(null);
@@ -4668,15 +4711,28 @@ function ComposerImpl(
       return;
     }
 
+    const tailText = (command ?? draft.text).trim();
+    // A known command typed after reply quotes sends them as context; local built-ins keep them.
+    const quotedCommand =
+      draft.quotes.length > 0 &&
+      !carriesMessageContext({ quotes: [], text: tailText }, files, sendContext) &&
+      (matchSlashCommandInvocation(tailText, slashCommandNames) !== null ||
+        Object.hasOwn(offeredBuiltinCommands, tailText.split(/\s+/)[0].toLowerCase()));
+    const commandText = quotedCommand ? tailText : trimmed;
+    const withQuotedContext = (text: string) =>
+      quotedCommand
+        ? serializeReplyDraft(appendReplyDraft({ quotes: [], text }, { ...draft, text: "" }))
+        : text;
+    const sendsAsMessage = !quotedCommand && carriesMessageContext(draft, files, sendContext);
     const skill = onSendSlashCommand
-      ? matchSlashCommandInvocation(trimmed, slashCommandNames)
+      ? matchSlashCommandInvocation(commandText, slashCommandNames)
       : null;
-    const parts = trimmed.split(/\s+/);
+    const parts = commandText.split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const opensGenericSideChat =
       cmd === "/side" &&
       !usesNativeSideChatFork(sessionHarness) &&
-      !carriesMessageContext(draft, files, sendContext) &&
+      !sendsAsMessage &&
       (skill === null || skill.command === parts[0]);
     if (
       opensGenericSideChat &&
@@ -4707,14 +4763,17 @@ function ComposerImpl(
       const sourceId = useChatStore.getState().conversationId;
       if (sourceId === null || pendingSideChatSessionsRef.current.has(sourceId)) return;
       pendingSideChatSessionsRef.current.add(sourceId);
+      const submitted = fullText;
       setCommandError(null);
       createSideChat(sourceId)
         .then(
           ({ childSessionId }) => {
-            // Clear the composer only once the side chat exists, so a failed
-            // create keeps the user's typed question instead of dropping it.
-            dirtyRef.current = true;
-            setValue("");
+            // Clear the composer only once the side chat exists, so a failed create
+            // keeps the typed question; edits made while it was pending win.
+            if (valueRef.current === submitted) {
+              dirtyRef.current = true;
+              replaceText("");
+            }
             useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
           },
           // Surface the failure as a toast, not an inline composer error; the
@@ -4730,16 +4789,18 @@ function ComposerImpl(
     // invokes a known catalog skill by its full name, with no attachments.
     // Built-ins run locally; anything unhandled falls through to plaintext.
     let goalMessage: string | null = null;
-    if (
-      (skill !== null || isSlashCommandText(trimmed)) &&
-      !carriesMessageContext(draft, files, sendContext)
-    ) {
+    if ((skill !== null || isSlashCommandText(commandText)) && !sendsAsMessage) {
       const arg = parts[1] ?? "";
       const sendSkill = (match: { command: string; args: string }) => {
-        appendEntry(trimmed);
-        onSendSlashCommand?.(match.command.slice(1), match.args);
+        const name = match.command.slice(1);
+        // A command that isn't dispatched stays in the composer.
+        const dispatched = quotedCommand
+          ? onSendSlashCommand?.(name, withQuotedContext(match.args), storedReplyDraft)
+          : onSendSlashCommand?.(name, match.args);
+        if (dispatched === false) return;
+        appendEntry(quotedCommand ? fullText : trimmed, storedReplyDraft);
         dirtyRef.current = true;
-        setValue("");
+        replaceText("");
         setCommandError(null);
       };
       // Commands that run here or as a `slash_command` event can't wait in the queue for
@@ -4755,7 +4816,7 @@ function ComposerImpl(
         return;
       }
       if (cmd === "/goal" && showGoal && arg) {
-        goalMessage = `/goal ${trimmed.slice(parts[0].length).trim()}`;
+        goalMessage = `/goal ${commandText.slice(parts[0].length).trim()}`;
       }
       // Bare "/model" when the session has a switchable model (claude-native):
       // sent as plaintext it would open Claude's interactive selector inside the
@@ -4772,7 +4833,7 @@ function ComposerImpl(
       if (cmd === "/model" && !arg && showModels && canOpenModelPicker) {
         runCommand(() => {
           dirtyRef.current = true;
-          setValue("");
+          editText(null, "");
           setCommandError(null);
           openPicker("harness");
         });
@@ -4787,21 +4848,22 @@ function ComposerImpl(
         cmd !== "/side" &&
         !(cmd === "/goal" && arg) &&
         (cmd === "/loop"
-          ? handlesLoopCommand(trimmed.slice(parts[0].length).trim())
+          ? handlesLoopCommand(commandText.slice(parts[0].length).trim())
           : cmd in offeredBuiltinCommands)
       ) {
         runCommand(() =>
           executeSlashCommand(
             cmd,
-            cmd === "/compact" || cmd === "/loop" ? trimmed.slice(parts[0].length).trim() : arg,
+            cmd === "/compact" || cmd === "/loop" ? commandText.slice(parts[0].length).trim() : arg,
           ),
         );
         return;
       }
       // A bare /side opens an empty draft tab; Codex's native fork needs the question first.
+      // Quoted context goes to the side chat as its question.
       const isBareSide = usesNativeSideChatFork(sessionHarness)
         ? trimmed === "/side"
-        : opensGenericSideChat && parts.length === 1;
+        : opensGenericSideChat && parts.length === 1 && !quotedCommand;
       if (isBareSide && showSide) {
         runCommand(() => {
           const sourceId = useChatStore.getState().conversationId;
@@ -4815,7 +4877,9 @@ function ComposerImpl(
       }
       // Codex questions fall through to its native fork; other harnesses fork server-side.
       if (opensGenericSideChat) {
-        runCommand(() => openGenericSideChat(trimmed.slice(cmd.length).trim()));
+        runCommand(() =>
+          openGenericSideChat(withQuotedContext(commandText.slice(cmd.length).trim())),
+        );
         return;
       }
       // Known skill on an in-process session: send a `slash_command` event so
@@ -4836,7 +4900,10 @@ function ComposerImpl(
     // path; no upload), sessions as "[Session: …]". A tagged session also adds
     // one tool hint at the end.
     const outgoing = buildOutgoingMessage(
-      draft,
+      // The command leads its message so the harness still recognizes it.
+      quotedCommand
+        ? appendReplyDraft({ quotes: [], text: goalMessage ?? tailText }, { ...draft, text: "" })
+        : draft,
       goalMessage ?? authoredOutgoingText(fullText, trimmed),
       sendContext,
     );
@@ -4855,7 +4922,7 @@ function ComposerImpl(
     } else {
       onSend(outgoing.text, sendFiles);
     }
-    if (draft.quotes.length === 0 && goalMessage) refreshGoalAfterActivity();
+    if (goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
     resetMentions();
@@ -5577,6 +5644,11 @@ function ComposerImpl(
                   onMcpReconnect={isReadOnly ? undefined : liveMcpReconnect.reconnect}
                   mcpReconnectingName={liveMcpReconnect.reconnectingName}
                   mcpReconnectError={liveMcpReconnect.error}
+                  onMcpSetEnabled={
+                    isReadOnly || !liveMcpAnswer?.can_toggle ? undefined : liveMcpToggle.setEnabled
+                  }
+                  mcpToggling={liveMcpToggle.pending}
+                  mcpToggleError={liveMcpToggle.error}
                 />
               )}
               {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}

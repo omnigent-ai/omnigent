@@ -69,6 +69,11 @@ const identityReadySidebarData = {
   ...identityPendingSidebarData,
   identityReady: true,
 };
+const summarySidebarData = {
+  ...identityReadySidebarData,
+  watchedIds: ["conv_a", "conv_b"],
+  summarySessionIds: ["summary_child"],
+};
 
 function conv(id: string): Conversation {
   return {
@@ -376,10 +381,10 @@ describe("SessionUpdatesProvider watch-set", () => {
 // The frame handler the provider registered on the mocked socket. Feeding
 // frames through it exercises the real provider logic (fingerprint tracking,
 // cache application) without a live WebSocket.
-function frameHandler(): (frame: unknown) => void {
+function frameHandler(): (frame: unknown, discovered?: string[]) => void {
   const call = subscribe.mock.calls.at(-1);
   if (!call) throw new Error("provider never subscribed to the socket");
-  return call[0] as unknown as (frame: unknown) => void;
+  return call[0] as unknown as (frame: unknown, discovered?: string[]) => void;
 }
 
 // Any refetch of the session lists, as opposed to e.g. a comments refresh.
@@ -2022,6 +2027,37 @@ describe("SessionUpdatesProvider sub-agent tree refetches", () => {
     for (const { fetchChildren } of parents) expect(fetchChildren).toHaveBeenCalledTimes(1);
     expect(unrelated).not.toHaveBeenCalled();
     expect(client.getQueryState(descendants)?.isInvalidated).toBe(false);
+  });
+
+  it("refreshes discovered children but not summary-only rows", async () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_a", "conv_b"]);
+    const fetchVisible = mountChildList(client, "conv_a", ["visible_child"]);
+    const fetchSummary = mountChildList(client, "conv_b", []);
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SidebarDataContext.Provider value={summarySidebarData}>
+            <SessionUpdatesProvider>{null}</SessionUpdatesProvider>
+          </SidebarDataContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const handler = frameHandler();
+    const summary = childRow("summary_child", "conv_b");
+    expect(lastWatched()).toContain("summary_child");
+
+    act(() =>
+      handler({
+        type: "snapshot",
+        items: [childRow("visible_child", "conv_a"), summary],
+      }),
+    );
+    await waitFor(() => expect(fetchVisible).toHaveBeenCalledTimes(1));
+    expect(fetchSummary).not.toHaveBeenCalled();
+
+    act(() => handler({ type: "changed", items: [summary] }, ["summary_child"]));
+    await waitFor(() => expect(fetchSummary).toHaveBeenCalledTimes(1));
   });
 
   it("does not refetch a mounted child list when a snapshot restates unchanged rows", async () => {
