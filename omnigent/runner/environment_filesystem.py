@@ -34,6 +34,7 @@ from omnigent.entities.environment_filesystem import (
     ResourceError,
     TextEditRequest,
     WriteFileResult,
+    matched_executable_config_entry,
 )
 from omnigent.entities.pagination import PagedList
 from omnigent.inner._cwd_scan import (
@@ -722,6 +723,63 @@ def resolve_browse_target(
         f"Path {absolute_path!r} is outside this session's reach",
         [str(root.path) for root in roots],
     )
+
+
+def harness_config_write_refusal(
+    root: Path | str,
+    workspace: Path | str,
+    path: str,
+    *,
+    follow_leaf: bool,
+    recursive: bool = False,
+) -> tuple[Literal["harness_config", "outside_workspace"], str | None] | None:
+    """Why the owner-only gate refuses a non-owner's change to *path*, or ``None``.
+
+    The server matches the requested path by name. This matches where the change lands, so a
+    symlink, or an environment rooted somewhere else, can't carry a non-owner's write into harness
+    configuration. The target is resolved as the change would resolve it, then taken relative to
+    the session's workspace and matched by
+    :func:`~omnigent.entities.environment_filesystem.matched_executable_config_entry`. The check
+    runs before the change, so a link swapped in between can still redirect it.
+
+    :param root: The environment root *path* is relative to.
+    :param workspace: The session's workspace, the default environment's root.
+    :param path: Client-supplied path, relative to *root* or absolute.
+    :param follow_leaf: Resolve the last component too, as a write or edit does; a delete
+        removes the entry itself.
+    :param recursive: The delete also removes a directory's contents, so an entry beneath the
+        target is refused too.
+    :returns: ``("harness_config", entry)`` for a target that is, or for a recursive delete
+        holds, harness configuration; ``("outside_workspace", None)`` for a target outside the
+        workspace; ``None`` when the change may proceed.
+    :raises InvalidPath: On a malformed relative path.
+    """
+    full = path if is_absolute_request(path) else os.path.join(str(root), _validate_path(path))
+    if follow_leaf:
+        target = os.path.realpath(full)
+    else:
+        parent, name = os.path.split(os.path.normpath(full))
+        target = os.path.join(os.path.realpath(parent), name)
+    real_workspace = os.path.realpath(workspace)
+    if target != real_workspace and not target.startswith(containment_prefix(real_workspace)):
+        return "outside_workspace", None
+    relative = os.path.relpath(target, real_workspace)
+    entry = matched_executable_config_entry(relative) if relative != "." else None
+    if entry is not None:
+        return "harness_config", entry
+    # A linked directory resolves elsewhere, so it isn't walked: os.walk doesn't descend into
+    # linked directories, and neither does the delete.
+    walk_root = (
+        contained_realpath(target, containment_prefix(real_workspace)) if recursive else None
+    )
+    if walk_root is not None and walk_root == target and os.path.isdir(walk_root):
+        for directory, subdirectories, files in os.walk(walk_root):
+            for name in (*subdirectories, *files):
+                child = os.path.relpath(os.path.join(directory, name), real_workspace)
+                entry = matched_executable_config_entry(child)
+                if entry is not None:
+                    return "harness_config", entry
+    return None
 
 
 def _entry_from_stat(

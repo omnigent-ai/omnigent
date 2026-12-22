@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import json
@@ -37,6 +38,11 @@ from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
     StoredFile,
+)
+from omnigent.entities.environment_filesystem import (
+    HARNESS_CONFIG_GUARD_QUERY,
+    OWNER_ONLY_WRITE_ERROR_CODE,
+    matched_executable_config_entry,
 )
 from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
@@ -175,6 +181,119 @@ from omnigent.terminals.shell_inspection import ShellInspection
 
 if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
+
+
+# What a non-owner is told when the gate refuses a write; the editor shows it instead of retrying.
+EXECUTABLE_CONFIG_OWNER_ONLY_MESSAGE = (
+    "Only the session's owner can change harness configuration such as .claude or .mcp.json in "
+    "this workspace. You can still view the file, or ask the owner to make the change."
+)
+# Refused instead when the runner finds the change would land outside the session's workspace,
+# for example through a symlink.
+OUTSIDE_WORKSPACE_OWNER_ONLY_MESSAGE = (
+    "Only the session's owner can change files outside this session's workspace."
+)
+# Refused instead in an environment other than the workspace, whose root can lie outside the
+# workspace, so its paths can't be matched against the entries.
+NON_DEFAULT_ENVIRONMENT_OWNER_ONLY_MESSAGE = (
+    "Only the session's owner can change files in a terminal environment of this session."
+)
+
+
+def names_executable_config(client_path: str) -> bool:
+    """Whether *client_path* names an entry, as :func:`matched_executable_config_entry` decides."""
+    return matched_executable_config_entry(client_path) is not None
+
+
+def executable_config_write_level(client_path: str, level: int, *, enforced: bool) -> int:
+    """The level a write of *client_path* needs, given the level it needs otherwise.
+
+    When *enforced*, a path naming harness configuration needs ``LEVEL_OWNER``; otherwise every
+    path keeps *level*. Where the write lands is checked by the runner, see
+    :func:`omnigent.runner.environment_filesystem.harness_config_write_refusal`.
+    """
+    if enforced and level != LEVEL_OWNER and names_executable_config(client_path):
+        return LEVEL_OWNER
+    return level
+
+
+def _executable_config_gate_enforced(request: Request) -> bool:
+    """Whether ``owner_only_executable_config_writes`` is on for the request's deployment."""
+    flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+    return flags.enabled(Feature.OWNER_ONLY_EXECUTABLE_CONFIG_WRITES)
+
+
+def record_executable_config_write_by_non_owner(
+    method: str, session_id: str, environment_id: str, entry: str | None
+) -> None:
+    """Log a completed non-owner write that the gate would refuse.
+
+    The log line is the would-refuse count: search it before enabling the gate. It names the
+    session and the matched entry (``None`` for a path in another environment), not the file.
+    """
+    _logger.warning(
+        "Allowed a non-owner %s in session %s (entry %r, environment %s); "
+        "owner_only_executable_config_writes would refuse it",
+        method,
+        session_id,
+        entry,
+        environment_id,
+    )
+
+
+def record_executable_config_write_refused(
+    method: str, session_id: str, environment_id: str, entry: str | None
+) -> None:
+    """Log a non-owner write the enforced gate refused."""
+    _logger.warning(
+        "Refused a non-owner %s in session %s (entry %r, environment %s) under "
+        "owner_only_executable_config_writes",
+        method,
+        session_id,
+        entry,
+        environment_id,
+    )
+
+
+def _raise_if_owner_only_refusal(payload: dict[str, Any]) -> None:
+    """Re-raise the runner's owner-only refusal as the server's own, which the editors show.
+
+    :param payload: The runner's error body, e.g. ``{"error": {"code": "owner_only_write",
+        "reason": "harness_config", "entry": ".claude"}}``.
+    :raises OmnigentError: The owner-only refusal, with ``owner_only`` and the entry in its
+        details.
+    """
+    error = payload.get("error")
+    if not isinstance(error, dict) or error.get("code") != OWNER_ONLY_WRITE_ERROR_CODE:
+        return
+    entry = error.get("entry")
+    raise OmnigentError(
+        EXECUTABLE_CONFIG_OWNER_ONLY_MESSAGE
+        if error.get("reason") == "harness_config"
+        else OUTSIDE_WORKSPACE_OWNER_ONLY_MESSAGE,
+        code=ErrorCode.FORBIDDEN,
+        details={"owner_only": True, "entry": entry if isinstance(entry, str) else None},
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _MutationAuthorization:
+    """How a write, edit or delete is authorized; see ``_authorize_mutation``.
+
+    :param required_level: The level the proxy enforces.
+    :param conversation: The conversation already authorized at *required_level*, or
+        ``None`` for the proxy to authorize it.
+    :param would_refuse: Whether the gate, were it on, would refuse this caller.
+    :param entry: The matched harness configuration entry, for the would-refuse log.
+    :param runner_guard: Whether the runner must refuse a change that lands in harness
+        configuration or outside the workspace.
+    """
+
+    required_level: int
+    conversation: Conversation | None = None
+    would_refuse: bool = False
+    entry: str | None = None
+    runner_guard: bool = False
 
 
 def _runner_resource_write_payload(
@@ -1362,6 +1481,99 @@ def register_resources_routes(
         :returns: The required permission level.
         """
         return LEVEL_OWNER if ntpath.isabs(client_path) else within_workspace
+
+    async def _authorize_mutation(
+        session_id: str, method: str, request: Request, environment_id: str, client_path: str
+    ) -> _MutationAuthorization:
+        """Decide the level a write, edit or delete of *client_path* needs.
+
+        :func:`_browse_level` at ``LEVEL_EDIT``. While ``owner_only_executable_config_writes``
+        is enabled, a non-owner is also refused a path naming harness configuration
+        (:func:`names_executable_config`) and any write in an environment other than the
+        workspace, and the runner is told to refuse a change that lands in harness configuration
+        or outside the workspace, through a symlink. While the gate is off, a non-owner's write
+        the name check or environment rule would refuse is allowed and, once it succeeds, logged.
+
+        An owner is never refused, so the gate is read only for a caller who may not be one.
+
+        :raises OmnigentError: The owner-only refusal for a non-owner with edit access, with
+            ``owner_only`` set in its details, or the usual refusal for a caller without it.
+        """
+        level = _browse_level(client_path, within_workspace=LEVEL_EDIT)
+        if level == LEVEL_OWNER:
+            return _MutationAuthorization(level)
+        user_id = _get_user_id(request, auth_provider)
+        access = await _require_access_and_level(
+            user_id, session_id, level, permission_store, conversation_store
+        )
+        conv = access.conversation
+        if conv is None:
+            # Admin caller or permissions disabled: authorization fetched no conversation.
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is None:
+                raise _session_not_found()
+        if permission_store is None or (
+            conv.parent_conversation_id is None
+            and access.level is not None
+            and access.level >= LEVEL_OWNER
+        ):
+            return _MutationAuthorization(level, conv)
+        entry = matched_executable_config_entry(client_path)
+        flagged = entry is not None or environment_id != DEFAULT_ENVIRONMENT_ID
+        enforced = _executable_config_gate_enforced(request)
+        if not enforced and not flagged:
+            return _MutationAuthorization(level, conv)
+        if await _owns_session(user_id, conv, access.level):
+            return _MutationAuthorization(
+                executable_config_write_level(client_path, level, enforced=enforced), conv
+            )
+        if not enforced:
+            return _MutationAuthorization(level, conv, would_refuse=True, entry=entry)
+        if entry is not None or environment_id != DEFAULT_ENVIRONMENT_ID:
+            record_executable_config_write_refused(method, session_id, environment_id, entry)
+            raise OmnigentError(
+                EXECUTABLE_CONFIG_OWNER_ONLY_MESSAGE
+                if entry is not None
+                else NON_DEFAULT_ENVIRONMENT_OWNER_ONLY_MESSAGE,
+                code=ErrorCode.FORBIDDEN,
+                details={"owner_only": True, "entry": entry},
+            )
+        return _MutationAuthorization(level, conv, runner_guard=True)
+
+    async def _proxy_mutation(
+        session_id: str,
+        method: str,
+        environment_id: str,
+        relative_path: str,
+        request: Request,
+        body: dict[str, Any] | None = None,
+        *,
+        raw_body: bytes | None = None,
+    ) -> Any:
+        """Authorize and proxy a write, edit or delete, then log it if the gate would refuse it."""
+        path = _mutating_runner_path(session_id, environment_id, relative_path)
+        authorization = await _authorize_mutation(
+            session_id, method, request, environment_id, relative_path
+        )
+        if authorization.runner_guard:
+            # A runner that predates the check ignores the parameter, leaving the name check.
+            path += f"?{HARNESS_CONFIG_GUARD_QUERY}=true"
+        result = await _proxy_fs_response(
+            session_id,
+            method,
+            path,
+            body,
+            request=request,
+            environment_id=environment_id,
+            required_level=authorization.required_level,
+            authorized_conversation=authorization.conversation,
+            raw_body=raw_body,
+        )
+        if authorization.would_refuse:
+            record_executable_config_write_by_non_owner(
+                method, session_id, environment_id, authorization.entry
+            )
+        return result
 
     async def _authorize_browse_read(
         session_id: str,
@@ -3274,6 +3486,7 @@ def register_resources_routes(
         environment_id: str = "default",
         publish_invalidation: bool = True,
         raw_body: bytes | None = None,
+        authorized_conversation: Conversation | None = None,
     ) -> Any:
         """Proxy a filesystem request to the runner.
 
@@ -3294,9 +3507,15 @@ def register_resources_routes(
             False for generic shell commands because read-only commands
             are common and cannot be distinguished cheaply here.
         :param raw_body: A PUT's unparsed body, sent instead of *body*.
+        :param authorized_conversation: The conversation, when the caller already authorized
+            it at *required_level*; skips a second permission lookup.
         :returns: Parsed JSON response.
         """
-        conv = await _validate_session(session_id, request, required_level)
+        conv = (
+            authorized_conversation
+            if authorized_conversation is not None
+            else await _validate_session(session_id, request, required_level)
+        )
         if method == "GET":
             return await _proxy_get_to_runner(session_id, path, conv)
         if method == "PUT":
@@ -3350,6 +3569,7 @@ def register_resources_routes(
             # rebound) with its client-safe message instead of forwarding
             # the runner's raw resolver text verbatim.
             _raise_if_session_agent_missing_payload(payload)
+            _raise_if_owner_only_refusal(payload)
             error = payload.get("error", {})
             message = error.get("message", "filesystem operation failed")
             if status == 404:
@@ -4282,15 +4502,13 @@ def register_resources_routes(
         large = len(raw_body) > BODY_CHUNK_MAX_BYTES
         body = None if large else _parse_json_object(raw_body)
         _, relative_path = _resolve_browse_path(request, relative_path)
-        path = _mutating_runner_path(session_id, environment_id, relative_path)
-        return await _proxy_fs_response(
+        return await _proxy_mutation(
             session_id,
             "PUT",
-            path,
+            environment_id,
+            relative_path,
+            request,
             body,
-            request=request,
-            environment_id=environment_id,
-            required_level=_browse_level(relative_path, within_workspace=LEVEL_EDIT),
             raw_body=raw_body if large else None,
         )
 
@@ -4316,15 +4534,8 @@ def register_resources_routes(
         """
         body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
-        path = _mutating_runner_path(session_id, environment_id, relative_path)
-        return await _proxy_fs_response(
-            session_id,
-            "PATCH",
-            path,
-            body,
-            request=request,
-            environment_id=environment_id,
-            required_level=_browse_level(relative_path, within_workspace=LEVEL_EDIT),
+        return await _proxy_mutation(
+            session_id, "PATCH", environment_id, relative_path, request, body
         )
 
     @router.delete(
@@ -4348,15 +4559,7 @@ def register_resources_routes(
         :returns: Delete result.
         """
         _, relative_path = _resolve_browse_path(request, relative_path)
-        path = _mutating_runner_path(session_id, environment_id, relative_path)
-        return await _proxy_fs_response(
-            session_id,
-            "DELETE",
-            path,
-            request=request,
-            environment_id=environment_id,
-            required_level=_browse_level(relative_path, within_workspace=LEVEL_EDIT),
-        )
+        return await _proxy_mutation(session_id, "DELETE", environment_id, relative_path, request)
 
     # ── Phase 5: environment shell proxy ─────────────────────────
 
