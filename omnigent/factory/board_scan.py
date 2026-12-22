@@ -679,11 +679,18 @@ class BoardScan:
                             continue
                         event_id = follow_up_id
                     else:
-                        target = await sessions.role(assignee_role(ticket.labels))
+                        assignee = assignee_role(ticket.labels)
+                        # An unaddressed digest can expire and block the first real wake.
+                        if (
+                            not triage
+                            and prose_wait is None
+                            and not roles.sessions.get(assignee)
+                            and not roles.sessions.get(roles.router or "")
+                        ):
+                            continue
+                        target = await sessions.role(assignee)
                         # The router's own reminder stays in its digest key: it heard already.
-                        reached_role = (
-                            target is not None and assignee_role(ticket.labels) != roles.router
-                        )
+                        reached_role = target is not None and assignee != roles.router
                         event_id = role_id if reached_role else digest_id
                         # Remote reminders need a frozen recipient before the outbox sends them.
                         if self._delivery is not None and target is None:
