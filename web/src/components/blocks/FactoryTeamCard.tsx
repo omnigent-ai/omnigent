@@ -58,25 +58,30 @@ export function FactoryTeamCard({
   /** Unpins the card from above the composer; only a pinned card has it. */
   onUnpin?: () => void;
 }) {
-  const project = useFenceCardProject();
+  const project = teamCardProject(useFenceCardProject());
+  return (
+    <FactoryTeamCardView fence={fence} project={project} fallback={fallback} onUnpin={onUnpin} />
+  );
+}
+
+/** The project a team card shows in, or `null` when it shows its block as code. */
+export function teamCardProject(
+  project: ReturnType<typeof useFenceCardProject>,
+): FactoryTeamCardProject | null | "loading" {
+  if (project.loading) return "loading";
   const settings = project.settings.data;
   // Rows open the Rules view's team editor, which only beta projects have.
-  const shown = project.loading
-    ? "loading"
-    : project.projectId !== null &&
-        project.projectName !== null &&
-        settings?.enabled === true &&
-        settings.beta_available === true
-      ? {
-          projectId: project.projectId,
-          projectName: project.projectName,
-          canManage: teamAccess(project.owner, settings.permission_level).canManage,
-          chatSessionId: project.sessionId,
-        }
-      : null;
-  return (
-    <FactoryTeamCardView fence={fence} project={shown} fallback={fallback} onUnpin={onUnpin} />
-  );
+  return project.projectId !== null &&
+    project.projectName !== null &&
+    settings?.enabled === true &&
+    settings.beta_available === true
+    ? {
+        projectId: project.projectId,
+        projectName: project.projectName,
+        canManage: teamAccess(project.owner, settings.permission_level).canManage,
+        chatSessionId: project.sessionId,
+      }
+    : null;
 }
 
 /**

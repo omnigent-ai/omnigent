@@ -18,7 +18,7 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { cn } from "@/lib/utils";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
-import { FactoryTeamCard } from "./FactoryTeamCard";
+import { FactoryTeamCard, teamCardProject } from "./FactoryTeamCard";
 import { MandateProposalCard, mandateProposalsQuery } from "./MandateProposalCard";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
@@ -70,13 +70,16 @@ export function useFactoryCardPins(
     ...mandateProposalsQuery(pinning),
     enabled: pinning !== null && hasProposal,
   });
-  // The card shows a role the team lacks as code, so a team pins only once all of it is there.
+  // A team pins only once its card can show: in a named project, with every role in its team.
+  const teamProject = teamCardProject(project);
+  const teamPinning =
+    pinning !== null && hasTeam && teamProject !== null && teamProject !== "loading";
   const roster = useQuery({
     ...factoryIdentitiesOptions(pinning ?? ""),
-    enabled: pinning !== null && hasTeam,
+    enabled: teamPinning,
   });
   // Only a chat that can pin a team listens for unpins, so others add no storage reads.
-  const unpinScope = pinning !== null && hasTeam ? conversationId : null;
+  const unpinScope = teamPinning ? conversationId : null;
   const subscribe = useCallback(
     (listener: () => void) => (unpinScope === null ? () => {} : subscribeUnpinnedTeams(listener)),
     [unpinScope],
@@ -103,12 +106,12 @@ export function useFactoryCardPins(
       cards.push({ kind: "mandate-proposal", itemId, proposalId });
     }
     const rosterIds = new Set(rosterIdentities?.map((identity) => identity.id));
-    if (team !== null && team.fence.roles.every((role) => rosterIds.has(role.id))) {
+    if (teamPinning && team !== null && team.fence.roles.every((role) => rosterIds.has(role.id))) {
       const key = teamPinKey(team.fence);
       if (key !== unpinned) cards.push({ kind: "team", ...team, key });
     }
     return cards.length === 0 ? NO_PINS : { conversationId, cards };
-  }, [pinning, fences, waitingItems, rosterIdentities, unpinned, conversationId]);
+  }, [pinning, teamPinning, fences, waitingItems, rosterIdentities, unpinned, conversationId]);
 }
 
 /** Whether *fence*, in the reply text item *itemId*, shows above the composer instead. */

@@ -8,6 +8,7 @@ import type { AnyBlock, BlockContext } from "@/lib/blocks";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
+import { unpinTeam } from "@/lib/factoryCardPins";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type { RenderItem } from "@/lib/renderItems";
@@ -54,7 +55,7 @@ const teamText = (title = "Your team") =>
   })}`;
 
 /** Serves the project's settings, roster and waiting proposals; accepts and dismisses them. */
-function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL] } = {}) {
+function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = false } = {}) {
   const state = {
     pending: [...pending],
     outcomes: new Map<string, string>(),
@@ -78,7 +79,9 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL] } = {}) {
           permission_level: level,
         });
       if (url.pathname === "/v1/factory/shared-projects")
-        return json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
+        return sharedRefused
+          ? json({ error: { code: "forbidden", message: "Forbidden" } }, 403)
+          : json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
       if (url.pathname === `${PROJECT}/identities`)
         return json({
           data: [
@@ -257,6 +260,31 @@ describe("the pinned Factory cards", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Unpin the team card" }));
     await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
     expect(screen.getByRole("region", { name: "Kept in memory" })).toBeInTheDocument();
+  });
+
+  it("unpin the team card for the page when storage keeps an older one but refuses this", async () => {
+    serve({ pending: [] });
+    unpinTeam(SESSION, "an older team");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Full", "QuotaExceededError");
+    });
+    renderChat([said("u1"), replied("t1", teamText("Newer team"))]);
+    fireEvent.click(await screen.findByRole("button", { name: "Unpin the team card" }));
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(screen.getByRole("region", { name: "Newer team" })).toBeInTheDocument();
+  });
+
+  it("leave the team inline when its card can't name the project", async () => {
+    serve({ sharedRefused: true });
+    const { client } = renderChat(
+      [said("u1"), replied("t1", proposalText()), replied("t2", teamText())],
+      { owned: false },
+    );
+    const tray = await pinned();
+    await within(proposalCard(tray)).findByText("· Waiting for review");
+    await settled(client);
+    expect(within(tray).queryByRole("region", { name: "Your team" })).toBeNull();
+    expect(stubs()).toEqual(["Mandate proposal, pinned at the end of the chat"]);
   });
 
   it("stub only the team they pin when one text lists two", async () => {

@@ -64,24 +64,26 @@ export function teamPinKey(fence: TeamFence): string {
 
 const UNPINNED_TEAM_PREFIX = "omnigent:factory-team-unpinned:";
 const listeners = new Set<() => void>();
-// Unpins this page keeps when storage refuses them, as it can in a host page's frame.
+// Unpins this page keeps when storage refuses them, as it can in a host page's frame. They're
+// newer than anything storage still holds for that chat.
 const memoryUnpinned = new Map<string, string>();
 
 /** The team the viewer unpinned in *conversationId*'s chat, by `teamPinKey`, or `null`. */
 export function unpinnedTeam(conversationId: string): string | null {
+  const kept = memoryUnpinned.get(conversationId);
+  if (kept !== undefined) return kept;
   try {
-    const stored = window.localStorage.getItem(UNPINNED_TEAM_PREFIX + conversationId);
-    if (stored !== null) return stored;
+    return window.localStorage.getItem(UNPINNED_TEAM_PREFIX + conversationId);
   } catch {
-    // Read what this page kept instead.
+    return null;
   }
-  return memoryUnpinned.get(conversationId) ?? null;
 }
 
 /** Unpin *key*'s team card in *conversationId*'s chat; only the newest one is kept per chat. */
 export function unpinTeam(conversationId: string, key: string): void {
   try {
     window.localStorage.setItem(UNPINNED_TEAM_PREFIX + conversationId, key);
+    memoryUnpinned.delete(conversationId);
   } catch {
     // Without storage it stays unpinned until the page reloads.
     memoryUnpinned.set(conversationId, key);
