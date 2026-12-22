@@ -5815,35 +5815,59 @@ describe("Factory team session panel", () => {
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
   });
 
-  it("offers Back to the chat the panel moved from, as the browser's Back does", async () => {
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: serveRoster(
-        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
-      ),
-    });
-    renderHome(true, "/projects/Payments?session=designer-1");
-    const history = within(screen.getByTestId("history-controls"));
-    let panel = await screen.findByRole("complementary", { name: "Designer chat" });
-    // The panel opened on this chat, so there's no earlier one to go back to.
-    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+  it.each([
+    ["", false],
+    [", keeping it while the board restores a saved filter", true],
+  ])(
+    "offers Back to the chat the panel moved from, as the browser's Back does%s",
+    async (_case, savedFilter) => {
+      identity.owner = "owner@example.com";
+      if (savedFilter)
+        writeSavedTicketFilters(ticketFilterStorageKey(PROJECT_ID, "owner@example.com"), {
+          needs: "input",
+          owners: [],
+        });
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        extraSettings: () =>
+          savedFilter
+            ? {
+                ticket_filters: true,
+                ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+              }
+            : {},
+        override: serveRoster(
+          rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+        ),
+      });
+      renderHome(true, "/projects/Payments?session=designer-1");
+      const history = within(screen.getByTestId("history-controls"));
+      let panel = await screen.findByRole("complementary", { name: "Designer chat" });
+      // The panel opened on this chat, so there's no earlier one to go back to.
+      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
-    panel = await screen.findByRole("complementary", { name: "Lead chat" });
-    fireEvent.click(within(panel).getByRole("button", { name: "Back to Designer" }));
-    panel = await screen.findByRole("complementary", { name: "Designer chat" });
-    expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
-    expect(panel).toHaveFocus();
-    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+      fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+      panel = await screen.findByRole("complementary", { name: "Lead chat" });
+      // The push arrives without filters, so the board replaces its entry to add the saved one.
+      if (savedFilter)
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent("needs=input"),
+        );
+      fireEvent.click(await within(panel).findByRole("button", { name: "Back to Designer" }));
+      panel = await screen.findByRole("complementary", { name: "Designer chat" });
+      expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
+      expect(panel).toHaveFocus();
+      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
 
-    // Forward keeps the way back, and the browser's Back takes it too.
-    fireEvent.click(history.getByRole("button", { name: "Forward once" }));
-    panel = await screen.findByRole("complementary", { name: "Lead chat" });
-    expect(within(panel).getByRole("button", { name: "Back to Designer" })).toBeVisible();
-    fireEvent.click(history.getByRole("button", { name: "Back once" }));
-    expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
-  });
+      // Forward keeps the way back, and the browser's Back takes it too.
+      fireEvent.click(history.getByRole("button", { name: "Forward once" }));
+      panel = await screen.findByRole("complementary", { name: "Lead chat" });
+      expect(within(panel).getByRole("button", { name: "Back to Designer" })).toBeVisible();
+      fireEvent.click(history.getByRole("button", { name: "Back once" }));
+      expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
+    },
+  );
 
   it("doesn't offer Back to the chat the panel already shows", async () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
