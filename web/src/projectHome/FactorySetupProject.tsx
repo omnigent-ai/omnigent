@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
 import { Button } from "@/components/ui/button";
@@ -6,7 +6,8 @@ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSkills } from "@/hooks/useSkills";
 import type { ProjectIdentity } from "@/lib/factoryApi";
-import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
+import { nativeSkillCommand } from "@/lib/harnessSetup";
+import { isNativeTerminalSession, nativeCodingAgentForSession } from "@/lib/nativeCodingAgents";
 import { cn } from "@/lib/utils";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { useChatStore } from "@/store/chatStore";
@@ -15,13 +16,13 @@ import { projectOpenLeadSearch } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadSession, useFactoryLeadStart } from "./useFactoryLead";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
 
-/** The Lead skill that drafts a new project's mandate with its owner. */
+/** The Lead skill that drafts a new project's mandate and sets up its team with its owner. */
 export const SETUP_PROJECT_SKILL = "setup-project";
 
 /** A project still needs setup while it has no mandate and its team is just the Lead. */
 export function projectNeedsSetup(
   mandate: string | undefined,
-  identities: readonly ProjectIdentity[] | undefined,
+  identities: readonly Pick<ProjectIdentity, "is_lead" | "retired">[] | undefined,
 ): boolean {
   if ((mandate ?? "").trim() !== "" || identities === undefined) return false;
   const active = identities.filter((identity) => !identity.retired);
@@ -36,9 +37,11 @@ interface SetupRun {
   target: string | null;
   /** The command went out, so the prompt has done its job for this page session. */
   sent: boolean;
+  /** The owner's brief, the text sent after the command, "" for none; a send clears it. */
+  brief: string;
 }
 
-const IDLE_RUN: SetupRun = { target: null, sent: false };
+const IDLE_RUN: SetupRun = { target: null, sent: false, brief: "" };
 
 /**
  * One run per project, shared by the prompt above the board and the one in the Lead's chat, so
@@ -62,6 +65,35 @@ export function resetSetupRunsForTesting(): void {
 
 function useSetupRun(projectId: string): SetupRun {
   return useSetupRuns((state) => state.runs[projectId] ?? IDLE_RUN);
+}
+
+/** What the Lead's empty chat shows while a setup command waits for it to start. */
+export const LEAD_STARTING_STATUS = "Starting your project’s Lead…";
+
+/**
+ * Whether a setup command is queued for *sessionId* and hasn't gone out. Sending adds it to that
+ * chat at once, and a failed send drops it, so either ends this.
+ */
+export function useSetupCommandQueued(projectId: string, sessionId: string | null): boolean {
+  const target = useSetupRuns((state) => state.runs[projectId]?.target ?? null);
+  return sessionId !== null && target === sessionId;
+}
+
+/**
+ * Queues `/setup-project <brief>` for *projectId*, as if its owner had clicked "Set up my
+ * project" and typed *brief* after the command. The project page's sender sends it to
+ * *leadSessionId* once the page mounts for a viewer who can run setup. With no session, the
+ * brief waits for the owner's next setup click, even if an earlier call named one. A blank
+ * brief sends the bare command. Once this page session has sent the project's setup, there's
+ * no click left to stand in for, so this does nothing.
+ */
+export function queueProjectSetup(
+  projectId: string,
+  { leadSessionId, brief }: { leadSessionId: string | null; brief: string },
+): void {
+  const store = useSetupRuns.getState();
+  if (store.runs[projectId]?.sent) return;
+  store.update(projectId, { brief: brief.trim(), target: leadSessionId });
 }
 
 /**
@@ -97,6 +129,83 @@ export function useLeadTranscriptEmpty(sessionId: string | null): boolean {
     state.pendingUserMessages.length === 0 &&
     state.activeResponse === null
   );
+}
+
+const EXPLAIN_FACTORIES = "Explain how Factories work";
+
+/** The active Lead already has a session, so both choices can send directly to this chat. */
+export function FactoryLeadGreeting({
+  projectId,
+  sessionId,
+  agentId,
+  betaAvailable,
+  children,
+}: {
+  projectId: string;
+  sessionId: string;
+  agentId: string;
+  betaAvailable: boolean;
+  children: ReactNode;
+}) {
+  const empty = useLeadTranscriptEmpty(sessionId);
+  const run = useSetupRun(projectId);
+  const update = useSetupRuns((state) => state.update);
+  const [pending, setPending] = useState<"explain" | "setup" | null>(null);
+  const failed = useCallback(() => {
+    setPending(null);
+    showSetupError();
+  }, []);
+  if (!empty || run.sent || run.target !== null) return children;
+
+  async function explain() {
+    setPending("explain");
+    try {
+      await useChatStore.getState().send(EXPLAIN_FACTORIES, agentId, undefined, {
+        pinnedConversationId: sessionId,
+        external: true,
+      });
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return (
+    <section aria-label="Lead greeting" className="flex flex-col items-center gap-4 text-center">
+      <p className="text-ui">Hi, I’m your Lead. How can I help?</p>
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button
+          variant="outline"
+          className="h-auto min-h-10 max-w-full whitespace-normal"
+          disabled={pending !== null}
+          onClick={() => void explain()}
+        >
+          {EXPLAIN_FACTORIES}
+        </Button>
+        {betaAvailable && (
+          <Button
+            className="h-auto min-h-10 max-w-full whitespace-normal"
+            disabled={pending !== null}
+            loading={pending === "setup"}
+            onClick={() => setPending("setup")}
+          >
+            Help me set up my team
+          </Button>
+        )}
+      </div>
+      {pending === "setup" && betaAvailable && (
+        <SetupCommand
+          sessionId={sessionId}
+          brief={run.brief}
+          onSent={() => update(projectId, { sent: true, brief: "" })}
+          onFailed={failed}
+        />
+      )}
+    </section>
+  );
+}
+
+function showSetupError() {
+  toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
 }
 
 /**
@@ -141,8 +250,8 @@ export function FactorySetupProject({
         placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
       )}
     >
-      <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-        The Lead can draft this project’s goals, scope and review rules with you.
+      <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
+        The Lead can draft this project’s goals and scope, and set up its team, with you.
       </p>
       <Button size="sm" loading={busy} onClick={() => void setUp()}>
         Set up my project
@@ -153,32 +262,36 @@ export function FactorySetupProject({
 
 /** Sends a setup run's command once a click names its Lead session; mounted once per board. */
 export function FactorySetupProjectSender({ projectId }: { projectId: string }) {
-  const target = useSetupRun(projectId).target;
+  const { target, brief } = useSetupRun(projectId);
   const update = useSetupRuns((state) => state.update);
   const sent = useCallback(
-    () => update(projectId, { target: null, sent: true }),
+    () => update(projectId, { target: null, sent: true, brief: "" }),
     [projectId, update],
   );
+  // The brief stays, so the owner's retry sends it again.
   const failed = useCallback(() => {
     update(projectId, { target: null });
-    toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
+    showSetupError();
   }, [projectId, update]);
   return target === null ? null : (
-    <SetupCommand key={target} sessionId={target} onSent={sent} onFailed={failed} />
+    <SetupCommand key={target} sessionId={target} brief={brief} onSent={sent} onFailed={failed} />
   );
 }
 
 /**
- * Sends `/setup-project` to *sessionId* the way its chat's composer sends typed text: a
- * skill invocation when the session offers the skill, otherwise the text itself, which a
- * native terminal reads as its own command. A session or catalog that can't be read fails.
+ * Sends `/setup-project`, followed by *brief* when there is one, to *sessionId* the way its
+ * chat's composer sends typed text: a skill invocation when the session offers the skill,
+ * otherwise the text itself, in the skill syntax of the session's native terminal, which runs
+ * it as its own command. A session or catalog that can't be read fails.
  */
 function SetupCommand({
   sessionId,
+  brief,
   onSent,
   onFailed,
 }: {
   sessionId: string;
+  brief: string;
   onSent: () => void;
   onFailed: () => void;
 }) {
@@ -206,6 +319,10 @@ function SetupCommand({
   const dispatched = useRef(false);
   const agentId = session?.agentId || null;
   const offered = skills.some((skill) => skill.name === SETUP_PROJECT_SKILL);
+  const skillCommand = nativeSkillCommand(
+    nativeCodingAgentForSession(session)?.harness,
+    SETUP_PROJECT_SKILL,
+  );
   const unreadable =
     error !== null || (session !== null && agentId === null) || skillsStatus === "error";
   useEffect(() => {
@@ -227,11 +344,22 @@ function SetupCommand({
     dispatched.current = true;
     const chat = useChatStore.getState();
     const options = { pinnedConversationId: sessionId };
+    const command = brief ? `${skillCommand} ${brief}` : skillCommand;
     void (offered
-      ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, "", agentId, options)
+      ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agentId, options)
       : // Not the composer's own message, so its retry state and restored draft stay as they are.
-        chat.send(`/${SETUP_PROJECT_SKILL}`, agentId, undefined, { ...options, external: true }));
+        chat.send(command, agentId, undefined, { ...options, external: true }));
     onSent();
-  }, [agentId, offered, onFailed, onSent, sessionId, skillsStatus, unreadable]);
+  }, [
+    agentId,
+    brief,
+    offered,
+    onFailed,
+    onSent,
+    sessionId,
+    skillCommand,
+    skillsStatus,
+    unreadable,
+  ]);
   return null;
 }

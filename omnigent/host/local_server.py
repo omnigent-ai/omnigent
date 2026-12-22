@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,7 @@ from omnigent.process_logging import (
     child_logging_popen_kwargs,
     open_process_log_file,
 )
+from omnigent.server_listener import spawn_server_process
 from omnigent.telemetry.request_headers import client_identity_headers
 
 _logger = logging.getLogger(__name__)
@@ -711,6 +713,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     retried = False
     while True:
         spawned = _spawn_local_server(port, desired_base_path, two_process=two_process)
+        port = spawned.port
         startup_error: click.ClickException | None = None
         try:
             if two_process:
@@ -770,13 +773,16 @@ class _SpawnedLocalServer:
     :param proc: The ``omnigent server`` subprocess handle.
     :param log_path: File capturing the child's stdout/stderr, e.g.
         ``Path("~/.omnigent/logs/server/server-ab12cd.log")``.
-    :param base_url: Loopback URL the child was asked to bind, e.g.
+    :param base_url: Loopback URL the child serves, e.g.
         ``"http://127.0.0.1:6767"``.
+    :param port: The port in *base_url*. It can differ from the requested
+        port when the requested one was taken and the parent bound a free one.
     """
 
     proc: subprocess.Popen[bytes]
     log_path: Path
     base_url: str
+    port: int
 
 
 def _await_doomed_child_exit(proc: subprocess.Popen[bytes]) -> None:
@@ -823,6 +829,59 @@ def _foreign_port_owner(port: int, own_pid: int, *, two_process: bool = False) -
     return owner
 
 
+def listen_fd_handoff_enabled() -> bool:
+    """Whether a spawned local server is handed a listening socket by its parent.
+
+    On by default on POSIX, so the server listens on the exact port the parent
+    picked and probes; when the child binds it, the port can be taken in between.
+    Set ``OMNIGENT_SERVER_LISTEN_FD_HANDOFF=0`` to restore child-side binding.
+    Windows can't pass sockets through :class:`subprocess.Popen`, so it keeps
+    child-side binding.
+
+    :returns: ``True`` when spawners should pass a listening socket to the child.
+    """
+    if os.name != "posix":
+        return False
+    return os.environ.get("OMNIGENT_SERVER_LISTEN_FD_HANDOFF", "1").strip() != "0"
+
+
+def bind_loopback_listener(port: int) -> socket.socket:
+    """Bind and listen on ``127.0.0.1:port`` in this process.
+
+    A listening socket can't be bound again by another socket, so a child that
+    serves from this one (``omnigent server --listen-fd``) leaves no window for
+    another process to take the port first.
+
+    :param port: Port to bind, e.g. ``6767``; ``0`` picks a free one.
+    :returns: The listening socket; the caller closes its copy after spawning.
+    :raises OSError: If the port can't be bound.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # SO_REUSEADDR mirrors uvicorn's own bind, so TIME_WAIT connections
+        # from a just-stopped server don't block the stable port.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(socket.SOMAXCONN)
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+def reserve_local_server_port() -> tuple[int, socket.socket | None]:
+    """Pick a loopback port for a spawned local server and hold it until the child takes it.
+
+    :returns: The port, plus the listening socket to pass to
+        :func:`~omnigent.server_listener.spawn_server_process` (``None`` when
+        handoff is off, in which case the child binds the port itself).
+    """
+    if not listen_fd_handoff_enabled():
+        return _find_free_local_port(), None
+    listener = bind_loopback_listener(0)
+    return int(listener.getsockname()[1]), listener
+
+
 def _spawn_local_server(
     port: int, base_path: str, *, two_process: bool = False
 ) -> _SpawnedLocalServer:
@@ -860,6 +919,15 @@ def _spawn_local_server(
         from omnigent.db.utils import normalize_database_url
 
         db_uri = normalize_database_url(db_uri)
+
+    listener: socket.socket | None = None
+    if listen_fd_handoff_enabled():
+        try:
+            listener = bind_loopback_listener(port)
+        except OSError:
+            # The preferred port was taken after pick_local_port probed it.
+            listener = bind_loopback_listener(0)
+        port = int(listener.getsockname()[1])
 
     log_path, log_fh = open_process_log_file("server", root=data_dir / "logs")
 
@@ -913,7 +981,7 @@ def _spawn_local_server(
 
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:
-            proc: subprocess.Popen[bytes] = subprocess.Popen(
+            proc: subprocess.Popen[bytes] = spawn_server_process(
                 [
                     sys.executable,
                     # Keep the selected installation, including editable installs,
@@ -933,6 +1001,7 @@ def _spawn_local_server(
                     str(artifact_path),
                     *(["--config", str(startup_config)] if startup_config.exists() else []),
                 ],
+                listener=listener,
                 env=child_env,
                 stdout=log_fh,
                 stderr=log_fh,
@@ -941,8 +1010,13 @@ def _spawn_local_server(
             )
     finally:
         log_fh.close()
+        # The child holds its own copy of the listening socket.
+        if listener is not None:
+            listener.close()
 
-    return _SpawnedLocalServer(proc=proc, log_path=log_path, base_url=f"http://127.0.0.1:{port}")
+    return _SpawnedLocalServer(
+        proc=proc, log_path=log_path, base_url=f"http://127.0.0.1:{port}", port=port
+    )
 
 
 def _find_free_local_port() -> int:

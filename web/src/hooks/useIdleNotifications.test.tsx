@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as BrowserNotifications from "@/lib/browserNotifications";
 import type * as NativeBridge from "@/lib/nativeBridge";
 import {
@@ -92,8 +92,8 @@ type NotificationMode = "when-away" | "always";
 let getNotificationMode = vi.fn<() => Promise<NotificationMode>>();
 let notificationModeChanged: ((mode: NotificationMode) => void) | undefined;
 
-function installNotificationPreload(): void {
-  Object.assign(window, {
+function installNotificationPreload() {
+  return Object.assign(window, {
     omnigentDesktop: {
       kind: "electron",
       notify: async (params: DeliveredNotification) => {
@@ -108,7 +108,7 @@ function installNotificationPreload(): void {
         };
       },
     },
-  });
+  }).omnigentDesktop;
 }
 
 /**
@@ -1306,6 +1306,38 @@ describe("useIdleNotifications badge (native shell)", () => {
     setConversations([{ ...conv("a", "idle"), updated_at: 100 }]);
     rerender();
     expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+  });
+
+  it("updates the native badge for reads and unread marks from another client without a data tick", async () => {
+    onTestFinished(() => {
+      setBadgeMock.mockResolvedValue(undefined);
+    });
+    const nativeBridge = await vi.importActual<typeof NativeBridge>("@/lib/nativeBridge");
+    setBadgeMock.mockImplementation(nativeBridge.setBadgeCount);
+    let deliveredBadge: number | undefined;
+    Object.assign(installNotificationPreload(), {
+      setBadgeCount: (count: number) => {
+        deliveredBadge = count;
+      },
+    });
+    seedReadState([{ id: "a", viewer_last_seen: 50, viewer_read_state_revision: 1 }]);
+    setConversations([{ ...conv("a", "idle"), updated_at: 100 }]);
+    renderHook(() => useIdleNotifications());
+    expect(deliveredBadge).toBe(1);
+
+    act(() =>
+      seedReadState([
+        { id: "a", viewer_last_seen: 200, viewer_unread: false, viewer_read_state_revision: 2 },
+      ]),
+    );
+    expect(deliveredBadge).toBe(0);
+
+    act(() =>
+      seedReadState([
+        { id: "a", viewer_last_seen: 99, viewer_unread: true, viewer_read_state_revision: 3 },
+      ]),
+    );
+    expect(deliveredBadge).toBe(1);
   });
 
   it("suppresses the actively-viewed session while the window is focused", () => {

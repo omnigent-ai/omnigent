@@ -546,6 +546,7 @@ function makeEventCapturingRegistry(extra = {}) {
   const clipboardWrites = []; // copyTextToClipboard payloads
   const externalOpens = []; // openUrlExternal payloads
   const menus = []; // showContextMenu item lists
+  const copyImageCalls = []; // webContents.copyImageAt(x, y) invocations
   let copyCalls = 0; // webContents.copy() invocations
   let handlers; // { [event]: fn } for the single created view
   let windowOpenHandler;
@@ -563,6 +564,9 @@ function makeEventCapturingRegistry(extra = {}) {
           close() {},
           copy() {
             copyCalls += 1;
+          },
+          copyImageAt(x, y) {
+            copyImageCalls.push([x, y]);
           },
           removeListener() {},
           on(event, fn) {
@@ -591,6 +595,7 @@ function makeEventCapturingRegistry(extra = {}) {
     clipboardWrites,
     externalOpens,
     menus,
+    copyImageCalls,
     copyCalls: () => copyCalls,
     fire: (event, targetUrl) => {
       const ev = {
@@ -1070,7 +1075,7 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
         assert.equal(await registry.shouldCancelAgentResponse(request, partition), true);
         assert.deepEqual(
           registry.agentRequestHeaders({ ...request, requestHeaders: {} }, partition),
-          { requestHeaders: { "Cache-Control": "no-cache" } },
+          { requestHeaders: { "Cache-Control": "no-cache", "X-Omnigent-Agent-Browser": "1" } },
         );
       }),
     );
@@ -1439,8 +1444,11 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
     registry.openOrNavigate("browser-tab:conv_1:t1", "https://example.com/");
     const requestHeaders = { Accept: "text/html", "cache-control": "max-age=0" };
     const agentHeaders = (headers) =>
-      registry.agentRequestHeaders({ webContentsId: idOf("conv_1"), requestHeaders: headers })
-        .requestHeaders;
+      registry.agentRequestHeaders({
+        webContentsId: idOf("conv_1"),
+        requestHeaders: headers,
+        url: "https://example.com/",
+      }).requestHeaders;
     // Existing directives are kept; no-cache is added once, matched case-insensitively.
     assert.deepEqual(agentHeaders(requestHeaders), {
       Accept: "text/html",
@@ -1460,6 +1468,35 @@ describe("browserViewRegistry — network-layer agent guard (DNS + connected add
       {},
       "the direct registry tab without opts.agent keeps normal caching",
     );
+  });
+
+  it("marks agent requests to loopback names so a single-user Omnigent server can refuse them", () => {
+    const { registry, idOf } = makeNetworkGuardRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    registry.openOrNavigate("browser-tab:conv_1:t1", "https://example.com/");
+    const headersFor = (url, webContentsId = idOf("conv_1"), requestHeaders = {}) =>
+      registry.agentRequestHeaders({ webContentsId, requestHeaders, url }).requestHeaders;
+    for (const url of [
+      "http://localhost:5173/",
+      "http://127.0.0.1:8080/api",
+      "http://[::1]:3000/",
+      "ws://localhost:5173/socket",
+      "http://app.localhost:4000/",
+    ]) {
+      assert.equal(headersFor(url)["X-Omnigent-Agent-Browser"], "1", url);
+    }
+    // Public sites never see it; a page can't forge or drop it.
+    assert.equal(headersFor("https://example.com/")["X-Omnigent-Agent-Browser"], undefined);
+    assert.deepEqual(
+      headersFor("https://example.com/", idOf("conv_1"), { "x-omnigent-agent-browser": "0" }),
+      { "Cache-Control": "no-cache" },
+    );
+    assert.deepEqual(
+      headersFor("http://localhost:5173/", idOf("conv_1"), { "X-OMNIGENT-AGENT-BROWSER": "0" }),
+      { "Cache-Control": "no-cache", "X-Omnigent-Agent-Browser": "1" },
+    );
+    // A view without the agent policy keeps its requests as they are.
+    assert.equal(headersFor("http://localhost:5173/", idOf("browser-tab:conv_1:t1")), undefined);
   });
 
   it("leaves direct unenforced views and unattributed requests without a partition alone", async () => {
@@ -1653,6 +1690,57 @@ describe("browserViewRegistry — pane context menu", () => {
     registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
     fireContextMenu({ linkURL: "", selectionText: "   " });
     assert.equal(menus.length, 0);
+  });
+
+  it("offers Copy Image over an image and routes it to copyImageAt", () => {
+    const { registry, fireContextMenu, menus, copyImageCalls } = makeEventCapturingRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    fireContextMenu({
+      linkURL: "",
+      selectionText: "",
+      mediaType: "image",
+      hasImageContents: true,
+      x: 12,
+      y: 34,
+    });
+    assert.equal(menus.length, 1, "an image right-click must pop a menu");
+    assert.deepEqual(
+      menus[0].map((item) => item.label),
+      ["Copy Image"],
+    );
+    menus[0][0].click();
+    assert.deepEqual(copyImageCalls, [[12, 34]], "Copy Image copies the image at the click point");
+  });
+
+  it("keeps link items ahead of Copy Image for a linked image", () => {
+    const { registry, fireContextMenu, menus } = makeEventCapturingRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    fireContextMenu({
+      linkURL: "https://example.com/page",
+      selectionText: "",
+      mediaType: "image",
+      hasImageContents: true,
+      x: 1,
+      y: 2,
+    });
+    assert.deepEqual(
+      menus[0].map((item) => item.label || item.type),
+      ["Open Link in Browser", "Copy Link Address", "separator", "Copy Image"],
+    );
+  });
+
+  it("offers no copy item for an image with no contents to copy", () => {
+    const { registry, fireContextMenu, menus } = makeEventCapturingRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com/", undefined, { agent: true });
+    fireContextMenu({
+      linkURL: "",
+      selectionText: "",
+      mediaType: "image",
+      hasImageContents: false,
+      x: 3,
+      y: 4,
+    });
+    assert.equal(menus.length, 0, "a broken image has nothing to copy");
   });
 });
 

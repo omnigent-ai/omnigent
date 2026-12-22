@@ -42,8 +42,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { paneCornersSetting, pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
-import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -123,6 +122,7 @@ import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
@@ -135,7 +135,6 @@ import {
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
-  PANE_CORNERS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
@@ -173,6 +172,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
+import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
 import {
   Select,
   SelectContent,
@@ -359,7 +359,9 @@ import {
 } from "@/lib/backgroundWorkNotifications";
 import {
   useProjectKanbanBoardPreference,
+  useProjectKanbanNestedCardsPreference,
   writeProjectKanbanBoard,
+  writeProjectKanbanNestedCards,
 } from "@/lib/projectKanbanPreferences";
 import {
   readSubmitWithModEnter,
@@ -554,6 +556,11 @@ export function SettingsPage() {
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}
+      {section === "managed-memory" && info !== "loading" && info.memory === true && (
+        <Section title="Manage memory">
+          <ManagedMemorySettingsGroup />
+        </Section>
+      )}
       {section === "account" && hasAuthSession && <AccountSection />}
       {section === "archived" && <ArchivedSection />}
       {section === "cli" && isElectronShell() && <LocalCliSection />}
@@ -736,54 +743,6 @@ function TerminalThemeControl() {
         />
       </SettingsOwner>
     </SettingsItem>
-  );
-}
-
-/** Floating panes or sharp corners on this device; the same setting ⌘K's Pane corners row offers. */
-function PaneCornersControl() {
-  const paneCorners = usePaneCorners();
-  const setting = paneCornersSetting(paneCorners);
-  const current = setting.choices.find((choice) => choice.value === setting.current);
-  return (
-    <SettingsItem entry={PANE_CORNERS_ENTRY} className="flex items-center justify-between gap-4">
-      <SettingsEntryLabel entry={PANE_CORNERS_ENTRY} className="flex-1" />
-      <SettingsOwner entry={PANE_CORNERS_ENTRY}>
-        <Select
-          value={setting.current}
-          onValueChange={(next) => void setting.choose(next)}
-          componentId="settings.appearance.pane_corners"
-          valueHasNoPii
-        >
-          <SelectTrigger
-            {...settingsControlProps(PANE_CORNERS_ENTRY)}
-            data-testid="pane-corners-select"
-            className="w-full sm:w-56"
-          >
-            <SelectValue>{current?.label}</SelectValue>
-          </SelectTrigger>
-          <SelectContent {...settingsOverlayProps(PANE_CORNERS_ENTRY)}>
-            {setting.choices.map((choice) => (
-              <SelectItem
-                key={choice.value}
-                value={choice.value}
-                data-testid={`pane-corners-${choice.value}`}
-              >
-                {choice.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </SettingsOwner>
-    </SettingsItem>
-  );
-}
-
-function PaneCornersRow() {
-  if (!usePaneCorners().available) return null;
-  return (
-    <div className="mt-4 border-t border-border pt-4">
-      <PaneCornersControl />
-    </div>
   );
 }
 
@@ -1493,7 +1452,6 @@ function AppearanceSection() {
             <div className="mt-4 border-t border-border pt-4">
               <ColorThemeControl />
             </div>
-            <PaneCornersRow />
           </SettingsGroup>
 
           <SettingsGroup title="Chat defaults" testId="settings-group-chat">
@@ -2136,6 +2094,30 @@ function ProjectKanbanBoardControl() {
   );
 }
 
+/** Off by default: a family shares one card, in its most urgent member's lane. */
+function ProjectKanbanNestedCardsControl() {
+  const enabled = useProjectKanbanNestedCardsPreference();
+  // Only boards show cards, so the switch waits until boards are on.
+  const boardsOn = useProjectKanbanBoardPreference();
+  return (
+    <SettingsItem
+      entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(PROJECT_KANBAN_NESTED_CARDS_ENTRY)}
+        checked={enabled}
+        onCheckedChange={writeProjectKanbanNestedCards}
+        disabled={!boardsOn}
+        data-testid="project-kanban-nested-cards-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.project_kanban_nested_cards"
+      />
+    </SettingsItem>
+  );
+}
+
 /**
  * Where a plain click on a web link in chat content opens — desktop shells
  * with the embedded browser only. Off keeps the current behavior (the
@@ -2524,6 +2506,9 @@ function GeneralSection() {
         {isFeatureEnabled(info, "project_kanban") && (
           <SettingsGroup title="Projects" testId="settings-group-projects">
             <ProjectKanbanBoardControl />
+            <div className="mt-4 border-t border-border pt-4">
+              <ProjectKanbanNestedCardsControl />
+            </div>
           </SettingsGroup>
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
@@ -3609,7 +3594,7 @@ function ImportSection() {
   return (
     <Section
       title="Import sessions"
-      description="Import local chats from a connected machine. Already imported sessions are skipped."
+      description="Import existing agent sessions from your machine into Omnigent. Sessions that have already been imported will be skipped."
     >
       <div className="flex flex-col gap-3">
         <h2 className="text-ui font-medium">Import from a machine</h2>

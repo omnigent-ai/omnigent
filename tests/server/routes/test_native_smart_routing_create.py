@@ -120,17 +120,19 @@ async def _native_wrappers(
     :param executor: Optional executor block for the shared bundle's spec.
     :returns: ``{"claude-native": id, "codex-native": id}``.
     """
-    source = await create_test_agent(
-        client, name="native-wrapper-bundle-source", executor=executor
-    )
     store = SqlAlchemyAgentStore(db_uri)
-    bundle = store.get(str(source["id"]))
-    assert bundle is not None
     wrappers: dict[str, str] = {}
     for harness, agent_name in (
         ("claude-native", "claude-native-ui"),
         ("codex-native", "codex-native-ui"),
     ):
+        source = await create_test_agent(
+            client,
+            name=f"{harness}-bundle-source",
+            executor=executor or {"config": {"harness": harness}},
+        )
+        bundle = store.get(str(source["id"]))
+        assert bundle is not None
         agent_id = generate_agent_id()
         store.create(agent_id, name=agent_name, bundle_location=bundle.bundle_location)
         wrappers[harness] = agent_id

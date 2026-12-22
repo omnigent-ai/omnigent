@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from typing import TypeVar, cast
 
 from omnigent._wrapper_labels import (
+    ACP_SUBAGENT_ID_LABEL_KEY,
+    ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
     CLAUDE_NATIVE_WRAPPER_VALUE,
     CODEX_NATIVE_WRAPPER_VALUE,
@@ -370,6 +372,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     "codex-native": _C(
         _IM.NATIVE_TUI,
@@ -386,6 +391,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Trust set pre-launch: _trust_codex_project (codex_native/app_server.py).
+        workspace_trust_preanswered=True,
     ),
     # streaming is declared True unless a live bench run proves a harness does
     # NOT emit token-level deltas. Only kiro-native is so proven (0 deltas over
@@ -425,6 +433,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # the bench's table (its tool probe is skipped), so leave shell_tool_* None.
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
+        # Pane prompt answered: _TRUST_MARKER (cursor_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # kiro_native_permissions.py: "TUI ACP recorder -> web elicitation".
     # streaming=False is LIVE-VERIFIED: a full SSE capture recorded 0 text
@@ -460,6 +471,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "goose-native": _C(
         _IM.NATIVE_TUI,
@@ -509,6 +521,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
+        # Pane prompt answered: _TRUST_HEADER (kimi_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # OpenCode 2.x: streaming is backed by session.text.delta /
     # session.reasoning.delta events (see tests/fixtures/opencode_v2/events.ndjson).
@@ -581,6 +595,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # channel; it has no --append-system-prompt). See write_devin_agent_rule.
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "hermes-native": _C(
         _IM.NATIVE_TUI,
@@ -612,6 +627,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
+        automatic_task_changes=True,
     ),
     "codex": _C(
         _IM.CLI_SUBPROCESS,
@@ -1212,6 +1228,30 @@ def native_agents() -> tuple[NativeCodingAgent, ...]:
     for contribution in plugin_state().contributions:
         agents.extend(contribution.native_agents)
     return tuple(agents)
+
+
+def is_parent_owned_subagent_labels(labels: object) -> bool:
+    """
+    Whether session labels mark a native/ACP transcript mirror of a sub-agent.
+
+    A mirror shows a sub-agent that runs inside its parent's own harness; its
+    ``sub_agent_name`` is a display name, never a declared child spec.
+
+    :param labels: Session labels, e.g.
+        ``{"omnigent.wrapper": "claude-code-native-ui-subagent"}``.
+    :returns: ``True`` for a parent-owned mirror.
+    """
+    if not isinstance(labels, Mapping):
+        return False
+    wrapper = labels.get(WRAPPER_LABEL_KEY)
+    return (
+        bool(labels.get(ACP_SUBAGENT_ID_LABEL_KEY))
+        or wrapper == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE
+        or (
+            wrapper is not None
+            and any(wrapper == agent.subagent_wrapper_label for agent in native_agents())
+        )
+    )
 
 
 def native_providers() -> tuple[NativeHarnessProvider, ...]:

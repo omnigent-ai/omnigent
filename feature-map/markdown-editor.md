@@ -13,6 +13,10 @@ and the recording protocol for comparing revisions.
   source above a live diagram. The source also shows while the block is empty or
   holds the caret, the current find match, or the active comment.
 - `edit-save`: typing preserves the caret and autosave survives reopening.
+- `link-edit`: in Edit, the toolbar's Link button or ⌘⇧U / Ctrl+Shift+U links
+  the selected text, inserts a new link at the caret (with optional text), or
+  edits or removes the link at the caret. Bare hosts get `https://`; disallowed
+  schemes such as `javascript:` show an inline error.
 - `find`: search finds edited content without typing into the document.
 - `modes`: Edit, Source, and Preview retain the same saved content.
 - `review`: selected text anchors a comment; an unsent draft remains editable.
@@ -47,15 +51,20 @@ and the recording protocol for comparing revisions.
   over SSH. "Not now" keeps reading through the server.
 - `chat-link`: follow a Markdown file link in a message; a line citation opens
   Source at that line, rather than the rich editor, and a range (`:12-18`,
-  `#L12-L18`) highlights every cited line. Right-clicking or long-pressing the
+  `#L12-L18`) highlights every cited line. While the host is down, a link a
+  listing already confirmed stays a link; an asleep sandbox's other recognized
+  paths, absolute ones included on a cold load, stay clickable in the text
+  colour until a listing confirms them. Right-clicking or long-pressing the
   link opens its menu. Workspace markdown links retain the shared file actions
   where the window's file action host runs (the tabs sidebar): Open file at the
-  cited line when openable, Copy path, Copy relative path, Copy link to file in
-  a session, and supported file-manager and editor actions. Outside-workspace
-  or rejected paths, and pages without a file action host, offer only Copy path.
-  Inline-code paths, file-tool headings, and paths in plain chat or tool output
-  also offer only Copy path. Copying removes citation suffixes and leaves the
-  file viewer closed.
+  cited line (only once the file is found), Copy path, Copy relative path, Copy
+  link to file in a session, and, in the desktop app, Show in Finder and Open in
+  an editor. Outside-workspace or rejected paths, and pages without a file
+  action host (such as the approval page), offer only Copy path, which copies
+  the path (absolute when the workspace root is known). Inline-code paths,
+  file-tool headings, and paths in plain chat or tool output also offer only
+  Copy path. Copying removes citation suffixes and leaves the file viewer
+  closed.
 - `tool-row`: click the path on an agent's Read, Write, or Edit row for a
   Markdown file, including one the agent just created; absolute paths open too.
 - `agent-api`: ask the agent to use `ui_open_file` with a workspace-relative
@@ -225,6 +234,11 @@ These runs do not cover every Markdown shape or establish the limits for every m
   `tests/e2e_ui/files/test_markdown_editor_link_popup.py::test_editor_link_popup_opens_relative_link_from_keyboard`
   uses Alt-click to place the caret, then opens a relative file from the
   keyboard-accessible link popup.
+- `link-edit`: `tests/e2e_ui/files/test_markdown_editor_link_insert.py` links
+  selected text from the toolbar and from ⌘⇧U / Ctrl+Shift+U, inserts a link at
+  the caret, and edits then removes a link, checking each saved file. URL
+  completion, rejected schemes and the form's states are unit tests in
+  `web/src/shell/markdownLinkEdit.test.ts` and `MarkdownLinkEditor.test.tsx`.
 - `chat-link`, `offline`:
   `tests/browser_ui/files/test_file_line_navigation.py::test_citation_preserves_offline_markdown_draft_with_diff_preference`
   exercises a citation, offline editing, and the dirty-navigation guard. Its
@@ -297,6 +311,9 @@ instead of treating one comparison clip as complete feature verification.
   Backspace or Delete removes it. Saves keep footnotes and the final newline,
   except a reference inside bold or italic moves just outside those marks;
   reference syntax in link text stays literal, so the link is kept.
+- The link shortcut is ⌘⇧U / Ctrl+Shift+U because ⌘K opens the command
+  palette. Linux IBus may claim Ctrl+Shift+U for Unicode input; the toolbar
+  button still works there.
 - Reference-style links (`[text][label]`, `[text][]`, `[text]`) save in that
   form while their URL, title and label still match a definition; otherwise
   they save inline. Link definition lines show read-only, like footnotes.

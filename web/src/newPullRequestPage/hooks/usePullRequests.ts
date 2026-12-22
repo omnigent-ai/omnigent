@@ -35,6 +35,8 @@
 //
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
+import { recordMutation } from "@/lib/pullRequestMetadata/mutations";
+import type { PullRequestMetadataCatalog } from "@/lib/pullRequestMetadata/react";
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
 import { githubReadBudgetEnabled } from "@/lib/capabilities";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
@@ -2529,7 +2531,12 @@ function useLifecycleWrite<Change extends { prUrl: string }, Answer extends { pr
 }
 
 /** Convert the PR to a draft, or mark it ready for review, through the session's host. */
-export function usePullRequestDraftChange(conversationId: string, operation: DraftWriteOperation) {
+export function usePullRequestDraftChange(
+  conversationId: string,
+  operation: DraftWriteOperation,
+  /** The session's metadata catalog, which a surface on it records the answer into. */
+  catalog: PullRequestMetadataCatalog | null = null,
+) {
   return useLifecycleWrite<{ prUrl: string }, { pr_url: string; is_draft: boolean }>({
     conversationId,
     operation,
@@ -2538,6 +2545,17 @@ export function usePullRequestDraftChange(conversationId: string, operation: Dra
         conversationId,
         prUrl,
         operation === "pull_request_convert_to_draft",
+        catalog
+          ? (parsed, answer, sentAt) =>
+              recordMutation(
+                catalog,
+                conversationId,
+                prUrl,
+                { isDraft: parsed.is_draft },
+                answer,
+                sentAt,
+              )
+          : undefined,
       ),
     patch: (pr, answer) => ({ ...pr, is_draft: answer.is_draft }),
   });

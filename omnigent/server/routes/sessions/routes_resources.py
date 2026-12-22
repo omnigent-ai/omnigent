@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import hashlib
 import json
 import mimetypes
 import ntpath
@@ -73,7 +74,12 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    github_etag_reads_stamp,
+    github_read_budget_stamp,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -251,11 +257,12 @@ class _RunnerJSONForwarded(Exception):
     parsed dicts to every caller that reads fields from them.
 
     :param body: The runner's response body, a JSON object.
+    :param etag: The runner's ``ETag`` for a file read, passed on to the caller.
     """
 
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, etag: str | None = None) -> None:
         super().__init__()
-        self.response = _RunnerJSONResponse(body)
+        self.response = _RunnerJSONResponse(body, headers={"ETag": etag} if etag else None)
 
 
 def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
@@ -622,7 +629,7 @@ def register_resources_routes(
         tracker = getattr(request.app.state, "managed_launches", None)
         launch = tracker.get(conv.id) if tracker is not None else None
         if launch is not None and conv.host_id is None and conv.runner_id is None:
-            await _await_settled_managed_launch(launch)
+            await _await_settled_managed_launch(launch, conv, conversation_store)
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
             if refreshed is None:
                 raise _session_not_found()
@@ -976,7 +983,7 @@ def register_resources_routes(
                 detail="runner resource endpoint unavailable",
             ) from exc
         if forward_json and (body := _forwardable_runner_json(resp)) is not None:
-            raise _RunnerJSONForwarded(body)
+            raise _RunnerJSONForwarded(body, resp.headers.get("etag"))
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -1767,10 +1774,14 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
-        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
-        stamp = Feature.GITHUB_READ_BUDGET.value
-        if isinstance(body.get(stamp), bool):
-            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
+        # The runner reads a GitHub request's stamps from its query, for every method.
+        stamps = [
+            f"{name}={'true' if body[name] else 'false'}"
+            for name in (Feature.GITHUB_READ_BUDGET.value, Feature.GITHUB_ETAG_READS.value)
+            if isinstance(body.get(name), bool)
+        ]
+        if stamps:
+            path = f"{path}?{'&'.join(stamps)}"
         try:
             resp = await runner_client.post(
                 path,
@@ -1832,6 +1843,7 @@ def register_resources_routes(
         conversation: Conversation,
         *,
         raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a PUT request to the runner.
 
@@ -1842,6 +1854,7 @@ def register_resources_routes(
         :param raw_body: An unparsed JSON body to forward instead of *body*. A runner
             that takes chunked bodies gets it as is and refuses a bad one itself; any
             other runner gets it parsed and re-encoded here, as a small body is.
+        :param headers: Request headers to forward, e.g. ``If-Match``.
         :returns: Tuple of (status_code, parsed_json_body).
         :raises HTTPException: On transport failure or an unreadable runner reply, or
             400 when another runner's *raw_body* isn't a JSON object.
@@ -1866,13 +1879,14 @@ def register_resources_routes(
                 resp = await runner_client.put(
                     path,
                     content=content,
-                    headers={"content-type": "application/json"},
+                    headers={"content-type": "application/json", **(headers or {})},
                     timeout=10.0,
                 )
             else:
                 resp = await runner_client.put(
                     path,
                     json=body,
+                    headers=headers,
                     timeout=10.0,
                 )
         except (httpx.HTTPError, ConnectionError) as exc:
@@ -3215,12 +3229,14 @@ def register_resources_routes(
                     runner_router=runner_router or get_server_runner_router(),
                     raise_host_refusal=True,
                 )
+            if_match = request.headers.get("if-match") if request is not None else None
             status, payload = await _proxy_put_to_runner(
                 session_id,
                 path,
                 body or {},
                 conv,
                 raw_body=raw_body,
+                headers={"If-Match": if_match} if if_match is not None else None,
             )
         elif method == "PATCH":
             status, payload = await _proxy_patch_to_runner(
@@ -3267,6 +3283,30 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
+    def _file_read_etag(payload: dict[str, Any]) -> str | None:
+        """Strong ``ETag`` over the content bytes of a complete file read, else ``None``.
+
+        A write's ``If-Match`` is compared with the same hash of the file's
+        current bytes, so a truncated read, which never covers the whole file,
+        gets none.
+        """
+        content = payload.get("content")
+        if (
+            payload.get("object") != "session.environment.filesystem.file_content"
+            or payload.get("truncated") is not False
+            or not isinstance(content, str)
+        ):
+            return None
+        try:
+            data = (
+                base64.b64decode(content)
+                if payload.get("encoding") == "base64"
+                else content.encode("utf-8")
+            )
+        except ValueError:
+            return None
+        return f'"{hashlib.sha256(data).hexdigest()}"'
+
     def _skip_gzip_for_binary(
         request: Request,
         response: Response,
@@ -3290,10 +3330,22 @@ def register_resources_routes(
         :returns: *payload*, for direct return by the caller.
         """
         if isinstance(payload, _RunnerJSONResponse):
+            # The runner's ETag moves behind the scope headers to match the
+            # header order of the parsed path below.
+            runner_etag = payload.headers.get("etag")
+            if runner_etag is not None:
+                del payload.headers["etag"]
             payload.headers.raw.extend(response.headers.raw)
+            if runner_etag is not None:
+                payload.headers["ETag"] = runner_etag
             binary = _BASE64_ENCODING_MEMBER in payload.body
         else:
             binary = payload.get("encoding") == "base64"
+            etag = _file_read_etag(payload)
+            if etag is not None:
+                # A host-served read has no runner to issue one; the validator is
+                # the same strong hash of the content bytes the runner computes.
+                response.headers["ETag"] = etag
         if binary:
             skip_gzip(request)
         return payload
@@ -4269,13 +4321,17 @@ def register_resources_routes(
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
-        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
+        stamp whether ``github_read_budget`` and ``github_etag_reads`` are on, so it reads
+        GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
         vouched = await _vouched_github_params(session_id, params)
-        budget = github_read_budget_stamp()
-        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+        stamps = {
+            Feature.GITHUB_READ_BUDGET.value: github_read_budget_stamp(),
+            Feature.GITHUB_ETAG_READS.value: github_etag_reads_stamp(),
+        }
+        return {**vouched, **{name: on for name, on in stamps.items() if on is not None}}
 
     async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:

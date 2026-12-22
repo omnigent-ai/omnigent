@@ -5,9 +5,11 @@ import json
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.errors import OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
@@ -15,14 +17,18 @@ from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.permissions import project_session_access_scope
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import common as sessions_common
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -30,11 +36,62 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.home_space import (
+    ALICE,
+    BOB,
+    as_user,
+    home_project,
+    home_space_app,
+    share_project,
+)
+from tests.server.helpers import create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
 from tests.server.integration.test_sessions_permissions import _create_session_as
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_checked_project_does_not_exempt_other_project_or_inherited_sources(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app = home_space_app(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=as_user(ALICE)
+    ) as client:
+        home = await home_project(client, app, db_uri)
+        other = await home_project(client, app, db_uri, name="Other board")
+        side = (await create_test_session(client))["id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(side, home["project"])
+    conversations.set_labels(
+        side, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: other["lead"]}
+    )
+    child = conversations.create_conversation(
+        title="Child", parent_conversation_id=other["lead"], project_id=home["project"]
+    )
+    share_project(db_uri, other["project"], BOB, LEVEL_EDIT)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    with project_session_access_scope(app.state.factory):
+        # Even if the source names the checked project, inherited restrictions are rechecked.
+        cases = [
+            (other["lead"], home["project"]),
+            (side, home["project"]),
+            (child.id, home["project"]),
+            (side, other["project"]),
+            (child.id, other["project"]),
+        ]
+        for session_id, checked_project_id in cases:
+            with pytest.raises(OmnigentError, match="shared with edit access"):
+                require_owned_session(
+                    session_id,
+                    ALICE,
+                    conversations,
+                    permissions,
+                    private=True,
+                    owner_private=True,
+                    checked_project_id=checked_project_id,
+                )
 
 
 @pytest.fixture(autouse=True, params=[False, True], ids=["standalone", "nested"])

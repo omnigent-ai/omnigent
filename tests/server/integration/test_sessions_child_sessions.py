@@ -36,6 +36,7 @@ from fastapi import FastAPI
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
+from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
@@ -2015,11 +2016,13 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "harness": harness,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
-                # The server's live host-Chrome answer (off here).
+                # The server's live host-Chrome and chrome_browser answers (off here).
                 "chrome_browser_agent_tools": False,
+                "chrome_browser": False,
                 "pending_id": message_body["pending_id"],
                 "delivery_attempt_id": forwarded_event["delivery_attempt_id"],
                 "input_enqueued_at_ms": forwarded_event["input_enqueued_at_ms"],
+                "user_authored": False,
             },
         },
     ]
@@ -3001,6 +3004,7 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
+    from tests._helpers.statements import recorded_statements
 
     registry = app.state.tunnel_registry
     monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
@@ -3033,11 +3037,17 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     assert child.status_code == 202, child.text
     child_id = child.json()["child_session_id"]
     store.set_runner_id(child_id, "runner_stale")
-    response = await client.get(f"/v1/sessions/{child_id}")
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await client.get(f"/v1/sessions/{child_id}")
     assert response.status_code == 200, response.text
     assert response.json()["side_chat_settings_supported"] is supported
     resume_label = "omnigent.codex_native.side_chat_resume"
     assert response.json()["labels"][resume_label] == str(supported).lower()
+    # One point read for the child, one for both parent capabilities.
+    reads = [
+        sql for sql in statements if "FROM conversations" in sql and "conversations.id =" in sql
+    ]
+    assert len(reads) == 2, reads
     assert resume_label not in store.get_conversation(child_id).labels
     assert (await client.get(f"/v1/sessions/{parent['id']}")).json()[
         "side_chat_settings_supported"
@@ -3407,3 +3417,32 @@ async def test_child_sessions_empty_cursor_with_descendants_behaves_like_omitted
 
     assert with_empty.status_code == 200, with_empty.text
     assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_clear_replacement_of_a_child_stays_under_its_parent(
+    client: httpx.AsyncClient,
+) -> None:
+    """A /clear replacement built from a child's snapshot is created under the same parent."""
+    parent = await _create_parent_session(client, "clear-replacement-parent")
+    child_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": parent["agent_id"],
+            "parent_session_id": parent["id"],
+            "title": "Summarize logs",
+        },
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child = child_resp.json()
+    snapshot = await client.get(f"/v1/sessions/{child['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+
+    body = clear_replacement_create_body(
+        snapshot.json(), agent_id=parent["agent_id"], labels={"bridge": "b1"}
+    )
+    response = await client.post("/v1/sessions", json=body)
+
+    assert response.status_code == 201, response.text
+    replacement = response.json()
+    assert replacement["id"] != child["id"]
+    assert replacement["parent_session_id"] == parent["id"]

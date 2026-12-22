@@ -1165,7 +1165,7 @@ describe("FileViewer URL sync — diff param", () => {
       renderViewer({ open: true, path, initialSearch: "diff=1" });
       await act(async () => {});
       expect(prepareDiffEditor).not.toHaveBeenCalled();
-      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", path, { requested: false });
+      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", null, { requested: false });
     },
   );
 
@@ -2327,13 +2327,16 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("editor");
   });
 
-  it("offers Preview, Edit, and Source options in the view-mode menu", () => {
-    renderViewer({ open: true, path: "notes.md" });
-    openModeMenu();
-    expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
-  });
+  it.each(["notes.md", "page.mdx"])(
+    "offers Preview, Edit, and Source options in the view-mode menu for %s",
+    (path) => {
+      renderViewer({ open: true, path });
+      openModeMenu();
+      expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
+    },
+  );
 
   it("switches markdown to the rich-text editor when Edit is chosen", () => {
     renderViewer({ open: true, path: "notes.md" });
