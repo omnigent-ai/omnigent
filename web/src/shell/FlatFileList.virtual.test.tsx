@@ -17,7 +17,7 @@ vi.mock("./WorkspaceFileIcon", async (importOriginal) => {
     ...actual,
     WorkspaceFileIcon: (props: Parameters<typeof actual.WorkspaceFileIcon>[0]) => {
       iconRenders.count += 1;
-      return actual.WorkspaceFileIcon(props);
+      return <actual.WorkspaceFileIcon {...props} />;
     },
   };
 });
@@ -265,36 +265,56 @@ describe("FlatFileList windowing", () => {
 });
 
 describe("FlatFileList row renders", () => {
+  // FilesPanel passes a fresh hidden-files callback on every render.
+  function Panel({
+    files,
+    onSelect,
+  }: {
+    files: WorkspaceChangedFile[];
+    onSelect: (path: string) => void;
+  }) {
+    const scroller = useRef<HTMLElement>(null);
+    return (
+      <section ref={scroller} className="overflow-y-auto">
+        <FlatFileList
+          {...listProps(files)}
+          onFileSelect={onSelect}
+          onShowHidden={() => {}}
+          scrollParentRef={scroller}
+        />
+      </section>
+    );
+  }
+
   it("re-renders only the rows whose file changed", () => {
     const onFileSelect = vi.fn();
-    // FilesPanel passes a fresh hidden-files callback on every render.
-    function Panel({ files }: { files: WorkspaceChangedFile[] }) {
-      const scroller = useRef<HTMLElement>(null);
-      return (
-        <section ref={scroller} className="overflow-y-auto">
-          <FlatFileList
-            {...listProps(files)}
-            onFileSelect={onFileSelect}
-            onShowHidden={() => {}}
-            scrollParentRef={scroller}
-          />
-        </section>
-      );
-    }
     const files = manyFiles(5);
-    const view = render(<Panel files={files} />);
+    const view = render(<Panel files={files} onSelect={onFileSelect} />);
     expect(mountedRows()).toHaveLength(5);
 
     iconRenders.count = 0;
-    view.rerender(<Panel files={files} />);
+    view.rerender(<Panel files={files} onSelect={onFileSelect} />);
     expect(iconRenders.count).toBe(0);
 
     view.rerender(
       <Panel
         files={files.map((file, index) => (index === 2 ? { ...file, lines_added: 7 } : file))}
+        onSelect={onFileSelect}
       />,
     );
     expect(iconRenders.count).toBe(1);
     expect(screen.getByText("+7")).toBeInTheDocument();
+  });
+
+  it("sends a click to the replacement callback when only onFileSelect changes", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const files = manyFiles(3);
+    const view = render(<Panel files={files} onSelect={first} />);
+    view.rerender(<Panel files={files} onSelect={second} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "src/file-0001.ts" }));
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
   });
 });

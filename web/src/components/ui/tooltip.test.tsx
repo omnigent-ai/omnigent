@@ -1,20 +1,23 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ComponentProps } from "react";
+import { useEffect, type ComponentProps } from "react";
 import type * as TooltipPrimitiveModule from "radix-ui/tooltip";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Popover, PopoverContent, PopoverTrigger } from "./popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./tooltip";
 
-const portalRenders = vi.hoisted(() => ({ count: 0 }));
-// Passes through to Radix and counts renders of the content's portal, the work a closed tooltip skips.
+const portalRenders = vi.hoisted(() => ({ count: 0, mounts: 0 }));
+// Passes through to Radix and counts renders and mounts of the content's portal, the work a closed tooltip skips.
 vi.mock("radix-ui/tooltip", async (importOriginal) => {
   const actual = await importOriginal<typeof TooltipPrimitiveModule>();
   return {
     ...actual,
     Portal: (props: ComponentProps<typeof actual.Portal>) => {
       portalRenders.count += 1;
+      useEffect(() => {
+        portalRenders.mounts += 1;
+      }, []);
       return <actual.Portal {...props} />;
     },
   };
@@ -23,6 +26,7 @@ vi.mock("radix-ui/tooltip", async (importOriginal) => {
 afterEach(() => {
   cleanup();
   portalRenders.count = 0;
+  portalRenders.mounts = 0;
 });
 
 describe("TooltipTrigger inside a popover trigger", () => {
@@ -71,6 +75,24 @@ describe("Tooltip content mounting", () => {
 
     fireEvent.blur(screen.getByRole("button", { name: "Copy" }));
     expect(screen.queryByRole("tooltip")).toBeNull();
+
+    // The content stays mounted after the first open, and the next open shows it again.
+    fireEvent.focus(screen.getByRole("button", { name: "Copy" }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Copy path");
+    expect(portalRenders.mounts).toBe(1);
+    fireEvent.blur(screen.getByRole("button", { name: "Copy" }));
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("shows an uncontrolled tooltip that starts open, then closes and reopens it", async () => {
+    render(<CopyTooltip defaultOpen />);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Copy path");
+
+    fireEvent.blur(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    fireEvent.focus(screen.getByRole("button", { name: "Copy" }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Copy path");
+    expect(portalRenders.mounts).toBe(1);
   });
 
   it("shows a controlled tooltip that starts open", () => {
