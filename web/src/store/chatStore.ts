@@ -11052,9 +11052,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     case "session_permission_mode":
       // Pane-driven (in-TUI shift+tab) or UI-driven; either way the server
-      // has confirmed this is the session's live mode.
+      // has confirmed this is the session's live mode. "unknown" (the
+      // unreadable-footer debounce) maps to the unavailable state a reload shows.
       applyToNamedConversation(event.conversationId, {
-        claudePermissionMode: event.permissionMode,
+        claudePermissionMode: event.permissionMode === "unknown" ? "" : event.permissionMode,
       });
       return;
     case "session_collaboration_mode":

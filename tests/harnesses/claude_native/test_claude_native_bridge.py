@@ -17601,7 +17601,8 @@ async def test_tool_relay_runs_only_advertised_tools(
     Any process running as the session user can read the relay token, so the
     token cannot tell the MCP bridge from other callers. The relay's own
     advertised set bounds what either can run, and rewriting
-    ``tool_relay.json`` does not widen it.
+    ``tool_relay.json`` does not widen it. A relay that can't reach the server's
+    ask-only path doesn't serve Pi's ``ask`` calls, so it answers 404 as an older relay does.
     """
     from omnigent.harnesses.pi_native import bridge as pi_native_bridge
 
@@ -17635,6 +17636,9 @@ async def test_tool_relay_runs_only_advertised_tools(
             advertised = await client.post(
                 "/tool", json={"name": "list_comments", "arguments": {}}
             )
+            unasked = await client.post(
+                "/tool/pi-ask", json={"name": "list_comments", "arguments": {}}
+            )
             refused = await client.post("/tool", json=shell_call)
             relay.update_tools(
                 [{"name": "sys_os_shell", "parameters": {"type": "object"}}], _executor
@@ -17645,6 +17649,7 @@ async def test_tool_relay_runs_only_advertised_tools(
         relay.close()
 
     assert "isError" not in advertised.json()
+    assert unasked.status_code == 404
     assert refused.json()["isError"] is True
     assert json.loads(refused.json()["content"][0]["text"]) == {
         "error": "unknown tool: 'sys_os_shell'"
@@ -18618,9 +18623,10 @@ async def test_pi_extension_ui_relay_path_proxies_to_session_hook(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/hook/pi/extension-ui", "/policies/evaluate"])
 @pytest.mark.parametrize("extra_bytes", [False, True])
-async def test_pi_dialog_disconnect_cancels_upstream_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool
+async def test_parked_relay_request_disconnect_cancels_upstream_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool, path: str
 ) -> None:
     """Client EOF or pipelined bytes release the upstream wait without spinning."""
     started, cancelled = asyncio.Event(), asyncio.Event()
@@ -18643,7 +18649,7 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         body = json.dumps({"elicitation_id": "cancel-check", "request": {"method": "confirm"}})
         writer.write(
             (
-                "POST /hook/pi/extension-ui HTTP/1.1\r\n"
+                f"POST {path} HTTP/1.1\r\n"
                 f"Host: {url.netloc}\r\nAuthorization: Bearer {info['token']}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}"
             ).encode()
@@ -18660,6 +18666,52 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         writer.close()
         with suppress(ConnectionResetError):
             await writer.wait_closed()
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_keeps_a_waiting_hook_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native hook waiting quietly on ``/policies/evaluate`` still gets its verdict."""
+    from omnigent.native.native_policy_hook import (
+        post_evaluate_with_retry,
+        relay_policy_evaluate_url,
+    )
+
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class SlowClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def post(self, url, json):
+            self.calls += 1
+            # Several of the relay's disconnect checks pass while the card waits.
+            await asyncio.sleep(0.5)
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    policy_client = SlowClient()
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+    try:
+        response, error = await asyncio.to_thread(
+            post_evaluate_with_retry,
+            relay_policy_evaluate_url(info["url"]),
+            {"Authorization": f"Bearer {info['token']}"},
+            _PRE_TOOL_USE_PAYLOAD,
+            15.0,
+            "evaluate-policy hook",
+        )
+        assert error is None
+        assert response is not None and response.json() == verdict
+        assert policy_client.calls == 1
+    finally:
         relay.close()
 
 
@@ -19926,11 +19978,11 @@ async def test_relay_mcp_cancellation_releases_pending_approval(
         terminate_process(proc, timeout_s=5)
 
 
-@pytest.mark.asyncio
-async def test_relay_keeps_high_descriptor_connections_alive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A valid connection above select's fd limit stays pending and completes."""
+def _serve_relay_on_high_descriptors(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Serve each relay connection on a descriptor above select's 1023 limit.
+
+    :returns: The descriptors served, appended as connections arrive.
+    """
     fcntl = pytest.importorskip("fcntl")
     resource = pytest.importorskip("resource")
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
@@ -19948,6 +20000,15 @@ async def test_relay_keeps_high_descriptor_connections_alive(
         return socket.socket(fileno=descriptor), address
 
     monkeypatch.setattr(ThreadingHTTPServer, "get_request", high_descriptor_request)
+    return descriptors
+
+
+@pytest.mark.asyncio
+async def test_relay_keeps_high_descriptor_connections_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid connection above select's fd limit stays pending and completes."""
+    descriptors = _serve_relay_on_high_descriptors(monkeypatch)
     started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def executor(name, arguments):
@@ -19982,6 +20043,44 @@ async def test_relay_keeps_high_descriptor_connections_alive(
     finally:
         release.set()
         await asyncio.wait_for(call, 2)
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_waits_on_a_high_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``/policies/evaluate`` wait above select's fd limit stays pending and completes."""
+    descriptors = _serve_relay_on_high_descriptors(monkeypatch)
+    started, release = asyncio.Event(), asyncio.Event()
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class HeldClient:
+        async def post(self, url, json):
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, HeldClient())
+    call = asyncio.create_task(
+        asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/policies/evaluate", {"elicitation_id": "held"}
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(call), 0.15)
+        assert descriptors and descriptors[0] >= 1024
+        release.set()
+        assert json.loads(await asyncio.wait_for(call, 5)) == verdict
+    finally:
+        release.set()
         relay.close()
 
 

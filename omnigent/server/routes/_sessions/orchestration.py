@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -161,7 +162,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage,
     load_session_usage_and_tree_usage,
 )
-from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -170,6 +171,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
@@ -229,6 +231,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
+from omnigent.server.routes._codex_elicitation import _json_preview
 from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._session_create_validation import (
@@ -248,6 +251,8 @@ from omnigent.server.routes._session_create_validation import (
 # bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
+    _CLAUDE_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
@@ -332,6 +337,7 @@ from omnigent.server.routes._sessions.helpers import (
     _build_new_item,
     _build_policy_engine_from_spec,
     _child_session_summary_from_conversation,
+    _claude_native_owner_mode_from_args,
     _clear_model_options_hold,
     _codex_side_chat_resume_supported,
     _codex_subagent_labels_from_body,
@@ -367,6 +373,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
+    _labels_with_remembered_launch_mode,
     _last_task_error_from_labels,
     _last_task_error_runner_id_from_labels,
     _latest_assistant_text_from_store,
@@ -460,6 +467,7 @@ from omnigent.server.routes._sessions.helpers import (
     _wait_for_managed_runner_tunnel,
     _wait_for_runner_client,
     cost_display_hidden,
+    deferred_wake_actor_enforced,
     reconcile_orphaned_running_status,
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
@@ -617,6 +625,7 @@ async def _publish_and_wait_for_harness_elicitation(
     elicitation_id: str | None = None,
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
+    effects: _HarnessElicitationEffects | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -660,6 +669,9 @@ async def _publish_and_wait_for_harness_elicitation(
     :param tool_input: Gated tool input, e.g. ``{"command": "ls"}``,
         used with ``tool_name`` to disambiguate the result when several
         same-named prompts are parked at once.
+    :param effects: Where the caller records how it handled the verdict, so a
+        joined retry answers only after that. ``None`` lets joined retries
+        answer when the wait ends.
     :returns: Web verdict, or ``None`` on terminal-side resolution,
         timeout, or disconnect.
     """
@@ -682,6 +694,7 @@ async def _publish_and_wait_for_harness_elicitation(
         tool_input=tool_input,
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
+        effects=effects,
     )
     # Before any registry write, so a refused call cannot touch another session's entries.
     _refuse_foreign_harness_elicitation(elicitation_id, session_id)
@@ -717,8 +730,10 @@ async def _publish_and_wait_for_harness_elicitation(
                 session_id,
                 event_payload,
             )
+        # A retry joined to this prompt keeps the wait open after this
+        # request's own client leaves (see _join_parked_harness_elicitation).
         disconnect_task = asyncio.create_task(
-            _poll_request_disconnect(request),
+            _wait_for_last_waiter_disconnect(request, parked),
         )
         resolved_elsewhere_task = asyncio.create_task(parked.resolved_elsewhere.wait())
         race_tasks = (disconnect_task, resolved_elsewhere_task)
@@ -730,31 +745,7 @@ async def _publish_and_wait_for_harness_elicitation(
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
-            for race_task in race_tasks:
-                if not race_task.done():
-                    race_task.cancel()
-                    # Bounded: a cancellation swallowed inside the race
-                    # task (e.g. coalesced into an anyio cancel-scope
-                    # unwind) must not convert this cleanup into
-                    # an unbounded wait — that wedged the whole request
-                    # for the gate's timeout. ``asyncio.wait`` absorbs
-                    # the CancelledError outcome; an unreaped task is
-                    # logged and abandoned to die with the request.
-                    # Resolve through the facade so a test's
-                    # monkeypatch of this constant is honored here.
-                    from omnigent.server.routes import sessions as _facade
-
-                    _reaped, still_pending = await asyncio.wait(
-                        {race_task},
-                        timeout=_facade._RACE_TASK_REAP_TIMEOUT_S,
-                    )
-                    if still_pending:
-                        _logger.warning(
-                            "Race task %r for elicitation %s survived its "
-                            "cancellation (swallowed cancel); abandoning it.",
-                            race_task.get_coro(),
-                            elicitation_id,
-                        )
+            await _reap_race_tasks(race_tasks, elicitation_id)
         # Only an actual web verdict yields a result; a terminal-side
         # resolution, disconnect, or timeout returns None (fail-ask).
         # Checking ``future in done`` (not ``future.done()``) avoids
@@ -763,6 +754,7 @@ async def _publish_and_wait_for_harness_elicitation(
             settled = True
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
+            parked.verdict = verdict
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         return None
@@ -774,6 +766,8 @@ async def _publish_and_wait_for_harness_elicitation(
             _harness_elicitation_owners.pop(elicitation_id, None)
         if _harness_parked_elicitations.get(elicitation_id) is parked:
             _harness_parked_elicitations.pop(elicitation_id, None)
+        # Joined retries read ``parked.verdict`` once this is set.
+        parked.ended.set()
         delivery = getattr(params, "native_delivery", None)
         if published_request and (
             not settled or (delivery is not None and settled_action is not None)
@@ -796,6 +790,174 @@ async def _publish_and_wait_for_harness_elicitation(
                     elicitation_id,
                     settled_action,
                 )
+
+
+async def _reap_race_tasks(race_tasks: tuple[asyncio.Task[Any], ...], elicitation_id: str) -> None:
+    """
+    Cancel and reap the tasks an elicitation wait raced against its verdict.
+
+    Bounded: a cancellation swallowed inside a race task (e.g. coalesced
+    into an anyio cancel-scope unwind) must not turn this cleanup into an
+    unbounded wait, which wedged the whole request for the gate's timeout.
+    An unreaped task is logged and abandoned to die with the request.
+
+    :param race_tasks: The wait's race tasks; finished ones are skipped.
+    :param elicitation_id: The prompt's id, for the warning, e.g.
+        ``"elicit_evaluate_0f3a..."``.
+    :returns: None.
+    """
+    # Resolve through the facade so a test's monkeypatch of this constant
+    # is honored here.
+    from omnigent.server.routes import sessions as _facade
+
+    for race_task in race_tasks:
+        if race_task.done():
+            continue
+        race_task.cancel()
+        # ``asyncio.wait`` absorbs the CancelledError outcome.
+        _reaped, still_pending = await asyncio.wait(
+            {race_task},
+            timeout=_facade._RACE_TASK_REAP_TIMEOUT_S,
+        )
+        if still_pending:
+            _logger.warning(
+                "Race task %r for elicitation %s survived its "
+                "cancellation (swallowed cancel); abandoning it.",
+                race_task.get_coro(),
+                elicitation_id,
+            )
+
+
+async def _wait_for_last_waiter_disconnect(
+    request: Request, parked: _ParkedHarnessElicitation
+) -> None:
+    """
+    Return once a parked prompt's request and every retry joined to it have left.
+
+    :param request: The request that parked the prompt.
+    :param parked: The prompt's parked state, whose ``joined_retries`` count
+        the retries still waiting on it.
+    :returns: None.
+    """
+    await _poll_request_disconnect(request)
+    while parked.joined_retries:
+        parked.retry_left.clear()
+        await parked.retry_left.wait()
+
+
+@dataclass(frozen=True)
+class _JoinedHarnessElicitation:
+    """
+    The outcome a hook retry got by joining a prompt already parked for its id.
+
+    :param verdict: The parked prompt's web verdict, e.g.
+        ``ElicitationResult(action="decline")``, or ``None`` when the retry's
+        own client left first.
+    """
+
+    verdict: ElicitationResult | None
+
+
+def _open_parked_harness_elicitation(
+    session_id: str, elicitation_id: str
+) -> _ParkedHarnessElicitation | None:
+    """
+    Return the prompt *session_id* has parked under *elicitation_id* while its wait is open.
+
+    :param session_id: Session that parked the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The prompt's id, e.g. ``"elicit_evaluate_0f3a..."``.
+    :returns: The parked state, or ``None`` when no open prompt matches.
+    """
+    parked = _harness_parked_elicitations.get(elicitation_id)
+    if (
+        parked is None
+        or parked.ended.is_set()
+        or parked.session_id != session_id
+        or _harness_elicitation_owners.get(elicitation_id) != session_id
+    ):
+        return None
+    return parked
+
+
+async def _join_parked_harness_elicitation(
+    request: Request,
+    *,
+    session_id: str,
+    elicitation_id: str,
+    params: ElicitationRequestParams,
+) -> _JoinedHarnessElicitation | None:
+    """
+    Wait on the prompt a hook retry's id already parked, instead of asking again.
+
+    A hook that gives up on a long-poll re-POSTs the same id while its first
+    request may still be parked, holding the ASK gate lock. Joining that
+    prompt lets one answer settle every attempt. The first request keeps
+    applying the verdict's side effects; a joined retry only reads it.
+
+    :param request: The retry's request, to notice its client leaving.
+    :param session_id: Session the retry evaluates for, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The retry's id, e.g. ``"elicit_evaluate_0f3a..."``.
+    :param params: The prompt the retry would publish; it joins only a prompt
+        with the same fingerprint.
+    :returns: The joined outcome once the first request applied the verdict,
+        with no verdict if it stopped before applying it, or ``None`` when
+        nothing joinable is parked or the prompt ended without a verdict, so
+        the caller asks as usual.
+    :raises Exception: The first request's error when applying the verdict
+        failed, e.g. a failed label write, so the retry fails the same way.
+    """
+    if params.target_session_id is not None:
+        params = params.model_copy(update={"target_session_id": None})
+    parked = _open_parked_harness_elicitation(session_id, elicitation_id)
+    if parked is None or parked.request_fingerprint != _harness_elicitation_request_fingerprint(
+        params
+    ):
+        return None
+    effects = parked.effects
+    parked.joined_retries += 1
+    try:
+        settled = await _wait_for_event_unless_disconnected(request, parked.ended, elicitation_id)
+        if settled and parked.verdict is not None and effects is not None:
+            settled = await _wait_for_event_unless_disconnected(
+                request, effects.done, elicitation_id
+            )
+    finally:
+        parked.joined_retries -= 1
+        parked.retry_left.set()
+    if not settled:
+        return _JoinedHarnessElicitation(verdict=None)
+    if parked.verdict is None:
+        return None
+    if effects is not None and not effects.applied:
+        if effects.error is not None:
+            raise effects.error
+        return _JoinedHarnessElicitation(verdict=None)
+    return _JoinedHarnessElicitation(verdict=parked.verdict)
+
+
+async def _wait_for_event_unless_disconnected(
+    request: Request, event: asyncio.Event, elicitation_id: str
+) -> bool:
+    """
+    Wait for an event, or until the request's client leaves.
+
+    :param request: The request whose client may leave.
+    :param event: The event to wait for.
+    :param elicitation_id: The prompt's id, for the reap warning, e.g.
+        ``"elicit_evaluate_0f3a..."``.
+    :returns: ``True`` if the event was set, ``False`` if the client left first.
+    """
+    if event.is_set():
+        return True
+    race_tasks = (
+        asyncio.create_task(_poll_request_disconnect(request)),
+        asyncio.create_task(event.wait()),
+    )
+    try:
+        await asyncio.wait(race_tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await _reap_race_tasks(race_tasks, elicitation_id)
+    return event.is_set()
 
 
 def _schedule_deferred_elicitation_clear(
@@ -1575,10 +1737,12 @@ def _build_session_list_item(
         ),
         created_at=conv.created_at,
         updated_at=conv.updated_at,
-        title=title_without_closed_marker(conv.title),
+        title=title_without_closed_marker(conv.title, conversation_id=conv.id),
         # Collapse per-user pin keys to the canonical bare key for this viewer
         # (never leak another user's pin key), then add the closed marker.
-        labels=labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
+        labels=labels_with_closed_status(
+            _labels_for_viewer(conv.labels, user_id), conv.title, conversation_id=conv.id
+        ),
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         reasoning_effort=conv.reasoning_effort,
@@ -1945,7 +2109,9 @@ def _build_session_response(
         )
     # Collapse per-user pin keys to the canonical bare key for this viewer, so
     # the snapshot never carries another user's pin key (see _labels_for_viewer).
-    labels = labels_with_closed_status(_labels_for_viewer(conv.labels, viewer_id), conv.title)
+    labels = labels_with_closed_status(
+        _labels_for_viewer(conv.labels, viewer_id), conv.title, conversation_id=conv.id
+    )
     # Restore terminal access for older custom native sessions. Child mirrors
     # can inherit the parent's harness without owning a terminal of their own.
     if conv.parent_conversation_id is None and (
@@ -1978,7 +2144,7 @@ def _build_session_response(
         background_tasks=background_tasks,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
-        title=title_without_closed_marker(conv.title),
+        title=title_without_closed_marker(conv.title, conversation_id=conv.id),
         labels=labels,
         sandbox_profile=public_profile(conv.labels),
         runner_id=conv.runner_id,
@@ -3169,9 +3335,14 @@ async def _resolve_elicitation(
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore | None = None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
+
+    ``resolved_by`` is the authenticated user who answered; it travels to the
+    runner beside ``data`` so a late answer is posted back as theirs.
 
     Shared by the two entry points that deliver a verdict for a
     parked elicitation: the ``type == "approval"`` branch of
@@ -3375,7 +3546,27 @@ async def _resolve_elicitation(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router)
+    await _forward_approval_to_runner(session_id, data, runner_router, resolved_by=resolved_by)
+
+
+# tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
+# copy; the web card and the stored elicitation keep the full text.
+_POPUP_MESSAGE_LIMIT = 4000
+
+
+def _popup_message(message: str) -> str:
+    """*message* for the native popup, its paths line capped, saying where the full list is."""
+    lines = message.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith(PATHS_NEEDING_APPROVAL_PREFIX) and len(line) > _POPUP_MESSAGE_LIMIT:
+            head = line[:_POPUP_MESSAGE_LIMIT].rsplit(", ", 1)[0]
+            # Each remaining path follows a ", " separator.
+            more = line[len(head) :].count(", ")
+            lines[index] = (
+                f"{head}, ... and {more} more "
+                "(the full list is on the approval card in the session)"
+            )
+    return "\n".join(lines)
 
 
 def _spawn_native_approval_popup_forward(
@@ -3413,7 +3604,7 @@ def _spawn_native_approval_popup_forward(
             {
                 "type": "cost_approval_popup",
                 "elicitation_id": elicitation_id,
-                "message": message,
+                "message": _popup_message(message),
                 "policy_name": policy_name,
             },
         )
@@ -3462,6 +3653,27 @@ def _spawn_native_blocked_notice_forward(
     task.add_done_callback(_native_popup_forward_tasks.discard)
 
 
+def _native_ask_elicitation_params(
+    phase: Phase, result: PolicyResult, *, content_preview: str
+) -> ElicitationRequestParams:
+    """
+    Build the approval prompt a native ASK gate publishes.
+
+    :param phase: Enforcement phase being gated, e.g. :attr:`Phase.TOOL_CALL`.
+    :param result: The ASK result, which carries the reason and deciding policy.
+    :param content_preview: The gated event, from :func:`_json_preview`.
+    :returns: The prompt's params.
+    """
+    return ElicitationRequestParams(
+        mode="form",
+        message=result.reason or "Approval required",
+        requestedSchema={},
+        phase=phase.value,
+        policy_name=result.deciding_policy or "unknown",
+        content_preview=content_preview,
+    )
+
+
 async def _hold_native_ask_gate(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -3479,6 +3691,8 @@ async def _hold_native_ask_gate_impl(
     result: PolicyResult,
     conversation_store: ConversationStore,
     elicitation_id: str | None = None,
+    content_preview: str | None = None,
+    effects: _HarnessElicitationEffects | None = None,
 ) -> bool:
     """
     Hold a server-side ASK gate until a human resolves it.
@@ -3528,6 +3742,13 @@ async def _hold_native_ask_gate_impl(
         used by ``POST /policies/evaluate`` retries so a hook retry after
         a transient 5xx / connect-drop does not prompt the human twice.
         ``None`` mints a fresh id (the default for non-retry callers).
+    :param content_preview: The card's preview of ``data``, from
+        :func:`_json_preview`, when the caller already built it. ``None``
+        builds it here.
+    :param effects: Where the caller records how it handled this gate's
+        verdict, including its own side effects such as a decline's
+        interrupt, so a hook retry joined to the card answers after them.
+        ``None`` for callers no retry can join.
     :returns: ``True`` iff a human accepted; ``False`` on cancel /
         timeout / disconnect (fail closed).
     :raises ElicitationDeclinedError: when the human explicitly
@@ -3536,14 +3757,9 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
-    params = ElicitationRequestParams(
-        mode="form",
-        message=result.reason or "Approval required",
-        requestedSchema={},
-        phase=phase.value,
-        policy_name=result.deciding_policy or "unknown",
-        content_preview=json.dumps(data)[:1024],
-    )
+    if content_preview is None:
+        content_preview = _json_preview(data)
+    params = _native_ask_elicitation_params(phase, result, content_preview=content_preview)
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
     # Use the caller-supplied id when present (hook retries re-attach to
@@ -3563,6 +3779,7 @@ async def _hold_native_ask_gate_impl(
         conversation_store=conversation_store,
         tool_name=tool_name if isinstance(tool_name, str) else None,
         tool_input=tool_input if isinstance(tool_input, dict) else None,
+        effects=effects,
     )
     # Explicit user decline → raise so callers can abort the turn rather
     # than feeding a DENY message to the LLM and letting it continue.
@@ -7438,7 +7655,9 @@ async def _recover_side_chat_runner_via_source(
             continue
         if native_side_chat and not _codex_side_chat_resume_supported(source, runner_router, None):
             if (
-                not is_session_closed(side_chat.labels, side_chat.title)
+                not is_session_closed(
+                    side_chat.labels, side_chat.title, conversation_id=side_chat.id
+                )
                 and side_chat.runner_id == source.runner_id == original_source_runner_id
             ):
                 return source_client, side_chat
@@ -14522,6 +14741,21 @@ def _creator_permission_launch_options(
     )
 
 
+def _spec_pins_launch_mode(spec: AgentSpec, launch_args: list[str] | None) -> bool:
+    """Whether *spec* itself selects the owner-controlled mode that *launch_args* carry.
+
+    Both sides can be ``None`` for a spec with no ``permission_mode``, which is no
+    match. Inherited or parent-live args never count, because they name no choice
+    the spec made.
+
+    :param spec: The agent spec the create resolved.
+    :param launch_args: The launch args the create will store.
+    :returns: ``True`` only when the spec declares the mode the args carry.
+    """
+    owner_mode = _claude_native_owner_mode_from_args(launch_args)
+    return owner_mode is not None and owner_mode == spec.executor.config.get("permission_mode")
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -15339,11 +15573,19 @@ async def _create_session_from_existing_agent(
     automation_permission_labels: dict[str, str] = {}
     if automation_launch_options is not None:
         validated_launch_args, automation_permission_labels = automation_launch_options
+        automation_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+        if selected_harness == _CLAUDE_NATIVE_HARNESS and automation_mode is not None:
+            automation_permission_labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = (
+                automation_mode
+            )
 
     # Spec-seeded defaults: a self-resolved agent's stored spec supplies the
     # spec-level reasoning effort and, when the body carried no launch args,
     # its explicit native-bypass opt-ins; one tolerant load serves both.
     own_spec = root_spec if not body.sub_agent_name else None
+    # Trusted provenance: an owner-controlled spec or inherited choice may create launch memory.
+    trusted_spec_launch = False
+    inherited_launch_choice = False
     # A requested or inherited mode, even the harness default, replaces the spec's
     # own opt-ins.
     needs_launch_args_from_spec = (
@@ -15366,6 +15608,7 @@ async def _create_session_from_existing_agent(
                 f"invalid terminal_launch_args in agent spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        trusted_spec_launch = _spec_pins_launch_mode(own_spec, validated_launch_args)
     # A sub-agent nothing above configured starts in its parent's current mode.
     if inherits_modes and needs_launch_args_from_spec and validated_launch_args is None:
         validated_launch_args = await asyncio.to_thread(
@@ -15373,6 +15616,15 @@ async def _create_session_from_existing_agent(
             _parent_for_routing,
             selected_harness,
             own_spec,
+        )
+        inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+        inherited_launch_choice = bool(
+            inherited_mode
+            and _parent_for_routing is not None
+            and _parent_for_routing.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+            == inherited_mode
+            and _claude_native_owner_mode_from_args(_parent_for_routing.terminal_launch_args)
+            == inherited_mode
         )
 
     # Inherit the creator's mode only when the request, automation and readable spec
@@ -15398,6 +15650,18 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+            creator_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+            if (
+                selected_harness == _CLAUDE_NATIVE_HARNESS
+                and creator_mode is not None
+                and created_by.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+                == creator_mode
+                and _claude_native_owner_mode_from_args(created_by.terminal_launch_args)
+                == creator_mode
+            ):
+                creator_permission_labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = (
+                    creator_mode
+                )
             # A creator's mode is refused to a child only in a Factory project, as roles are.
             # A creator filed only through its parent counts as in that parent's project.
             resolved, creator_project_id = True, created_by.project_id
@@ -15519,6 +15783,7 @@ async def _create_session_from_existing_agent(
                 f"invalid terminal_launch_args in sub-agent spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        trusted_spec_launch = _spec_pins_launch_mode(sub_spec, validated_launch_args)
 
     if approval_required or inherits_factory_mode:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -15707,6 +15972,40 @@ async def _create_session_from_existing_agent(
     # without its cap, and no turn ever runs without it.
     if level_cap is not None:
         initial_labels[_TURN_LEVEL_CAP_LABEL] = str(level_cap)
+
+    # Only owner-controlled settings establish launch-mode memory. Pane
+    # observations and ordinary inherited args never establish provenance.
+    if selected_harness == _CLAUDE_NATIVE_HARNESS:
+        owner_launch_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+        trusted_launch_choice = bool(owner_launch_mode) and (
+            trusted_spec_launch
+            or inherited_launch_choice
+            or automation_permission_labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+            == owner_launch_mode
+            or creator_permission_labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+            == owner_launch_mode
+        )
+        initial_labels = (
+            _labels_with_remembered_launch_mode(
+                initial_labels,
+                validated_launch_args,
+                explicitly_selected=(
+                    trusted_launch_choice
+                    # A requested permission_mode was validated above (approval-skipping modes
+                    # are refused), so the create's own request is its creation provenance,
+                    # also for a sourced or child create. Its raw launch args are not.
+                    or body.permission_mode is not None
+                    or (
+                        body.parent_session_id is None
+                        and body.sub_agent_name is None
+                        and created_by_session_id is None
+                        and launched_by_scheduled_task_id is None
+                        and body.terminal_launch_args is not None
+                    )
+                ),
+            )
+            or {}
+        )
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
@@ -16207,6 +16506,22 @@ def _create_session_from_bundle(
     if _spec_harness(spec) == "acp" and not configured_snapshot(inference_snapshot):
         _validate_acp_spec_models(spec, inference_model)
 
+    # Capture request provenance before filling in spec or inherited defaults.
+    if _spec_harness(spec) == _CLAUDE_NATIVE_HARNESS:
+        metadata = metadata.model_copy(
+            update={
+                "labels": _labels_with_remembered_launch_mode(
+                    metadata.labels,
+                    metadata.terminal_launch_args,
+                    explicitly_selected=(
+                        metadata.parent_session_id is None
+                        and metadata.terminal_launch_args is not None
+                    ),
+                )
+                or {}
+            }
+        )
+
     if metadata.reasoning_effort is None and spec.executor.reasoning_effort is not None:
         _, seeded_effort = validate_session_model_metadata(
             model_override=None,
@@ -16268,6 +16583,29 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
+
+    if _spec_harness(spec) == _CLAUDE_NATIVE_HARNESS:
+        mode = _claude_native_owner_mode_from_args(metadata.terminal_launch_args)
+        inherited_choice = bool(
+            mode
+            and parent is not None
+            and parent.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) == mode
+            and _claude_native_owner_mode_from_args(parent.terminal_launch_args) == mode
+        )
+        spec_choice = bool(mode and spec.executor.config.get("permission_mode") == mode)
+        remembered = bool(mode) and (
+            metadata.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) == mode
+        )
+        metadata = metadata.model_copy(
+            update={
+                "labels": _labels_with_remembered_launch_mode(
+                    metadata.labels,
+                    metadata.terminal_launch_args,
+                    explicitly_selected=remembered or inherited_choice or spec_choice,
+                )
+                or {}
+            }
+        )
 
     if agent_store is not None and metadata.parent_session_id is None:
         agent = uploaded_agent_for(
@@ -16649,6 +16987,19 @@ async def _can_guard_task_change(
         return False
 
 
+def _unguarded_call_message(tool_name: str) -> str:
+    """
+    Why an ask-only call was refused: the session's engine lacks a guard it needs.
+
+    :param tool_name: The namespaced tool name, e.g. ``"sys_terminal_launch"``.
+    :returns: The refusal the caller shows in place of the tool's result.
+    """
+    return (
+        f"{tool_name} wasn't run: this session isn't in Pi's ask mode on the server, "
+        "so the server can't ask before it."
+    )
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -16664,6 +17015,7 @@ async def _handle_mcp_tools_call(
     credential_user: str | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
     authorized_caller: str | None = None,
+    required_policies: tuple[str, ...] = (),
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -16706,6 +17058,8 @@ async def _handle_mcp_tools_call(
         independent of the initiating policy actor.
     :param ancestry: Conversation rows already loaded by this request's access checks.
     :param authorized_caller: Caller whose Edit access was checked for this request.
+    :param required_policies: Policies the evaluating engine must hold, as on the Pi
+        ``ask`` path; without one the call is refused before it runs.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -16740,6 +17094,11 @@ async def _handle_mcp_tools_call(
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
+        # the policy actor resolved above is the
+        # actor deferred work started by this call names, so the runner need not read
+        # the session's turn-actor label (and fail when that read does).
+        if actor is not None and actor.get("run_as") and deferred_wake_actor_enforced():
+            body["caller_user_id"] = actor["run_as"]
         return body
 
     _logger.debug(
@@ -16884,6 +17243,8 @@ async def _handle_mcp_tools_call(
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
             session_id, spec, conversation_store, conv, retry_ctx
         )
+        if any(engine.spec_for(name) is None for name in required_policies):
+            return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
 
         _logger.debug(
             "MCP tools/call retry TOOL_CALL policy: session=%r tool=%r action=%r reason=%r",
@@ -16942,6 +17303,8 @@ async def _handle_mcp_tools_call(
         engine, call_result = await _evaluate_policy_with_fresh_engine(
             session_id, spec, conversation_store, conv, call_ctx
         )
+        if any(engine.spec_for(name) is None for name in required_policies):
+            return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
 
         _logger.debug(
             "MCP tools/call TOOL_CALL policy: session=%r tool=%r action=%r reason=%r",

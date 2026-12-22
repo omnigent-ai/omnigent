@@ -85,6 +85,7 @@ class Feature(StrEnum):
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
     ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
+    OWNER_ONLY_EXECUTABLE_CONFIG_WRITES = "owner_only_executable_config_writes"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -425,6 +426,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.OWNER_ONLY_EXECUTABLE_CONFIG_WRITES,
+        description=(
+            "Require OWNER to write, edit or delete harness configuration (.claude, .mcp.json, "
+            ".codex, .git, ...) inside a session workspace through the file API; collaborators "
+            "keep EDIT for every other path"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,

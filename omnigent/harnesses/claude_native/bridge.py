@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -44,7 +45,6 @@ import os
 import queue
 import re
 import secrets
-import select
 import selectors
 import shlex
 import socket
@@ -112,6 +112,7 @@ from omnigent.native.image_content import (
 )
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
+from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -298,6 +299,9 @@ _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+# Pi's ask mode posts the tools its hook skips here. Only a relay whose calls can take
+# the server's ask-only path serves it; any other relay, an older one included, 404s.
+_PI_ASK_TOOL_PATH = "/tool/pi-ask"
 _LOST_CONNECTION_MESSAGE = (
     "Omnigent tools aren't available: this session's connection files are missing. "
     "If this doesn't clear within a few seconds, restart the session."
@@ -520,6 +524,15 @@ _PERMISSION_MODE_FOOTERS: dict[str, str] = {
     "bypassPermissions": "bypass permissions on",
     "dontAsk": "don't ask on",
 }
+_PERMISSION_MODE_BY_FOOTER = {footer: mode for mode, footer in _PERMISSION_MODE_FOOTERS.items()}
+# A whole footer row: small margin, optional mode glyph, the footer text, then
+# only the suffixes the footer renders (cycle hint, ``·`` tail, or a right-hand
+# column after two or more spaces). Rows quoting a footer inside other text fail.
+_PERMISSION_MODE_ROW_RE = re.compile(
+    r"^ {0,3}(?:(?:⏵⏵|⏵|⏸) ?)?(?P<footer>"
+    + "|".join(re.escape(footer) for footer in _PERMISSION_MODE_FOOTERS.values())
+    + r")(?: \(shift\+tab to cycle\))?(?: · .*)?(?: {2,}\S.*)?[ \t]*$"
+)
 # Modes shift+tab can reach from any session. ``dontAsk`` is never in the
 # cycle and ``bypassPermissions`` only joins it when launched into, so
 # neither is a switch target.
@@ -3893,6 +3906,64 @@ def claude_launch_permission_mode(args: Sequence[str] | None) -> str | None:
     return candidate if candidate in _CLAUDE_LAUNCH_PERMISSION_MODES else None
 
 
+def _safe_stored_permission_args(
+    args: Sequence[str] | None, owner_mode: str | None
+) -> list[str] | None:
+    """Relaunch an approval-skipping stored mode only with the owner's remembered choice.
+
+    Args with no mode flag pass through, so Claude Code's own ``defaultMode``
+    still applies. With no launch memory at all (a session created before it
+    existed, or a fork that carries none), an approval-asking ``auto`` or
+    ``acceptEdits`` is kept, as a validated create may request either; a mode
+    that skips approval always needs matching memory. A revoked memory (``""``)
+    or a different remembered mode relaunches at ``default``.
+    """
+    original = list(args or ())
+    end = original.index("--") if "--" in original else len(original)
+    options = tuple(original[:end])
+    mode = (
+        "bypassPermissions"
+        if _args_request_bypass_permissions(options)
+        else _arg_value(options, "--permission-mode")
+    )
+    if mode is None:
+        return None if args is None else original
+    if mode in {"default", "plan"}:
+        return original
+    if mode in {"auto", "acceptEdits", "dontAsk", "bypassPermissions"} and mode == owner_mode:
+        return original
+    if mode in {"auto", "acceptEdits"} and owner_mode is None:
+        return original
+    stripped: list[str] = []
+    i = 0
+    while i < len(options):
+        arg = options[i]
+        if arg == "--permission-mode":
+            i += 1
+            if i < len(options) and options[i] and not options[i].startswith("--"):
+                i += 1
+            continue
+        if arg == "--dangerously-skip-permissions" or arg.startswith("--permission-mode="):
+            i += 1
+            continue
+        stripped.append(arg)
+        i += 1
+    return [*stripped, "--permission-mode", "default", *original[end:]]
+
+
+def claude_effective_permission_mode(
+    args: Sequence[str] | None, owner_mode: str | None
+) -> str | None:
+    """Return the mode a relaunch of ``args`` runs in, after the owner-memory rule.
+
+    :param args: Saved Claude CLI args, e.g. ``["--permission-mode", "auto"]``.
+    :param owner_mode: The owner's remembered launch mode label: ``None`` when absent,
+        ``""`` when revoked.
+    :returns: The mode, or ``None`` when absent or unknown.
+    """
+    return claude_launch_permission_mode(_safe_stored_permission_args(args, owner_mode))
+
+
 def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
     """Merge framework-approved tools into Claude's ``--allowedTools`` flag.
 
@@ -6781,14 +6852,26 @@ def _permission_mode_from_pane(pane: str) -> str | None:
         pane is mid-repaint, or the mode is one with no footer).
     """
     lines = [line for line in pane.splitlines() if line.strip()]
-    # Below the last box rule is the footer region. With no rule the input box
-    # isn't mounted; fall back to the tail so a footer still reads during boot.
-    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
-    region = lines[last_rule + 1 :] if last_rule is not None else lines[-_PROMPT_SCAN_TAIL_LINES:]
-    for line in reversed(region):
-        for mode, footer in _PERMISSION_MODE_FOOTERS.items():
-            if footer in line:
-                return mode
+    rules = _composer_frame_rule_indices(lines)
+    # The live input box is drawn from column 0; an indented frame is model text.
+    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
+        return None
+    if len(rules) >= 2:
+        opening, closing = rules[-2], rules[-1]
+        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
+            return None
+    elif len(rules) == 1:
+        if _scrolled_draft_rows(lines, rules) is None:
+            return None
+        closing = rules[0]
+    else:
+        return None
+    for line in lines[closing + 1 :]:
+        if _is_box_rule(line):
+            break
+        match = _PERMISSION_MODE_ROW_RE.match(line)
+        if match is not None:
+            return _PERMISSION_MODE_BY_FOOTER[match.group("footer")]
     return None
 
 
@@ -6912,11 +6995,14 @@ class PaneSignals:
     :param btw_overlay: A settled ``/btw`` side-chat overlay, or ``None``
         when none is shown / it is still generating.
     :param api_retry: The API request retry Claude Code shows, or ``None``.
+    :param decision_dialog: Whether a decision dialog has replaced the input
+        box, hiding the mode footer while the mode itself is unchanged.
     """
 
     permission_mode: str | None = None
     btw_overlay: BtwOverlay | None = None
     api_retry: ApiRetry | None = None
+    decision_dialog: bool = False
 
 
 def _btw_overlay_parts(pane: str) -> tuple[list[str], str] | None:
@@ -7084,9 +7170,8 @@ def _read_settled_permission_mode(
         if mode is not None and mode != previous:
             return mode
         if time.monotonic() >= deadline:
-            # Timed out: report the last mode seen so a pane that legitimately
-            # stayed put is distinguished from one with no footer at all.
-            return mode
+            # Without a confirmed repaint the current mode is unknown.
+            return None
         time.sleep(_MODE_FOOTER_POLL_INTERVAL_S)
 
 
@@ -7146,9 +7231,13 @@ def set_permission_mode(
         # No ``-l``: tmux must interpret ``BTab`` as the shift+tab key.
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         settled = _read_settled_permission_mode(socket_path, tmux_target, previous=current)
-        if settled is not None:
-            current = settled
-            seen.append(current)
+        if settled is None:
+            raise RuntimeError(
+                "Claude Code's permission-mode footer could not be read after cycling; "
+                "the current mode is unknown."
+            )
+        current = settled
+        seen.append(current)
     if current == mode:
         return current
     raise RuntimeError(
@@ -9514,6 +9603,7 @@ def start_tool_relay(
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    ask_only_calls: bool = False,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -9541,6 +9631,9 @@ def start_tool_relay(
         for each ``/hook/observe-tool`` payload; the runner uses it to
         record native file-mutating tool calls in the session's filesystem
         registry.
+    :param ask_only_calls: Whether ``tool_executor`` sends calls through the runner's
+        MCP proxy, so the relay serves Pi's ``ask`` calls on ``/tool/pi-ask`` and sends
+        them to the server's ask-only path.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -9573,6 +9666,7 @@ def start_tool_relay(
         session_id=session_id,
         bridge_dir=bridge_dir,
         file_change_observer=file_change_observer,
+        ask_only_calls=ask_only_calls,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
     relay_info: _JsonObject = {
@@ -9911,6 +10005,7 @@ def _tool_relay_handler_factory(
     session_id: str | None = None,
     bridge_dir: Path | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    ask_only_calls: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -9926,6 +10021,8 @@ def _tool_relay_handler_factory(
         for each ``/hook/observe-tool`` payload, so the runner can record
         native file-mutating tool calls in the session's filesystem
         registry.
+    :param ask_only_calls: Whether to serve ``/tool/pi-ask``, whose calls take the
+        server's ask-only path through the runner's MCP proxy.
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
 
@@ -9949,8 +10046,9 @@ def _tool_relay_handler_factory(
 
             :returns: None.
             """
+            tool_paths = ("/tool", _PI_ASK_TOOL_PATH) if ask_only_calls else ("/tool",)
             if self.path not in (
-                "/tool",
+                *tool_paths,
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
                 "/hook/claude/memory-permission",
@@ -10039,7 +10137,12 @@ def _tool_relay_handler_factory(
             with mutation, selectors.DefaultSelector() as connection_monitor:
                 connection_monitor.register(self.connection, selectors.EVENT_READ)
                 result = _run_relay_tool(
-                    tool_executor, loop, name, arguments, keep_alive=keep_alive
+                    tool_executor,
+                    loop,
+                    name,
+                    arguments,
+                    keep_alive=keep_alive,
+                    ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
                 self.wfile.write(json.dumps(result).encode("utf-8") + b"\n")
@@ -10264,7 +10367,8 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
-            self._proxy_parked_request(payload, "/policies/evaluate")
+            # A hook that gave up re-POSTs at once; drop its abandoned upstream.
+            self._proxy_parked_request(payload, "/policies/evaluate", watch_disconnect=True)
 
         def _handle_pi_extension_ui(self, payload: _JsonObject) -> None:
             self._proxy_parked_request(payload, "/hooks/pi-extension-ui", watch_disconnect=True)
@@ -10279,24 +10383,14 @@ def _tool_relay_handler_factory(
             url = f"/v1/sessions/{session_component}{path}"
             future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
             try:
-                if watch_disconnect:
-                    deadline = time.monotonic() + 86400.0
-                    while not future.done():
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Dialog wait expired")
-                        try:
-                            readable, _, _ = select.select([self.connection], [], [], 0.1)
-                            if readable:
-                                # EOF or pipelined bytes end this single-request wait.
-                                return
-                        except OSError:
-                            return
+                if watch_disconnect and self._client_left_before(future):
+                    return
                 resp = future.result(timeout=86400.0)
             except Exception as exc:  # noqa: BLE001
                 self._send_policy_proxy_error(exc)
                 return
             finally:
-                # Closing a dialog releases the upstream parked card.
+                # A client that left releases the upstream parked card.
                 future.cancel()
             raw = resp.content
             self.send_response(resp.status_code)
@@ -10308,6 +10402,27 @@ def _tool_relay_handler_factory(
                 self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _client_left_before(self, future: concurrent.futures.Future[Any]) -> bool:
+            """Wait for *future*, returning ``True`` if this request's client leaves first.
+
+            A selector, unlike ``select.select``, takes descriptors above 1023.
+            """
+            deadline = time.monotonic() + 86400.0
+            with selectors.DefaultSelector() as connection_monitor:
+                try:
+                    connection_monitor.register(self.connection, selectors.EVENT_READ)
+                except (OSError, ValueError):
+                    return True
+                while not future.done():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Parked request wait expired")
+                    # EOF or pipelined bytes end this single-request wait.
+                    if connection_monitor.select(0):
+                        return True
+                    # Returns as soon as the upstream answers.
+                    concurrent.futures.wait((future,), timeout=0.1)
+            return False
 
         def _send_policy_proxy_error(self, exc: Exception) -> None:
             """Return a 502 whose body names why the upstream forward failed.
@@ -10404,6 +10519,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    ask_only: bool = False,
 ) -> _JsonObject:
     """
     Execute one relay tool call on the harness event loop.
@@ -10414,6 +10530,8 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param ask_only: Send the call to the server's ask-only MCP path, which runs it
+        only after the Pi ``ask`` guard was checked.
     :returns: MCP tool-call response.
     """
     deadline = ToolCallDeadline(
@@ -10423,7 +10541,10 @@ def _run_relay_tool(
         deadline.cover(shell_timeout)
 
     async def execute() -> object:
-        with bind_tool_call_deadline(deadline):
+        with (
+            bind_tool_call_deadline(deadline),
+            ask_only_mcp_calls() if ask_only else contextlib.nullcontext(),
+        ):
             return await tool_executor(name, arguments)
 
     future = asyncio.run_coroutine_threadsafe(execute(), loop)
@@ -11251,10 +11372,12 @@ def read_pane_signals(bridge_dir: Path) -> PaneSignals:
     if not isinstance(socket_path, str) or not isinstance(tmux_target, str):
         return PaneSignals()
     pane = _capture_pane(socket_path, tmux_target)
+    permission_mode = _permission_mode_from_pane(pane)
     return PaneSignals(
-        permission_mode=_permission_mode_from_pane(pane),
+        permission_mode=permission_mode,
         btw_overlay=_btw_overlay_from_pane(pane),
         api_retry=_api_retry_from_pane(pane),
+        decision_dialog=permission_mode is None and _user_prompt_visible(pane),
     )
 
 

@@ -313,6 +313,7 @@ import {
   SMART_ROUTING_LABEL,
   useBrainHarnessLabels,
   useWorkspaceTrustPreAnsweredHarnesses,
+  useFactoryRoleModes,
 } from "@/lib/agentLabels";
 import {
   SMART_ROUTING_ARMS,
@@ -5147,6 +5148,8 @@ function NewChatLandingContent({
               : undefined;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
+  // Only project mode reads role modes, so the plain composer doesn't fetch them.
+  const factoryRoleModes = useFactoryRoleModes(homeProjectDraft !== null);
   // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
   const projectFallbackMode =
     homeProjectDraft !== null &&
@@ -5159,7 +5162,9 @@ function NewChatLandingContent({
   // otherwise the project keeps the harness default.
   const rolePermissionMode =
     projectModesSaved &&
-    identityPermissionModes(projectLeadHarness).some(({ value }) => value === selectedDirectMode)
+    identityPermissionModes(projectLeadHarness, factoryRoleModes).some(
+      ({ value }) => value === selectedDirectMode,
+    )
       ? selectedDirectMode
       : undefined;
   const projectLeadIssue =
@@ -5170,6 +5175,7 @@ function NewChatLandingContent({
           agentName: nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName ?? "this agent",
           permissionMode: rolePermissionMode,
           modesSaved: projectModesSaved,
+          roleModes: factoryRoleModes,
         });
   // The skipping mode project mode set aside, which ✕ puts back unless the user picked another.
   const projectReplacedModeRef = useRef<{ harness: string; mode: string } | null>(null);
