@@ -24,13 +24,9 @@ import { rowSessionState } from "@/hooks/useSessionState";
 import { joinTitle } from "@/lib/documentTitle";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import type { Session } from "@/lib/types";
-import {
-  factoryKeys,
-  LEAD_IDENTITY_ID,
-  type ProjectIdentity,
-  type IdentityPage,
-} from "@/lib/factoryApi";
+import { factoryKeys, type ProjectIdentity, type IdentityPage } from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { isOwnedByViewer } from "@/shell/sidebarNav";
@@ -237,7 +233,7 @@ function useSidebarRosterSessionUpdates(
   }, [client, watchedIds]);
 }
 
-function sidebarTeamProjects(rows: Conversation[]) {
+function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | null) {
   const loaded = new Map(rows.map((row) => [row.id, row]));
   const labelled = new Set<string>();
   const missingHeads = new Set<string>();
@@ -251,19 +247,30 @@ function sidebarTeamProjects(rows: Conversation[]) {
       missingHeads.add(row.project_id);
     }
   }
-  return { projects: [...new Set([...labelled, ...missingHeads])], labelled, missingHeads, loaded };
+  return {
+    projects: [
+      ...new Set([...labelled, ...missingHeads, ...(folderProjectId ? [folderProjectId] : [])]),
+    ],
+    labelled,
+    missingHeads,
+    loaded,
+  };
 }
 
-/** A missing parent can be a role outside the loaded pages. Look up its
- * roster only when a role label or cached settings already establish Factory. */
-export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
+/** Reuse an owned folder's cached roster even with no loaded role session.
+ * Fetch only when a role label or cached settings already establish Factory. */
+export function useSidebarTeamSessions(
+  rows: Conversation[],
+  viewerId: string | null = null,
+  folderProjectId: string | null = null,
+) {
   const flattenedRows = useRef(new WeakMap<Conversation, Conversation>());
   const info = useServerInfo();
   const available = useFactoryFeature();
   const enabled = available && isFeatureEnabled(info, "factory");
   const { projects, labelled, missingHeads, loaded } = useMemo(
-    () => sidebarTeamProjects(enabled ? rows : []),
-    [enabled, rows],
+    () => sidebarTeamProjects(enabled ? rows : [], enabled ? folderProjectId : null),
+    [enabled, rows, folderProjectId],
   );
   const refused = useRefusedTeams(projects);
   const settings = useQueries({
@@ -287,6 +294,16 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
     })),
     combine: (results) => results.map((result) => result.data?.data),
   });
+  const { isPinned } = useFactoryRolePins(
+    projects.filter(
+      (id, index) =>
+        settings[index] !== false &&
+        !refused.has(id) &&
+        (settings[index] === true || labelled.has(id) || rosters[index] !== undefined),
+    ),
+    viewerId,
+    enabled,
+  );
   useSidebarRosterSessionUpdates(
     projects.flatMap((projectId, index) =>
       settings[index] !== false && !refused.has(projectId) && rosters[index]
@@ -308,8 +325,7 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
         hidden.add(sessionId);
         if (
           !role.retired &&
-          (role.is_lead ||
-            role.id === LEAD_IDENTITY_ID ||
+          (isPinned(id, role) ||
             (row
               ? needsAttention(row)
               : identitySessionAwaiting(role.active_session) ||
@@ -320,10 +336,11 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
             const peer = rows.find(
               (session) => session.project_id === id && isOwnedByViewer(session, viewerId),
             );
-            if (peer)
+            const ownerId = peer?.owner ?? (id === folderProjectId ? viewerId : null);
+            if (peer || ownerId !== null)
               summaries.set(sessionId, {
-                ...identitySessionRow(role.active_session, id, peer.owner ?? null),
-                permission_level: peer.permission_level,
+                ...identitySessionRow(role.active_session, id, ownerId),
+                permission_level: peer?.permission_level ?? null,
                 labels: { "omnigent.project_identity_id": role.id },
               });
           }
@@ -360,7 +377,7 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
       }),
       ...summaries.values(),
     ];
-  }, [rows, viewerId, projects, loaded, refused, rosters, settings]);
+  }, [rows, viewerId, projects, loaded, refused, rosters, settings, isPinned, folderProjectId]);
 }
 
 /** Shared folders read one roster only while expanded, without fetching sessions. */
@@ -369,11 +386,13 @@ export function useSidebarSharedTeamSessions(
   expanded: boolean,
   ownerId: string | null,
   loadedSessions?: Conversation[],
+  viewerId: string | null = null,
 ) {
   const featureOn = useFactoryFeature();
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
   const refused = useRefusedTeams(projects);
   const canRead = featureOn && expanded && !!projectId && !refused.has(projectId);
+  const { isPinned } = useFactoryRolePins(projects, viewerId, canRead);
   const roster = useQuery({
     ...roleIdentities(projectId ?? ""),
     ...sidebarObserver,
@@ -389,19 +408,31 @@ export function useSidebarSharedTeamSessions(
     );
     const byId = new Map<string, Conversation>();
     for (const role of roster.data?.data ?? []) {
+      const sessionId = role.active_session_id;
+      if (!sessionId) continue;
       const session =
-        loaded.get(role.active_session_id ?? "") ??
-        (role.active_session && identitySessionRow(role.active_session, projectId, ownerId ?? ""));
-      if (
-        role.retired ||
-        !session ||
-        (!role.is_lead && role.id !== LEAD_IDENTITY_ID && !needsAttention(session))
-      )
+        loaded.get(sessionId) ??
+        (role.active_session?.id === sessionId &&
+          identitySessionRow(role.active_session, projectId, ownerId ?? ""));
+      if (role.retired || !session || (!isPinned(projectId, role) && !needsAttention(session)))
         continue;
-      byId.set(session.id, { ...session, family: undefined, parent_session_id: null });
+      byId.set(session.id, {
+        ...session,
+        family: undefined,
+        parent_session_id: null,
+      });
     }
     return [...byId.values()];
-  }, [featureOn, projectId, ownerId, loadedSessions, roster.data, roster.isError, refused]);
+  }, [
+    featureOn,
+    projectId,
+    ownerId,
+    loadedSessions,
+    roster.data,
+    roster.isError,
+    refused,
+    isPinned,
+  ]);
   return {
     sessions,
     isLoading: roster.isLoading,

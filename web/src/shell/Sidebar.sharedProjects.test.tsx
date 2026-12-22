@@ -5,7 +5,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -26,8 +27,28 @@ import { FACTORY_SHARED_PROJECT_KEY, useFactoryProject } from "@/projectHome/use
 import { Sidebar } from "./Sidebar";
 import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "./sidebarNav";
+import { FactoryTeamPanel } from "@/projectHome/FactoryTeamPanel";
 
 const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
+
+function TeamPinControls({ projectId }: { projectId: string }) {
+  const [open, setOpen] = useState(false);
+  const navigate = useNavigate();
+  return open ? (
+    <FactoryTeamPanel
+      projectId={projectId}
+      reviewerSetupNeeded={false}
+      focusOnOpen={false}
+      onClose={() => setOpen(false)}
+      onEditTeam={() => {}}
+      onOpenSession={(role) => navigate(`/c/${role.active_session_id}`)}
+    />
+  ) : (
+    <button type="button" onClick={() => setOpen(true)}>
+      Open pin controls
+    </button>
+  );
+}
 
 function OpenProject() {
   const location = useLocation();
@@ -96,6 +117,7 @@ function renderSharedProjects(
   ownerFilter?: "mine" | "shared" | "all",
   factoryOn = false,
   stream = false,
+  teamScope?: "owned" | "shared",
 ) {
   localStorage.clear();
   if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
@@ -246,6 +268,7 @@ function renderSharedProjects(
     <>
       <Sidebar open onClose={() => {}} />
       <OpenProject />
+      {teamScope && <TeamPinControls projectId={teamScope === "shared" ? other.id : namesake.id} />}
       <Link to="/projects/Shared%20launch%20plan">Name-only project link</Link>
       <Link to={`/projects/Shared%20launch%20plan?projectId=${other.id}`}>Open shared project</Link>
       <Link to="/c/shared_session">Open shared session</Link>
@@ -296,6 +319,145 @@ function renderSharedProjects(
   };
   return { own, other, mine, theirs, namesake, sharing, remount, updateDefault };
 }
+
+it.each(["shared", "owned"] as const)(
+  "pins %s team roles from the panel, persists an unpinned Lead, and opens sidebar sessions",
+  async (scope) => {
+    const { other, namesake, mine, sharing, remount } = renderSharedProjects(
+      "all",
+      true,
+      false,
+      scope,
+    );
+    const projectId = scope === "shared" ? other.id : namesake.id;
+    const role = (id: string, name: string, isLead = false): ProjectIdentity => ({
+      id,
+      name,
+      is_lead: isLead,
+      instructions: "",
+      session_overrides: {},
+      active_session_id: `${id}-session`,
+      active_session: {
+        id: `${id}-session`,
+        title: `${name} session`,
+        state: "idle",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+      },
+      created_by_session_id: null,
+      router: false,
+      retired: null,
+    });
+    const lead = role("orchestrator", "Lead", true);
+    const reviewer = role("reviewer", "Reviewer");
+    const noSession = {
+      ...role("writer", "Writer"),
+      active_session_id: null,
+    };
+    const roster = [lead, reviewer, noSession];
+    if (scope === "shared") sharing.identities = roster;
+    else {
+      sharing.ownedFactory = true;
+      sharing.ownedIdentities = roster;
+      sharing.loadedOwnedSessions = [
+        wireListRow("filed-session", {
+          owner: mine.owner,
+          project_id: projectId,
+          title: "Filed session",
+        }),
+      ];
+    }
+    await screen.findByText(mine.title);
+    await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+    const expandFolder = async () => {
+      if (scope === "shared") {
+        fireEvent.click(
+          await screen.findByRole("button", { name: `Expand shared project ${other.name}` }),
+        );
+        return screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
+      }
+      const header = await screen.findByRole("button", { name: namesake.name });
+      fireEvent.click(header.querySelector("[data-section-toggle]")!);
+      return header.closest("section")!;
+    };
+    let folder = await expandFolder();
+    await userEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
+    await within(folder).findByText("Lead session");
+    expect(within(folder).getByText("Sessions")).toHaveClass("text-xs", "text-muted-foreground");
+    expect(within(folder).queryByText("Reviewer session")).toBeNull();
+    expect(
+      Object.keys(localStorage).filter((key) => key.startsWith("omnigent:factory-role-pins:")),
+    ).toEqual([]);
+    const locationBeforePin = screen.getByTestId("opened-location").textContent;
+    // Tab reaches the sibling pin button; its key activation never opens the session.
+    screen.getByRole("link", { name: "Reviewer" }).focus();
+    await userEvent.tab();
+    expect(screen.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByRole("button", { name: "Unpin Reviewer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await within(folder).findByText("Reviewer session");
+    expect(screen.getByTestId("opened-location")).toHaveTextContent(locationBeforePin!);
+    await userEvent.click(within(folder).getByRole("link", { name: /Reviewer session/ }));
+    expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
+    // The session link took focus; return to the pin to verify Space too.
+    screen.getByRole("button", { name: "Unpin Reviewer" }).focus();
+    await userEvent.keyboard(" ");
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
+    const awaiting = roster.map((member) =>
+      member.id === reviewer.id
+        ? {
+            ...member,
+            active_session: { ...member.active_session!, pending_elicitations_count: 1 },
+          }
+        : member,
+    );
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: awaiting, next_cursor: null }),
+    );
+    await waitFor(() => expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1));
+    await userEvent.click(screen.getByRole("button", { name: "Unpin Reviewer" }));
+    expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Pin Writer" }));
+    expect(within(folder).queryByText("Writer session")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Unpin Lead" }));
+    await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
+    remount();
+    folder =
+      scope === "shared"
+        ? (await screen.findByTitle(`Shared project: ${other.name}`)).closest("section")!
+        : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
+    await userEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
+    expect(await screen.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(within(folder).queryByText("Lead session")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Pin Reviewer" }));
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), {
+        data: roster.map((member) =>
+          member.id === reviewer.id
+            ? {
+                ...member,
+                retired: { retired_at: 2, reason: "Retired" },
+              }
+            : member,
+        ),
+        next_cursor: null,
+      }),
+    );
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: [lead], next_cursor: null }),
+    );
+    expect(within(folder).queryByText("Reviewer session")).toBeNull();
+  },
+);
 
 it.each(["shared", "owned"] as const)(
   "updates off-window %s role summaries, including failed ones, through the existing session watch",

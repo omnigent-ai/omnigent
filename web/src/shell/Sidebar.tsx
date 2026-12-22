@@ -507,7 +507,9 @@ import {
 import {
   resolvedSharedProjectId,
   sharedProjectLookupOptions,
+  useFactoryFeature,
 } from "@/projectHome/useFactoryProject";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -2412,12 +2414,15 @@ function ProjectFolder({
   ) => void;
 }) {
   const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
+  const factoryAvailable = useFactoryFeature();
+  const serverInfo = useServerInfo();
   const query = useProjectSessions(name, expanded && !placeholder && !shared, sortBy, archived);
   const sharedRows = useSidebarSharedTeamSessions(
     shared ? projectId : null,
     expanded,
     shared?.ownerId ?? null,
     windowConversations,
+    viewerId,
   );
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
@@ -2448,7 +2453,11 @@ function ProjectFolder({
     }
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
-  const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const ownedRows = useSidebarTeamSessions(
+    shared ? EMPTY_CONVERSATIONS : mergedRows,
+    viewerId,
+    shared ? null : projectId,
+  );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
@@ -2751,6 +2760,14 @@ function ProjectFolder({
           marker={marker}
           muted={menuActions.mute?.muted}
           conversations={folderRows}
+          afterHeader={
+            expanded &&
+            factoryAvailable &&
+            (shared || isFeatureEnabled(serverInfo, "factory")) &&
+            (shared ? sharedRows.sessions.length > 0 : visibleRows.some(isFactoryRoleSession)) ? (
+              <div className="pb-1 pl-6 text-xs text-muted-foreground">Sessions</div>
+            ) : undefined
+          }
           familyConversations={conversations}
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           // Only a paginated folder slides rows open; an unpaginated one can be windowed.
@@ -7874,6 +7891,7 @@ function ConversationRowImpl({
   const showHarness = show.includes("harness");
   const factoryRole = useFactorySessionRole({
     sidebar: true,
+    cacheOnly: isFactorySessionSummary(conversation),
     sessionId: conversation.id,
     projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,

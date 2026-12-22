@@ -76,6 +76,7 @@ beforeEach(async () => {
   detail = () => new Response("{}", { status: 503 });
   vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname === "/v1/me") return Response.json({ user_id: "viewer@example.test" });
     if (url.pathname === "/v1/info") {
       return new Response(JSON.stringify({ features: { reduced_ui_polling: true } }));
     }
@@ -128,34 +129,48 @@ function setSession(fields: Partial<Conversation>, id = "reviewer-1") {
   if (!observed) watch(LIST_KEY);
 }
 
-function renderTeam() {
+function renderTeam(factoryOn = false) {
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
-        <SessionUpdatesProvider>
-          <Routes>
-            <Route
-              path="/projects/:name"
-              element={
-                <FactoryTeamPanel
-                  projectId={PROJECT_ID}
-                  reviewerSetupNeeded={false}
-                  focusOnOpen={false}
-                  onClose={() => {}}
-                  onEditTeam={() => {}}
-                  onOpenSession={openSession}
-                />
-              }
-            />
-            <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
-          </Routes>
-        </SessionUpdatesProvider>
-      </MemoryRouter>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factoryOn }}>
+        <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
+          <SessionUpdatesProvider>
+            <Routes>
+              <Route
+                path="/projects/:name"
+                element={
+                  <FactoryTeamPanel
+                    projectId={PROJECT_ID}
+                    reviewerSetupNeeded={false}
+                    focusOnOpen={false}
+                    onClose={() => {}}
+                    onEditTeam={() => {}}
+                    onOpenSession={openSession}
+                  />
+                }
+              />
+              <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
+            </Routes>
+          </SessionUpdatesProvider>
+        </MemoryRouter>
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
 }
 
 const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
+
+it("shows no pin controls or pin preference reads while Factory is off", () => {
+  const reads = vi.spyOn(Storage.prototype, "getItem");
+  setSession({ status: "idle" });
+  renderTeam();
+  expect(reviewer()).toBeVisible();
+  expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
+  expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
+    [],
+  );
+  reads.mockRestore();
+});
 
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });

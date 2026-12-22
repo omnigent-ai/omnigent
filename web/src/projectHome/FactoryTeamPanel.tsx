@@ -12,7 +12,7 @@ import {
   type MouseEvent,
 } from "react";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
+import { ChevronRightIcon, PinIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -29,6 +29,8 @@ import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
+import { useViewerId } from "@/hooks/useViewerId";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -249,6 +251,9 @@ export function FactoryTeamPanel({
   /** Opens an active member's session beside the board. */
   onOpenSession: (identity: ProjectIdentity) => void;
 }) {
+  const featureOn = useFactoryFeature();
+  const viewerId = useViewerId();
+  const { isPinned, togglePin } = useFactoryRolePins([projectId], viewerId, featureOn);
   const identities = useQuery({
     ...factoryIdentitiesOptions(projectId),
   });
@@ -309,7 +314,7 @@ export function FactoryTeamPanel({
         {identities.data !== undefined && (
           <ul aria-label="Team members" className="flex flex-col gap-1">
             {members.map((identity) => (
-              <li key={identity.id}>
+              <li key={identity.id} className="group/team-member flex items-center gap-1">
                 <TeamMemberRow
                   identity={identity}
                   listed={
@@ -318,6 +323,27 @@ export function FactoryTeamPanel({
                   onOpenInTeam={() => onEditTeam(identity.id)}
                   onOpenSession={() => onOpenSession(identity)}
                 />
+                {featureOn && (
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    disabled={viewerId === null}
+                    aria-label={`${isPinned(projectId, identity) ? "Unpin" : "Pin"} ${identity.name}`}
+                    aria-pressed={isPinned(projectId, identity)}
+                    className={
+                      isPinned(projectId, identity)
+                        ? "shrink-0 text-muted-foreground"
+                        : "shrink-0 text-muted-foreground opacity-0 group-hover/team-member:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
+                    }
+                    onClick={() => togglePin(projectId, identity)}
+                  >
+                    <PinIcon
+                      aria-hidden
+                      className={isPinned(projectId, identity) ? "fill-current" : undefined}
+                    />
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
@@ -352,7 +378,7 @@ function TeamMemberRow({
     return (
       <button
         type="button"
-        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} w-full text-left`}
+        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 flex-1 text-left`}
         onClick={onOpenInTeam}
       >
         {name}
@@ -369,7 +395,7 @@ function TeamMemberRow({
   return (
     <Link
       to={`/c/${encodeURIComponent(sessionId)}`}
-      className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
+      className={`${ROW_CLASS} ${ROW_ACTION_CLASS} min-w-0 flex-1`}
       aria-label={identity.name}
       aria-describedby={statusId}
       title="Open session"
