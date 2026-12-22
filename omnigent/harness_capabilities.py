@@ -147,6 +147,10 @@ class HarnessCapabilities:
         ``[Attached: <path>]`` marker in a user message with its own file tools.
         Enables the web composer's ``@``-file mentions and the file viewer's
         "Attach to agent" action. ``None`` makes no claim.
+    :param workspace_trust_preanswered: The harness answers its own workspace
+        trust prompt at launch, so the web UI can show a folder-trust notice
+        instead of leaving the prompt to the user. Emitted only when ``True``.
+        ``None`` makes no claim.
     """
 
     integration_mode: IntegrationMode
@@ -168,6 +172,7 @@ class HarnessCapabilities:
     instruction_delivery: InstructionDelivery = InstructionDelivery.UNKNOWN
     workspace_file_mentions: bool | None = None
     automatic_task_changes: bool | None = None
+    workspace_trust_preanswered: bool | None = None
 
     def as_dict(self) -> dict[str, str | bool | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
@@ -191,4 +196,5 @@ class HarnessCapabilities:
             "instruction_delivery": self.instruction_delivery.value,
             "workspace_file_mentions": self.workspace_file_mentions,
             **({"automatic_task_changes": True} if self.automatic_task_changes else {}),
+            **({"workspace_trust_preanswered": True} if self.workspace_trust_preanswered else {}),
         }
