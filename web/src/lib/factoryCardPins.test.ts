@@ -72,18 +72,22 @@ describe("showsUncommittedBelowReply", () => {
     expect(showsUncommittedBelowReply(bubbles)).toBe(true);
   });
 
-  it("is false for an undelivered message after an older reply, above a later message", () => {
-    const later: Bubble[] = [
-      { kind: "user", itemId: "user_2", content: next },
-      { ...replied, responseId: "resp_2", stableId: "resp_2" },
-    ];
+  const newer: Bubble = { ...replied, responseId: "resp_2", stableId: "resp_2" };
+  it.each<[string, Bubble[], string[]]>([
+    [
+      "a later message",
+      [{ kind: "user", itemId: "user_2", content: next }, newer],
+      ["user_1", "resp_1", "pending_0", "user_2", "resp_2"],
+    ],
+    ["a later reply", [newer], ["user_1", "resp_1", "pending_0", "resp_2"]],
+  ])("is false for an undelivered message after an older reply, above %s", (_, later, shown) => {
     const earlier = { pendingId: "pending_0", content: next, precedingItemIds: ["msg_1"] };
     const committed = [said, { ...replied, itemIds: ["msg_1"] }, ...later];
     const bubbles = withUncommittedUserBubbles(committed, [], [earlier], null);
     const order = bubbles.map((bubble) =>
       bubble.kind === "user" ? bubble.itemId : bubble.kind === "assistant" ? bubble.responseId : "",
     );
-    expect(order).toEqual(["user_1", "resp_1", "pending_0", "user_2", "resp_2"]);
+    expect(order).toEqual(shown);
     expect(showsUncommittedBelowReply(bubbles)).toBe(false);
   });
 });

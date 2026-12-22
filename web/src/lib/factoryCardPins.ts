@@ -5,16 +5,13 @@ import type { Bubble } from "@/lib/renderItems";
 
 /**
  * Whether *bubbles* show a user message the transcript doesn't hold yet (sending, failed or
- * queued) below the newest reply. One placed above the newest committed message doesn't count.
+ * queued) below the newest reply: whether the last message they show is one.
  */
 export function showsUncommittedBelowReply(bubbles: readonly Bubble[]): boolean {
-  let uncommittedBelow = false;
   for (let index = bubbles.length - 1; index >= 0; index -= 1) {
     const bubble = bubbles[index]!;
-    if (bubble.kind === "user") {
-      if (bubble.pending !== true) return false;
-      uncommittedBelow = true;
-    } else if (bubble.kind === "assistant" && uncommittedBelow) return true;
+    if (bubble.kind === "user") return bubble.pending === true;
+    if (bubble.kind === "assistant") return false;
   }
   return false;
 }
