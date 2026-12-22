@@ -16,6 +16,7 @@
  *   or the id is unknown.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { ApprovalCard } from "@/components/blocks/ApprovalCard";
 import {
   parseNativePermissionDelivery,
@@ -56,6 +57,7 @@ type PageState =
   | { kind: "error"; message: string };
 
 export function ApprovePage() {
+  useDocumentTitle("Approval request");
   const { sessionId, elicitationId } = useParams<{
     sessionId: string;
     elicitationId: string;
