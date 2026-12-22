@@ -82,7 +82,11 @@ class QuestionFamily:
 
 @asynccontextmanager
 async def question_family(
-    db_uri: str, source: str, *, child_app: FastAPI | None = None
+    db_uri: str,
+    source: str,
+    *,
+    child_app: FastAPI | None = None,
+    delivery_gate: asyncio.Event | None = None,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -125,6 +129,8 @@ async def question_family(
         if payload.get("type") == "child_question":
             deliveries.append(payload)
             delivered.set()
+            if delivery_gate is not None:
+                await delivery_gate.wait()
             return httpx.Response(200, json={"child_question": payload["generation"]})
         if child_client is not None:
             return await child_client.post(

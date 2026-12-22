@@ -736,9 +736,9 @@ async def _publish_and_wait_for_harness_elicitation(
                 session_id,
                 event_payload,
             )
-            from omnigent.server.child_questions import register_child_question
+            from omnigent.server.child_questions import schedule_child_question
 
-            await register_child_question(
+            schedule_child_question(
                 session_id,
                 event_payload,
                 question_source,
@@ -13092,9 +13092,9 @@ async def _relay_runner_stream_once(
                             session_id,
                             event,
                         )
-                        from omnigent.server.child_questions import register_child_question
+                        from omnigent.server.child_questions import schedule_child_question
 
-                        await register_child_question(
+                        schedule_child_question(
                             session_id,
                             event,
                             "claude-sdk",

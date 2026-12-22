@@ -20,20 +20,158 @@ real parked elicitations without duplicating the hook machinery.
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
 
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime import pending_elicitations
+from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.child_questions import _handoffs
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.child_questions import question_event, question_family
 from tests.server.helpers import create_test_agent
+from tests.server.integration.test_sessions_attribution import _bind_runner
 
 # Re-use the hook-parking helpers from the sibling module so we don't
 # duplicate the SSE-drain + PermissionRequest machinery.
 from tests.server.integration.test_sessions_elicitation_resolve_url import (
+    _claude_ask_user_question_payload,
     _create_session,
     _park_permission_hook,
+    _park_permission_hook_on,
 )
+from tests.server.integration.test_sessions_permissions import auth_app as auth_app
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("source", ["claude-native", "claude-sdk"])
+async def test_hanging_question_delivery_keeps_human_card_and_ingress_live(
+    db_uri: str, source: str
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    gate = asyncio.Event()
+    async with question_family(db_uri, source, delivery_gate=gate) as family:
+        ingress: asyncio.Task[httpx.Response] | asyncio.Task[None] | None = None
+        registration: list[asyncio.Task[None]] = []
+        try:
+            if source == "claude-native":
+                ingress, event = await _park_permission_hook_on(
+                    family.client,
+                    family.child_id,
+                    family.parent_id,
+                    payload=_claude_ask_user_question_payload(),
+                )
+            else:
+                event = question_event(source, "Color?", ["Blue"])
+
+                class QuestionStream(httpx.AsyncByteStream):
+                    async def __aiter__(self) -> AsyncIterator[bytes]:
+                        yield f"data: {json.dumps(event)}\n\n".encode()
+                        await family.delivered.wait()
+                        yield b"data: [DONE]\n\n"
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda request: httpx.Response(200, stream=QuestionStream())
+                    ),
+                    base_url="http://example.com",
+                ) as runner:
+                    ingress = asyncio.create_task(
+                        _relay_runner_stream_once(family.child_id, runner, family.store)
+                    )
+                    async with asyncio.timeout(5):
+                        await family.delivered.wait()
+                        await asyncio.shield(ingress)
+            async with asyncio.timeout(5):
+                await family.delivered.wait()
+            registration = [
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"child-question-{family.child_id}"
+            ]
+            assert len(registration) == 1 and not registration[0].done()
+            elicitation_id = event["elicitation_id"]
+            assert pending_elicitations.lookup(elicitation_id, conversation_id=family.child_id)
+            assert pending_elicitations.lookup(elicitation_id, conversation_id=family.parent_id)
+            response = await family.client.post(
+                f"/v1/sessions/{family.child_id}/elicitations/{elicitation_id}/resolve",
+                json={"action": "decline"},
+            )
+            assert response.status_code == 202, response.text
+            async with asyncio.timeout(5):
+                await asyncio.shield(ingress)
+            assert not gate.is_set() and not registration[0].done()
+        finally:
+            registration = [
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"child-question-{family.child_id}"
+            ]
+            gate.set()
+            if ingress is not None and not ingress.done():
+                ingress.cancel()
+            await asyncio.gather(
+                *registration, *([ingress] if ingress else []), return_exceptions=True
+            )
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize(
+    "caller,status",
+    [("unauthenticated", 401), ("token_only", 403), ("sibling", 403), ("parent", 200)],
+)
+async def test_child_question_answer_requires_authenticated_direct_parent(
+    auth_client: httpx.AsyncClient, db_uri: str, caller: str, status: int, enabled: bool
+) -> None:
+    async with question_family(db_uri, "claude-native") as family:
+        SqlAlchemyPermissionStore(db_uri).grant("owner@example.com", family.parent_id, LEVEL_OWNER)
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        delivery = family.deliveries[-1]
+        handoff = _handoffs[(family.child_id, "question")]
+        caller_id = family.parent_id
+        if caller == "sibling":
+            caller_id = family.store.create_conversation(
+                kind="sub_agent", parent_conversation_id=family.parent_id, title="worker:sibling"
+            ).id
+        family.store.clear_runner_id(caller_id)
+        headers = {
+            "X-Forwarded-Email": "owner@example.com",
+            **_bind_runner(db_uri, caller_id),
+            ORCHESTRATION_SOURCE_HEADER: caller_id,
+        }
+        if caller == "unauthenticated":
+            headers = {}
+        elif caller == "token_only":
+            headers.pop(ORCHESTRATION_SOURCE_HEADER)
+        family.flags[0] = enabled
+        response = await auth_client.post(
+            f"/v1/sessions/{caller_id}/child-question-answer",
+            headers=headers,
+            json={
+                "conversation_id": family.child_id,
+                "elicitation_id": "question",
+                "generation": delivery["generation"],
+                "action": "answer",
+                "content": {"Color?": "Blue"},
+            },
+        )
+        assert response.status_code == status, response.text
+        pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+        if status != 200:
+            assert handoff.state == "active"
+            assert pending is not None and "assigned_parent" in pending[1]["params"]
+        elif enabled:
+            assert response.json() == {"status": "answered"}
+            assert pending is None
+        else:
+            assert response.json() == {"error": "disabled"}
+            assert handoff.state == "disabled"
+            assert pending is not None and "assigned_parent" not in pending[1]["params"]
 
 
 # ── GET /sessions/{id}/elicitations/{eid} ────────────────

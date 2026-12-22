@@ -1367,7 +1367,7 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
 
 @pytest.mark.asyncio
 async def test_child_question_flag_off_adds_no_work(db_uri: str) -> None:
-    from omnigent.server.child_questions import register_child_question
+    from omnigent.server.child_questions import register_child_question, schedule_child_question
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
     from tests._helpers.child_questions import question_event, question_family
     from tests._helpers.statements import recorded_statements
@@ -1381,12 +1381,47 @@ async def test_child_question_flag_off_adds_no_work(db_uri: str) -> None:
         event = question_event("codex-native", "Color?", ["Blue"])
         tasks = asyncio.all_tasks()
         with recorded_statements(db_uri) as statements:
+            schedule_child_question(family.child_id, event, "codex-native", family.store, None)
             await register_child_question(
                 family.child_id, event, "codex-native", family.store, None
             )
         assert statements == []
         assert family.deliveries == []
         assert asyncio.all_tasks() == tasks
+
+
+@pytest.mark.asyncio
+async def test_child_question_store_failure_leaves_human_card(
+    db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from sqlite3 import OperationalError
+
+    from sqlalchemy import event as sqlalchemy_event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.runtime import session_stream
+    from omnigent.server.child_questions import _handoffs, register_child_question
+    from tests._helpers.child_questions import question_event, question_family
+
+    async with question_family(db_uri, "claude-native") as family:
+        question = question_event("claude-native", "Color?", ["Blue"])
+        session_stream.publish(family.child_id, question)
+        engine = get_or_create_engine(db_uri)
+
+        def unavailable(*args: Any) -> None:
+            raise OperationalError("Store unavailable")
+
+        sqlalchemy_event.listen(engine, "before_cursor_execute", unavailable)
+        try:
+            await register_child_question(
+                family.child_id, question, "claude-native", family.store, None
+            )
+        finally:
+            sqlalchemy_event.remove(engine, "before_cursor_execute", unavailable)
+        assert family.deliveries == []
+        assert (family.child_id, "question") not in _handoffs
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id)
+        assert "Couldn't read child question family" in caplog.text
 
 
 @pytest.mark.parametrize(

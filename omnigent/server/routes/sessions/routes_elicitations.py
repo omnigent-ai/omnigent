@@ -162,8 +162,6 @@ def register_elicitations_routes(
         )
         from omnigent.server.routes._agent_origin import require_agent_origin
 
-        if not child_questions_enabled():
-            return disable_child_question(body)
         user_id = _get_user_id(request, auth_provider)
         if auth_provider is not None and user_id is None:
             raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
@@ -181,9 +179,18 @@ def register_elicitations_routes(
             raise OmnigentError("The caller must be the parent session.", code=ErrorCode.FORBIDDEN)
         child_id = body.get("conversation_id")
         if isinstance(child_id, str):
-            await _require_access_and_level(
+            access = await _require_access_and_level(
                 user_id, child_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
             )
+            child = access.conversation
+            if child is None:
+                child = await asyncio.to_thread(conversation_store.get_conversation, child_id)
+            if child is None or child.parent_conversation_id != caller:
+                raise OmnigentError(
+                    "The caller must be the child's direct parent.", code=ErrorCode.FORBIDDEN
+                )
+        if not child_questions_enabled():
+            return disable_child_question(body)
         return await answer_child_question(caller, body, conversation_store, runner_router)
 
     @router.get(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 import threading
 import time
@@ -21,6 +22,7 @@ from pydantic import ValidationError
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import harness_capabilities
+from omnigent.inner.async_utils import track_background_task
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.server.feature_flags import Feature, _serving_feature_enabled
@@ -30,6 +32,7 @@ from omnigent.tools._elicitation_schema import validate_content_against_schema
 
 PARENT_QUESTION_WINDOW_S = 60.0
 QUESTION_PAYLOAD_MAX_BYTES = 16000
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -211,6 +214,30 @@ def disable_child_question(arguments: dict[str, Any]) -> dict[str, str]:
     return {"error": "disabled"}
 
 
+def schedule_child_question(
+    session_id: str,
+    event: dict[str, Any],
+    source: str | None,
+    store: ConversationStore,
+    runner_router: RunnerRouter | None,
+    *,
+    ancestor_ids: list[str] | None = None,
+) -> None:
+    """Offer a published question without holding up the human card or relay."""
+    if source is None or not child_questions_enabled():
+        return
+    track_background_task(
+        asyncio.create_task(
+            register_child_question(
+                session_id, event, source, store, runner_router, ancestor_ids=ancestor_ids
+            ),
+            name=f"child-question-{session_id}",
+        ),
+        logger=_logger,
+        failure_message="Child question registration failed",
+    )
+
+
 async def register_child_question(
     session_id: str,
     event: dict[str, Any],
@@ -273,7 +300,11 @@ async def register_child_question(
                 return None
         return parent
 
-    parent = await asyncio.to_thread(read_family)
+    try:
+        parent = await asyncio.to_thread(read_family)
+    except Exception:
+        _logger.warning("Couldn't read child question family", exc_info=True)
+        return
     if parent is None or not child_questions_enabled():
         return
     if runner_router is not None and (

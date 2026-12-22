@@ -534,6 +534,7 @@ class ToolManager:
         (Cancellation uses the unified ``sys_cancel_task``; inspection
         is via inbox auto-delivery.)
         """
+        from omnigent.server.feature_flags import Feature, resolve_feature_flags
         from omnigent.tools.builtins.session_message import (
             SysSessionMessageTool,
             peer_session_messaging_enabled,
@@ -541,10 +542,11 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+        if resolve_feature_flags().enabled(Feature.CHILD_QUESTIONS_TO_PARENT):
+            self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
-        self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
         self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
 
         # Session sharing: opt-in via the dedicated

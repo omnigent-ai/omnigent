@@ -7,6 +7,8 @@ from both — not just from ``ToolManager``.
 
 from __future__ import annotations
 
+import pytest
+
 from omnigent.runner.tool_dispatch import (
     _ungranted_tool_reason,
     build_native_relay_tool_schemas,
@@ -47,6 +49,21 @@ def _gated() -> frozenset[str]:
 def _relay_names(spec: AgentSpec) -> set[str]:
     """Names the native relay advertises for *spec*."""
     return {schema["name"] for schema in build_native_relay_tool_schemas(spec)}
+
+
+@pytest.mark.parametrize("path", ["manager", "native", "spec_less_native"])
+def test_child_question_tool_follows_live_flag(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    spec = _spec(ToolGroupsConfig())
+    for enabled in (False, True, False):
+        monkeypatch.setenv("OMNIGENT_FEATURES", "child_questions_to_parent" if enabled else "")
+        surfaces = {
+            "manager": _registered(spec),
+            "native": _relay_names(spec),
+            "spec_less_native": {
+                schema["name"] for schema in build_native_relay_tool_schemas(None)
+            },
+        }
+        assert ("sys_session_answer_question" in surfaces[path]) is enabled
 
 
 def test_native_relay_carries_every_group_but_files_by_default() -> None:

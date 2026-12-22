@@ -739,6 +739,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         without the spec. This mirrors the relay.
     :returns: Flat tool schemas for native bridges.
     """
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
     from omnigent.tools.builtins.agents import (
         SysAgentDownloadTool,
         SysAgentGetTool,
@@ -811,6 +812,10 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysPolicyRegistryTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+                continue
+            if _cls is SysSessionAnswerQuestionTool and not resolve_feature_flags().enabled(
+                Feature.CHILD_QUESTIONS_TO_PARENT
+            ):
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
