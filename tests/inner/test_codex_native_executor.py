@@ -2657,6 +2657,14 @@ def test_resize_notice_and_framework_context_preserve_native_input(
         assert complete.framework_context_injected is None
         followup = asyncio.run(run(include_context=False))
         assert any(isinstance(event, TurnComplete) for event in followup), followup
+        followup_input = next(
+            params["input"]
+            for method, params in reversed(_FakeCodexNativeClient.requests)
+            if method == "turn/start"
+        )
+        assert followup_input[0]["type"] == "localImage"
+        assert "downscaled-from-4600x3400" in followup_input[0]["path"]
+        assert followup_input[1:] == [{"type": "text", "text": "inspect this"}]
         assert (
             len(
                 [

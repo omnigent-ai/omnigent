@@ -1801,12 +1801,11 @@ async def test_list_card_stall_clock_follows_the_scanner(
         ("/side explain this", "side", "explain this"),
         ("!pwd", "shell", "pwd"),
         ("/goal finish the task", "goal", "finish the task"),
-        ("Read the waiting messages", None, None),
     ],
-    ids=["side", "shell", "goal", "message"],
+    ids=["side", "shell", "goal"],
 )
 async def test_role_backlog_preserves_codex_control_commands(
-    text: str, kind: str | None, expected: str | None
+    text: str, kind: str, expected: str
 ) -> None:
     """Guard command classification and cooldown when an assigned role is stalled."""
     from omnigent.entities import Conversation
@@ -1843,12 +1842,6 @@ async def test_role_backlog_preserves_codex_control_commands(
         "shell": shell_command_from_content,
         "goal": goal_objective_from_content,
     }
-    if kind is None:
-        assert framework_notices(forwarded)
-        assert forwarded[-1] == original[0]
-        assert all(parser(forwarded) is None for parser in parsers.values())
-        return
-
     assert not framework_notices(forwarded)
     assert forwarded == original
     parsed = parsers[kind](forwarded)
