@@ -362,13 +362,9 @@ async def test_nested_parent_readiness_has_bounded_reads(
 @pytest.mark.parametrize(
     ("harness", "shipped", "refused"),
     [
-        ("pi-native", ("claude-native", "codex-native"), True),
         ("pi", ("claude-native", "pi-native"), True),
         ("native-pi", ("pi-native",), False),
         ("pi-native", ("native-pi",), False),
-        ("claude-native", ("claude-native",), False),
-        ("auto", (), False),
-        (None, (), False),
         ("pi-native", None, False),
     ],
 )

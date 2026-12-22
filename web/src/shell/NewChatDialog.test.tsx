@@ -11977,6 +11977,65 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     expect(screen.queryByTestId("new-chat-landing-agent-pending")).toBeNull();
   });
+
+  it("gates an Agent SDK override and submit on the profile's declared native harnesses", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native", "codex-native"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a3", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    // Choose the Pi override on the host, then move to the sandbox whose profile ships only native CLIs.
+    selectAgent("a3");
+    openAgentConfig("a3");
+    pickSelectOption("new-chat-landing-config-harness", "Pi");
+    saveConfig();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    openAgentConfig("a3");
+    const pi = screen.getByTestId("new-chat-landing-harness-pi");
+    expect(pi).toHaveAttribute("data-disabled");
+    expect(pi).toHaveTextContent("Not installed");
+    expect(pi).toHaveAttribute(
+      "title",
+      "Pi isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+    );
+    closeMenu();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "build it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText(
+        "Pi isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+      ),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -369,7 +369,6 @@ import {
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
   CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
-  canonicalNativeHarness,
   CURSOR_NATIVE_DEFAULT_EXEC_MODE,
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -378,6 +377,7 @@ import {
   SMART_ROUTING_MANUAL,
   type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
+import { canonicalHarness } from "@/lib/harnessAliases";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
@@ -4253,15 +4253,27 @@ function NewChatLandingContent({
   // Harnesses the selected profile declares; null when it doesn't say, so nothing is gated.
   const sandboxProfileHarnesses = useMemo(() => {
     const declared = sandboxSelected ? currentSandboxProfile?.harnesses : null;
-    return declared ? new Set(declared.map(canonicalNativeHarness)) : null;
+    return declared ? new Set(declared.map(canonicalHarness)) : null;
   }, [sandboxSelected, currentSandboxProfile]);
   const sandboxProfileName = currentSandboxProfile?.name;
-  // Gates only harnesses the client identifies canonically. Plugin aliases and acp:<slug>
-  // are resolved by the server, which checks the same list again at create.
-  const profileGatedHarness = (harness: string | null | undefined): string | null => {
-    if (!harness || harness === AUTO_HARNESS_ID) return null;
-    const canonical = canonicalNativeHarness(harness);
-    return nativeCodingAgentForHarness(canonical) ? canonical : null;
+  // Gates only harnesses the client can name: native-registry rows and SDK labels. Plugin
+  // and acp:<slug> ids stay ungated here; the server checks the same list at create.
+  const profileGatedHarness = useCallback(
+    (harness: string | null | undefined): string | null => {
+      if (!harness || harness === AUTO_HARNESS_ID) return null;
+      const canonical = canonicalHarness(harness);
+      return nativeCodingAgentForHarness(canonical) ||
+        Object.hasOwn(brainHarnessLabelsAll, canonical)
+        ? canonical
+        : null;
+    },
+    [brainHarnessLabelsAll],
+  );
+  const sandboxHarnessBlocked = (harness: string | null | undefined): boolean => {
+    const gated = profileGatedHarness(harness);
+    return (
+      sandboxProfileHarnesses !== null && gated !== null && !sandboxProfileHarnesses.has(gated)
+    );
   };
   const sandboxBlockedReasons = useMemo(
     () =>
@@ -4298,7 +4310,13 @@ function NewChatLandingContent({
           ];
         }),
       ),
-    [sandboxUnsupportedAgents, harnessEntries, sandboxProfileHarnesses, sandboxProfileName],
+    [
+      sandboxUnsupportedAgents,
+      harnessEntries,
+      sandboxProfileHarnesses,
+      sandboxProfileName,
+      profileGatedHarness,
+    ],
   );
 
   const sandboxHasModelCatalog = sandboxInferenceConfigured || sandboxDefaultModelsEnabled;
@@ -4307,13 +4325,9 @@ function NewChatLandingContent({
       ? (brainHarnessLabelsAll[pickedHarness] ?? pickedHarness)
       : selectedAgent?.display_name;
   // Agents can switch brains, so the submit check covers the harness that would launch.
-  const gatedPreviewHarness = profileGatedHarness(previewHarness);
-  const sandboxProfileHarnessError =
-    sandboxProfileHarnesses !== null &&
-    gatedPreviewHarness !== null &&
-    !sandboxProfileHarnesses.has(gatedPreviewHarness)
-      ? notInstalledOnProfileMessage(sandboxBlockedName, sandboxProfileName)
-      : null;
+  const sandboxProfileHarnessError = sandboxHarnessBlocked(previewHarness)
+    ? notInstalledOnProfileMessage(sandboxBlockedName, sandboxProfileName)
+    : null;
   const sandboxCatalogError = sandboxSelectedUnsupported
     ? (sandboxModels.data?.error ?? noReachableModelsMessage(sandboxBlockedName))
     : sandboxBoundCatalogError;
@@ -5131,6 +5145,15 @@ function NewChatLandingContent({
                             {AUTO_HARNESS_DESCRIPTION}
                           </span>
                         )}
+                        {sandboxHarnessBlocked(id) && (
+                          <Badge
+                            variant="outline"
+                            className="text-sm"
+                            data-testid={`new-chat-landing-harness-not-installed-${id}`}
+                          >
+                            Not installed
+                          </Badge>
+                        )}
                         {harnessUnconfiguredOnHost(id, harnessWarningHost) && (
                           <Badge
                             variant="outline"
@@ -5146,6 +5169,10 @@ function NewChatLandingContent({
                       </span>
                     ),
                     checked: id === activeSdk,
+                    disabled: sandboxHarnessBlocked(id),
+                    title: sandboxHarnessBlocked(id)
+                      ? notInstalledOnProfileMessage(label, sandboxProfileName)
+                      : undefined,
                     onSelect: () =>
                       handleSetPickedHarness(
                         id === selectedAgent.harness ? null : id,
