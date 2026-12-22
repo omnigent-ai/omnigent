@@ -459,6 +459,7 @@ from omnigent.server.routes._sessions.helpers import (
     _wait_for_managed_runner_tunnel,
     _wait_for_runner_client,
     cost_display_hidden,
+    deferred_wake_actor_enforced,
     reconcile_orphaned_running_status,
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
@@ -3168,9 +3169,14 @@ async def _resolve_elicitation(
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore | None = None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
+
+    ``resolved_by`` is the authenticated user who answered; it travels to the
+    runner beside ``data`` so a late answer is posted back as theirs.
 
     Shared by the two entry points that deliver a verdict for a
     parked elicitation: the ``type == "approval"`` branch of
@@ -3374,7 +3380,7 @@ async def _resolve_elicitation(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router)
+    await _forward_approval_to_runner(session_id, data, runner_router, resolved_by=resolved_by)
 
 
 # tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
@@ -16743,6 +16749,11 @@ async def _handle_mcp_tools_call(
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
+        # the policy actor resolved above is the
+        # actor deferred work started by this call names, so the runner need not read
+        # the session's turn-actor label (and fail when that read does).
+        if actor is not None and actor.get("run_as") and deferred_wake_actor_enforced():
+            body["caller_user_id"] = actor["run_as"]
         return body
 
     _logger.debug(

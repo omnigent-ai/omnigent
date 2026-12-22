@@ -982,6 +982,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # their CLI state. The runner that spawns those harnesses reads it, so it must
         # survive the host filter.
         "OMNIGENT_PRIVATE_HARNESS_HOME",
+        # Deferred-wake actor switch: a host-set value must reach the runners that read it.
+        "OMNIGENT_DEFERRED_WAKE_ACTOR",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
         # The local-Ollama listener owner-check mode; the runner prewarms provider detection.

@@ -9799,8 +9799,13 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             approved = await call(retry)
             assert "result" in approved, approved
             assert approved["result"]["content"][0]["text"] == "executed"
+            # A call with a turn actor names it, so deferred work the call starts is theirs.
             assert executions == [
-                {"method": "tools/call", "params": {"name": "mcp__test__echo", "arguments": {}}}
+                {
+                    "method": "tools/call",
+                    "params": {"name": "mcp__test__echo", "arguments": {}},
+                    **({"caller_user_id": alice} if has_turn_actor else {}),
+                }
             ]
             assert (store.get_conversation(parent_session_id).session_state or {}).get(
                 _ASK_APPROVED_KEY
