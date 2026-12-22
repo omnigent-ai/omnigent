@@ -140,7 +140,9 @@ implements them separately, so a fix for one harness does not reach the others.
   picked (Ask for approval, Approve for me, or Full Access; see
   [composer](composer.md)), and Genie's own sandbox enforces it. Approve for me
   lets Genie's reviewer decide; without one the user is asked, and an
-  automation refuses instead of waiting. Sessions an agent or an automation
+  automation refuses instead of waiting. An automation set to Ask for approval
+  still waits for its owner, as can Full Access under an admin policy that
+  forces approval. Sessions an agent or an automation
   starts ask, except that an automation with no saved mode uses Approve for me.
   The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
   the mode at session start. A host or runner older than the modes would ignore

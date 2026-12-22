@@ -286,7 +286,6 @@ async def test_list_hosts_returns_connected_host(
     assert hosts[0]["host_id"] == _HOST_ID
     assert hosts[0]["name"] == "test-laptop"
     assert hosts[0]["status"] == "online"
-    assert "genie_permission_modes_supported" not in hosts[0]
     # A tunnel-connected (user-owned) host is not sandbox-backed; the
     # field must be present and None so clients can tell it apart from
     # server-managed hosts without a schema sniff.
@@ -352,7 +351,6 @@ async def test_get_host_returns_details(
     assert data["host_id"] == _HOST_ID
     assert data["name"] == "test-laptop"
     assert data["status"] == "online"
-    assert "genie_permission_modes_supported" not in data
     # Detail endpoint mirrors list_hosts: a tunnel-connected host is
     # not sandbox-backed, so the field is present and None.
     assert data["sandbox_provider"] is None

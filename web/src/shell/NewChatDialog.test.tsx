@@ -14379,6 +14379,43 @@ describe("managed sandbox inference models", () => {
     );
   });
 
+  it("keeps Genie's permission picker and pick on a provider-catalog sandbox", async () => {
+    preview();
+    mockHosts([host("online", 1)]);
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/work/repo"] }));
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderConfiguredSandbox({
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      session_create_permission_modes: true,
+    });
+    const hostChip = () => screen.getByTestId("new-chat-landing-host-chip");
+    fireEvent.pointerDown(hostChip(), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_1"));
+    await waitFor(() => expect(hostChip().getAttribute("aria-label")).not.toContain("Sandbox"));
+    pickPermissionOption("ask-for-approval");
+    // The sandbox's provider owns its model rows; the Genie pick stays visible and editable.
+    fireEvent.pointerDown(hostChip(), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+    await waitFor(() => expect(hostChip().getAttribute("aria-label")).toContain("Sandbox"));
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Ask for approval",
+    );
+    pickPermissionOption("approve-for-me");
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Approve for me",
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.host_type).toBe("managed");
+    expect(body.permission_mode).toBe("approve-for-me");
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
   it("supports an ACP agent without native model-picker capabilities", async () => {
     preview();
     mockAgents([

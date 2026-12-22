@@ -4314,10 +4314,8 @@ function NewChatLandingContent({
   );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
-  const geniePermissionPickable =
-    isGenieAgent && !(sandboxHasModelCatalog && selectedNativeHarness === null);
   const supportsApprovalMode =
-    nativeAgentHasCapability(selectedAgent, "approvalMode") || geniePermissionPickable;
+    nativeAgentHasCapability(selectedAgent, "approvalMode") || isGenieAgent;
   // The agent and harness the Genie mode was last seeded for. A restored Genie draft starts
   // seeded for its own agent, so its mode stays; Codex drafts share the same mode values.
   const genieSeededForRef = useRef<string | null>(
@@ -4425,6 +4423,16 @@ function NewChatLandingContent({
         ...(pickedEffort ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }] : []),
         ...(sandboxModels.data?.provider_label
           ? [{ label: "Connection", value: sandboxModels.data.provider_label }]
+          : []),
+        // The provider owns the model rows, but Genie's mode is still the user's pick.
+        ...(isGenieAgent && !smartRoutingHarnessSelected
+          ? [
+              {
+                label: "Permission mode",
+                value:
+                  approvalModeTable.find((m) => m.value === approvalMode)?.label ?? approvalMode,
+              },
+            ]
           : []),
       ];
     }
@@ -7156,7 +7164,7 @@ function NewChatLandingContent({
       const nativeLabels = nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
       const agentSupportsApprovalMode =
-        nativeAgentHasCapability(agent, "approvalMode") || geniePermissionPickable;
+        nativeAgentHasCapability(agent, "approvalMode") || isGenieAgent;
       const agentSupportsCursorMode = nativeAgentHasCapability(agent, "cursorMode");
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
