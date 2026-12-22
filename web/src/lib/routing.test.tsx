@@ -27,7 +27,8 @@ import { setOmnigentHostConfig } from "@/lib/host";
 describe("scoped event navigation", () => {
   afterEach(cleanup);
 
-  it("distinguishes an initial arrival from Back to the first history entry", () => {
+  it.each([false, true])("distinguishes initial arrival from Back (remount=%s)", (remount) => {
+    const scope = { hasMounted: false };
     function Arrival() {
       const location = useLocation();
       const initial = useIsInitialNavigation();
@@ -44,11 +45,17 @@ describe("scoped event navigation", () => {
         </>
       );
     }
-    render(
-      <MemoryRouter>
-        <InitialNavigationProvider>
+    function AppLifetime() {
+      const location = useLocation();
+      return (
+        <InitialNavigationProvider key={remount ? location.pathname : "app"} scope={scope}>
           <Arrival />
         </InitialNavigationProvider>
+      );
+    }
+    render(
+      <MemoryRouter>
+        <AppLifetime />
       </MemoryRouter>,
     );
     expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");

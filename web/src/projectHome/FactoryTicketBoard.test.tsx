@@ -5576,6 +5576,35 @@ describe("Factory team session panel", () => {
       else expect(restored).toBeVisible();
     });
 
+    it.each(["Config", "Home"])("keeps the remembered ticket and chat through %s", async (view) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: serveRoster(),
+        extraSettings: () => ({ home_space_id: "unavailable-space" }),
+      });
+      const search = `ticket=${TICKET_ID}&chat=lead-1`;
+      renderHome(true, `/projects/Payments?${search}`, {
+        serverInfo: { features: { factory: true, spaces: true } },
+      });
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByText("It loops after sign-in.");
+      const views = within(screen.getByRole("navigation", { name: "Project views" }));
+      fireEvent.click(views.getByRole("link", { name: view }));
+      await screen.findByTestId(view === "Config" ? "factory-rules-content" : "factory-home-space");
+      expect(localStorage.getItem(ticketStorageKey)).toBe(search);
+      fireEvent.click(views.getByRole("link", { name: "Board" }));
+      expect(await screen.findByTestId("factory-ticket-panel")).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByTestId("project-session-panel")).toBeVisible());
+      expect(screen.getByTestId("location")).toHaveTextContent(`?${search}`);
+      fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+      await screen.findByText("Elsewhere");
+      fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+      expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+      expect(screen.getByTestId("location")).toHaveTextContent(`?${search}`);
+    });
+
     it.each(["close button", "Escape", "phone Back to board", "expanded Board"])(
       "forgets the ticket after its %s closes it",
       async (action) => {
@@ -5640,10 +5669,14 @@ describe("Factory team session panel", () => {
         fireEvent.click(
           within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
         );
+        await screen.findByTestId("factory-ticket-board");
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
         await screen.findByRole("button", { name: "Lead chat" });
+        // Flush the board arrival effects before checking that no panel was restored.
+        await act(async () => {});
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
         expect(screen.queryByTestId("project-session-panel")).toBeNull();
-        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
         expect(localStorage.getItem(key)).toBe(choice);
 
         fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
@@ -6063,28 +6096,36 @@ describe("Factory team session panel", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
   });
 
-  it("forgets the Lead panel when another project view removes its parameter", async () => {
+  it.each(["Config", "Home"])("reopens the Lead panel after returning from %s", async (view) => {
     identity.owner = "viewer@example.test";
-    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
-    renderHome(true);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+      extraSettings: () => ({ home_space_id: "unavailable-space" }),
+    });
+    renderHome(true, undefined, { serverInfo: { features: { factory: true, spaces: true } } });
     fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await screen.findByRole("complementary", { name: "Lead chat" });
 
     const views = within(screen.getByRole("navigation", { name: "Project views" }));
-    fireEvent.click(views.getByRole("link", { name: "Config" }));
+    fireEvent.click(views.getByRole("link", { name: view }));
 
-    await screen.findByTestId("factory-rules-content");
+    await screen.findByTestId(view === "Config" ? "factory-rules-content" : "factory-home-space");
     expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
-    expect(screen.getByTestId("location")).toHaveTextContent("?tab=rules");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      view === "Config" ? "?tab=rules" : "?tab=home",
+    );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
     fireEvent.click(views.getByRole("link", { name: "Board" }));
     expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
-    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
-    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
     expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
       "aria-pressed",
-      "false",
+      "true",
     );
   });
 

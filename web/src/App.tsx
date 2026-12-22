@@ -478,11 +478,14 @@ function AppRoutes({ basename }: AppProps) {
   );
 }
 
+// The managed host may unmount the app while its router keeps the page alive.
+const pageNavigationScope = { hasMounted: false };
+
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
   useFallbackDocumentTitle();
   return (
-    <InitialNavigationProvider>
+    <InitialNavigationProvider scope={pageNavigationScope}>
       <ChunkLoadErrorBoundary>
         <RenderErrorBoundary name="this page" resetKey={pathname}>
           <AppRoutes {...props} />

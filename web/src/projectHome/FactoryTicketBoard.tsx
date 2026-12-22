@@ -319,6 +319,7 @@ function FactoryProjectHome({
     next.delete("section");
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams]);
+  const otherView = searchParams.has("tab");
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
@@ -417,7 +418,9 @@ function FactoryProjectHome({
     };
     if (!sameScope) return;
     if (newArrival) panelRestore.current.handled = false;
-    // A removed parameter closes that panel; leaving the project never runs this effect.
+    // Switching views hides panels without forgetting them.
+    if (otherView) return;
+    // A removed parameter on the board closes that panel.
     if (previous.ticketId !== null && ticketId === null) {
       ticketPreference?.write("");
       panelRestore.current.restoredTicket = null;
@@ -434,6 +437,7 @@ function FactoryProjectHome({
     navigationType,
     ticketId,
     requestedSessionId,
+    otherView,
   ]);
   const restorePanels = useCallback(() => {
     if (panelRestore.current.preference !== sessionPreference) {
