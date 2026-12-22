@@ -3807,6 +3807,8 @@ async def _send_prompt(
             file_store=deps.file_store,
             artifact_store=deps.artifact_store,
             created_by=task.user_id or RESERVED_USER_LOCAL,
+            user_authored=False,
+            factory=getattr(deps.app_state, "factory", None),
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
         )
@@ -3850,6 +3852,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
                 _prompt_event(run_prompt_text(task)),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
+                user_authored=False,
             )
         except BaseException:
             if progress is not None:
@@ -4420,7 +4423,7 @@ async def _timer_session_problem(
         return "the session no longer exists"
     if conv.archived:
         return "the session is archived"
-    if is_session_closed(conv.labels, conv.title):
+    if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
         return "the session is closed to new messages"
     if deps.permission_store is not None and not await asyncio.to_thread(
         check_session_access,

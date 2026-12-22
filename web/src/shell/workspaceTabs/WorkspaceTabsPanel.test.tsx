@@ -49,6 +49,7 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -191,6 +192,26 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
 vi.mock("@/components/blocks/TerminalView", () => ({
   TerminalView: ({ terminalId }: { terminalId: string }) => (
     <div data-testid="terminal-view-stub" data-terminal={terminalId} />
+  ),
+}));
+
+// A side chat's pane has its own suite; this stub only sends a draft's first message.
+vi.mock("@/components/chat/SideChatPane", () => ({
+  SideChatPane: ({
+    childId,
+    onStart,
+  }: {
+    childId: string;
+    onStart?: (text: string) => Promise<void>;
+  }) => (
+    <div data-testid="side-chat-pane-stub">
+      {childId}
+      {childId.startsWith("pending:") && onStart && (
+        <button type="button" onClick={() => void onStart("question")}>
+          Start side chat
+        </button>
+      )}
+    </div>
   ),
 }));
 
@@ -481,26 +502,27 @@ describe("the panel's placement", () => {
   });
 });
 
-describe("the strip's Collapse right panel button", () => {
-  const collapse = () => screen.getByRole("button", { name: "Collapse right panel", hidden: true });
+describe("the strip's Close right panel button", () => {
+  const close = () => screen.getByRole("button", { name: "Close right panel", hidden: true });
 
-  it("shows the collapse-right icon, stays in a narrow strip and hides the sidebar", () => {
+  // The header's toggle beside Share collapses the panel; the corner holds a distinct X.
+  it("closes the sidebar from an X after Full screen, not a Collapse", () => {
     const onHide = vi.fn();
     renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
-    expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-x")).toBeNull();
-    // The header hides its own toggle while this sidebar is open, so this one never folds away.
-    expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
-    fireEvent.click(collapse());
+    expect(close().querySelector(".lucide-x")).not.toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
+    ).not.toBeInTheDocument();
+    // The X's tooltip wrapper sits in the strip's trailing controls, which end Full screen, X.
+    const controls = within(close().parentElement!.parentElement!).getAllByRole("button", {
+      hidden: true,
+    });
+    expect(controls.slice(-2)).toEqual([
+      screen.getByRole("button", { name: "Full screen", hidden: true }),
+      close(),
+    ]);
+    fireEvent.click(close());
     expect(onHide).toHaveBeenCalledTimes(1);
-  });
-
-  it("without the wide strip, keeps its X and leaves a narrow strip to the header's toggle", () => {
-    wideStrip.layout = false;
-    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
-    expect(collapse().querySelector(".lucide-x")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-panel-right-close")).toBeNull();
-    expect(collapse().className).toContain("@max-[240px]/rail:hidden");
   });
 });
 
@@ -3503,5 +3525,60 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+});
+
+describe("a draft side chat on a native fork", () => {
+  let restore: Pick<
+    ReturnType<typeof useChatStore.getState>,
+    "sessionHarness" | "boundAgentId" | "send"
+  >;
+  beforeEach(() => {
+    const { sessionHarness, boundAgentId, send } = useChatStore.getState();
+    restore = { sessionHarness, boundAgentId, send };
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send: vi.fn(() => Promise.resolve()),
+      awaitingSideChatDrafts: [],
+    });
+  });
+  afterEach(() => {
+    useChatStore.setState({ ...restore, sideChatToOpen: null, awaitingSideChatDrafts: [] });
+  });
+
+  /** Open a draft side chat and send its first message, which then waits for Codex's fork. */
+  async function sendFromDraft(sessionId: string) {
+    renderPanels([{ conversationId: sessionId }]);
+    act(() => useChatStore.getState().openSideChatWithDraft("pending:one", "", sessionId));
+    fireEvent.click(await screen.findByRole("button", { name: "Start side chat" }));
+    await waitFor(() => expect(useChatStore.getState().send).toHaveBeenCalled());
+  }
+
+  it("still takes its fork when the sidebar remounts during the fork", async () => {
+    await sendFromDraft("s-side-chat");
+    cleanup();
+    renderPanels([{ conversationId: "s-side-chat" }]);
+
+    act(() => {
+      useChatStore.setState({
+        sideChatToOpen: { childId: "conv_fork", parentId: "s-side-chat" },
+      });
+    });
+
+    const chats = workspaceTabsSession("s-side-chat")
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chat");
+    expect(chats).toHaveLength(1);
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+  });
+
+  it("stops waiting for its fork once its tab closes", async () => {
+    await sendFromDraft("s-side-chat-closed");
+    expect(useChatStore.getState().awaitingSideChatDrafts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close .*side chat$/i }));
+
+    await waitFor(() => expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]));
   });
 });

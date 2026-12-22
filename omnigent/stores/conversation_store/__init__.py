@@ -61,6 +61,24 @@ class LabelChange:
 
 
 @dataclass(frozen=True)
+class ConversationPlacement:
+    """Where a session sits, without its metadata or session state.
+
+    :param id: The session's canonical id, e.g. ``"conv_abc123"``.
+    :param root_conversation_id: Its top-level session; its own id for a root.
+    :param parent_conversation_id: The session that spawned it, or ``None``.
+    :param archived: Whether it is archived.
+    :param side_chat: Whether it is a side chat, which the sidebar lists under its source.
+    """
+
+    id: str
+    root_conversation_id: str
+    parent_conversation_id: str | None
+    archived: bool
+    side_chat: bool = False
+
+
+@dataclass(frozen=True)
 class DeliveryClaim:
     """Validate a pinned receipt and optionally complete it with its destination input."""
 
@@ -162,17 +180,13 @@ FORK_CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 # normal approval/sandbox stance.
 CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypass_sandbox"
 
+# Retired project label: clients older than 0.27.0 and 0.27–0.28 runners send "".
+# In 0.29.0, remove the runner send, store family clears and server delete together.
+RETIRED_PROJECT_LABEL_KEY = "omni_project"
+
 # Codex collaboration mode of a codex-native session (``"plan"`` / ``"default"``),
 # persisted by the in-session Plan toggle or seeded by the New Session screen.
 CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
-
-# Reserved label key that stores a session's sidebar "project" membership
-# (implicit collections — a project exists while ≥1 session carries this key).
-# Namespaced so it never collides with the user-facing "project" term or other
-# reserved keys, and is filtered out of generic label surfaces. Canonical home
-# is the store layer; the SQLAlchemy store and the server route both import it,
-# and the web client mirrors the literal as ``PROJECT_LABEL_KEY``.
-PROJECT_LABEL_KEY = "omni_project"
 
 
 class DailyCostState(TypedDict):
@@ -221,6 +235,12 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
+
+# The parent response a side chat was forked from: the fork's ``up_to_response_id``
+# when it has one, else the last response in the parent's transcript at fork time.
+# Lets the parent's transcript show a link under that response. Absent on side chats
+# created before it existed and on parents without a response yet.
+SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
@@ -497,6 +517,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # The human who started the source's current turn; a fork's own turns stamp their actor.
@@ -725,7 +746,32 @@ def _is_addable_usage_increment(value: Any) -> bool:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    # Ints are always finite; math.isfinite raises OverflowError on a huge int.
+    if isinstance(value, int):
+        return value >= 0
     return math.isfinite(value) and value >= 0
+
+
+def _add_usage_increment(bucket: dict[str, Any], key: str, value: Any) -> None:
+    """
+    Add one usage increment to *bucket*, keeping the previous total when unsafe.
+
+    A non-addable increment is dropped, and so is one whose sum would be
+    non-finite (e.g. two near-max costs overflowing to ``inf``). The stored
+    total is then unchanged, so no single event can lower or poison it.
+
+    :param bucket: Flat ``session_usage`` dict or one ``by_model`` bucket (mutated in place).
+    :param key: Usage key being incremented, e.g. ``"total_cost_usd"``.
+    :param value: The increment from the delta.
+    """
+    if not _is_addable_usage_increment(value):
+        _logger.warning("dropped invalid session usage increment for %s", key)
+        return
+    total = bucket.get(key, 0) + value
+    if not _is_addable_usage_increment(total):
+        _logger.warning("dropped session usage increment for %s: total is not finite", key)
+        return
+    bucket[key] = total
 
 
 def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) -> None:
@@ -738,9 +784,10 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
     keep the merge logic in one place.
 
     Negative and non-finite increments are dropped (see
-    :func:`_is_addable_usage_increment`): they can only come from a forged
-    runner usage frame and would corrupt the cumulative totals the relay
-    cost-budget gate enforces on.
+    :func:`_is_addable_usage_increment`), and so is any increment whose sum
+    would be non-finite (see :func:`_add_usage_increment`). Totals therefore
+    never decrease and never become ``NaN`` or ``inf``, which keeps the relay
+    cost-budget gate reading a usable total.
 
     :param current: Existing ``session_usage`` dict (mutated in place).
     :param delta: Increments to apply (same layout as ``session_usage``).
@@ -751,11 +798,9 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
             for model_id, model_delta in value.items():
                 bucket = by_model.setdefault(model_id, {})
                 for sub_key, sub_value in model_delta.items():
-                    if not _is_addable_usage_increment(sub_value):
-                        continue
-                    bucket[sub_key] = bucket.get(sub_key, 0) + sub_value
-        elif _is_addable_usage_increment(value):
-            current[key] = current.get(key, 0) + value
+                    _add_usage_increment(bucket, sub_key, sub_value)
+        else:
+            _add_usage_increment(current, key, value)
 
 
 @dataclass(frozen=True)
@@ -1117,6 +1162,25 @@ class ConversationStore(ABC):
             ``None``.
         """
         ...
+
+    def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
+        """Return where the session sits, or ``None`` if it does not exist.
+
+        Stores that can should read only these fields; this default reads the
+        whole conversation.
+
+        :param conversation_id: Unique conversation identifier, e.g. ``"conv_abc123"``.
+        """
+        conversation = self.get_conversation(conversation_id, label_keys=())
+        if conversation is None:
+            return None
+        return ConversationPlacement(
+            id=conversation.id,
+            root_conversation_id=conversation.root_conversation_id,
+            parent_conversation_id=conversation.parent_conversation_id,
+            archived=conversation.archived,
+            side_chat=conversation.side_chat_parent_id is not None,
+        )
 
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
         """Refresh the authorized parent's inference snapshot with its agent when available."""
@@ -1676,16 +1740,9 @@ class ConversationStore(ABC):
             conversations are excluded. When ``True``, archived and
             non-archived conversations are both returned (the caller
             groups them). Powers the sidebar's "Show archived" toggle.
-        :param project: Filter by project NAME, dual-reading the
-            first-class projects entity and the legacy ``omni_project``
-            label (the sidebar's per-project folder fetch). A non-empty
-            string returns sessions that EITHER have a first-class
-            membership (``metadata.project_id`` → ``owned_by``'s project of
-            this name) OR carry the ``omni_project`` label with this value.
-            ``""`` returns sessions with NEITHER (unfiled). ``None`` disables
-            the filter. The name→id resolution is owner-scoped (projects are
-            owner-private), so pass ``owned_by`` alongside a specific name.
-            See ``designs/PROJECTS_PRD.md``.
+        :param project: Filter by the owner's project name through ``project_id``.
+            ``""`` returns sessions with no project id (unfiled); ``None``
+            disables the filter. Pass ``owned_by`` for owner-scoped resolution.
         :param pinned: When ``True``, only return sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -2027,13 +2084,11 @@ class ConversationStore(ABC):
         Delete a single label key from a conversation.
 
         No-op if the label does not exist. Counterpart to
-        :meth:`set_labels` for clearing one key — e.g. removing a
-        session from its sidebar project (deleting the
-        ``omni_project`` label).
+        :meth:`set_labels` for clearing one key.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
-        :param key: The label key to remove, e.g. ``"omni_project"``.
+        :param key: The label key to remove, e.g. ``"category"``.
         """
         ...
 
@@ -2144,36 +2199,6 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def list_projects(
-        self,
-        accessible_by: str | None = None,
-        owned_by: str | None = None,
-    ) -> list[str]:
-        """
-        Return all distinct sidebar "project" names, ordered ascending.
-
-        Projects are implicit: a project exists while at least one
-        *non-archived* conversation carries a
-        ``conversation_labels`` row with ``key="omni_project"``
-        naming it. Archived sessions keep their project label, but a
-        project whose every member is archived drops out of this list
-        (so "Delete project" — which archives all members — removes the
-        folder, while unarchiving a member restores it).
-
-        :param accessible_by: When set, restrict to projects on
-            sessions the user has a permission row for (mirrors the
-            ``list_conversations`` ACL filter). ``None`` returns
-            projects across all sessions.
-        :param owned_by: When set, restrict to projects that contain at
-            least one session the user owns (an ``owner``-level grant).
-            Projects are a "My sessions"-only surface, so this keeps a
-            project owned by someone else — but with a session shared to
-            the user — from appearing as one of the user's own folders.
-        :returns: List of project names ordered alphabetically.
-        """
-        ...
-
-    @abstractmethod
     def set_session_state(
         self,
         conversation_id: str,
@@ -2274,8 +2299,7 @@ class ConversationStore(ABC):
         File a conversation into a first-class project (or unfile it).
 
         Sets ``omnigent_conversation_metadata.project_id``; ``None`` unfiles
-        the session. The first-class counterpart to moving a session between
-        ``omni_project`` labels (see ``designs/PROJECTS_PRD.md``).
+        the session.
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.

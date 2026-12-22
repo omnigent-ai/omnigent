@@ -47,6 +47,9 @@ from omnigent.harness_plugins import (
 )
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.runner.routing import RunnerRouter
+from omnigent.runtime.conversation_events import (
+    TERMINAL_RESPONSE_EVENT_TYPES as _TERMINAL_RESPONSE_EVENT_TYPES,
+)
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.launch_resolver import (
     _ANTIGRAVITY_NATIVE_HARNESS,
@@ -799,16 +802,6 @@ _intentional_runner_stop_locks: WorkspaceScopedCache[str, asyncio.Lock] = Worksp
 )
 
 
-_TERMINAL_RESPONSE_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        "response.completed",
-        "response.failed",
-        "response.cancelled",
-        "response.incomplete",
-    }
-)
-
-
 _FENCE_EXEMPT_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "response.elicitation_request",
@@ -936,6 +929,7 @@ class _PendingPolicyAskWrites:
     state_updates: list[StateUpdate] | None
     set_labels: dict[str, str] | None
     from_mcp: bool = False
+    reviewed_task_change: bool = False
     reviewed_arguments: dict[str, Any] | None = None
     transformed_arguments: dict[str, Any] | None = None
     mcp_call_identity: tuple[str, str, str | None, str | None] | None = None

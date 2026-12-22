@@ -60,8 +60,8 @@ Only project owners can edit **Approvals**.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
-  summary above the team editor.
+  owner-only here, including the sandbox **Repository** editor. Config opens Share
+  from Ownership & access. Agent teams shows the routing summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
@@ -74,10 +74,19 @@ Only project owners can edit **Approvals**.
   kinds and their instructions are preserved. Previously paused approvals stay paused
   until the owner explicitly chooses **Save and activate**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Delegation is staged off by default. Only deployments enforcing compatible
+  readers and membership writers (including rollback targets) may supply
+  `app.state.factory_approval_writers_ready`. With that guarantee and built-in sharing,
+  owners select **Approvers** by exact role or named Editor or Manager. Any selected
+  person can sign. Commit rules require the full reviewed SHA. The signer or owner
+  can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
+  rule and membership changes reset all configured decisions. Unconfigured custom
+  approvals remain owner-only.
   Landing guidance does not block Done or confer permission to merge.
-- Owners and Managers can add kinds by name, edit a kind inline or remove it
-  after clearing its approval references.
+- Owners and Managers can add kinds by name, edit a kind inline or choose **Delete**
+  after clearing its approval references. When **Ticket kinds** is empty, preview the
+  software development template to add selected kinds with suggested start guidance.
+  Guidance is editable after import. Applying the template leaves approvals unchanged.
 - `refusals`: An identities 401/403/404 hides cached Config values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -90,8 +99,9 @@ Only project owners can edit **Approvals**.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Config. Choose a section in Config's
-navigation, or use Copy URL in Ownership & access to share that section. A role's
-**Edit** on the Lead's team card in chat opens that role in Agent teams.
+navigation, or use Copy URL in Ownership & access to share that section. A row of
+the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
+with **Back** above the content returning to that chat (its tooltip names it), in any Config section.
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
@@ -158,4 +168,4 @@ shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
 `spaces` are enabled) sits beside Board and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside Config.
+and ownership transfer remain outside Config.

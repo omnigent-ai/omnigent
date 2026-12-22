@@ -148,7 +148,7 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
 async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     server: Any, db_uri: str
 ) -> None:
-    client, _, _ = await server("factory")
+    client, _, app = await server("factory")
     project = await _project(client, db_uri)
     _share(db_uri, project, LEVEL_MANAGE)
     root = f"/v1/projects/{project}"
@@ -300,6 +300,41 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     stale = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
     assert stale.status_code == 400 and "ticket kind" in stale.text
 
+    # A named Editor signs via the action, never through a Manager label or an agent.
+    rules = opened["work_rules"]
+    rules["approvals"][0]["approvers"] = {"members": [BOB]}
+    assert (await save(AS_BOB)).status_code == 403
+    assert not (await _view(client, project))["approval_delegation"]
+    assert (await save()).status_code == 409
+    app.state.factory_approval_writers_ready = lambda: True
+    assert (await _view(client, project))["approval_delegation"]
+    configured = await save()
+    assert configured.status_code == 200, configured.text
+    state = (await client.get(url, headers=AS_BOB)).json()
+    delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
+    assert (
+        await client.post(url, json=delegated, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    recorded = await client.post(url, json=delegated, headers=AS_BOB)
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()["approvals"][0]["approved_by"] == BOB
+    app.state.factory_approval_writers_ready = lambda: False
+    assert (await client.get(url, headers=AS_BOB)).status_code == 409
+    assert (await client.post(url, json=delegated, headers=AS_BOB)).status_code == 409
+    app.state.factory_approval_writers_ready = lambda: True
+    assert (await view())["approvals"][0]["recorded"]
+
+    # Simulate a pre-delegation writer removing the share without rotating the revision.
+    from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+
+    with Session(get_or_create_engine(db_uri)) as session, session.begin():
+        share = session.get(SqlProjectShare, (current_workspace_id(), project, BOB))
+        assert share
+        session.delete(share)
+    refreshed = await view()
+    assert refreshed["membership"] == recorded.json()["membership"]
+    assert not refreshed["approvals"][0]["recorded"]
+
 
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
@@ -441,10 +476,8 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     assert "shared_next_cursor" not in own and len(own["data"]) == 3
     assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
 
-    # Legacy clients resolve a label-only folder by name from the owned data field.
+    # An owned project can share a name with a project shared to its owner.
     name = listing["shared_projects"][0]["name"]
-    session_id = _seed_session(db_uri, BOB)
-    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
     assert not any(entry["name"] == name for entry in listing["data"])
     promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
     assert promoted.status_code == 200, promoted.text
@@ -1118,6 +1151,26 @@ async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: 
         headers={**AS_ALICE, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'},
     )
     assert reused.status_code == 400 and "Add a ticket kind by name" in reused.text
+
+    # A manager can import kinds in one revision without editing the owner's approvals.
+    manager = {**AS_BOB, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'}
+    first = {"name": "Incident", "start": {"instructions": "Check impact first."}}
+    batch = {"action": "add_kinds", "kinds": [first, {"name": " incident "}]}
+    refused = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert refused.status_code == 400, refused.text
+    batch["kinds"] = [first, {"name": "Report"}]
+    imported = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert imported.status_code == 200, imported.text
+    saved = imported.json()["work_rules"]
+    assert saved["approvals"] == rules["approvals"]
+    assert saved["kinds"][:-2] == rules["kinds"]
+    incident, report = saved["kinds"][-2:]
+    assert incident == {**first, "id": incident["id"]}
+    assert report["name"] == "Report" and report["id"] != incident["id"]
+    assert imported.json()["kind_slots_available"] == 32 - len(saved["kinds"])
+    assert (
+        await client.patch(url, json={"work_rules": batch}, headers=manager)
+    ).status_code == 409
 
 
 class _CountingKeyService:

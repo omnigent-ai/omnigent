@@ -115,6 +115,7 @@ from omnigent.host.local_server import (
     local_server_status,
     local_server_still_serves,
     local_server_url_if_healthy,
+    local_url_has_foreign_listener,
     server_config_signature,
     stop_local_omnigent_server,
     stop_untracked_local_server,
@@ -1538,6 +1539,25 @@ def _require_existing_sqlite_db(db_uri: str) -> None:
             f"the database URL — db-upgrade upgrades an existing Omnigent "
             f"database and will not create one."
         )
+
+
+def _needs_dedicated_server_record(host: str) -> bool:
+    """Whether a dedicated server bound to *host* must record its port for the desktop.
+
+    The desktop's loopback browser views can reach any loopback bind, and a
+    single-user server answers requests without a login on any bind, so both
+    need a record for the desktop to refuse the port.
+
+    :param host: Bind host, e.g. ``"::1"`` or ``"0.0.0.0"``.
+    :returns: ``True`` when the server's port must be recorded.
+    """
+    # The CLI loads ``omnigent.server`` only when a command needs it, to keep startup light.
+    from omnigent.server.auth import (
+        bind_host_is_loopback,
+        env_var_is_truthy,
+    )
+
+    return bind_host_is_loopback(host) or env_var_is_truthy("OMNIGENT_LOCAL_SINGLE_USER")
 
 
 def _apply_bind_auth_defaults(host: str) -> None:
@@ -5503,6 +5523,10 @@ def server(
         # this foreground server instead of tearing it down on a spurious
         # sig mismatch.
         register_local_server(port)
+    elif _needs_dedicated_server_record(host):
+        from omnigent.host.local_server import register_dedicated_server
+
+        register_dedicated_server(port)
 
     from omnigent.server.graceful_shutdown import (
         SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
@@ -5558,6 +5582,10 @@ def server(
             from omnigent.host.local_server import clear_local_server_record
 
             clear_local_server_record()
+        elif _needs_dedicated_server_record(host):
+            from omnigent.host.local_server import clear_dedicated_server_record
+
+            clear_dedicated_server_record()
 
 
 def _stop_untracked_server_or_pair() -> int | None:
@@ -11346,7 +11374,11 @@ def _daemon_base_url(record: _HostDaemonRecord) -> str | None:
         ``None`` when a local daemon's server cannot be discovered.
     """
     if record.mode == "local":
-        if record.resolved_server_url:
+        # The caller sends the stored local token to this URL, so never hand it to a port
+        # another user is listening on.
+        if record.resolved_server_url and not local_url_has_foreign_listener(
+            record.resolved_server_url.rstrip("/")
+        ):
             return record.resolved_server_url.rstrip("/")
         local_url = local_server_url_if_healthy()
         return local_url.rstrip("/") if local_url else None

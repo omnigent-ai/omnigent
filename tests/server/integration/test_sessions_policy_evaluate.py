@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -41,6 +42,7 @@ from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import CapturingRunnerClient, create_test_agent
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import policy_tool_call_request as _tool_call_request
@@ -173,6 +175,22 @@ def _ask_for_bash(event: dict[str, Any]) -> dict[str, Any]:
     if tool == "Bash":
         return {"result": "ASK", "reason": "Approve running Bash?"}
     return {"result": "ALLOW"}
+
+
+def _ask_for_bash_and_label(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that asks before Bash and records an approval label on approve.
+
+    :param event: V0 event dict.
+    :returns: ASK with ``set_labels`` for Bash tool calls, ALLOW otherwise.
+    """
+    verdict = _ask_for_bash(event)
+    if verdict["result"] == "ASK":
+        verdict["set_labels"] = {_APPROVED_BASH_LABEL: "1"}
+    return verdict
+
+
+_APPROVED_BASH_LABEL = "test.approved_bash"
 
 
 # ── Helpers ─────────────────────────────────────────────────
@@ -1127,6 +1145,385 @@ async def test_tool_call_ask_forwards_popup_event_to_runner(
     assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
+# ── Hook retries join the pending card ──
+
+_RETRY_ELICITATION_ID = "elicit_evaluate_" + "5a" * 16
+
+
+class _AttemptConnections:
+    """
+    Client connections of a hook's evaluate attempts, closed on demand.
+
+    Stands in for ``_poll_request_disconnect``: each attempt names itself in
+    an ``x-test-attempt`` header, and its wait for a disconnect returns once
+    the test closes that attempt.
+    """
+
+    def __init__(self) -> None:
+        self._closed: dict[str, asyncio.Event] = {}
+
+    def _event(self, attempt: str) -> asyncio.Event:
+        return self._closed.setdefault(attempt, asyncio.Event())
+
+    def close(self, attempt: str) -> None:
+        """Model the hook abandoning one attempt's connection."""
+        self._event(attempt).set()
+
+    async def wait_closed(self, request: Any) -> None:
+        """Return once the test closes the attempt this request belongs to."""
+        await self._event(request.headers.get("x-test-attempt", "")).wait()
+
+
+class _HeldInterruptRunnerClient(CapturingRunnerClient):
+    """Runner client that holds each interrupt forward until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.interrupt_seen = asyncio.Event()
+        self.release_interrupt = asyncio.Event()
+
+    async def post(
+        self,
+        url: str,
+        json: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        """Record the event like the base client, holding an interrupt first."""
+        if (json or {}).get("type") == "interrupt":
+            self.interrupt_seen.set()
+            await self.release_interrupt.wait()
+        return await super().post(url, json=json, timeout=timeout)
+
+
+def _post_attempt(
+    client: httpx.AsyncClient, session_id: str, attempt: str
+) -> asyncio.Task[httpx.Response]:
+    """Start one evaluate attempt carrying the hook's stable elicitation id."""
+    return asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json={
+                **_tool_call_request("Bash"),
+                "_omnigent_elicitation_id": _RETRY_ELICITATION_ID,
+            },
+            headers={"x-test-attempt": attempt},
+        )
+    )
+
+
+def _joined_retries() -> int:
+    parked = sessions_routes._harness_parked_elicitations.get(_RETRY_ELICITATION_ID)
+    return parked.joined_retries if parked is not None else 0
+
+
+def _posted_types(capturing: CapturingRunnerClient, event_type: str) -> int:
+    return sum(1 for event in capturing.posted if event["json"].get("type") == event_type)
+
+
+async def _park_first_attempt(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    capturing: CapturingRunnerClient | None = None,
+) -> tuple[str, _AttemptConnections, CapturingRunnerClient, asyncio.Task[httpx.Response]]:
+    """Park a Bash ASK from a hook's first attempt and return its handles."""
+    _patch_default_policies(monkeypatch, f"{__name__}.{policy}")
+    connections = _AttemptConnections()
+    monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", connections.wait_closed)
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    if capturing is None:
+        capturing = CapturingRunnerClient()
+    monkeypatch.setattr("omnigent.runtime._globals._runner_client", capturing)
+    first = _post_attempt(client, session_id, "first")
+    await asyncio.wait_for(capturing.popup_seen.wait(), timeout=5.0)
+    popups = [
+        e["json"] for e in capturing.posted if e["json"].get("type") == "cost_approval_popup"
+    ]
+    assert [popup["elicitation_id"] for popup in popups] == [_RETRY_ELICITATION_ID]
+    return session_id, connections, capturing, first
+
+
+async def test_tool_call_ask_retry_joins_card_and_one_decline_settles_it(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A hook retry whose id is still pending waits on that card, so one Deny
+    answers the call and interrupts the harness once, before either attempt
+    gets its DENY.
+    """
+    capturing = _HeldInterruptRunnerClient()
+    session_id, connections, _capturing, first = await _park_first_attempt(
+        client, monkeypatch, "_ask_for_bash", capturing
+    )
+    # The hook gives up on its first attempt and retries with the same id;
+    # the server notices the first one leaving after the retry joined.
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(lambda: _joined_retries() == 1)
+    connections.close("first")
+    await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- first must stay open
+    # The first wait stays open while the joined retry still waits.
+    assert not first.done()
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "decline"},
+    )
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(capturing.interrupt_seen.wait(), timeout=5.0)
+    await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- retry must keep waiting
+    # The joined retry answers only once the harness has been interrupted.
+    assert not retry.done()
+    capturing.release_interrupt.set()
+
+    denied = (await asyncio.wait_for(retry, timeout=5.0)).json()
+    assert denied["result"] == "POLICY_ACTION_DENY"
+    assert "Approve running Bash?" in denied["reason"]
+    assert (await asyncio.wait_for(first, timeout=5.0)).json() == denied
+    assert _posted_types(capturing, "interrupt") == 1
+    assert _posted_types(capturing, "cost_approval_popup") == 1
+
+
+async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    One Approve answers a call whose retry joined the card, and the approval's
+    label writes land once. Each attempt encodes the card's preview once.
+
+    The first attempt stays a zombie here: a proxy can hold its backend
+    connection open, so the server never sees it leave.
+    """
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_hooks
+
+    previews: list[str] = []
+    json_preview = orchestration._json_preview
+
+    def _count_previews(value: Any) -> str:
+        previews.append(json_preview(value))
+        return previews[-1]
+
+    for module in (orchestration, routes_hooks):
+        monkeypatch.setattr(module, "_json_preview", _count_previews)
+    label_writes: list[dict[str, Any]] = []
+    apply_label_writes = PolicyEngine.apply_label_writes
+
+    def _count_label_writes(self: PolicyEngine, set_labels: dict[str, Any]) -> Any:
+        if _APPROVED_BASH_LABEL in set_labels:
+            label_writes.append(set_labels)
+        return apply_label_writes(self, set_labels)
+
+    monkeypatch.setattr(PolicyEngine, "apply_label_writes", _count_label_writes)
+    session_id, _connections, capturing, first = await _park_first_attempt(
+        client, monkeypatch, "_ask_for_bash_and_label"
+    )
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(lambda: _joined_retries() == 1)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+
+    assert (await asyncio.wait_for(retry, timeout=5.0)).json() == {"result": "POLICY_ACTION_ALLOW"}
+    # The approval's label is stored by the time the joined retry is allowed.
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert stored is not None
+    assert stored.labels.get(_APPROVED_BASH_LABEL) == "1"
+    assert (await asyncio.wait_for(first, timeout=5.0)).json() == {"result": "POLICY_ACTION_ALLOW"}
+    assert label_writes == [{_APPROVED_BASH_LABEL: "1"}]
+    assert len(previews) == 2
+    assert _posted_types(capturing, "cost_approval_popup") == 1
+    assert _posted_types(capturing, "interrupt") == 0
+
+
+async def test_tool_call_ask_joined_retry_fails_like_first_when_label_write_fails(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    When an approval's label write fails, a retry joined to the card gets the
+    first attempt's error, not ALLOW.
+    """
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runtime.policies.engine import PolicyEngine
+
+    session_id, _connections, _capturing, first = await _park_first_attempt(
+        client, monkeypatch, "_ask_for_bash_and_label"
+    )
+
+    def _fail_label_writes(self: PolicyEngine, set_labels: dict[str, Any]) -> None:
+        raise OmnigentError("label write failed", code=ErrorCode.INTERNAL_ERROR)
+
+    monkeypatch.setattr(PolicyEngine, "apply_label_writes", _fail_label_writes)
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(lambda: _joined_retries() == 1)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+
+    failed = await asyncio.wait_for(retry, timeout=5.0)
+    assert failed.status_code == 500, failed.text
+    first_failed = await asyncio.wait_for(first, timeout=5.0)
+    assert (first_failed.status_code, first_failed.json()) == (500, failed.json())
+
+
+async def test_tool_call_ask_abandoned_retry_leaves_and_next_retry_keeps_card(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A joined retry whose client leaves stops waiting, and once no attempt is
+    left the next retry parks the same card again, which one Approve answers.
+    """
+    session_id, connections, _capturing, first = await _park_first_attempt(
+        client, monkeypatch, "_ask_for_bash"
+    )
+    abandoned = _post_attempt(client, session_id, "abandoned")
+    await poll_until_async(lambda: _joined_retries() == 1)
+    connections.close("first")
+
+    connections.close("abandoned")
+    for attempt in (abandoned, first):
+        assert (await asyncio.wait_for(attempt, timeout=5.0)).json()["result"] == (
+            "POLICY_ACTION_DENY"
+        )
+
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(
+        lambda: sessions_routes._harness_parked_elicitations.get(_RETRY_ELICITATION_ID) is not None
+    )
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+    assert (await asyncio.wait_for(retry, timeout=5.0)).json() == {"result": "POLICY_ACTION_ALLOW"}
+
+
+async def test_join_parked_harness_elicitation_joins_only_the_same_open_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A retry joins only its own session's open prompt with the same question,
+    and a prompt that ends without a verdict hands the retry back to the gate.
+    """
+    from omnigent.server.routes._sessions.orchestration import (
+        _harness_elicitation_request_fingerprint,
+        _join_parked_harness_elicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    async def _never_disconnects(_request: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", _never_disconnects)
+    session_id = "conv_join_owner"
+    params = ElicitationRequestParams(mode="form", message="Approve running Bash?")
+    other = ElicitationRequestParams(mode="form", message="Approve running Write?")
+    parked = sessions_routes._ParkedHarnessElicitation(
+        session_id=session_id,
+        tool_name="Bash",
+        tool_input={},
+        resolved_elsewhere=asyncio.Event(),
+        request_fingerprint=_harness_elicitation_request_fingerprint(params),
+    )
+    sessions_routes._harness_parked_elicitations[_RETRY_ELICITATION_ID] = parked
+    sessions_routes._harness_elicitation_owners[_RETRY_ELICITATION_ID] = session_id
+
+    async def _join(session: str, prompt: ElicitationRequestParams) -> Any:
+        return await _join_parked_harness_elicitation(
+            None,  # type: ignore[arg-type]
+            session_id=session,
+            elicitation_id=_RETRY_ELICITATION_ID,
+            params=prompt,
+        )
+
+    try:
+        assert await _join("conv_join_other", params) is None
+        assert await _join(session_id, other) is None
+        joined = asyncio.create_task(_join(session_id, params))
+        await poll_until_async(lambda: parked.joined_retries == 1)
+        parked.ended.set()
+        assert await asyncio.wait_for(joined, timeout=5.0) is None
+        assert parked.joined_retries == 0
+        assert await _join(session_id, params) is None
+    finally:
+        sessions_routes._harness_parked_elicitations.pop(_RETRY_ELICITATION_ID, None)
+        sessions_routes._harness_elicitation_owners.pop(_RETRY_ELICITATION_ID, None)
+
+
+@pytest.mark.parametrize(("applied", "action"), [(True, "accept"), (False, None)])
+async def test_join_parked_harness_elicitation_answers_after_effects(
+    monkeypatch: pytest.MonkeyPatch, applied: bool, action: str | None
+) -> None:
+    """
+    A joined retry gets the verdict only once the first attempt has applied its
+    effects, and none if the first stopped before applying them. A retry whose
+    client leaves before then gets no verdict.
+    """
+    from omnigent.server._elicitation_registry import _HarnessElicitationEffects
+    from omnigent.server.routes._sessions.orchestration import (
+        _harness_elicitation_request_fingerprint,
+        _join_parked_harness_elicitation,
+        _JoinedHarnessElicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    connections = _AttemptConnections()
+    monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", connections.wait_closed)
+    session_id = "conv_join_owner"
+    params = ElicitationRequestParams(mode="form", message="Approve running Bash?")
+    parked = sessions_routes._ParkedHarnessElicitation(
+        session_id=session_id,
+        tool_name="Bash",
+        tool_input={},
+        resolved_elsewhere=asyncio.Event(),
+        request_fingerprint=_harness_elicitation_request_fingerprint(params),
+        effects=_HarnessElicitationEffects(),
+    )
+    sessions_routes._harness_parked_elicitations[_RETRY_ELICITATION_ID] = parked
+    sessions_routes._harness_elicitation_owners[_RETRY_ELICITATION_ID] = session_id
+
+    def _join(attempt: str) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            _join_parked_harness_elicitation(
+                SimpleNamespace(headers={"x-test-attempt": attempt}),  # type: ignore[arg-type]
+                session_id=session_id,
+                elicitation_id=_RETRY_ELICITATION_ID,
+                params=params,
+            )
+        )
+
+    try:
+        waiting, leaving = _join("waiting"), _join("leaving")
+        await poll_until_async(lambda: parked.joined_retries == 2)
+        parked.verdict = ElicitationResult(action="accept")
+        parked.ended.set()
+        connections.close("leaving")
+        assert await asyncio.wait_for(leaving, timeout=5.0) == _JoinedHarnessElicitation(None)
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- must keep waiting
+        assert not waiting.done()
+        assert parked.effects is not None
+        parked.effects.applied = applied
+        parked.effects.done.set()
+        joined = await asyncio.wait_for(waiting, timeout=5.0)
+        assert (joined.verdict.action if joined.verdict else None) == action
+        assert parked.joined_retries == 0
+    finally:
+        sessions_routes._harness_parked_elicitations.pop(_RETRY_ELICITATION_ID, None)
+        sessions_routes._harness_elicitation_owners.pop(_RETRY_ELICITATION_ID, None)
+
+
 # ── Concurrent ASK-gate serialization (parallel tool calls) ──
 
 
@@ -1228,6 +1625,8 @@ async def test_concurrent_cost_asks_serialize_and_collapse_sibling(
         result: Any,
         conversation_store: Any,
         elicitation_id: str | None = None,
+        content_preview: str | None = None,
+        effects: Any = None,
     ) -> bool:
         """
         Stand-in for ``_hold_native_ask_gate`` that simulates accept.

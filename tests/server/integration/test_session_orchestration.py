@@ -687,7 +687,7 @@ async def test_native_factory_actor_io(
             factory=app.state.factory,
         )
     expected = (
-        (1, 2, 1)
+        (1, 1, 1)
         if scope == "active"
         else ((1, 0, 0) if scope in ("project-off", "owner-off") else (0, 0, 0))
     )
@@ -5171,15 +5171,19 @@ async def test_family_project_removal_precedes_archive(auth_client, peers, db_ur
     )
     assert repinned.status_code == 200, repinned.text
     store.set_conversation_project(source["id"], "a" * 32)
-    refused = await auth_client.patch(
+    updated = await auth_client.patch(
         f"/v1/sessions/{source['id']}",
-        json={"project_id": "", "labels": {"omni_project": "Stray"}, "title": "Rejected"},
+        json={"labels": {"omni_project": "Stray"}},
     )
-    assert refused.status_code == 400, refused.text
+    assert updated.status_code == 200, updated.text
+    assert store.get_conversation(source["id"]).labels["omni_project"] == "Stray"
     for member in store.get_session_family(source["id"]):
         assert member.project_id == "a" * 32
-        assert member.labels.get("omni_project") != "Stray"
-    assert store.get_conversation(source["id"]).title == "Pinned family"
+    updated_sibling = await auth_client.patch(
+        f"/v1/sessions/{sibling_id}", json={"labels": {"omni_project": "Sibling note"}}
+    )
+    assert updated_sibling.status_code == 200, updated_sibling.text
+    assert store.get_conversation(sibling_id).labels["omni_project"] == "Sibling note"
     refused = await auth_client.patch(f"/v1/sessions/{sibling_id}", json={"project_id": ""})
     assert refused.status_code == 409, refused.text
     removed = await auth_client.patch(

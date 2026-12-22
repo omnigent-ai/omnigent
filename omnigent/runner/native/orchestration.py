@@ -2186,24 +2186,34 @@ async def _auto_create_opencode_terminal(
         # exported. Environment variables are inherited by the agent's shell and
         # can be printed into transcripts.
         from omnigent.harnesses.opencode_native.bridge import write_opencode_policy_headers
-        from omnigent.runner._entry import _make_auth_token_factory
 
-        _policy_factory = await asyncio.to_thread(_make_auth_token_factory)
-        _policy_token = (
-            await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
-        )
-        _policy_headers: dict[str, str] | None = None
-        if _policy_token:
-            from omnigent.cli_auth import databricks_request_headers
+        # The agent's shell runs as the runner's uid, so it can read the 0600 headers
+        # file too. With OMNIGENT_OPENCODE_POLICY_RELAY_ONLY=1 no bearer is written and
+        # the plugin denies any policy call the relay cannot carry. Off by default:
+        # calls made before the relay starts are refused.
+        if os.environ.get("OMNIGENT_OPENCODE_POLICY_RELAY_ONLY", "").strip() == "1":
+            write_opencode_policy_headers(bridge_dir, None)
+            policy_env["OMNIGENT_POLICY_REQUIRE_RELAY"] = "1"
+            _logger.info("opencode policy plugin: relay only, no fallback bearer provisioned")
+        else:
+            from omnigent.runner._entry import _make_auth_token_factory
 
-            _policy_headers = databricks_request_headers(
-                runner_server_url, bearer_token=_policy_token
+            _policy_factory = await asyncio.to_thread(_make_auth_token_factory)
+            _policy_token = (
+                await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
             )
-        headers_file = write_opencode_policy_headers(bridge_dir, _policy_headers)
-        # Export the path only when headers exist: the plugin fails closed on a
-        # provisioned file it cannot read, so an unset path must mean "no credentials".
-        if _policy_headers:
-            policy_env["OMNIGENT_POLICY_HEADERS_FILE"] = str(headers_file)
+            _policy_headers: dict[str, str] | None = None
+            if _policy_token:
+                from omnigent.cli_auth import databricks_request_headers
+
+                _policy_headers = databricks_request_headers(
+                    runner_server_url, bearer_token=_policy_token
+                )
+            headers_file = write_opencode_policy_headers(bridge_dir, _policy_headers)
+            # Export the path only when headers exist: the plugin fails closed on a
+            # provisioned file it cannot read, so an unset path must mean "no credentials".
+            if _policy_headers:
+                policy_env["OMNIGENT_POLICY_HEADERS_FILE"] = str(headers_file)
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
@@ -2816,6 +2826,7 @@ def _build_pi_native_args(
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
+    skill_dirs: Sequence[Path] = (),
 ) -> list[str]:
     """
     Build Pi CLI args for a runner-owned native TUI session.
@@ -2827,10 +2838,13 @@ def _build_pi_native_args(
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
+    :param skill_dirs: Omnigent skill directories Pi loads with ``--skill``.
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
     args = ["--extension", str(extension_path)]
+    for skill_dir in skill_dirs:
+        args.extend(["--skill", str(skill_dir)])
     # A user append suppresses Pi discovery, so retain CLI ordering in that case.
     # Otherwise the extension appends our instructions after Pi resolves trust.
     if system_prompt_mode == "replace" or "--append-system-prompt" in user_args:
@@ -2847,6 +2861,23 @@ def _build_pi_native_args(
             args.extend(["--session", external_session_id])
     args.extend(user_args)
     return args
+
+
+def _pi_native_session_skill_dirs(session_id: str, spec: AgentSpec | None) -> list[Path]:
+    """The skills the server offers *session_id* at this launch, e.g. ``setup-project``.
+
+    Read on every launch, so a relaunch drops a skill the server stopped offering.
+    Pi gets only these; it has no bundle that carries Omnigent's other framework skills.
+    """
+    from omnigent.spec.skill_sources import SESSION_FRAMEWORK_SKILLS, framework_skills
+
+    if spec is None:
+        return []
+    return [
+        skill.skill_dir
+        for skill in framework_skills(spec, session_skills=latest_session_skills(session_id))
+        if skill.name in SESSION_FRAMEWORK_SKILLS and skill.skill_dir is not None
+    ]
 
 
 async def _resolve_pi_resume_session(
@@ -3178,6 +3209,8 @@ async def _auto_create_pi_terminal(
     pi_env_unset = pi_native_env_unset(os.environ)
     pi_env = {
         PI_NATIVE_CONFIG_ENV_VAR: str(config),
+        # Set unconditionally so a host-inherited value can never name another conversation.
+        "OMNIGENT_SESSION_ID": session_id,
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
         "OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS": (
             str(instructions_path)
@@ -3262,6 +3295,7 @@ async def _auto_create_pi_terminal(
         system_prompt_mode=system_prompt_mode,
         session_dir=session_dir,
         external_session_id=resume_session_id,
+        skill_dirs=_pi_native_session_skill_dirs(session_id, pi_spec),
     )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
@@ -7615,6 +7649,7 @@ async def _auto_create_antigravity_terminal(
         agy_home_dir,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
+        mint_agy_launch_id,
         prepare_bridge_dir,
         seed_isolated_agy_home,
         write_agent_instructions,
@@ -7692,6 +7727,8 @@ async def _auto_create_antigravity_terminal(
     # Clear stale turn/conversation state so the reader binds this run's real agy
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)
+    # Before the terminal starts: its watcher may see agy's trust menu during cold start.
+    mint_agy_launch_id(bridge_dir)
 
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
@@ -10300,6 +10337,7 @@ async def _auto_create_claude_terminal(
         prepare_bridge_dir,
         validate_claude_hook_interpreter_compatibility,
     )
+    from omnigent.harnesses.claude_native.caller_settings import _run_claude_settings_step
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -11358,7 +11396,14 @@ async def _auto_create_claude_terminal(
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
             launch_env_resolved=launch_env_resolved,
         )
-        ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
+        await _run_claude_settings_step(
+            functools.partial(
+                ensure_claude_workspace_trusted,
+                launch_cwd,
+                env=launch_env,
+                added_dirs=trusted_added_dirs,
+            )
+        )
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.
