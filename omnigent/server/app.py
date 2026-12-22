@@ -2738,6 +2738,8 @@ def create_app(
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
     :param factory_owner_scope: Owner context for Factory work; ``None`` uses account authority.
+        Entered once per project on each notification pass and at other per-call sites.
+        Must be cheap (for example, cache its credential) and work without a workspace request.
     :param factory_owned_projects: Async batch ownership lookup for the Factory outbox,
         board scan and deleted-project sweep. It must resolve deleted ids too. Each replica
         polls its outbox and boards every minute and sweeps its projects every ten minutes.
@@ -3193,7 +3195,8 @@ def create_app(
         return FactoryNotifications(
             app.state.factory,
             deliver_factory_turn,
-            owner_scope=resolved_factory_owner_scope,
+            owner_scope=factory_owner_scope,
+            default_owner_scope=default_factory_owner_scope,
             owned_projects=factory_owned_projects,
             counts_expired=not project_plane,
             board_scan_delivery=factory_board_scan_delivery,
@@ -3837,7 +3840,7 @@ def create_app(
             ),
         )
 
-    def default_factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
+    def default_factory_owner_scope(owner_id: str | None) -> AbstractContextManager[object]:
         """A project owner's account scope, at their account's current generation."""
         account = (
             permission_store.get_user(owner_id)
@@ -4092,7 +4095,8 @@ def create_app(
         FactoryNotifications(
             app.state.factory,
             deliver_factory_turn,
-            owner_scope=resolved_factory_owner_scope,
+            owner_scope=factory_owner_scope,
+            default_owner_scope=default_factory_owner_scope,
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
