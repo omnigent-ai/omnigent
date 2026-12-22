@@ -121,6 +121,7 @@ vi.mock("./CommentsPanel", () => ({
     <div
       data-testid="comments-panel"
       data-active-comment-id={activeSelection?.comment_id ?? ""}
+      data-selection={JSON.stringify(activeSelection)}
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
@@ -331,6 +332,7 @@ interface RenderProps {
   onShare?: () => void;
   shareDisabledReason?: string;
   linkedCommentId?: string;
+  commentSelection?: ComponentProps<typeof FileViewer>["commentSelection"];
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
@@ -368,6 +370,7 @@ function viewerTree({
   shareDisabledReason,
   registerLeaveGuard,
   linkedCommentId,
+  commentSelection,
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -399,6 +402,7 @@ function viewerTree({
           shareDisabledReason={shareDisabledReason}
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
+          commentSelection={commentSelection}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
         />
@@ -713,6 +717,39 @@ describe("FileViewer mobile keyboard inset", () => {
 });
 
 describe("FileViewer comments panel open/close semantics", () => {
+  it("starts a comment on a handed selection once the file loads, over a stale comment link", () => {
+    useCommentsMock.mockReturnValue(
+      makeCommentsQuery([
+        { ...makeComment("c1"), start_index: 6, end_index: 11, anchor_content: "world" },
+      ]),
+    );
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: undefined } as ReturnType<typeof useFileContent>);
+      const commentSelection = {
+        id: "review",
+        path: "file1.py",
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "hello",
+        text: "hello world",
+      };
+      const props = { open: true, path: "file1.py", commentSelection, initialSearch: "comment=c1" };
+      const { rerender } = renderViewer(props);
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" }),
+      );
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
   it("keeps the panel closed on fresh open even when the file has comments", () => {
     // The panel no longer auto-opens — users open it manually via the icon.
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));

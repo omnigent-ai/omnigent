@@ -1,10 +1,11 @@
 // A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes, and
 // every kind the app's viewer previews (Markdown, HTML, notebooks, tables, media) in that viewer.
 
-import { FileDiffIcon } from "lucide-react";
+import { FileDiffIcon, MessageSquareTextIcon } from "lucide-react";
 import {
   type ComponentProps,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -24,7 +25,15 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { type Comment, useComments } from "@/hooks/useComments";
+import { useAddressableComments } from "@/hooks/useAddressableComments";
+import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
+import {
+  type Comment,
+  useAddComment,
+  useComments,
+  useDeleteComment,
+  useUpdateComment,
+} from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent } from "@/hooks/useFileContent";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
@@ -33,10 +42,15 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
-import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
+import {
+  type CommentSelectionRequest,
+  useCommentSelectionRequest,
+} from "@/shell/commentSelectionHandoff";
+import { CommentsPanel } from "@/shell/CommentsPanel";
 import { type ActiveSelection, type SaveStatus, hasRichPreview } from "@/shell/codeViewerHelpers";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
@@ -44,6 +58,7 @@ import { FileViewer } from "@/shell/FileViewer";
 import { type FilePosition, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { SaveStatusChip } from "@/shell/SaveStatusChip";
 import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
+import { useChatStore } from "@/store/chatStore";
 
 import { WORKSPACE_SIDEBAR_LAYOUT, WORKSPACE_TOOLBAR_CLASS } from "../WorkspaceSidebarLayout";
 import { FileActionsMenu } from "./FileActionsMenu";
@@ -58,6 +73,8 @@ export interface FilesPageViewerProps {
   path: string;
   /** A cited line to reveal; a new object reveals it again. */
   position?: FilePosition;
+  /** A selection from another view, such as the Changes review, to start a comment on. */
+  commentSelection?: CommentSelectionRequest;
   /** The tab is selected and the sidebar is open, so the file stays current. */
   active: boolean;
   /** Shown last in the toolbar, over the tree it toggles. */
@@ -75,7 +92,7 @@ export interface FilesPageViewerProps {
   permissionLevel?: number | null;
   /** A comment whose thread a link opens; the app's viewer shows it, since the editor has no threads. */
   commentId?: string;
-  /** Opens a saved comment's thread, from a click on its mark in the text editor. */
+  /** Opens a saved comment's thread, from its mark in the text editor or the comment list. */
   onOpenComment?: (commentId: string) => void;
 }
 
@@ -83,6 +100,7 @@ export function FilesPageViewer({
   conversationId,
   path,
   position,
+  commentSelection,
   active,
   toolbarTrailing,
   onClose,
@@ -118,6 +136,7 @@ export function FilesPageViewer({
     (commentId !== undefined || hasRichPreview(path, contentType, { chartsEnabled }));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
+    commentSelection,
     conversationId,
     path,
     position,
@@ -136,6 +155,7 @@ export function FilesPageViewer({
   // Each Find in file bumps it, so a repeat refocuses a find bar that is already open.
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const [commentsOpen, setCommentsOpen] = useState(false);
   // A rich file, or bytes that aren't text under a name that doesn't say so, has one toolbar
   // row: the app viewer's. Another linked comment opens its thread afresh.
   if (file.data && text === null) return <ComparisonFileViewer key={commentId} {...viewerProps} />;
@@ -157,23 +177,19 @@ export function FilesPageViewer({
       trailing={
         <>
           {text !== null ? <SaveStatusChip status={saveStatus} /> : null}
+          {text !== null ? (
+            <ToolbarButton
+              label={commentsOpen ? "Hide comments" : "Show comments"}
+              pressed={commentsOpen}
+              onClick={() => setCommentsOpen((open) => !open)}
+            >
+              <MessageSquareTextIcon aria-hidden="true" />
+            </ToolbarButton>
+          ) : null}
           {onShowChanges && (
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={SHOW_CHANGES_LABEL}
-                    onClick={onShowChanges}
-                  >
-                    <FileDiffIcon aria-hidden="true" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">{SHOW_CHANGES_LABEL}</TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            <ToolbarButton label={SHOW_CHANGES_LABEL} onClick={onShowChanges}>
+              <FileDiffIcon aria-hidden="true" />
+            </ToolbarButton>
           )}
           {text !== null ? (
             <TooltipProvider>
@@ -206,6 +222,10 @@ export function FilesPageViewer({
           truncated={file.data.truncated === true}
           settled={!file.isFetching}
           position={position}
+          commentSelection={commentSelection}
+          commentsOpen={commentsOpen}
+          onCommentsOpenChange={setCommentsOpen}
+          canEdit={isEditorLevel(permissionLevel ?? null)}
           registerLeaveGuard={registerLeaveGuard}
           searchOpen={searchOpen}
           searchFocusNonce={searchFocusNonce}
@@ -215,6 +235,39 @@ export function FilesPageViewer({
         />
       )}
     </FilesPage>
+  );
+}
+
+/** An icon button in the page's toolbar, named by its tooltip. */
+function ToolbarButton({
+  label,
+  pressed,
+  onClick,
+  children,
+}: {
+  label: string;
+  pressed?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <TooltipProvider>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={label}
+            aria-pressed={pressed}
+            onClick={onClick}
+          >
+            {children}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">{label}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 
@@ -287,6 +340,10 @@ function TextFile({
   truncated,
   settled,
   position,
+  commentSelection,
+  commentsOpen,
+  onCommentsOpenChange,
+  canEdit,
   registerLeaveGuard,
   searchOpen,
   searchFocusNonce,
@@ -300,6 +357,11 @@ function TextFile({
   truncated: boolean;
   settled: boolean;
   position?: FilePosition;
+  commentSelection?: CommentSelectionRequest;
+  /** The file's comments show beside the editor. */
+  commentsOpen: boolean;
+  onCommentsOpenChange: (open: boolean) => void;
+  canEdit: boolean;
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
   /** The editor's find bar is open, as from the toolbar's Find in file. */
   searchOpen: boolean;
@@ -309,29 +371,43 @@ function TextFile({
   onOpenComment?: (commentId: string) => void;
 }) {
   const [dirty, setDirty] = useState(false);
-  const openComments = useOpenFileComments(conversationId, path, content);
+  const fileComments = useFileComments(conversationId, path, content);
   // Comments anchor to the saved file, and opening one leaves the editor, so unsaved edits
   // show no marks and a click opens nothing.
-  const comments = dirty ? NO_COMMENTS : openComments;
-  // Marks only: a click on one opens its thread; new comments start in the app's viewer.
+  const comments = dirty ? NO_COMMENTS : fileComments.open;
+  // The text a new comment is on, which the comment box beside the editor takes.
+  const [selection, setSelection] = useState<ActiveSelection | null>(null);
+  const pendingBodyRef = useRef("");
+  const startComment = useCallback(
+    (next: ActiveSelection) => {
+      setSelection(next);
+      onCommentsOpenChange(true);
+    },
+    [onCommentsOpenChange],
+  );
+  useCommentSelectionRequest(commentSelection, path, settled ? content : null, startComment);
   const commentOptions = useMemo(
     () => ({
       comments,
-      activeSelection: null,
-      // A click on a mark reports the comment's range; the comment it marks is the one to open.
-      onSetActiveSelection: (selection: ActiveSelection | null) => {
-        const clicked =
-          selection &&
-          comments.find(
-            (comment) =>
-              comment.start_index === selection.start_index &&
-              comment.end_index === selection.end_index,
-          );
-        if (clicked) onOpenComment?.(clicked.id);
+      activeSelection: selection,
+      pendingBodyRef,
+      onSetActiveSelection: (next: ActiveSelection | null) => {
+        if (!next) {
+          setSelection(null);
+          return;
+        }
+        // A click on a mark reports the comment's range; the comment it marks is the one to open.
+        const clicked = comments.find(
+          (comment) =>
+            comment.start_index === next.start_index && comment.end_index === next.end_index,
+        );
+        if (!clicked) startComment(next);
+        // Its thread opens in the app's viewer, which would drop a comment being typed here.
+        else if (!pendingBodyRef.current.trim()) onOpenComment?.(clicked.id);
       },
-      canComment: false,
+      canComment: true,
     }),
-    [comments, onOpenComment],
+    [comments, selection, startComment, onOpenComment],
   );
   const stickyScroll = useStickyScroll();
   const leave = useUnsavedChangesQuestion();
@@ -341,42 +417,133 @@ function TextFile({
   }, [dirty, registerLeaveGuard, leave.ask]);
   return (
     <>
-      <CodeMirrorFileEditor
-        conversationId={conversationId}
-        path={path}
-        content={content}
-        truncated={truncated}
-        isSettled={settled}
-        position={position}
-        wrapLines={false}
-        stickyScroll={stickyScroll}
-        searchOpen={searchOpen}
-        searchFocusNonce={searchFocusNonce}
-        onSearchOpened={() => onSearchOpenChange(true)}
-        onSearchHandled={() => onSearchOpenChange(false)}
-        onDirtyChange={setDirty}
-        onSaveStatusChange={onSaveStatusChange}
-        commentOptions={commentOptions}
-      />
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <CodeMirrorFileEditor
+            conversationId={conversationId}
+            path={path}
+            content={content}
+            truncated={truncated}
+            isSettled={settled}
+            position={position}
+            wrapLines={false}
+            stickyScroll={stickyScroll}
+            searchOpen={searchOpen}
+            searchFocusNonce={searchFocusNonce}
+            onSearchOpened={() => onSearchOpenChange(true)}
+            onSearchHandled={() => onSearchOpenChange(false)}
+            onDirtyChange={setDirty}
+            onSaveStatusChange={onSaveStatusChange}
+            commentOptions={commentOptions}
+          />
+        </div>
+        {commentsOpen && (
+          <TextFileComments
+            conversationId={conversationId}
+            path={path}
+            comments={fileComments.open}
+            addressedComments={fileComments.addressed}
+            commentsLoaded={fileComments.loaded}
+            selection={selection}
+            onCommentAdded={() => setSelection(null)}
+            pendingBodyRef={pendingBodyRef}
+            onOpenComment={onOpenComment}
+            canEdit={canEdit}
+          />
+        )}
+      </div>
       {leave.dialog}
     </>
   );
 }
 
+interface TextFileCommentsProps {
+  conversationId: string;
+  path: string;
+  comments: Comment[];
+  addressedComments: Comment[];
+  commentsLoaded: boolean;
+  selection: ActiveSelection | null;
+  onCommentAdded: () => void;
+  pendingBodyRef: RefObject<string>;
+  onOpenComment?: (commentId: string) => void;
+  canEdit: boolean;
+}
+
+/** The file's comments beside its editor, with a box for a new one on the selection. */
+function TextFileComments(props: TextFileCommentsProps) {
+  // Address All sends drafts to the session's agent, as the app's viewer does.
+  const agentId = useChatStore((state) => state.boundAgentId);
+  return (
+    <CommentSenderProvider sessionId={props.conversationId} agentId={agentId}>
+      <TextFileCommentsPanel {...props} />
+    </CommentSenderProvider>
+  );
+}
+
+function TextFileCommentsPanel({
+  conversationId,
+  path,
+  comments,
+  addressedComments,
+  commentsLoaded,
+  selection,
+  onCommentAdded,
+  pendingBodyRef,
+  onOpenComment,
+  canEdit,
+}: TextFileCommentsProps) {
+  const addComment = useAddComment(conversationId);
+  const updateComment = useUpdateComment(conversationId);
+  const deleteComment = useDeleteComment(conversationId);
+  const sender = useOptionalCommentSender();
+  const addressable = useAddressableComments(conversationId, path, comments, commentsLoaded);
+  return (
+    <CommentsPanel
+      comments={comments}
+      addressedComments={addressedComments}
+      activeSelection={selection}
+      pendingBodyRef={pendingBodyRef}
+      onAddComment={(body) => {
+        if (!selection) return;
+        const { start_index, end_index, anchor_content } = selection;
+        addComment.mutate(
+          { path, body, start_index, end_index, anchor_content },
+          { onSuccess: onCommentAdded },
+        );
+      }}
+      canAddress={canEdit && sender !== null}
+      addressCount={addressable.ids.length}
+      addressFileCount={addressable.fileCount}
+      addressPending={sender?.isPending ?? false}
+      onAddressAll={() => {
+        if (sender && addressable.ids.length > 0) sender.mutate({ comment_ids: addressable.ids });
+      }}
+      onClickComment={(comment) => onOpenComment?.(comment.id)}
+      onEditComment={(id, body) => {
+        updateComment.mutate({ commentId: id, body });
+      }}
+      onDeleteComment={(id) => deleteComment.mutate(id)}
+      canEdit={canEdit}
+    />
+  );
+}
+
 const NO_COMMENTS: readonly Comment[] = [];
 
-/** The file's open comments, anchored in `content` as the Diffs review anchors them. */
-function useOpenFileComments(conversationId: string, path: string, content: string) {
+/** The file's open and addressed comments, anchored in `content` as the Diffs review does. */
+function useFileComments(conversationId: string, path: string, content: string) {
   const commentsQuery = useComments(conversationId, path);
   const fileComments = useMemo(
     () => (commentsQuery.data ?? []).filter(isFileComment),
     [commentsQuery.data],
   );
   const remapFormatted = useMarkdownCommentRemap(fileComments);
-  return useMemo(
-    () => classifyAndRemapComments(fileComments, content, remapFormatted).open,
+  const { open, addressed } = useMemo(
+    () => classifyAndRemapComments(fileComments, content, remapFormatted),
     [fileComments, content, remapFormatted],
   );
+  return { open, addressed, loaded: commentsQuery.data !== undefined };
 }
 
 /** The Unsaved changes question, as a promise the tab's leave guard awaits. */

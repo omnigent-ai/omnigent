@@ -44,10 +44,15 @@ vi.mock("@/hooks/useSandboxResume", () => ({
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
+const commentMutations = vi.hoisted(() => ({ add: vi.fn() }));
 vi.mock("@/hooks/useComments", () => ({
   useComments: (_sessionId: string, path?: string) => ({
     data: sessionComments.data?.filter((comment) => comment.path === path),
   }),
+  useAddComment: () => ({ mutate: commentMutations.add }),
+  useUpdateComment: () => ({ mutate: vi.fn() }),
+  useDeleteComment: () => ({ mutate: vi.fn() }),
+  useSendCommentsToAgent: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 const comparison = vi.hoisted(() => ({
   diff: { base: "head" } as ReturnType<typeof useComparisonFileDiff>,
@@ -439,14 +444,146 @@ describe("FilesPageViewer", () => {
 
     const options = captured.editor!.commentOptions!;
     expect(options.comments.map((each) => each.id)).toEqual(["open"]);
-    expect(options.canComment).toBe(false);
-    act(() =>
-      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
-    );
-    expect(onOpenComment).not.toHaveBeenCalled();
     // The editor reports a click on a mark as the comment's range, without its ID.
     act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
     expect(onOpenComment).toHaveBeenCalledWith("open");
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
+  it("starts a comment on a new selection beside the editor, and posts it", async () => {
+    commentMutations.add.mockReset();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    const editor = screen.getByTestId("editor");
+    expect(captured.editor!.commentOptions!.canComment).toBe(true);
+    const selection = { start_index: 0, end_index: 5, anchor_content: "const" };
+    act(() => captured.editor!.commentOptions!.onSetActiveSelection(selection));
+    // The comment box opens beside the same editor, on the selection.
+    expect(screen.getByTestId("editor")).toBe(editor);
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    const panel = screen.getByTestId("comments-panel");
+    expect(within(panel).getByText("const")).toBeInTheDocument();
+    await userEvent.type(within(panel).getByPlaceholderText("Add a comment…"), "Rename it");
+    await userEvent.click(within(panel).getByRole("button", { name: "Add Comment" }));
+    expect(commentMutations.add).toHaveBeenCalledWith(
+      { path: "src/app.ts", body: "Rename it", ...selection },
+      expect.anything(),
+    );
+    act(() => commentMutations.add.mock.calls[0][1].onSuccess());
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.getByTestId("editor")).toBe(editor);
+  });
+
+  it("keeps a comment being typed when a mark is clicked", async () => {
+    sessionComments.data = [
+      {
+        id: "open",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const onOpenComment = vi.fn();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "const",
+      }),
+    );
+    await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 6,
+        end_index: 7,
+        anchor_content: "a",
+      }),
+    );
+    expect(onOpenComment).not.toHaveBeenCalled();
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+  });
+
+  it("toggles the file's comments beside the editor from the toolbar", async () => {
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    const editor = screen.getByTestId("editor");
+    await userEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(screen.getByTestId("editor")).toBe(editor);
+  });
+
+  it("starts a comment on another view's selection once, after the file settles", () => {
+    vi.mocked(toast.error).mockClear();
+    const request = {
+      id: "review",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+      text: "const a = 1;\n",
+    };
+    const { rerender, onClose, unmount } = renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", request.text), isFetching: true },
+      { commentSelection: request },
+    );
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "// header\nconst a = 1;\n"),
+    } as FileResult);
+    const page = (
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active
+        onClose={onClose}
+        commentSelection={request}
+      />
+    );
+    rerender(page);
+    // Taken against the settled text, where the selected words moved down a line.
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual({
+      start_index: 10,
+      end_index: 15,
+      anchor_content: "const",
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    unmount();
+    // Shown again, as after switching tabs, the file doesn't take the same request twice.
+    render(page, { wrapper: Providers });
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("keeps the editor as it is and reports a handed selection whose text has moved", () => {
+    vi.mocked(toast.error).mockClear();
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "let a = 1;\n") },
+      {
+        commentSelection: {
+          id: "moved",
+          path: "src/app.ts",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+          text: "const a = 1;\n",
+        },
+      },
+    );
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).toHaveBeenCalledTimes(1);
   });
 
   it("drops the marks and ignores a click on one while the file has unsaved edits", () => {
