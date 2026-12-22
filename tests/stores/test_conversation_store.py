@@ -33,6 +33,7 @@ from omnigent.entities import (
     ResourceEventData,
 )
 from omnigent.errors import StaleCursorError
+from omnigent.runner.routing import routing_host_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
@@ -46,6 +47,8 @@ from omnigent.stores.conversation_store import (
     RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_LABEL_PREFIX,
     STARTUP_FAILURE_SETTLED_BY_LABEL,
@@ -8651,6 +8654,114 @@ def test_get_session_connectivity_batches_runner_and_host(
     # dot off for a normally-bound session.
     assert result[runner_bound.id].needs_workspace is False
     assert result[host_bound.id].needs_workspace is False
+
+
+@pytest.mark.parametrize("batch_size", [500, 2])
+def test_get_session_connectivity_inherits_the_routing_host(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+) -> None:
+    """
+    A sub-agent with no ``host_id`` inherits the host ``routing_host_id`` routes it
+    through, reading at most ``batch_size`` ids per statement. Sessions read only to
+    resolve that are not added to the result.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_CONNECTIVITY_BATCH_SIZE", batch_size)
+    host_a, host_b = "a6bfc420101272fcd5906a9eff904dfd", "5d0a2c1e8b7f4a6c9e3d1b0f7a2c4e68"
+    for host_id in (host_a, host_b):
+        _register_host(db_uri, host_id)
+    create = conversation_store.create_conversation
+    root = create(host_id=host_a, workspace="/tmp/ws", runner_id="runner_xyz")
+    child = create(kind="sub_agent", parent_conversation_id=root.id, runner_id="runner_xyz")
+    grandchild = create(kind="sub_agent", parent_conversation_id=child.id, runner_id="runner_xyz")
+    rebound = create(
+        kind="sub_agent",
+        parent_conversation_id=root.id,
+        host_id=host_b,
+        workspace="/tmp/ws",
+        runner_id="runner_xyz",
+    )
+    under_rebound = create(
+        kind="sub_agent", parent_conversation_id=rebound.id, runner_id="runner_xyz"
+    )
+    below_rebound = create(
+        kind="sub_agent", parent_conversation_id=under_rebound.id, runner_id="runner_xyz"
+    )
+    deep = child
+    for _ in range(20):
+        deep = create(kind="sub_agent", parent_conversation_id=deep.id, runner_id="runner_xyz")
+    side_chat_labels = {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: root.id}
+    side_chat = create(runner_id="runner_xyz", labels=side_chat_labels)
+    side_chat_child = create(
+        kind="sub_agent", parent_conversation_id=side_chat.id, runner_id="runner_xyz"
+    )
+    moved_side_chat = create(runner_id="runner_other", labels=side_chat_labels)
+    moved_side_chat_child = create(
+        kind="sub_agent", parent_conversation_id=moved_side_chat.id, runner_id="runner_other"
+    )
+    cli_parent = create(runner_id="runner_cli")
+    cli_child = create(
+        kind="sub_agent", parent_conversation_id=cli_parent.id, runner_id="runner_cli"
+    )
+    expected = {
+        child.id: host_a,
+        grandchild.id: host_a,
+        under_rebound.id: host_b,
+        below_rebound.id: host_b,
+        deep.id: host_a,
+        side_chat_child.id: host_a,
+    }
+    session_ids = [
+        root.id,
+        child.id,
+        grandchild.id,
+        rebound.id,
+        under_rebound.id,
+        below_rebound.id,
+        deep.id,
+        side_chat.id,
+        side_chat_child.id,
+        moved_side_chat.id,
+        moved_side_chat_child.id,
+        cli_parent.id,
+        cli_child.id,
+    ]
+
+    with recorded_statements(db_uri) as statements:
+        result = conversation_store.get_session_connectivity(session_ids)
+
+    assert set(result) == set(session_ids)
+    for session_id in session_ids:
+        session = conversation_store.get_conversation(session_id)
+        assert session is not None
+        connectivity = result[session_id]
+        routed = routing_host_id(session, conversation_store)
+        inherited = routed if session.kind == "sub_agent" and session.host_id is None else None
+        assert connectivity.inherited_host_id == expected.get(session_id) == inherited
+        # Side chats route through their source, which the batch does not walk.
+        resolved = session.host_id is not None or session.kind == "sub_agent"
+        assert connectivity.routing_resolved is resolved
+        if resolved:
+            assert (connectivity.host_id or connectivity.inherited_host_id) == routed
+        alone = conversation_store.get_session_connectivity([session_id])
+        assert set(alone) == {session_id}
+        assert alone[session_id].inherited_host_id == inherited
+    id_list_sizes = []
+    for statement in statements:
+        for match in re.finditer(r"\.id IN \(", statement):
+            depth, size = 1, 1
+            for char in statement[match.end() :]:
+                depth += {"(": 1, ")": -1}.get(char, 0)
+                if depth == 0:
+                    break
+                if char == "," and depth == 1:
+                    size += 1
+            id_list_sizes.append(size)
+    assert 1 < max(id_list_sizes) <= batch_size
 
 
 def test_get_session_connectivity_reports_needs_workspace_for_fork(

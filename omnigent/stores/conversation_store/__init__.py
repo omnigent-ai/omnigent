@@ -612,6 +612,14 @@ class SessionConnectivity:
         Lets a replica that does NOT hold the tunnel derive
         ``runner_online`` from freshness (see
         :func:`runner_seen_is_fresh`) instead of its own empty registry.
+    :param inherited_host_id: For a sub-agent with no ``host_id``, the host
+        its requests route through, as
+        :func:`~omnigent.runner.routing.routing_host_id` resolves it.
+        ``None`` otherwise.
+    :param routing_resolved: Whether ``host_id or inherited_host_id`` is
+        already what :func:`~omnigent.runner.routing.routing_host_id`
+        returns, including ``None``. ``False`` for a hostless session that
+        is not a sub-agent, such as a side chat.
     """
 
     runner_id: str | None
@@ -619,6 +627,8 @@ class SessionConnectivity:
     needs_workspace: bool
     imported: bool = False
     runner_last_seen: int | None = None
+    inherited_host_id: str | None = None
+    routing_resolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -1252,7 +1262,8 @@ class ConversationStore(ABC):
         per id (each of which also issues a second labels query). One
         ``SELECT`` over the conversations table plus one over the
         connectivity-label rows (the fork-source marker). Missing ids
-        are omitted from the result.
+        are omitted from the result; ancestors read to resolve
+        ``inherited_host_id`` are not added to it.
 
         :param conversation_ids: Session/conversation IDs to look up,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are

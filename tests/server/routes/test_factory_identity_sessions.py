@@ -3550,11 +3550,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 34, ordinary),
-            ("", "read_only", read_only, 34, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34, ordinary),
-            ("factory", "default_native", manual, 36, ordinary),
-            ("factory", "default_native", automatic, 36, named),
+            ("factory", "read_only", read_only, 35, ordinary),
+            ("", "read_only", read_only, 35, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 35, ordinary),
+            ("factory", "default_native", manual, 37, ordinary),
+            ("factory", "default_native", automatic, 37, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}

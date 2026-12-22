@@ -2063,7 +2063,8 @@ class SessionLiveness:
         (status online and fresh within ``HOST_LIVENESS_TTL_S``).
         ``True`` when the session's ``host_id`` is in the online-hosts
         set, ``False`` when a ``host_id`` is set but not online, and
-        ``None`` when the session has no ``host_id`` (CLI / local).
+        ``None`` when the session has no ``host_id`` (CLI / local). A
+        sub-agent without a ``host_id`` reports the host its requests route through.
         Used only to choose what the open view shows when
         ``runner_online`` is ``False``; never participates in the
         reachability decision.
@@ -2074,11 +2075,18 @@ class SessionLiveness:
         on this replica (the version lives in the in-memory host
         registry, not the hosts table, so a host connected to another
         replica reads ``None`` here).
+    :param routing_host_id: The host ``host_online`` describes, which the
+        session's requests route through. Meaningful only when
+        ``routing_resolved``.
+    :param routing_resolved: Whether ``routing_host_id`` is the session's
+        resolved routing host, so callers need not walk its ancestors again.
     """
 
     runner_online: bool
     host_online: bool | None
     host_version: str | None = None
+    routing_host_id: str | None = None
+    routing_resolved: bool = False
 
 
 def runner_tunnel_is_up(

@@ -23,6 +23,10 @@ from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.scheduled_context import add_scheduled_run_header
 from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.stores.conversation_store.routing_chain import (
+    ROUTING_MAX_ANCESTOR_READS,
+    walk_routing_chain,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -77,7 +81,7 @@ def routing_host_id(
     conv: Conversation,
     conversation_store: ConversationStore,
     *,
-    max_ancestor_reads: int = 16,
+    max_ancestor_reads: int = ROUTING_MAX_ANCESTOR_READS,
     label_keys: tuple[str, ...] | None = None,
 ) -> str | None:
     """
@@ -115,7 +119,7 @@ def routing_host_session(
     conv: Conversation,
     conversation_store: ConversationStore,
     *,
-    max_ancestor_reads: int = 16,
+    max_ancestor_reads: int = ROUTING_MAX_ANCESTOR_READS,
     label_keys: tuple[str, ...] | None = None,
 ) -> Conversation | None:
     """Return the session owning the routing host and its workspace together.
@@ -123,55 +127,15 @@ def routing_host_session(
     :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
         Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
     """
-    if conv.host_id is not None:
-        return conv
-    reads = 0
-    visited = {conv.id}
-    current = conv
-    root_id = None
-    while True:
-        is_side_chat = current.kind == "default" and current.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
-        if current.kind == "sub_agent":
-            ancestor_id = current.parent_conversation_id
-            root_id = current.root_conversation_id
-        elif is_side_chat:
-            ancestor_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-        else:
-            break
-        if ancestor_id is None or ancestor_id in visited:
-            break
-        if reads >= max_ancestor_reads:
-            return None
-        # Reserve the final read for a known root in deep sub-agent chains.
-        if (
-            reads + 1 == max_ancestor_reads
-            and root_id not in (None, ancestor_id)
-            and root_id not in visited
-        ):
-            break
-        reads += 1
-        visited.add(ancestor_id)
-        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
-        if ancestor is None:
-            break
-        if (
-            is_side_chat
-            and current.runner_id is not None
-            and current.runner_id != ancestor.runner_id
-        ):
-            return None
-        if ancestor.host_id is not None:
-            return ancestor
-        current = ancestor
-
-    # Retain the root fallback when an intermediate parent is missing or cyclic.
-    if root_id is not None and root_id not in visited:
-        if reads >= max_ancestor_reads:
-            return None
-        root = _read_conversation(conversation_store, root_id, label_keys)
-        if root is not None:
-            return root if root.host_id is not None else None
-    return None
+    steps = walk_routing_chain(conv, max_ancestor_reads=max_ancestor_reads)
+    try:
+        ancestor_id = next(steps)
+        while True:
+            ancestor_id = steps.send(
+                _read_conversation(conversation_store, ancestor_id, label_keys)
+            )
+    except StopIteration as done:
+        return done.value
 
 
 class RunnerRouter:

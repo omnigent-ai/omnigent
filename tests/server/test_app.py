@@ -268,7 +268,9 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         ``runner_online`` does NOT fold in host optimism);
     (c) runner down + host offline → runner_online False,
         host_online False;
-    (d) no host_id, runner down → runner_online False, host_online None.
+    (d) no host_id, runner down → runner_online False, host_online None;
+    (e) sub-agent child on a host-bound parent's runner → the parent's
+        host_online.
 
     Also pins that a deliberately-stopped session is NOT special-cased
     (the stopped marker is retired in this workstream): it reads purely
@@ -298,6 +300,10 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         runner_id="rnr_dead4", host_id="2fd786c75c03cfbbec099a6820c08b62", workspace="/tmp/ws"
     )
     conversation_store.set_labels(stopped.id, {"omnigent.stopped": "true"})
+    # (e) Sub-agent children share the parent's runner but carry no host_id.
+    sub_agent_child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=runner_down_host_up.id, runner_id="rnr_dead"
+    )
 
     ids = ",".join(
         [
@@ -306,6 +312,7 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
             runner_down_host_down.id,
             runner_down_no_host.id,
             stopped.id,
+            sub_agent_child.id,
             "fee171f70cf25c4cff8203046e727fd4",
         ]
     )
@@ -374,6 +381,11 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
     assert sessions["fee171f70cf25c4cff8203046e727fd4"] == {
         "runner_online": True,
         "host_online": None,
+        "host_version": None,
+    }
+    assert sessions[sub_agent_child.id] == {
+        "runner_online": False,
+        "host_online": True,
         "host_version": None,
     }
 
