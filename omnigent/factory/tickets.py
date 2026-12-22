@@ -41,7 +41,7 @@ from omnigent.db.envelope import (
     get_envelope_cipher,
 )
 from omnigent.db.envelope_rows import record_unreadable_row
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
@@ -700,6 +700,7 @@ def _reads(
     *,
     session: Session | None = None,
     check_reviewer: bool = False,
+    conversation: Conversation | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
     members: Mapping[str, int] = {}
@@ -716,6 +717,7 @@ def _reads(
             caller.project.id,
             session=session,
             lock=session is not None and (APPROVED_LABEL in keys or check_reviewer),
+            conversation=conversation,
         )
     if acting_as is None:
         return _Reads(members, role_names)
@@ -747,9 +749,13 @@ def _approval_context(
     """Recheck approval authority under the project's lock, retaining the turn cap."""
     if not factory.project_active(project):
         raise _ticket_not_found()
+    conversation = None
     if caller.source_session_id is not None:
-        from omnigent.factory.access import agent_caller
+        from omnigent.factory.access import agent_caller, not_found
 
+        conversation = factory.session_conversation(caller.source_session_id)
+        if conversation is None:
+            raise not_found()
         current = agent_caller(
             factory,
             project,
@@ -757,6 +763,7 @@ def _approval_context(
             caller.user_id,
             caller.level_cap,
             session=session,
+            conversation=conversation,
         )
     else:
         level = factory.project_level(project, caller.user_id, session=session) or 0
@@ -765,7 +772,13 @@ def _approval_context(
         current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
     return current, _reads(
-        factory, current, labels, removed, session=session, check_reviewer=check_reviewer
+        factory,
+        current,
+        labels,
+        removed,
+        session=session,
+        check_reviewer=check_reviewer,
+        conversation=conversation,
     )
 
 

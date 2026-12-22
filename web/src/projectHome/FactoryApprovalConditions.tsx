@@ -39,18 +39,39 @@ function labelsOf(group: ApprovalCondition): ApprovalLabelFilter[] {
 
 function parts(group: ApprovalCondition, work: FactoryWorkRules) {
   const kinds = group.kinds.map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id);
-  return [
-    ...(group.no_kind ? ["No kind"] : kinds.length ? ["Ticket kind: " + kinds.join(", ")] : []),
-    ...(group.requester === "any" ? [] : [requesters[group.requester]]),
-    ...labelsOf(group).map(
-      ({ key, value, exclude }) =>
-        `Labels ${exclude ? "do not include" : "include"} ${key}${value == null ? "" : " = " + value}`,
-    ),
-  ];
+  const fields: { id: string; name: string; value: string }[] = [];
+  if (group.no_kind || kinds.length) {
+    fields.push({
+      id: "kind",
+      name: "Ticket kind",
+      value: group.no_kind ? "No kind" : kinds.join(", "),
+    });
+  }
+  if (group.requester !== "any") {
+    fields.push({
+      id: "requester",
+      name: "Requester",
+      value: { owner: "Project owner", non_owner: "Someone else", external: "External requester" }[
+        group.requester
+      ],
+    });
+  }
+  for (const { key, value, exclude } of labelsOf(group)) {
+    fields.push({
+      id: "label-" + key,
+      name: exclude ? "Exclude label" : "Label",
+      value: value == null ? key : key + " = " + value,
+    });
+  }
+  return fields;
 }
 
 export function describe(group: ApprovalCondition, work: FactoryWorkRules) {
-  return parts(group, work).join(" AND ") || "All tickets";
+  return (
+    parts(group, work)
+      .map(({ name, value }) => name + ": " + value)
+      .join(" AND ") || "All tickets"
+  );
 }
 
 function LabelOptions({
@@ -282,54 +303,68 @@ export function FactoryApprovalConditions({
           : groups.filter((item) => item !== group),
       );
     }
+    const editing = fields.length > 0 || (!adding && groups.length > 1);
     return (
-      <div
-        key={group.rowId}
-        className={
-          adding || (!fields.length && groups.length === 1)
-            ? "col-start-2 row-start-1"
-            : "col-span-2 mt-1 space-y-1"
-        }
-      >
-        {index > 0 && !adding && <p className="text-xs text-muted-foreground">OR</p>}
-        <div className="flex items-center gap-1">
-          {!fields.length && !adding && <span className="text-muted-foreground">All tickets</span>}
+      <div key={group.rowId} className={editing ? "col-span-2 mt-2" : "col-start-2 row-start-1"}>
+        {index > 0 && !adding && (
+          <div className="mb-2 flex items-center gap-3 text-xs font-semibold">
+            <span className="h-px flex-1 bg-border" />
+            OR
+            <span className="h-px flex-1 bg-border" />
+          </div>
+        )}
+        <div
+          className={
+            editing
+              ? "flex flex-wrap items-start gap-x-2 rounded-md border bg-background px-3 py-2"
+              : "flex flex-wrap items-center gap-x-1"
+          }
+        >
+          {fields.length ? (
+            <div className="min-w-0 flex-1 basis-64">
+              {fields.map(({ id, name, value }, i) => (
+                <div
+                  key={id}
+                  className="grid min-h-8 grid-cols-[2.5rem_6rem_minmax(0,1fr)] items-baseline gap-1 py-1.5"
+                >
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {i > 0 && "AND"}
+                  </span>
+                  <span className="text-muted-foreground">{name}</span>
+                  <span className="break-words font-medium">{value}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            !adding && <span className="flex-1 text-muted-foreground">All tickets</span>
+          )}
           <Popover>
             <PopoverTrigger asChild>
               <Button
                 size="sm"
                 variant="ghost"
                 type="button"
-                className={
-                  fields.length
-                    ? "h-auto min-w-0 shrink flex-wrap justify-start gap-1.5 whitespace-normal px-0 py-1"
-                    : "ml-auto"
-                }
+                className="ml-auto"
                 aria-label={
-                  fields.length || (!adding && groups.length > 1)
+                  editing
                     ? `Edit condition ${index + 1}`
-                    : "Add condition"
+                    : adding
+                      ? "Add OR group"
+                      : "Add condition"
                 }
               >
-                {fields.length ? (
-                  fields.map((field, i) => (
-                    <span key={field} className="inline-flex min-w-0 items-center gap-1.5">
-                      {i > 0 && <span className="text-xs text-muted-foreground">AND</span>}
-                      <span className="rounded-md border bg-muted/40 px-2 py-1 break-all">
-                        {field}
-                      </span>
-                    </span>
-                  ))
+                {editing ? (
+                  "Edit"
                 ) : (
                   <>
                     <PlusIcon aria-hidden />
-                    Add
+                    {adding ? "Add OR group" : "Add"}
                   </>
                 )}
               </Button>
             </PopoverTrigger>
             <PopoverContent
-              align={fields.length ? "start" : "end"}
+              align="end"
               className="max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,90vw)] overflow-y-auto p-2"
             >
               <GroupMenu
@@ -354,14 +389,14 @@ export function FactoryApprovalConditions({
               />
             </PopoverContent>
           </Popover>
-          {!adding && (fields.length > 0 || groups.length > 1) && (
+          {editing && (
             <Button
-              size="icon"
+              size="sm"
               variant="ghost"
               aria-label={`Remove condition ${index + 1}`}
               onClick={remove}
             >
-              <XIcon aria-hidden />
+              Remove
             </Button>
           )}
         </div>

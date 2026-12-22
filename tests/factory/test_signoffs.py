@@ -645,7 +645,9 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     assert pending_sign_offs(labels[:1], **options) == ["product-ok"]
 
 
-def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+def test_delegated_decisions(
+    board: tuple[FactoryRuntime, str], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Current people, policy and membership govern decisions independently of labels."""
     from omnigent.factory.signoffs import land_gate
     from omnigent.factory.stages import default_stages
@@ -740,8 +742,12 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     tickets.update_ticket(factory, _caller(board, OWNER), ticket, title="Edited")
     work = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
     risk = work["approvals"][0]
+    revision = risk["approvers"]["revision"]
     risk["name"] = "Release approval"
+    risk["when"][0]["labels"] = []
     save()
+    saved = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
+    assert saved["approvals"][0]["approvers"]["revision"] == revision
     assert view(OWNER)["approvals"][0]["recorded"]
     snapshot = view(EDITOR)["snapshot"]
     risk["approvers"]["members"] = [MANAGER]
@@ -782,6 +788,16 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     for label in ({"key": "priority", "value": "low"}, {"key": "draft"}):
         with pytest.raises(OmnigentError, match="remove an approval requirement"):
             tickets.update_ticket(factory, editor, ticket, add_labels=[label])
-    tickets.update_ticket(factory, _caller(board, MANAGER), ticket, remove_labels=["priority"])
+    reviewer = identities.create_identity(factory, _caller(board, OWNER), name="Reviewer")["id"]
+    identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
+    source = _working_as(db_uri, project, reviewer)
+    agent = _caller(board, MANAGER, source)
+    from unittest.mock import Mock, call
+
+    read = Mock(wraps=factory.session_conversation)
+    monkeypatch.setattr(factory, "session_conversation", read)
+    tickets.update_ticket(factory, agent, ticket, remove_labels=["priority"])
+    # One coordination check before the write and one fresh read under the project lock.
+    assert read.call_args_list == [call(source), call(source)]
     factory._approval_label_filters_enabled = lambda: True
     assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["approvals"])

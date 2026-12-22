@@ -68,9 +68,9 @@ Only project owners can edit **Approvals**.
   Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, a requester
   and label filters. Match a label by name or include its exact value. Suggestions
   come from recent tickets. A ticket must meet every filter in a group, with any
-  selected kind. **+ Add** adds another way to match. No filters
-  means all tickets. Choose whether to show the rule or ask before starting
-  or completing. **Save** writes one change and
+  selected kind. **+ Add OR group** adds another way to match. No filters
+  means all tickets. Choose whether to ask before starting or before completing.
+  Existing optional rules stay optional until you choose a timing. **Save** writes one change and
   **Cancel** discards it. **Delete** requires confirmation and retains history.
   Owners can preview the software development template when no approvals are configured.
   Select approvals to see which ticket kinds **Apply template** will create. Existing

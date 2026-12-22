@@ -12890,6 +12890,7 @@ describe("Config contents", () => {
           {
             ...template.approvals[0],
             enabled: false,
+            required: false,
             when: [
               template.approvals[0].when[0],
               { ...template.approvals[0].when[0], kinds: ["bug"] },
@@ -12905,6 +12906,7 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+      expect(section.getByRole("button", { name: "Rule" })).toHaveTextContent("Optional");
       const condition = section.getByRole("button", { name: "Edit condition 1" });
       fireEvent.click(condition);
       fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
@@ -12915,7 +12917,12 @@ describe("Config contents", () => {
       expect(writes()[0]).toMatchObject({
         work_rules: {
           approvals: [
-            { key: "approved", enabled: true, when: [{ kinds: [] }, { kinds: ["bug"] }] },
+            {
+              key: "approved",
+              enabled: true,
+              required: false,
+              when: [{ kinds: [] }, { kinds: ["bug"] }],
+            },
           ],
         },
       });
@@ -12939,13 +12946,15 @@ describe("Config contents", () => {
       fireEvent.click(section.getByRole("button", { name: "Remove Managers" }));
       expect(section.getByRole("button", { name: "Remove Editors" })).toBeVisible();
       expect(section.getByRole("button", { name: "Remove @editor@example.com" })).toBeVisible();
-      await chooseRule(section.getByRole("button", { name: "Rule" }), "Ask before starting");
+      const timing = section.getByRole("button", { name: "Rule" });
+      expect(timing).toHaveTextContent("Ask before completing");
+      fireEvent.pointerDown(timing, { button: 0, pointerType: "mouse", ctrlKey: false });
+      expect(await screen.findAllByRole("menuitemradio")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Ask before starting" }));
       await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
-      const addCondition = () =>
-        fireEvent.click(section.getByRole("button", { name: "Add condition" }));
       expect(section.getByText("All tickets")).toBeVisible();
       expect(section.queryByText("Action")).toBeNull();
-      addCondition();
+      fireEvent.click(section.getByRole("button", { name: "Add condition" }));
       const menu = within(await screen.findByRole("dialog"));
       fireEvent.click(menu.getByText("Bug"));
       expect(section.queryByText("All tickets")).toBeNull();
@@ -12960,12 +12969,14 @@ describe("Config contents", () => {
       fireEvent.change(menu.getByLabelText("Label name"), { target: { value: "draft" } });
       fireEvent.click(menu.getByText("Add label"));
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-      expect(section.getByText("Labels include priority = high")).toBeVisible();
-      expect(section.getByText("Labels do not include draft")).toBeVisible();
+      expect(section.getByText("priority = high")).toBeVisible();
+      expect(section.getAllByText("AND")).toHaveLength(3);
+      expect(section.getByText("Exclude label")).toBeVisible();
+      expect(section.getByText("draft")).toBeVisible();
       await waitFor(() =>
         expect(section.getByRole("button", { name: "Edit condition 1" })).toHaveFocus(),
       );
-      addCondition();
+      fireEvent.click(section.getByRole("button", { name: "Add OR group" }));
       fireEvent.click(within(await screen.findByRole("dialog")).getByText("No kind"));
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       expect(section.getByText("OR")).toBeVisible();
@@ -13209,7 +13220,7 @@ describe("Config contents", () => {
         "Feature",
       );
       expect(section.queryByText("Bug")).toBeNull();
-      expect(section.getByText(/Feature AND Requested by someone else/)).toBeVisible();
+      expect(section.getByText(/Feature AND Requester: Someone else/)).toBeVisible();
       expect(section.getByText(/Ask before completing · Owner or Manager/)).toBeVisible();
       fireEvent.click(section.getByRole("checkbox", { name: "Product approval" }));
       expect(section.queryByText("Ticket kinds to create")).toBeNull();

@@ -54,13 +54,12 @@ function signer({ key, approvers }: Pick<ApprovalRule, "key" | "approvers">) {
 }
 
 const timing = {
-  info: "Show only",
   start: "Ask before starting",
   completion: "Ask before completing",
 };
 
-function action(rule: ApprovalRule) {
-  return rule.required ? (rule.ask_at ?? "completion") : "info";
+function timingLabel(rule: ApprovalRule) {
+  return rule.required ? timing[rule.ask_at ?? "completion"] : "Optional";
 }
 
 function savedRule({ when, ...rule }: DraftRule, previous?: ApprovalRule): ApprovalRule {
@@ -157,7 +156,7 @@ function SoftwareTemplate({
               </span>
               <span className="block">
                 <span className="text-muted-foreground">Rule · </span>
-                {timing[action(rule)]} · {signer(rule)}
+                {timingLabel(rule)} · {signer(rule)}
               </span>
               {conflict(rule) && (
                 <span className="block text-destructive">
@@ -503,7 +502,8 @@ export function FactoryApprovalRules({
                   : {}),
                 name: "",
                 enabled: true,
-                required: false,
+                required: true,
+                ask_at: "completion",
                 when: [allTickets],
               })
             }
@@ -525,7 +525,7 @@ export function FactoryApprovalRules({
             </p>
             <p className="text-muted-foreground">
               {!rule.enabled && "Paused · "}
-              {timing[action(rule)]} · {signer(rule)}
+              {timingLabel(rule)} · {signer(rule)}
             </p>
           </div>
           {fingerprint && (
@@ -581,7 +581,7 @@ function ApprovalForm({
       <Input
         autoFocus
         aria-label="Approval name"
-        className="h-auto border-0 bg-transparent px-1 text-lg font-semibold shadow-none md:text-lg"
+        className="h-auto border-0 bg-transparent px-1 text-base font-semibold shadow-none md:text-base"
         value={rule.name}
         maxLength={80}
         placeholder="Approval name"
@@ -601,11 +601,12 @@ function ApprovalForm({
         <h4 className="font-medium">Rule</h4>
         <FactoryRuleMenu
           label="Rule"
-          value={action(rule)}
+          value={rule.required ? (rule.ask_at ?? "completion") : ""}
+          fallback="Optional"
           options={timing}
           onChange={(value) =>
             update({
-              required: value !== "info",
+              required: true,
               ask_at: value === "start" ? "start" : "completion",
             })
           }

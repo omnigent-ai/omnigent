@@ -476,7 +476,7 @@ def check_work_rules_change(
                 and set(old.approvers.roles) == set(choices.roles)
                 and set(old.approvers.members) == set(choices.members)
                 and old.enabled == candidate.enabled
-                and old.when == candidate.when
+                and [item.model_dump(mode="json") for item in old.when] == rule["when"]
                 and old.required == candidate.required
                 and old.ask_at == candidate.ask_at
             )
