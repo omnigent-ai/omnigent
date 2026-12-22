@@ -1115,7 +1115,7 @@ def test_run_turn_budget_counts_the_time_spent_delivering(
 
     agy_status.before_read = _poll_elapses
     monkeypatch.setattr(executor_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(executor_mod, "_turn_wait_budget_s", lambda: 100.0)
+    monkeypatch.setattr(executor_mod, "_TURN_COMPLETION_TIMEOUT_S", 100.0)
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _slow_inject)
     events = asyncio.run(_run(_executor(tmp_path), "long task"))
     assert agy_status.reads == 1
@@ -1170,20 +1170,37 @@ def test_run_turn_waits_for_the_first_turn_to_mint_its_cascade(
     assert isinstance(events[0], TurnComplete)
 
 
+@pytest.mark.parametrize(
+    ("steer", "agy_records_steer", "expected"),
+    [
+        ("also update the docs", True, None),
+        ("also update the docs", False, "agy did not record the steered message within 60s"),
+        ("/clear", False, None),
+    ],
+    ids=["steer-recorded", "steer-never-recorded", "agy-command-steer"],
+)
 def test_run_turn_stays_open_while_a_steer_is_typed(
     tmp_path: Path,
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
+    steer: str,
+    agy_records_steer: bool,
+    expected: str | None,
 ) -> None:
     """
-    A steer typed into the running turn holds it open, and the turn completes once.
+    A steer typed into the running turn holds it open until agy records it.
 
     agy can read idle for a moment while Alt+M sends a steer, and can still report
     the input before it once the steer is typed; ending the turn on either would
-    report it done before agy starts the steered work.
+    report it done before agy starts the steered work. A steer agy never records
+    leaves the turn unconfirmed, as typing does not guarantee agy took it. One of
+    agy's own commands records no input, so it does not hold the turn.
     """
     _seed_state(tmp_path)
     clock = [_TYPED_AT]
+    # Each status read takes a second, so an unrecorded steer outlasts its start timeout.
+    monotonic = [0.0]
+    monkeypatch.setattr(executor_mod, "time", SimpleNamespace(monotonic=lambda: monotonic[0]))
 
     class _Clock(datetime):
         @classmethod
@@ -1194,11 +1211,13 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
     steer_input_at = (_TYPED_AT + timedelta(seconds=1, milliseconds=1)).isoformat()
     # Reads 1-5 are idle on the input before the steer; from read 6 agy shows the steer.
     agy_status.entries = [_summary("RUNNING")] + [_summary("IDLE")] * 5
-    agy_status.entries.append(_summary("IDLE", steer_input_at))
+    if agy_records_steer:
+        agy_status.entries.append(_summary("IDLE", steer_input_at))
     steer_typing = threading.Event()
     release_steer = threading.Event()
 
     def _before_read(index: int) -> None:
+        monotonic[0] += 1.0
         if index == 1:
             # Reads 1-3 are idle while the steer is still being typed.
             assert steer_typing.wait(timeout=10)
@@ -1206,7 +1225,7 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
             release_steer.set()
 
     def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
-        if content == "also update the docs":
+        if content == steer:
             steer_typing.set()
             assert release_steer.wait(timeout=10)
 
@@ -1219,15 +1238,26 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
         await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
         assert not turn.done(), "the turn completed before agy reported its status"
         clock[0] = _TYPED_AT + timedelta(seconds=1)
-        steered = await executor.enqueue_session_message("main", "also update the docs")
+        steered = await executor.enqueue_session_message("main", steer)
         return await turn, steered
 
     events, steered = asyncio.run(_drive())
     assert steered is True
-    # Idle counts only once agy shows the steer: reads 6 and 7 at the earliest.
-    assert agy_status.reads >= 8
     assert len(events) == 1
+    if expected is not None:
+        assert isinstance(events[0], ExecutorError)
+        assert events[0].message == f"Antigravity native turn did not finish: {expected}"
+        assert events[0].preserve_session
+        # Idle reads after the steer was typed, about a second apart, ran out its timeout.
+        assert agy_status.reads >= 60
+        return
     assert isinstance(events[0], TurnComplete)
+    if agy_records_steer:
+        # Idle counts only once agy shows the steer: reads 6 and 7 at the earliest.
+        assert agy_status.reads >= 8
+    else:
+        # Idle counts once the command is typed: reads 4 and 5 at the earliest.
+        assert 6 <= agy_status.reads < 60
 
 
 def test_run_turn_ignores_the_pre_steer_completion_while_status_is_unreadable(
@@ -1539,6 +1569,63 @@ def test_interrupt_session_cancels_and_returns_true(
     assert result is True
     assert seen["resolved_for"] == _CONVERSATION_ID
     assert seen["cancel"] == {"port": _PORT, "cascade_id": _CONVERSATION_ID}
+
+
+def test_stop_settles_a_turn_parked_on_a_permission_prompt(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stop ends a turn whose request is still held open, though agy keeps running.
+
+    ``CancelCascadeSteps`` cannot clear a permission prompt, so agy keeps reporting
+    the cascade running. The request that holds the turn is not cancelled for it, as
+    a retained ``events?stream=true`` request is not, so the turn must end its own
+    wait on the Stop and stop reading agy before the executor runs another turn.
+    """
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING")]
+    cancels: list[str] = []
+
+    def _cancel(port: int, cascade_id: str) -> bool:
+        assert port == _PORT
+        cancels.append(cascade_id)
+        return True  # agy accepts the cancel, but the prompt keeps waiting
+
+    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    executor = _executor(tmp_path)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+
+    async def _drive() -> tuple[int, TurnContext, int, int]:
+        ctx = TurnContext(
+            response_id="resp_1", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        )
+        adapter._in_flight["resp_1"] = ctx
+        request = asyncio.create_task(
+            adapter.run_turn(CreateResponseRequest(model="test-agent", input="run the tests"), ctx)
+        )
+        await poll_until_async(lambda: agy_status.reads >= 2 or request.done(), timeout_s=10)
+        assert not request.done(), "the turn ended before Stop"
+        response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
+        await asyncio.wait_for(request, timeout=5)
+        reads_at_settle = agy_status.reads
+        await asyncio.sleep(0.05)
+        return response.status_code, ctx, reads_at_settle, agy_status.reads
+
+    status_code, ctx, reads_at_settle, reads_later = asyncio.run(_drive())
+    assert status_code == 204
+    assert ctx.cancelled.is_set()
+    assert cancels and set(cancels) == {_CONVERSATION_ID}
+    assert len(_injected(injected)) == 1
+    # The stopped turn no longer reads agy, so it cannot settle a later turn.
+    assert reads_later == reads_at_settle
+    assert executor._turn_interrupt is None
 
 
 def test_interrupt_session_rpc_failure_returns_false(
