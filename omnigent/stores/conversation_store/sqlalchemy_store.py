@@ -9514,13 +9514,37 @@ class SqlAlchemyConversationStore(ConversationStore):
             truncated = False
             cutoff_position: int | None = None
             if up_to_response_id is not None:
-                cutoff_position = session.execute(
-                    select(func.max(SqlConversationItem.position)).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == source_conversation_id,
-                        SqlConversationItem.response_id == up_to_response_id,
+                if max_copied_items is None:
+                    cutoff_position = session.execute(
+                        select(func.max(SqlConversationItem.position)).where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == source_conversation_id,
+                            SqlConversationItem.response_id == up_to_response_id,
+                        )
+                    ).scalar_one()
+                else:
+                    # A capped copy reads the response's positions through the
+                    # response_id index, at most cap + 1 of them: a response with more
+                    # items than the cap cannot fit, and is refused before anything is
+                    # copied rather than aggregated over in full.
+                    response_positions = (
+                        session.execute(
+                            select(SqlConversationItem.position)
+                            .where(
+                                SqlConversationItem.workspace_id == current_workspace_id(),
+                                SqlConversationItem.conversation_id == source_conversation_id,
+                                SqlConversationItem.response_id == up_to_response_id,
+                            )
+                            .limit(max_copied_items + 1)
+                        )
+                        .scalars()
+                        .all()
                     )
-                ).scalar_one()
+                    if len(response_positions) > max_copied_items:
+                        raise ValueError(
+                            f"history too large to copy: more than {max_copied_items} items"
+                        )
+                    cutoff_position = max(response_positions, default=None)
                 if cutoff_position is None:
                     raise ValueError(
                         f"response not found in conversation "

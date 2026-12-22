@@ -11388,6 +11388,12 @@
             "title": "Continuation",
             "type": "boolean"
           },
+          "empty": {
+            "default": false,
+            "description": "With `continuation`, the fork copies none of the source's items, as a rewind to before the first prompt does; it is still shared as the source is. Mutually exclusive with `up_to_response_id`.",
+            "title": "Empty",
+            "type": "boolean"
+          },
           "host_id": {
             "anyOf": [
               {

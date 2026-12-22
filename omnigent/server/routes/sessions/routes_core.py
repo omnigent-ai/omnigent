@@ -6539,6 +6539,8 @@ def register_core_routes(
             raise OmnigentError(
                 "A continuation fork cannot be a side chat", code=ErrorCode.INVALID_INPUT
             )
+        if body.empty:
+            copy_history = False
         continuation_grants: dict[str, int] | None = None
         if body.continuation and permission_store is not None:
             # Read, bounded and checked before the fork exists, so a refusal leaves nothing.

@@ -3234,6 +3234,9 @@ class SessionForkRequest(_SandboxProfileSelection):
         than ``CONTINUATION_MAX_GRANTS`` grants, is refused with a 400 rather than copied in
         part, and so is the field while ``GET /v1/info`` does not report
         ``session_fork_continuation``. Mutually exclusive with ``side_chat``.
+    :param empty: With ``continuation``, the fork copies none of the source's items, as a
+        rewind to before the first prompt does; it is still shared as the source is.
+        Mutually exclusive with ``up_to_response_id``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**
@@ -3268,8 +3271,18 @@ class SessionForkRequest(_SandboxProfileSelection):
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
     continuation: bool = False
+    empty: bool = False
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_empty_continuation(self) -> Self:
+        """Require ``empty`` to be a continuation with no response cutoff to name."""
+        if self.empty and not self.continuation:
+            raise ValueError("empty is only valid with continuation")
+        if self.empty and self.up_to_response_id is not None:
+            raise ValueError("empty cannot be combined with up_to_response_id")
+        return self
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:

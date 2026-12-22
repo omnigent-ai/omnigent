@@ -1351,7 +1351,10 @@ Request body matches `SessionForkRequest`:
     the source's working directory (an unknown one counts as not allowed
     under the restricted policy) is not copied. Refused with 400 unless
     `GET /v1/info` reports `session_fork_continuation: true`. Cannot be
-    combined with `side_chat`.
+    combined with `side_chat`. With `empty: true` (only valid with
+    `continuation`, and not with `up_to_response_id`) none of the history is
+    copied, as for a rewind to before the first prompt; the fork is still
+    shared as the source is.
 
   side_chat (boolean, default false)
     Creates the fork as a side chat: hidden from the session list,

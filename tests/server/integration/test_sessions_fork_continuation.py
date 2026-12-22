@@ -293,3 +293,131 @@ async def test_continuation_grants_follow_the_restricted_policy_for_the_source_p
     bind_to_host(store, fork_id, "/")
     assert await opens(_STRANGER_HEADERS) == 404
     assert await opens(_READER_HEADERS) == 404
+
+
+async def test_empty_continuation_is_shared_as_the_source_is(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A rewind to before the first prompt keeps the source's sharing, not the defaults.
+
+    The source's public access was revoked while every new session would start public.
+    The empty fork copies no items, an explicit reader still opens it, and a stranger
+    is denied before and after the restored prompt is stored on it.
+    """
+    monkeypatch.setattr(
+        auth_app.state, "default_public_sessions", lambda: DefaultPublicSessions.ALL
+    )
+    source_id, store = await _source(auth_client, db_uri)
+    await auth_client.put(
+        f"/v1/sessions/{source_id}/permissions",
+        json={"user_id": _READER, "level": LEVEL_READ},
+        headers=_OWNER_HEADERS,
+    )
+    revoked = await auth_client.delete(
+        f"/v1/sessions/{source_id}/permissions/{RESERVED_USER_PUBLIC}", headers=_OWNER_HEADERS
+    )
+    assert revoked.status_code < 300, revoked.text
+
+    forked = await auth_client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"continuation": True, "empty": True},
+        headers=_OWNER_HEADERS,
+    )
+
+    assert forked.status_code == 201, forked.text
+    fork_id = forked.json()["id"]
+    assert store.list_items(fork_id).data == []
+
+    async def opens(headers: dict[str, str]) -> int:
+        return (await auth_client.get(f"/v1/sessions/{fork_id}", headers=headers)).status_code
+
+    assert await opens(_STRANGER_HEADERS) == 404
+    assert await opens(_READER_HEADERS) == 200
+    from omnigent.entities import MessageData, NewConversationItem
+
+    store.append(
+        fork_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_restored",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "the restored prompt"}]
+                ),
+            )
+        ],
+    )
+    assert await opens(_STRANGER_HEADERS) == 404
+    assert await opens(_READER_HEADERS) == 200
+    assert await opens(_OWNER_HEADERS) == 200
+
+
+async def test_empty_continuation_is_refused_while_the_feature_is_off(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Off, the empty form is refused before anything is read or created."""
+    auth_app.state.feature_flags = resolve_feature_flags({})
+    source_id, _ = await _source(auth_client, db_uri)
+    before = all_session_ids(db_uri)
+
+    refused = await auth_client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"continuation": True, "empty": True},
+        headers=_OWNER_HEADERS,
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert all_session_ids(db_uri) == before
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"empty": True}, {"continuation": True, "empty": True, "up_to_response_id": "resp_1"}],
+    ids=["without-continuation", "with-a-cutoff"],
+)
+async def test_empty_needs_a_continuation_and_no_cutoff(
+    auth_client: httpx.AsyncClient, db_uri: str, body: dict[str, object]
+) -> None:
+    """The field is only the empty form of a continuation, never a way to drop history."""
+    source_id, _ = await _source(auth_client, db_uri)
+
+    refused = await auth_client.post(
+        f"/v1/sessions/{source_id}/fork", json=body, headers=_OWNER_HEADERS
+    )
+
+    assert refused.status_code == 422, refused.text
+
+
+async def test_store_refuses_a_response_larger_than_the_cap_before_copying(db_uri: str) -> None:
+    """
+    The cutoff of a capped copy reads at most cap + 1 positions of the response.
+
+    A response with more items than the cap cannot fit in it, so it is refused there
+    rather than aggregated over in full; one within the cap resolves as before.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.create_conversation()
+    from omnigent.entities import MessageData, NewConversationItem
+
+    store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_long",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": str(n)}]),
+            )
+            for n in range(5)
+        ],
+    )
+
+    with pytest.raises(ValueError, match="history too large"):
+        store.fork_conversation(source.id, up_to_response_id="resp_long", max_copied_items=4)
+    kept = store.fork_conversation(source.id, up_to_response_id="resp_long", max_copied_items=5)
+    assert len(store.list_items(kept.id).data) == 5
+    with pytest.raises(ValueError, match="response not found"):
+        store.fork_conversation(source.id, up_to_response_id="resp_none", max_copied_items=5)

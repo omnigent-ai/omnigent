@@ -94,6 +94,10 @@ class _Server:
         self.refuse_transfer = refuse_transfer
         # The transfer happens but its response never arrives.
         self.lose_transfer_response = lose_transfer_response
+        # Which session owns the live terminal, as the runner would say.
+        self.terminal_owner = "conv_old"
+        # Whether the transfer is refused or lost *before* it happens, not after.
+        self.lose_transfer_before_commit = False
         # What ``GET /v1/info`` says about continuation forks; ``None`` is a server without it.
         self.continuations = continuations
         # Answer to "the items just before the first rewound-away prompt"; ``None`` is unknown.
@@ -131,10 +135,17 @@ class _Server:
             )
         if request.method == "POST" and path == "/v1/sessions/conv_old/fork":
             return httpx.Response(201, json={"id": "conv_fork"})
+        if request.method == "GET" and "/resources/terminals/" in path:
+            owner = path.split("/")[3]
+            return httpx.Response(200 if owner == self.terminal_owner else 404, json={})
         if request.method == "POST" and path.endswith("/transfer"):
+            if self.refuse_transfer:
+                return httpx.Response(409, json={})
+            if not self.lose_transfer_before_commit:
+                self.terminal_owner = "conv_fork"
             if self.lose_transfer_response:
                 raise httpx.ReadTimeout("response lost", request=request)
-            return httpx.Response(409 if self.refuse_transfer else 200, json={})
+            return httpx.Response(200, json={})
         return httpx.Response(200, json={})
 
     def paths(self) -> list[tuple[str, str]]:
@@ -257,50 +268,33 @@ async def test_prompt_after_a_rewind_forks_once_even_when_the_dialog_was_missed(
 
 
 @pytest.mark.asyncio
-async def test_rewind_before_the_first_prompt_continues_in_a_fresh_session(
+async def test_rewind_before_the_first_prompt_is_an_empty_continuation_of_the_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Nothing is kept, so the replacement is created empty as for ``/clear``."""
+    """
+    Nothing is kept, yet the replacement is still the source's continuation.
+
+    An ordinary new session would take the creation defaults, such as default public
+    access, instead of the source's sharing; the continuation fork copies no items and
+    is shared as the source is.
+    """
     bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [])
     dedupe = forwarder._ForwardDedupeState()
     dedupe.rewind_confirmed = (
         RewindConfirmation(prompt="first question", age_seconds=300, age_unit_seconds=1),
         time.time(),
     )
+    server = _Server()
 
-    requests: list[tuple[str, str]] = []
+    rotated = await _rotate(server, bridge_dir, state, dedupe)
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append((request.method, request.url.path))
-        if request.method == "GET" and request.url.path == "/v1/sessions/conv_old":
-            return httpx.Response(
-                200, json={"id": "conv_old", "agent_id": "ag_claude", "runner_id": "runner_one"}
-            )
-        if request.method == "GET" and request.url.path == "/v1/info":
-            return httpx.Response(200, json={"session_fork_continuation": True})
-        if request.method == "GET":
-            return httpx.Response(404, json={})
-        if request.method == "POST" and request.url.path == "/v1/sessions":
-            return httpx.Response(201, json={"id": "conv_empty"})
-        return httpx.Response(200, json={})
-
-    plan = await _plan(state, dedupe)
-    assert plan is not None
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://ap"
-    ) as client:
-        rotated = await forwarder._rotate_session_for_rewind(
-            client=client,
-            session_id="conv_old",
-            bridge_dir=bridge_dir,
-            plan=plan,
-            dedupe=dedupe,
-            agent_name=_AGENT,
-        )
-
-    assert ("POST", "/v1/sessions") in requests
-    assert ("POST", "/v1/sessions/conv_old/fork") not in requests
-    assert rotated == "conv_empty"
+    assert rotated == "conv_fork"
+    fork = next(body for method, path, body in server.calls if path.endswith("/fork"))
+    assert fork["continuation"] is True
+    assert fork["empty"] is True
+    assert "up_to_response_id" not in fork
+    assert ("POST", "/v1/sessions") not in server.paths()
+    assert read_active_session_id(bridge_dir) == "conv_fork"
 
 
 @pytest.mark.asyncio
@@ -689,28 +683,102 @@ async def test_items_are_forwarded_only_up_to_the_snapshot(
     assert result.byte_offset == snapshot_end
 
 
+async def _reconcile(server: _Server, bridge_dir: Path, dedupe) -> str | None:
+    """Do what the next poll does about a rewind whose transfer result was lost."""
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(server), base_url="http://ap"
+    ) as client:
+        return await forwarder._reconcile_rewind_transfer(
+            client=client,
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            dedupe=dedupe,
+            agent_name=_AGENT,
+        )
+
+
+_REWORDED = {
+    "type": "user",
+    "uuid": "p3",
+    "parentUuid": "t1",
+    "message": {"role": "user", "content": "second question, reworded"},
+}
+
+
 @pytest.mark.asyncio
-async def test_fork_is_kept_when_the_transfer_result_is_unknown(
+async def test_committed_transfer_with_a_lost_response_is_finished_on_the_next_poll(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    A lost transfer response may follow a transfer that happened.
+    The move commits but its response never arrives: the next poll finishes the rewind.
 
-    Deleting the fork then would close the live terminal it now owns, so only a
-    refusal removes it.
+    The fork is kept, not deleted, since it owns the live terminal. Asking which session
+    owns the terminal then completes the bridge, the cursor and the old session's notice
+    exactly as an answered transfer would have.
     """
-    new_prompt = {
-        "type": "user",
-        "uuid": "p3",
-        "parentUuid": "t1",
-        "message": {"role": "user", "content": "second question, reworded"},
-    }
-    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [new_prompt])
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
     server = _Server(lose_transfer_response=True)
 
-    assert await _rotate(server, bridge_dir, state, forwarder._ForwardDedupeState()) is None
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
 
-    assert ("POST", "/v1/sessions/conv_fork") not in server.paths()
+    assert dedupe.rewind_transfer_pending is not None
+    assert not any(method == "DELETE" for method, _ in server.paths())
+    assert read_active_session_id(bridge_dir) != "conv_fork"
+
+    assert await _reconcile(server, bridge_dir, dedupe) == "conv_fork"
+
+    assert dedupe.rewind_transfer_pending is None
+    assert read_active_session_id(bridge_dir) == "conv_fork"
+    assert not any(method == "DELETE" for method, _ in server.paths())
+    patched_old = [
+        body
+        for method, path, body in server.calls
+        if method == "PATCH" and path == "/v1/sessions/conv_old"
+    ]
+    assert patched_old
+    assert patched_old[-1]["labels"] == {BRIDGE_ID_LABEL_KEY: "conv_old-cleared"}
+    assert any(
+        path == "/v1/sessions/conv_old/events" and body["type"] == "external_session_superseded"
+        for _, path, body in server.calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_transfer_that_never_happened_removes_the_unplaced_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost response with the old session still holding the terminal means nothing moved."""
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server(lose_transfer_response=True)
+    server.lose_transfer_before_commit = True
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+    assert await _reconcile(server, bridge_dir, dedupe) is None
+
+    assert dedupe.rewind_transfer_pending is None
+    assert ("DELETE", "/v1/sessions/conv_fork") in server.paths()
+    assert read_active_session_id(bridge_dir) != "conv_fork"
+
+
+@pytest.mark.asyncio
+async def test_undecided_transfer_is_asked_again_then_given_up_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With neither session reporting the terminal, the fork is kept and asking is bounded."""
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server(lose_transfer_response=True)
+    server.lose_transfer_before_commit = True
+    server.terminal_owner = "nobody"
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+    for _ in range(forwarder._REWIND_RECONCILE_POLLS):
+        assert dedupe.rewind_transfer_pending is not None
+        assert await _reconcile(server, bridge_dir, dedupe) is None
+
+    assert dedupe.rewind_transfer_pending is None
     assert not any(method == "DELETE" for method, _ in server.paths())
 
 
