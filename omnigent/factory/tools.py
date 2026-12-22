@@ -487,7 +487,7 @@ async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
 
     def edit() -> dict[str, Any]:
         project = call.caller.project
-        asker = call.factory.project_level(project, call.caller.user_id)
+        asker = call.factory.project_level(project, call.caller.user_id, known_active=True)
         if asker is None or asker < LEVEL_MANAGE:
             raise OmnigentError(
                 "Changing the project's stages needs a Manager or the owner to ask",

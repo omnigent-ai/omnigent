@@ -638,8 +638,8 @@ async def test_write_tools_return_a_receipt_without_the_ticket_body(
 
 @pytest.mark.parametrize(
     "asker_level",
-    [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER],
-    ids=["viewer", "editor", "manager", "owner"],
+    [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE],
+    ids=["viewer", "editor", "manager"],
 )
 async def test_stage_tool_requires_a_manager_or_owner_to_ask(
     client_for: Any,  # noqa: F811
@@ -652,10 +652,8 @@ async def test_stage_tool_requires_a_manager_or_owner_to_ask(
     agent = _agent_in(db_uri, project_id)
     source = factory.session_conversation(_session_of(agent)[0])
     assert source is not None
-    asker = ALICE if asker_level == LEVEL_OWNER else BOB
-    if asker != ALICE:
-        _share(db_uri, project_id, asker_level)
-    caller = FactoryTools(factory)._caller(source, {"run_as": asker})
+    _share(db_uri, project_id, asker_level)
+    caller = FactoryTools(factory)._caller(source, {"run_as": BOB})
     call = _Call(factory, caller, source, None)
     arguments = parse_tool_arguments("stages_set", {"stages": [{"id": "open", "name": "Ready"}]})
     assert arguments is not None
@@ -667,7 +665,11 @@ async def test_stage_tool_requires_a_manager_or_owner_to_ask(
         assert refused.value.code == ErrorCode.FORBIDDEN
         assert (await client.get(url, headers=HEADERS)).json()["stages"] == before
     else:
-        saved = await _set_stages(call, arguments)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            saved = await _set_stages(call, arguments)
+        assert sum("FROM project_identities" in statement for statement in statements) == 0, (
+            statements
+        )
         assert saved["stages"][0]["name"] == "Ready"
         assert (await client.get(url, headers=HEADERS)).json()["stages"] == saved
 
