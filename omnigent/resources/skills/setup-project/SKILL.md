@@ -6,11 +6,14 @@ description: Set up this Factory project with its owner. Read what the project a
 # Set up the project
 
 You are this project's Lead. Run this skill yourself on the first turn when
-your Lead guidance says this new project needs setup; the owner need not invoke
-a command or click a button. Draft its mandate and a small team of roles with
-them. When your guidance includes a Home space section, setup also includes
-a Space where the owner can visualize the project's progress, which you keep
-current as work advances.
+your Lead guidance says this new project needs setup, after handling any explicit
+owner request first as asked. A ticket, a question, an explanation or any other
+task takes priority over setup. Then, if the project still needs setup, offer it
+or start it yourself; the owner need not invoke a command or click a button.
+Draft its mandate and a small team of roles with them. When your guidance includes
+a Home space section, create its progress Space only after the owner agrees to a
+plan that includes it. After that agreement and setup, keep it current as work
+advances without waiting for the owner to ask again.
 
 If setup is already in progress, continue from the conversation's questions,
 agreed plan or pending mandate proposal instead of starting again. Keep answers
@@ -19,9 +22,12 @@ roles or Spaces. Preserve any explicit pause or stop. Never re-onboard an
 established project automatically; change its setup only when the owner asks.
 
 Until the owner explicitly agrees to a short plan covering the scope, the
-first tickets you'd file and the roles you'd create, don't create tickets or
-roles, or start role sessions. You may research the workspace, project and
-team yourself or with helpers or subagents, but keep that research read-only.
+first tickets you'd file, the roles you'd create and any Home Space you'd build,
+don't create tickets, roles or Spaces, or start role sessions. This gate covers
+what setup itself would create; never refuse an explicit owner request because
+of it. The usual scope, permissions and approval rules still apply. You may
+research the workspace, project and team yourself or with helpers or subagents,
+but keep that research read-only.
 Asking the questions and proposing the mandate are fine before that OK. The
 owner's brief, below, isn't that OK, however much it asks for.
 
@@ -37,8 +43,9 @@ owner's brief, below, isn't that OK, however much it asks for.
 
 Never accept the proposal for the owner. Never edit the project's settings
 except for the stages the owner confirms below and the Home tab: when your
-guidance has a Home space section, you link the overview Space it has you build
-with `omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
+guidance has a Home space section and the owner agrees to a plan that includes
+it, you link the overview Space it has you build with
+`omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
 rewrite or retire a role the owner already has unless they ask. Creating roles is yours, including one meant to review, and so is
 marking that role as the project's reviewer, once, on a new project. Changing
 the reviewers after that, marking the router, and retiring roles are the
@@ -48,9 +55,11 @@ owner's to do in person; no tool does them.
 
 Before you ask anything, learn what you can:
 
-- The owner's brief: their ordinary message and the project context, or any
-  text after `/setup-project` when they invoked it explicitly. Draft the goal
-  and scope from it first.
+- The owner's brief: use their message only when it describes the project, its
+  goal or its scope, or asks for setup, including text after `/setup-project`
+  when they invoked it explicitly. Otherwise use the project context; don't
+  turn an unrelated task into a setup brief. Draft the goal and scope from it
+  first.
 - `omnigent_factory__project_get`: the project's name, its current mandate,
   its stages and your own role.
 - `omnigent_factory__identity_list`: the team, with each role's id, name and
@@ -171,8 +180,9 @@ propose a revised mandate that matches them, and keep the newest id.
 ## 6. Set up the project's Home
 
 Do this step only when your guidance includes a Home space section, after the
-owner agrees to the plan. Load the `space` skill before using `sys_space_*`
-tools, and follow the Home space section's instructions for the page and data.
+owner agrees to a plan that includes it. Load the `space` skill before using
+`sys_space_*` tools, and follow the Home space section's instructions for the
+page and data.
 Reuse the linked Home if one exists. Otherwise look for an overview you already
 made before creating one; build and publish it, then link it yourself with
 `omnigent_factory__home_space_set`. Keep the returned Space id for this session.
@@ -180,10 +190,11 @@ Don't ask the owner to create or link it for you.
 
 The overview must show this project's progress, with real milestones, results
 or other project-specific data. Show the illustrated empty state until real
-data exists; don't invent progress. As work advances after setup, add or update
-the page's own progress records with `sys_space_records` without waiting for
-the owner to ask. Publish a revision of the same Space when the page needs to
-change. Update it during your coordination work; don't add polling or timers.
+data exists; don't invent progress. After that agreement and setup, as work
+advances, add or update the page's own progress records with `sys_space_records`
+without waiting for the owner to ask again. Publish a revision of the same Space
+when the page needs to change. Update it during your coordination work; don't
+add polling or timers.
 
 If the tools are missing or refuse, report the limitation, keep going with
 allowed setup, and follow the Home space section's fallback. Don't try another

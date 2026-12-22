@@ -66,17 +66,20 @@ def _parts(text: str) -> list[str]:
     return [name for name, part in PARTS.items() if part in text]
 
 
-def test_lead_invokes_setup_before_routing_only_for_a_new_project() -> None:
+def test_lead_handles_explicit_requests_before_setup_only_for_a_new_project() -> None:
+    """Guard request priority, brief eligibility and established-project protection."""
     setup = _flat(LEAD_SKILL.split("### Project setup\n", 1)[1].split(ROUTING_SECTION, 1)[0])
     for required in (
-        "On your first turn, before ordinary routing",
+        "handle that request first as asked",
+        'answer "Explain how Factories work" before offering setup',
+        "Then check whether the project still needs setup",
         "`omnigent_factory__project_get`",
         "`omnigent_factory__identity_list`",
         "conversation and open tickets",
         "no mandate, no active role besides the Lead and no existing work",
         "the `setup-project` skill is available, load and invoke it yourself now",
         "Don't wait for the owner to type a command or click a setup button",
-        "ordinary message and the project context as the brief",
+        "brief only when it describes the project, its goal or its scope, or asks for setup",
         "never re-onboard it automatically",
         "Change its setup only when the owner asks",
         "Invoking the skill does not approve its plan or accept its mandate",
@@ -86,31 +89,40 @@ def test_lead_invokes_setup_before_routing_only_for_a_new_project() -> None:
 
 
 def test_lead_continues_setup_and_preserves_owner_agreement() -> None:
+    """Guard continuation and Home creation approval while permitting later maintenance."""
     flat = _flat(LEAD_SKILL)
     for required in (
         "If setup is already in progress, continue",
         "questions, agreed plan or pending mandate proposal",
         "don't restart it or repeat questions the owner answered",
         "Preserve any explicit pause or stop",
-        "until the owner agrees to your plan, create no tickets or roles "
-        "and start no role sessions",
+        "until the owner agrees to your plan, create no tickets, roles or Spaces, "
+        "or start role sessions",
+        "Never refuse an explicit owner request because of this setup gate",
         "When your guidance includes a Home space section",
-        "reuse an existing Home and keep its page and progress data current as work advances",
+        "only after the owner agrees to a plan that includes it",
+        "After that agreement and setup, keep its page and progress data current",
     ):
         assert required in flat
+    assert "On a project still being set up, wait until the owner agrees" in _flat(
+        home_space_section(None)
+    )
 
 
 def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreement() -> None:
+    """Guard the skill's request priority and agreement gate for setup-created Spaces."""
     skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
     flat = _flat(skill)
     for required in (
         "Run this skill yourself on the first turn",
-        "their ordinary message and the project context",
+        "after handling any explicit owner request first as asked",
+        "use their message only when it describes the project, its goal or its scope",
         "pending mandate proposal instead of starting again",
         "Keep answers and approvals already given",
         "Never re-onboard an established project automatically",
         "Until the owner explicitly agrees to a short plan",
-        "don't create tickets or roles, or start role sessions",
+        "don't create tickets, roles or Spaces, or start role sessions",
+        "what setup itself would create; never refuse an explicit owner request",
         "Never accept the proposal for the owner",
         "include the progress overview Space you'll build and maintain in this plan",
     ):
@@ -118,14 +130,15 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
     home = _flat(skill.split("## 6. Set up the project's Home\n", 1)[1].split("## 7.", 1)[0])
     for required in (
         "only when your guidance includes a Home space section, "
-        "after the owner agrees to the plan",
+        "after the owner agrees to a plan that includes it",
         "Load the `space` skill before using `sys_space_*` tools",
         "Reuse the linked Home if one exists",
         "look for an overview you already made before creating one",
         "build and publish it, then link it yourself with `omnigent_factory__home_space_set`",
         "Keep the returned Space id",
         "don't invent progress",
-        "`sys_space_records` without waiting for the owner to ask",
+        "After that agreement and setup, as work advances",
+        "`sys_space_records` without waiting for the owner to ask again",
         "Publish a revision of the same Space",
         "don't add polling or timers",
         "If the tools are missing or refuse",
