@@ -375,7 +375,6 @@ async def test_tools_call_the_board_in_process_as_the_session(
     create_schema = next(
         tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
     )
-    # Discovery stays compatible with gateways that forbid the new arguments.
     assert set(create_schema["inputSchema"]["properties"]) == {
         "title",
         "description",
@@ -383,9 +382,14 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "labels",
         "related_ids",
         "external_ref",
+        "source_ticket_id",
+        "follow_up_for",
     }
-    assert "source_ticket_id" not in json.dumps(create_schema)
-    assert "follow_up_for" not in json.dumps(create_schema)
+    assert not {"source_ticket_id", "follow_up_for"}.intersection(
+        create_schema["inputSchema"].get("required", [])
+    )
+    assert "same-project" in create_schema["description"]
+    assert "explicit human request" in create_schema["description"]
     # Tool discovery preserves the structured-ask examples from the edit model.
     update_schema = next(
         tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_update"
@@ -405,7 +409,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed, follow_up
     assert follow_up["requested_by"] == follow_up["owner_id"] == ALICE
     assert follow_up["related_ids"] == [ticket["id"]]
-    # Future callers can already send both hidden arguments through the gateway.
+    # An explicit human request uses the caller even when the source has another owner.
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_EDIT)
     failed, deliberate = await _call(
