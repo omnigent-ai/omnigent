@@ -72,7 +72,12 @@ Env vars read at startup:
   ``ClaudeAgentOptions(skills=[], setting_sources=[])`` — the
   pair that suppresses both host-discovered (user/project)
   skills and the SDK's auto-default of
-  ``setting_sources=["user","project"]``.
+  ``setting_sources=["user","project"]``. Because those empty
+  sources also hide a project's ``disableClaudeAiConnectors``
+  opt-out, ``"none"`` carries that opt-out in the launch
+  settings and sets ``ENABLE_CLAUDEAI_MCP_SERVERS=false`` for
+  the CLI (older Claude Code builds predate the setting), so
+  claude.ai connectors stay off.
 - ``HARNESS_CLAUDE_SDK_BUNDLE_DIR``: Absolute path to the
   agent bundle's extracted root. When set, the inner executor
   passes ``plugins=[{"type": "local", "path": <bundle_dir>}]``
@@ -98,9 +103,10 @@ from pathlib import Path
 from fastapi import FastAPI
 
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
-from omnigent.inner.os_env_serialization import decode_sandbox_spec
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.native.permission_modes import claude_sdk_permission_mode
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
@@ -116,7 +122,6 @@ _ENV_GATEWAY = "HARNESS_CLAUDE_SDK_GATEWAY"
 _ENV_DATABRICKS_PROFILE = "HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE"
 _ENV_GATEWAY_HOST = "HARNESS_CLAUDE_SDK_GATEWAY_HOST"
 _ENV_CWD = "HARNESS_CLAUDE_SDK_CWD"
-_ENV_PERMISSION_MODE = "HARNESS_CLAUDE_SDK_PERMISSION_MODE"
 _ENV_SYSTEM_PROMPT_PRESET = "HARNESS_CLAUDE_SDK_SYSTEM_PROMPT_PRESET"
 _ENV_OS_ENV = "HARNESS_CLAUDE_SDK_OS_ENV"
 _ENV_RETRY_POLICY = "HARNESS_CLAUDE_SDK_RETRY_POLICY"
@@ -134,59 +139,10 @@ _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH
 # auth being bypassed).
 _ENV_API_KEY_HELPER = "HARNESS_CLAUDE_SDK_API_KEY_HELPER"
 
-# Default permission mode for the Claude SDK. ``"auto"`` auto-approves
-# tool calls with background safety checks that verify actions align
-# with the request.
-_DEFAULT_PERMISSION_MODE = "auto"
-
 
 def _resolve_os_env() -> OSEnvSpec:
-    """
-    Resolve the inner-executor :class:`OSEnvSpec` from env config.
-
-    Reads :data:`_ENV_OS_ENV` and decodes the JSON-encoded dict
-    Omnigent serialized via :func:`dataclasses.asdict` on its
-    :class:`OSEnvSpec`. When the env var is missing or
-    malformed, falls back to ``caller_process + sandbox=none``
-    so the SDK still exposes the natives — leaving them off by
-    default would surprise users migrating from the legacy
-    non-AP path, where the natives are visible without
-    any explicit opt-in.
-
-    :returns: An :class:`OSEnvSpec` to hand to
-        :class:`ClaudeSDKExecutor`.
-    """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env",
-                _ENV_OS_ENV,
-                exc,
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                decode_sandbox_spec(sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    # Default: enable natives, no sandbox. Matches the simplest
-    # working config; operators who want real sandbox enforcement
-    # configure ``os_env.sandbox`` explicitly in the spec.
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
-    )
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
 
 def _resolve_retry_policy() -> RetryPolicy:
@@ -312,7 +268,7 @@ def _build_claude_sdk_executor() -> Executor:
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),
         context_window=_resolve_context_window(),
-        permission_mode=os.environ.get(_ENV_PERMISSION_MODE, _DEFAULT_PERMISSION_MODE),
+        permission_mode=claude_sdk_permission_mode(os.environ),
         system_prompt_preset=os.environ.get(_ENV_SYSTEM_PROMPT_PRESET) or None,
         gateway=gateway,
         databricks_profile=os.environ.get(_ENV_DATABRICKS_PROFILE),
@@ -344,5 +300,7 @@ def create_app() -> FastAPI:
         :class:`ClaudeSDKExecutor` is constructed lazily on the
         first turn.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_claude_sdk_executor)
+    adapter = ExecutorAdapter(
+        executor_factory=_build_claude_sdk_executor, executor_factory_on_thread=True
+    )
     return adapter.build()

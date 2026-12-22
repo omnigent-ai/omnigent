@@ -15,6 +15,7 @@ empty list, active_conversation_ids) run regardless.
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
 import threading
 import time
@@ -464,16 +465,26 @@ async def test_launch_get_close_round_trip(
     reg_with_tmux: TerminalRegistry,
     bash_spec: TerminalEnvSpec,
     cleanup: None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     ``launch`` registers the instance, ``get`` finds it, ``close``
     removes it. The most basic happy path through the registry.
     """
     del cleanup  # consumed for teardown side-effect
+    caplog.set_level(logging.INFO, logger=registry_mod.__name__)
     instance = await reg_with_tmux.launch("conv_a", "bash", "s1", bash_spec)
     assert instance.running, (
         "Instance should be running after launch; if not, tmux spawn failed silently."
     )
+    # The launch reports where its time went, including the tmux subprocess itself.
+    (launched,) = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "terminal_launched"
+    ]
+    timings = launched.attributes  # type: ignore[attr-defined]
+    assert launched.session_id == "conv_a"  # type: ignore[attr-defined]
+    assert 0 <= timings["tmux_exec_ms"] <= timings["spawn_ms"] <= timings["total_ms"]
+    assert {"model_access_ms", "environment_ms", "create_ms", "liveness_ms"} <= timings.keys()
     # Same instance is returned on get.
     assert reg_with_tmux.get("conv_a", "bash", "s1") is instance
 

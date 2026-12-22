@@ -16,6 +16,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.inner import hermes_harness
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -41,7 +42,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     a real ``hermes`` CLI on PATH.
     """
     app = hermes_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     # Session-keyed harness API: liveness probe + single
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths
