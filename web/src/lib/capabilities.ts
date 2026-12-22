@@ -997,6 +997,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,

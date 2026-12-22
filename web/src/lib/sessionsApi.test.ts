@@ -1016,6 +1016,24 @@ describe("launchManagedHost", () => {
     });
   });
 
+  it("sends the sandbox profile chosen for an attach", async () => {
+    fetchMock.mockResolvedValueOnce(mockJsonResponse(moved));
+
+    await launchManagedHost("conv_1", {
+      provider: "modal",
+      workspace: null,
+      profileId: "long-running",
+      profileRevision: "r7",
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      sandbox_provider: "modal",
+      sandbox_profile_id: "long-running",
+      sandbox_profile_revision: "r7",
+    });
+  });
+
   it("rejects with the server's reason", async () => {
     fetchMock.mockResolvedValueOnce(
       mockJsonResponse(

@@ -439,9 +439,9 @@ async def test_hostless_session_attaches_with_a_chosen_profile(env):
 
     assert response.status_code == 202, response.text
     launch = env.app.state.managed_launches.get(session_id)
-    if launch is not None:
-        await asyncio.wait_for(launch.settled.wait(), timeout=10)
-        assert launch.error is None, launch.error
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is None, launch.error
     conversation = env.conversations.get_conversation(session_id)
     assert conversation is not None and conversation.host_id is not None
     assert not is_move_claim(conversation.runner_id)
@@ -451,6 +451,38 @@ async def test_hostless_session_attaches_with_a_chosen_profile(env):
     assert env.recording.allocations == [_PROVIDER_CONFIG]
     info = await env.client.get("/v1/info")
     assert info.json().get("managed_host_sandbox_profile") is True
+
+
+async def test_attach_that_fails_to_start_leaves_the_profile_unchosen(env, monkeypatch):
+    """A profile is saved for good, so an attach refused before its launch must not save one."""
+    session_id = await _hostless_session(env)
+    publish = sessions_routes._publish_sandbox_status
+
+    def refuse_provisioning(target: str, stage: str, *args: Any, **kwargs: Any) -> None:
+        if stage == "provisioning":
+            raise RuntimeError("status stream unavailable")
+        publish(target, stage, *args, **kwargs)
+
+    monkeypatch.setattr(sessions_routes, "_publish_sandbox_status", refuse_provisioning)
+    with pytest.raises(RuntimeError, match="status stream unavailable"):
+        await _attach(env, session_id, sandbox_profile_id="build")
+    monkeypatch.setattr(sessions_routes, "_publish_sandbox_status", publish)
+
+    assert env.catalog.get_session_snapshot(session_id) is None
+    refused = env.conversations.get_conversation(session_id)
+    assert refused is not None and (refused.host_id, refused.runner_id) == (None, None)
+    assert env.recording.allocations == []
+
+    retry = await _attach(env, session_id, sandbox_profile_id="build")
+
+    assert retry.status_code == 202, retry.text
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is None, launch.error
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None and snapshot["id"] == "build"
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
 
 
 @pytest.mark.parametrize("reason", ["has a host", "saved profile differs", "revision changed"])

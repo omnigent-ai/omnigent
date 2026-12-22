@@ -171,9 +171,18 @@ export function ResumeWithDirectoryDialog({
   const profilePickable = info !== "loading" && info.managed_host_sandbox_profile === true;
   const effectiveSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
+  // A profile saved by an earlier attach is immutable, so a retry reuses it
+  // rather than offering the provider's default.
+  const { data: ownSession, isPending: ownSessionPending } = useQuery({
+    queryKey: ["session", sessionId],
+    queryFn: () => getSessionSlim(sessionId),
+    enabled: open && sandboxSelected && profilePickable,
+  });
+  const savedSandboxProfile = ownSession?.sandboxProfile ?? null;
+  const profileChoosable = sandboxSelected && profilePickable && !ownSessionPending;
   const { launchError: sandboxProfileError, selection: selectedSandboxProfile } =
     useSandboxProfileCatalog(
-      sandboxSelected && profilePickable ? effectiveSandboxProvider : null,
+      profileChoosable && savedSandboxProfile === null ? effectiveSandboxProvider : null,
       sandboxProfile,
     );
 
@@ -300,7 +309,9 @@ export function ResumeWithDirectoryDialog({
   const repositoryError = repoProblem?.field === "repository" ? repoProblem.message : null;
   const branchError = repoProblem?.field === "branch" ? repoProblem.message : null;
   const canBind = sandboxSelected
-    ? repoProblem === null && sandboxProfileError === null
+    ? repoProblem === null &&
+      sandboxProfileError === null &&
+      !(profilePickable && ownSessionPending)
     : selectedHostId !== null && workspaceValid;
 
   async function handleBindSandbox(): Promise<void> {
@@ -317,7 +328,7 @@ export function ResumeWithDirectoryDialog({
           provider: sandboxProvider,
           workspace: composeSandboxWorkspace(sandboxRepoUrl, sandboxRepoBranch) ?? null,
           ...(sandboxHostId ? { hostId: sandboxHostId } : {}),
-          ...(selectedSandboxProfile !== null
+          ...(selectedSandboxProfile !== null && savedSandboxProfile === null
             ? {
                 profileId: selectedSandboxProfile.id,
                 profileRevision: selectedSandboxProfile.revision,
@@ -488,21 +499,31 @@ export function ResumeWithDirectoryDialog({
 
             {sandboxSelected ? (
               <div className="flex flex-col gap-3">
-                {profilePickable && effectiveSandboxProvider !== null && (
-                  <div className="flex flex-col gap-1">
-                    <SandboxProfilePicker
-                      id="resume-dir-sandbox-profile"
-                      provider={effectiveSandboxProvider}
-                      value={sandboxProfile}
-                      onChange={setSandboxProfile}
-                    />
-                    {sandboxProfileError !== null && (
-                      <p role="status" className="text-sm text-muted-foreground">
-                        {sandboxProfileError}
-                      </p>
-                    )}
-                  </div>
+                {profileChoosable && savedSandboxProfile !== null && (
+                  <p
+                    data-testid="resume-dir-saved-sandbox-profile"
+                    className="text-sm text-muted-foreground"
+                  >
+                    Sandbox profile: {savedSandboxProfile.name}
+                  </p>
                 )}
+                {profileChoosable &&
+                  savedSandboxProfile === null &&
+                  effectiveSandboxProvider !== null && (
+                    <div className="flex flex-col gap-1">
+                      <SandboxProfilePicker
+                        id="resume-dir-sandbox-profile"
+                        provider={effectiveSandboxProvider}
+                        value={sandboxProfile}
+                        onChange={setSandboxProfile}
+                      />
+                      {sandboxProfileError !== null && (
+                        <p role="status" className="text-sm text-muted-foreground">
+                          {sandboxProfileError}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 <SandboxRepositoryFields
                   testIdPrefix="resume-dir"
                   textSize="text-sm"

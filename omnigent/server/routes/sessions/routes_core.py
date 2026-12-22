@@ -7617,24 +7617,34 @@ def register_core_routes(
             }
             for key in stale_labels:
                 await _settled_write(session_id, conversation_store.delete_label, session_id, key)
+            before_start = None if attach else detach_old_host
             if requested_profile is not None:
-                # Saved like a create-time selection, so the launch and later wakes use it.
-                await _settled_write(
-                    session_id,
-                    request.app.state.sandbox_profiles.bind_session,
-                    session_id,
-                    requested_profile,
-                )
+                chosen_profile = requested_profile
+
+                async def save_chosen_profile() -> None:
+                    # Saved like a create-time selection, so the launch and later
+                    # wakes use it. Only once nothing before the launch can fail:
+                    # the rollback can't unsave an immutable profile.
+                    await _settled_write(
+                        session_id,
+                        request.app.state.sandbox_profiles.bind_session,
+                        session_id,
+                        chosen_profile,
+                    )
+
+                before_start = save_chosen_profile
             await _schedule_managed_launch(
                 request,
                 session_id=session_id,
                 agent_id=conv.agent_id,
                 user_id=user_id,
-                sandbox_provider=body.sandbox_provider,
+                sandbox_provider=requested_profile["provider"]
+                if requested_profile is not None
+                else body.sandbox_provider,
                 workspaces=[body.workspace] if body.workspace is not None else [],
                 requested_host_id=body.host_id,
                 held_runner_id=claim,
-                before_start=None if attach else detach_old_host,
+                before_start=before_start,
             )
         except BaseException as exc:
 

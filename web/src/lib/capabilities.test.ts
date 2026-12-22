@@ -674,6 +674,17 @@ describe("resolveServerInfo move_to_managed_sandbox", () => {
   });
 });
 
+describe("resolveServerInfo managed_host_sandbox_profile", () => {
+  it.each([
+    [true, true],
+    [undefined, false],
+    ["true", false],
+  ])("parses %s strictly as %s", async (advertised, expected) => {
+    const parsed = await probe({ managed_host_sandbox_profile: advertised });
+    expect(parsed.managed_host_sandbox_profile).toBe(expected);
+  });
+});
+
 describe("resolveServerInfo smart_routing_sources", () => {
   it("reads an explicit field verbatim", async () => {
     const parsed = await probe({
