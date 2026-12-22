@@ -1643,7 +1643,9 @@ function FileViewerBody({
   useCommentSelectionRequest(
     commentSelection,
     path,
-    fileQuery.data && !fileQuery.isFetching && !commentsQuery.isPending ? fileContent : null,
+    fileQuery.data && !fileQuery.isFetching && !commentsQuery.isPending && !isEditorDirty
+      ? fileContent
+      : null,
     (selection) => {
       setCommentLinkFileView(true);
       commentsInitializedRef.current = true;
