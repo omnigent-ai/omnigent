@@ -12,6 +12,7 @@ import { saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import {
   existingWorkspaceTabsSession,
   openWorkspaceFile,
+  openWorkspaceFileComment,
   openWorkspaceFileLink,
   openWorkspaceLink,
   resetWorkspaceTabsSessionsForTests,
@@ -126,6 +127,34 @@ describe("openWorkspaceFile", () => {
       kind: "files",
       path: "a.md",
       comment: "c1",
+    });
+  });
+});
+
+describe("openWorkspaceFileComment", () => {
+  it("opens the file on the selected lines and hands its tab the selection", async () => {
+    const session = workspaceTabsSession("s1");
+    const request = {
+      id: "r1",
+      path: "b.md",
+      start_index: 6,
+      end_index: 18,
+      anchor_content: "second\nthird",
+      text: "first\nsecond\nthird\n",
+    };
+
+    const result = await openWorkspaceFileComment("s1", request);
+
+    expect(result).toMatchObject({ ok: true, created: true });
+    const tabId = result.ok ? result.tabId : "";
+    expect(session.store.findTab(tabId)?.place).toEqual({
+      kind: "files",
+      path: "b.md",
+      line: { start: 2, end: 3 },
+    });
+    expect(session.fileRequest(tabId)).toEqual({
+      position: { line: 2, endLine: 3 },
+      commentSelection: request,
     });
   });
 });

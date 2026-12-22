@@ -8,6 +8,10 @@ import { randomUUID } from "@/lib/randomUUID";
 import { recordRecentWorkspaceFile } from "@/lib/recentWorkspaceFiles";
 import { toast } from "sonner";
 
+import {
+  type CommentSelectionRequest,
+  commentSelectionLines,
+} from "@/shell/commentSelectionHandoff";
 import type { FilePosition } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
 import { reviewMembership, settledShownReview } from "@/lib/reviewFileLinks";
@@ -45,6 +49,8 @@ export type LeaveGuard = () => Promise<"leave" | "cancel">;
  */
 export interface FileNavigationRequest {
   position?: FilePosition;
+  /** A selection made elsewhere, such as in the Changes review, to start a comment on. */
+  commentSelection?: CommentSelectionRequest;
 }
 
 export interface WorkspaceTabsSession {
@@ -277,6 +283,25 @@ export async function openWorkspaceFile(
     },
   );
   if (result.ok) session.setFileRequest(result.tabId, { position: citedFilePosition(fileOptions) });
+  return result;
+}
+
+/** Open a file to start a comment on a selection made in a view that can't host comments. */
+export async function openWorkspaceFileComment(
+  sessionId: string,
+  request: CommentSelectionRequest,
+): Promise<OpenResult> {
+  const result = await openWorkspaceFile(
+    sessionId,
+    request.path,
+    commentSelectionLines(request),
+    "user",
+  );
+  if (result.ok) {
+    const session = workspaceTabsSession(sessionId);
+    const cited = session.fileRequest(result.tabId);
+    session.setFileRequest(result.tabId, { ...cited, commentSelection: request });
+  }
   return result;
 }
 

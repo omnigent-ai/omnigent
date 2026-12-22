@@ -37,6 +37,7 @@ import { isOwnerLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
+import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
 import { type ActiveSelection, type SaveStatus, hasRichPreview } from "@/shell/codeViewerHelpers";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
@@ -75,6 +76,8 @@ export interface FilesPageViewerProps {
   permissionLevel?: number | null;
   /** A comment whose thread a link opens; the app's viewer shows it, since the editor has no threads. */
   commentId?: string;
+  /** A selection to start a comment on, which the app's viewer hosts for the same reason. */
+  commentSelection?: CommentSelectionRequest;
   /** Opens a saved comment's thread, from a click on its mark in the text editor. */
   onOpenComment?: (commentId: string) => void;
 }
@@ -92,6 +95,7 @@ export function FilesPageViewer({
   registerLeaveGuard,
   permissionLevel,
   commentId,
+  commentSelection,
   onOpenComment,
 }: FilesPageViewerProps) {
   const { root: workspaceRoot } = useWorkspacePaths();
@@ -113,11 +117,15 @@ export function FilesPageViewer({
   const contentType = file.data?.content_type;
   const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
   // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
+  const selectionToComment = commentSelection?.path === path ? commentSelection : undefined;
   const rich =
     file.data != null &&
-    (commentId !== undefined || hasRichPreview(path, contentType, { chartsEnabled }));
+    (commentId !== undefined ||
+      selectionToComment !== undefined ||
+      hasRichPreview(path, contentType, { chartsEnabled }));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
+    commentSelection: selectionToComment,
     conversationId,
     path,
     position,
@@ -137,8 +145,9 @@ export function FilesPageViewer({
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   // A rich file, or bytes that aren't text under a name that doesn't say so, has one toolbar
-  // row: the app viewer's. Another linked comment opens its thread afresh.
-  if (file.data && text === null) return <ComparisonFileViewer key={commentId} {...viewerProps} />;
+  // row: the app viewer's. Another linked comment or selection to comment on opens afresh.
+  if (file.data && text === null)
+    return <ComparisonFileViewer key={selectionToComment?.id ?? commentId} {...viewerProps} />;
   // A failed refresh keeps the last content, so an open editor and its edits stay.
   if (file.isError && !file.data) {
     return (

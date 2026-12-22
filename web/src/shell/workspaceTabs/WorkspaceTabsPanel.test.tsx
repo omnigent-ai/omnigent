@@ -744,6 +744,40 @@ describe("WorkspaceTabsPanel diff links", () => {
   });
 });
 
+describe("WorkspaceTabsPanel comments from the Changes review", () => {
+  it("opens the file beside the review with the selection to comment on", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const { store } = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
+    });
+    const review = await waitFor(() => {
+      const view = placeViews.latest.get("changes:");
+      expect(view?.onCommentOnFile).toBeDefined();
+      return view!;
+    });
+    const request = {
+      id: "r1",
+      path: "server/handler.py",
+      start_index: 19,
+      end_index: 31,
+      anchor_content: "return 'old'",
+      text: "def handler():\n    return 'old'\n",
+    };
+
+    await act(async () => review.onCommentOnFile!(request));
+
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:server/handler.py")?.commentSelection).toBe(request),
+    );
+    expect(placeViews.latest.get("files:server/handler.py")?.position).toEqual({ line: 2 });
+    expect(
+      store.tabs().filter((tab) => "place" in tab && tab.place.kind === "changes"),
+    ).toHaveLength(1);
+  });
+});
+
 describe("WorkspaceTabsPanel search results", () => {
   it("opens a chosen match's file at its line", async () => {
     renderPanels([{ conversationId: "s-search-line", showContentSearch: true }]);

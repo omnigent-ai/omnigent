@@ -114,13 +114,15 @@ vi.mock("./CommentsPanel", () => ({
     comments?: any[];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     addressedComments?: any[];
-    activeSelection?: { comment_id?: string } | null;
+    activeSelection?: { comment_id?: string; start_index?: number; anchor_content?: string } | null;
     addressCount?: number;
     addressFileCount?: number;
   }) => (
     <div
       data-testid="comments-panel"
       data-active-comment-id={activeSelection?.comment_id ?? ""}
+      data-active-start={activeSelection?.start_index}
+      data-active-anchor={activeSelection?.anchor_content}
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
@@ -331,6 +333,7 @@ interface RenderProps {
   onShare?: () => void;
   shareDisabledReason?: string;
   linkedCommentId?: string;
+  commentSelection?: ComponentProps<typeof FileViewer>["commentSelection"];
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
@@ -368,6 +371,7 @@ function viewerTree({
   shareDisabledReason,
   registerLeaveGuard,
   linkedCommentId,
+  commentSelection,
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -399,6 +403,7 @@ function viewerTree({
           shareDisabledReason={shareDisabledReason}
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
+          commentSelection={commentSelection}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
         />
@@ -1411,6 +1416,54 @@ describe("FileViewer URL sync — comment param", () => {
     // Failure: the guard was removed, causing the panel to open even when the
     // comment could not be found.
     expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+});
+
+describe("FileViewer — a selection to comment on, made in the Changes review", () => {
+  const request = {
+    id: "r1",
+    path: "file1.py",
+    start_index: 4,
+    end_index: 9,
+    anchor_content: "hello",
+    text: "old\nhello\n",
+  };
+  const setContent = (content: string) =>
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content, path: "file1.py" },
+    } as ReturnType<typeof useFileContent>);
+  beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
+  afterEach(() => setContent(""));
+
+  it("opens a new comment on the selected text, in the file's source rather than its diff", async () => {
+    // The file changed since the selection, so its offsets are found again in the loaded text.
+    setContent("newer\nhello\n");
+    writeFileViewPreferences({ ...DEFAULT_FILE_VIEW_PREFERENCES, diffActive: true });
+
+    const position = { line: 2 };
+    renderViewer({ open: true, commentSelection: request, position });
+    await act(async () => {});
+
+    const panel = screen.getByTestId("comments-panel");
+    expect(panel).toHaveAttribute("data-active-comment-id", "");
+    expect(panel).toHaveAttribute("data-active-start", "6");
+    expect(panel).toHaveAttribute("data-active-anchor", "hello");
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
+    expect(screen.queryByTestId("diff-viewer")).toBeNull();
+    // Starting the comment leaves the cited lines to scroll into view.
+    expect(isFilePositionPending(position)).toBe(true);
+  });
+
+  it("starts no comment when the selected text is no longer in the file", async () => {
+    setContent("old\ngoodbye\n");
+
+    renderViewer({ open: true, commentSelection: request });
+    await act(async () => {});
+
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).toHaveBeenCalledWith(
+      "The selected text has changed. Select it again to comment.",
+    );
   });
 });
 
