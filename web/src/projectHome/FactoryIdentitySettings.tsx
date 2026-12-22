@@ -3,6 +3,8 @@
 // what runs with their credentials and where, and no mode that skips approval.
 
 import type { ReactNode } from "react";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { projectByIdKey, type Project } from "@/lib/projectsApi";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -166,11 +168,12 @@ function effectiveHint(
   mode: string | null | undefined,
   inherited: boolean,
 ) {
+  if (!inherited) return "Set for this role";
   const harnessName =
     nativeCodingAgentForHarness(harness)?.displayName ?? BRAIN_HARNESS_LABELS[harness ?? ""];
   const modeName = permissionModeLabel(harness, mode);
   const details = [harnessName, modeName].filter(Boolean).join(", ");
-  const source = inherited ? "Project default" : "Set for this role";
+  const source = "Project default";
   return details ? `${source} (${details})` : source;
 }
 
@@ -203,6 +206,13 @@ export function IdentitySessionSettings({
   className?: string;
 }) {
   const info = useServerInfo();
+  const project = useProjectConfig(owner ? projectId : null);
+  // The page already loads shared projects; observe its record without another request.
+  const sharedProject = useQuery<Project>({
+    queryKey: projectByIdKey(projectId),
+    queryFn: skipToken,
+  });
+  const projectConfig = owner ? project.data : sharedProject.data?.config;
   const permission = owner && agentChanged ? undefined : savedPermission;
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
@@ -234,20 +244,21 @@ export function IdentitySessionSettings({
   const routingFields = (harness: string | null | undefined) => {
     const canonical = canonicalNativeHarness(harness ?? "");
     const routingEnabled = info !== "loading" && info.smart_routing_enabled;
+    const costControl = text("cost_control") || projectConfig?.cost_control;
     // Role sessions start at the top level; native spawn hooks need a routed launch.
     const subagentEligible =
-      (!canonical && text("cost_control") === "on") ||
+      (!canonical && costControl === "on") ||
       (Boolean(canonical) &&
         isSubagentRoutingSession({
           agentName: agentId ?? "role",
           parentSessionId: null,
           harness: canonical,
           labels: {},
-          costControlModeOverride: text("cost_control") === "on" ? "on" : null,
+          costControlModeOverride: costControl === "on" ? "on" : null,
         }));
     return (
       <>
-        {(text("cost_control") || (routingEnabled && canonical && canonical !== "genie")) && (
+        {(text("cost_control") || (routingEnabled && canonical !== "genie")) && (
           <SwitchSetting
             label="Cost control"
             description="Picks a cheaper model per turn."
@@ -320,7 +331,7 @@ export function IdentitySessionSettings({
       {owner && (
         <OwnerSettings
           permission={permission}
-          projectId={projectId}
+          project={project}
           overrides={overrides}
           agentId={agentId}
           onAgentChange={onAgentChange}
@@ -467,7 +478,7 @@ function PermissionReadOnly({
 /** The owner's own keys: the agent and its permission mode, and any others set. */
 function OwnerSettings({
   permission,
-  projectId,
+  project,
   overrides,
   onChange,
   agentId: ownAgentId,
@@ -478,7 +489,7 @@ function OwnerSettings({
   routingFields,
 }: {
   permission?: IdentityPermissionView;
-  projectId: string;
+  project: ReturnType<typeof useProjectConfig>;
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
   agentId: string | null;
@@ -488,7 +499,6 @@ function OwnerSettings({
   modelFields: ReactNode;
   routingFields: (harness: string) => ReactNode;
 }) {
-  const project = useProjectConfig(projectId);
   const projectConfig = project.data;
   const roleModes = useFactoryRoleModes();
   const ownAgent = ownAgentId ?? "";
@@ -601,8 +611,8 @@ function OwnerSettings({
           onChange={(next) => onChange(withOverride(overrides, "permission_mode", next))}
           options={modeOptions}
           hint={effectiveHint(
-            harness,
-            permission?.effective_permission_mode ?? projectConfig?.permission_mode,
+            effectiveHarness(agentId) || harness,
+            (!ownAgent && projectMode ? projectMode.value : undefined) ?? roleModes?.[harness],
             !ownAgent && !overrides.harness && !mode,
           )}
         />
